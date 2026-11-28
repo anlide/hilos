@@ -23,7 +23,7 @@
 # The version tracks the framework's own, not the reference mock's: the gateway runs
 # the framework's classes, written in the same PHP as the rest of the repository, and
 # an older image would not parse them - the container would not come up at all.
-FROM php:8.5.12-cli@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9
+FROM php:8.5.13-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
 
 # libevent-dev and libssl-dev: what the PECL "event" extension is compiled against.
 RUN apt-get update && apt-get install -y --no-install-recommends \

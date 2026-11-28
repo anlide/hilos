@@ -20,7 +20,7 @@ declare(strict_types=1);
  *
  * Usage, from the repository root:
  *   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/hilos -w /hilos \
- *       php:8.5.12-cli@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9 \
+ *       php:8.5.13-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618 \
  *       php framework/docker/stand-gateway/tls/issue.php
  *
  * Writes, next to this script:

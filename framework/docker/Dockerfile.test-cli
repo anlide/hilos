@@ -1,7 +1,7 @@
 # PHP CLI image for Composer + PHPUnit on the Hilos monorepo (Linux; matches platform reqs).
 # Used only via docker compose — do not rely on host PHP version or OS.
 
-FROM php:8.5.12-cli@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9
+FROM php:8.5.13-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
 
 # libevent-dev and libssl-dev build ext-event with explicit OpenSSL support;
 # patch applies the checked, local change to the pinned upstream source.
