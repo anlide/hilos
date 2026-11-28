@@ -414,6 +414,7 @@ export {
   bindLanguageChoiceState,
   hilosLanguageChoice,
   sendHilosGuestLanguageChoice,
+  sendHilosLanguageChoice,
   type HilosLanguageChoice,
 } from '../language/languageChoiceState.js'
 export {

@@ -1850,7 +1850,9 @@ spec's `expect` first, then its `Page`; the tests, their order and navigation
 stay in the demo spec. Beside them, `settleRemovedRow` (`table.ts`) waits a
 removed row out through the table's Apply gate, and `countSentFrames`
 (`socket.ts`) counts the frames a page sends that carry a text, armed before the
-socket opens.
+socket opens. `expectLanguageWindowReady` (`i18n.ts`) waits for the language
+window's marker, `hilos-language-window-state`, to report `ready`; a test of
+the window starts from it.
 `expectI18nOverview(expect, page, overview)` and `watchI18nOverview(page)`
 live in `framework/frontend/e2e/i18nOverview.ts` and are exported from
 `framework/frontend/e2e/index.ts`. The first compares both tiles with one

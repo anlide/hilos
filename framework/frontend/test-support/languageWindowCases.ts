@@ -1,11 +1,16 @@
 // Shared LanguageWindow test cases across view layers.
-import { hilosLanguageWindowView, openLanguageWindow } from '@hilos/core/base'
+import {
+  hilosLanguageWindowView,
+  hilosToasts,
+  openLanguageWindow,
+} from '@hilos/core/base'
 
 import {
   byId,
   DEFAULT_TAB_LANGUAGE,
   GERMAN_TAB_LANGUAGE,
   key,
+  LANGUAGE_CHOICE_REFUSAL,
 } from './languageMenuFixtures.js'
 import {
   WINDOW_LANGUAGES,
@@ -64,6 +69,44 @@ function readText(element: Element): string {
 
 async function open(view: LanguageWindowView): Promise<void> {
   await view.update(() => openLanguageWindow())
+}
+
+/** Open the window from a button that holds focus, as the header icon does. */
+async function openFrom(view: LanguageWindowView): Promise<HTMLButtonElement> {
+  const opener = view.root.appendChild(document.createElement('button'))
+  opener.textContent = 'Opener'
+  opener.focus()
+  await open(view)
+
+  return opener
+}
+
+/** Every way a person closes the window: the ×, Close, Escape and the backdrop. */
+async function tryClosing(view: LanguageWindowView): Promise<void> {
+  await view.update(() => {
+    part('modal-close').click()
+    part('language-window-close').click()
+    key(openDialog(), 'Escape')
+    openDialog().click()
+  })
+}
+
+/** The state marker of the open window, or null when there is none. */
+function marker(): string | null {
+  return (
+    maybe('hilos-language-window-state')?.getAttribute('data-state') ?? null
+  )
+}
+
+/**
+ * Whether a disabled fieldset around the element turns it off. happy-dom
+ * matches `:disabled` on an element's own attribute only, so the lock a
+ * fieldset gives is read off the fieldset itself.
+ *
+ * @param element The control to read.
+ */
+function locked(element: Element): boolean {
+  return element.closest('fieldset[disabled]') !== null
 }
 
 async function click(
@@ -152,12 +195,14 @@ export function registerLanguageWindowCases(
       })
     })
 
-    it('W03 marks the one suggestion that is exactly the mark', async () => {
+    it("W03 marks the person's choice — a variant, the language alone — and the tab's language when the choice is not available", async () => {
       await withLanguageWindow(
         { tabLanguage: GERMAN_TAB_LANGUAGE },
         async (view) => {
+          const { server } = view
           await open(view)
 
+          // Nothing chosen: the tab's language, without a region.
           expect(
             part('language-window-suggestion-de').getAttribute('aria-current'),
           ).toBe('true')
@@ -170,6 +215,86 @@ export function registerLanguageWindowCases(
           expect(
             part('language-window-language-en').hasAttribute('aria-current'),
           ).toBe(false)
+
+          // A variant: the one suggestion that is exactly it, and its language.
+          await view.update(() =>
+            server.handshake(GERMAN_TAB_LANGUAGE, null, {
+              languageId: 2,
+              localeId: 20,
+            }),
+          )
+          expect(
+            part('language-window-suggestion-ru').getAttribute('aria-current'),
+          ).toBe('true')
+          expect(
+            part('language-window-suggestion-de').hasAttribute('aria-current'),
+          ).toBe(false)
+          const ru = part('language-window-language-ru')
+          expect(ru.getAttribute('aria-current')).toBe('true')
+          expect(readText(ru)).toContain('Ukraine')
+          expect(
+            part('language-window-language-de').hasAttribute('aria-current'),
+          ).toBe(false)
+          await click(view, part('language-window-full'))
+          expect(
+            part('language-window-variant-ru_UA').getAttribute('aria-pressed'),
+          ).toBe('true')
+          expect(
+            part('language-window-variant-ru_RU').getAttribute('aria-pressed'),
+          ).toBe('false')
+          expect(readText(part('language-window-row-ru'))).not.toContain(
+            'selected, default region',
+          )
+
+          // The language alone: no variant pressed, "default region" read out.
+          await view.update(() =>
+            server.handshake(GERMAN_TAB_LANGUAGE, null, {
+              languageId: 1,
+              localeId: null,
+            }),
+          )
+          expect(readText(part('language-window-row-en'))).toContain(
+            'selected, default region',
+          )
+          for (const variant of ['en', 'en_US', 'ru_UA']) {
+            expect(
+              part(`language-window-variant-${variant}`).getAttribute(
+                'aria-pressed',
+              ),
+            ).toBe('false')
+          }
+
+          // A region no longer offered: the language alone.
+          await view.update(() =>
+            server.handshake(GERMAN_TAB_LANGUAGE, null, {
+              languageId: 2,
+              localeId: 99,
+            }),
+          )
+          expect(readText(part('language-window-row-ru'))).toContain(
+            'selected, default region',
+          )
+
+          // The chosen language switched off by a group frame: the tab's
+          // language, without a region, and the chosen one's rows are gone.
+          await view.update(() =>
+            server.languages(
+              WINDOW_LANGUAGES.filter((language) => language.code !== 'ru'),
+            ),
+          )
+          expect(maybe('language-window-row-ru')).toBeNull()
+          expect(maybe('language-window-suggestion-ru')).toBeNull()
+          expect(readText(part('language-window-row-de'))).toContain(
+            'selected, default region',
+          )
+          await click(view, part('language-window-simple'))
+          expect(
+            part('language-window-language-de').getAttribute('aria-current'),
+          ).toBe('true')
+          expect(
+            part('language-window-suggestion-de').getAttribute('aria-current'),
+          ).toBe('true')
+          expect(view.server.sendAction).not.toHaveBeenCalled()
         },
       )
     })
@@ -288,28 +413,54 @@ export function registerLanguageWindowCases(
       })
     })
 
-    it('W07 closes on a press in the simple view, stays open in the full one, and writes nowhere', async () => {
+    it('W07 sends a press in the simple view, closes on its success with focus to the opener, and writes nothing to the browser', async () => {
       await withLanguageWindow({}, async (view) => {
+        const { server } = view
         const cookie = document.cookie
 
-        await open(view)
+        let opener = await openFrom(view)
         await click(view, part('language-window-language-ru'))
+        expect(server.sendAction).toHaveBeenCalledExactlyOnceWith(
+          'hilos_guest_language_choice',
+          { languageId: 2, localeId: null },
+          '1',
+        )
+        expect(body()).not.toBeNull()
+        await view.update(() => server.reply('success'))
+        await view.settle()
         expect(body()).toBeNull()
+        expect(hilosLanguageWindowView.get()).toBeNull()
+        expect(document.activeElement).toBe(opener)
 
-        await open(view)
+        opener = await openFrom(view)
         await click(view, part('language-window-suggestion-ru'))
+        expect(server.sendAction).toHaveBeenLastCalledWith(
+          'hilos_guest_language_choice',
+          { languageId: 2, localeId: 20 },
+          '2',
+        )
+        await view.update(() => server.reply('success'))
+        await view.settle()
         expect(body()).toBeNull()
+        expect(document.activeElement).toBe(opener)
 
-        await open(view)
-        await click(view, part('language-window-full'))
-        await click(view, part('language-window-variant-ru_UA'))
-        expect(dialog()?.getAttribute('aria-label')).toBe('Language and region')
-        await click(view, part('language-window-suggestion-ru'))
-        expect(dialog()?.getAttribute('aria-label')).toBe('Language and region')
+        // The same choice again is an ordinary success: the window closes.
+        opener = await openFrom(view)
+        await click(view, part('language-window-language-en'))
+        expect(server.sendAction).toHaveBeenLastCalledWith(
+          'hilos_guest_language_choice',
+          { languageId: 1, localeId: null },
+          '3',
+        )
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(body()).toBeNull()
+        expect(document.activeElement).toBe(opener)
 
-        expect(view.server.sendAction).not.toHaveBeenCalled()
-        expect(view.server.storageWrites).toEqual([])
+        expect(server.sendAction).toHaveBeenCalledTimes(3)
+        expect(server.storageWrites).toEqual([])
         expect(document.cookie).toBe(cookie)
+        expect(hilosToasts.toasts.get()).toEqual([])
       })
     })
 
@@ -404,6 +555,261 @@ export function registerLanguageWindowCases(
         await view.update(() => view.server.languages(WINDOW_LANGUAGES))
         expect(body()?.querySelector('[role="status"]')).toBeNull()
         expect(ids('language-window-language-')).toHaveLength(4)
+      })
+    })
+    it('W11 locks the body while the write is out, closes by nothing, and puts the deferred spinner on the pressed row', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        const opener = await openFrom(view)
+        const ru = part('language-window-language-ru')
+        await click(view, ru)
+        await click(view, part('language-window-language-de'))
+        expect(server.sendAction).toHaveBeenCalledOnce()
+
+        expect(ru.getAttribute('aria-busy')).toBe('true')
+        for (const id of [
+          'language-window-language-en',
+          'language-window-language-de',
+          'language-window-suggestion-ru',
+        ]) {
+          expect(part(id).hasAttribute('aria-busy')).toBe(false)
+        }
+        for (const id of ids('language-window-language-').concat(
+          ids('language-window-suggestion-'),
+        )) {
+          expect(locked(part(id))).toBe(true)
+        }
+        expect(part('language-window-close').disabled).toBe(true)
+        expect(part('language-window-full').disabled).toBe(true)
+
+        await tryClosing(view)
+        expect(body()).not.toBeNull()
+        expect(hilosLanguageWindowView.get()).toBe('simple')
+        expect(marker()).toBe('ready')
+
+        await view.advance(299)
+        expect(maybe('language-window-loading')).toBeNull()
+        await view.advance(1)
+        const spinner = part('language-window-loading')
+        expect(spinner.getAttribute('role')).toBe('status')
+        expect(spinner.textContent?.trim()).toBe('Loading…')
+        expect(ru.contains(spinner)).toBe(true)
+        expect(
+          document.querySelectorAll('[data-id="language-window-loading"]'),
+        ).toHaveLength(1)
+
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(body()).toBeNull()
+        expect(document.activeElement).toBe(opener)
+      })
+    })
+
+    it("W12 keeps the window open on a refusal, with the server's words in it and the toast, and the mark where it was", async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-suggestion-ru'))
+        await view.update(() => server.reply('fail'))
+        await view.settle()
+
+        expect(body()).not.toBeNull()
+        expect(part('hilos-action-error').textContent).toContain(
+          LANGUAGE_CHOICE_REFUSAL,
+        )
+        expect(openDialog().contains(part('hilos-action-error'))).toBe(true)
+        expect(hilosToasts.toasts.get()).toMatchObject([
+          { message: LANGUAGE_CHOICE_REFUSAL, severity: 'error' },
+        ])
+        expect(
+          part('language-window-language-en').getAttribute('aria-current'),
+        ).toBe('true')
+        expect(
+          part('language-window-suggestion-ru').hasAttribute('aria-current'),
+        ).toBe(false)
+        expect(
+          part('language-window-suggestion-ru').hasAttribute('aria-busy'),
+        ).toBe(false)
+        expect(locked(part('language-window-suggestion-ru'))).toBe(false)
+        expect(part('language-window-close').disabled).toBe(false)
+
+        // The next opening starts without the old refusal.
+        await click(view, part('language-window-close'))
+        expect(body()).toBeNull()
+        await open(view)
+        expect(maybe('hilos-action-error')).toBeNull()
+      })
+    })
+
+    it('W13 sends a region of the full view, stays open on success, and moves the mark only with the handshake', async () => {
+      await withLanguageWindow({ account: true }, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-full'))
+
+        const ruRu = part('language-window-variant-ru_RU')
+        await click(view, ruRu)
+        expect(server.sendAction).toHaveBeenCalledExactlyOnceWith(
+          'hilos_language_choice',
+          { languageId: 2, localeId: 21 },
+          '1',
+        )
+        expect(ruRu.getAttribute('aria-busy')).toBe('true')
+        expect(locked(ruRu)).toBe(true)
+        await view.advance(300)
+        expect(ruRu.contains(part('language-window-loading'))).toBe(true)
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(dialog()?.getAttribute('aria-label')).toBe('Language and region')
+        expect(ruRu.getAttribute('aria-pressed')).toBe('false')
+        expect(ruRu.hasAttribute('aria-busy')).toBe(false)
+        expect(maybe('language-window-loading')).toBeNull()
+
+        await view.update(() =>
+          server.handshake(DEFAULT_TAB_LANGUAGE, 1, {
+            languageId: 2,
+            localeId: 21,
+          }),
+        )
+        expect(
+          part('language-window-variant-ru_RU').getAttribute('aria-pressed'),
+        ).toBe('true')
+
+        // "No region" is a variant too, and the window still stays.
+        await click(view, part('language-window-variant-en'))
+        expect(server.sendAction).toHaveBeenLastCalledWith(
+          'hilos_language_choice',
+          { languageId: 1, localeId: 10 },
+          '2',
+        )
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(dialog()?.getAttribute('aria-label')).toBe('Language and region')
+        expect(
+          part('language-window-variant-ru_RU').getAttribute('aria-pressed'),
+        ).toBe('true')
+
+        // A suggestion in the full view chooses too, and the window stays.
+        await click(view, part('language-window-suggestion-en'))
+        expect(server.sendAction).toHaveBeenLastCalledWith(
+          'hilos_language_choice',
+          { languageId: 1, localeId: 11 },
+          '3',
+        )
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(dialog()?.getAttribute('aria-label')).toBe('Language and region')
+        expect(server.sendAction).toHaveBeenCalledTimes(3)
+      })
+    })
+
+    it('W14 does not let a late success close a new opening', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-language-ru'))
+        expect(server.sendAction).toHaveBeenCalledOnce()
+
+        // Signing in closes the window under the write; then it opens again.
+        await view.update(() => server.handshake(DEFAULT_TAB_LANGUAGE, 2))
+        expect(body()).toBeNull()
+        await open(view)
+        expect(body()).not.toBeNull()
+        expect(locked(part('language-window-language-ru'))).toBe(true)
+
+        await view.update(() => server.reply('success', '1'))
+        await view.settle()
+        expect(body()).not.toBeNull()
+        expect(hilosLanguageWindowView.get()).toBe('simple')
+        expect(locked(part('language-window-language-ru'))).toBe(false)
+      })
+    })
+
+    it('W15 closes the open window on sign-in, sign-out, and the start and the end of impersonation', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        const changes: (() => void)[] = [
+          () => server.handshake(DEFAULT_TAB_LANGUAGE, 2),
+          () => server.handshake(DEFAULT_TAB_LANGUAGE, null),
+          () => server.handshake(DEFAULT_TAB_LANGUAGE, 1),
+          () => server.impersonate(),
+          () => server.stopImpersonation(),
+        ]
+        for (const change of changes) {
+          await open(view)
+          await click(view, part('language-window-full'))
+          expect(body()).not.toBeNull()
+          await view.update(change)
+          expect(body()).toBeNull()
+          expect(hilosLanguageWindowView.get()).toBeNull()
+        }
+        expect(server.sendAction).not.toHaveBeenCalled()
+      })
+    })
+
+    it('W16 marks the window loading until it has a list, then ready through redraws, views, reconnects and a write', async () => {
+      await withLanguageWindow({ languages: null }, async (view) => {
+        const { server } = view
+        expect(marker()).toBeNull()
+
+        await open(view)
+        expect(marker()).toBe('loading')
+        expect(maybe('hilos-language-window-state')?.hidden).toBe(true)
+
+        await view.update(() => server.languages(WINDOW_LANGUAGES))
+        expect(marker()).toBe('ready')
+
+        await view.update(() =>
+          server.languages(
+            WINDOW_LANGUAGES.filter((language) => language.code !== 'pt'),
+          ),
+        )
+        expect(marker()).toBe('ready')
+        await view.update(() => server.handshake(GERMAN_TAB_LANGUAGE))
+        expect(marker()).toBe('ready')
+        await view.update(() => server.browserLanguages(['de-CH']))
+        expect(marker()).toBe('ready')
+        await click(view, part('language-window-full'))
+        expect(marker()).toBe('ready')
+        await view.update(() => server.state('reconnecting'))
+        expect(marker()).toBe('ready')
+        await view.update(() => server.state('connected'))
+        expect(marker()).toBe('ready')
+
+        await click(view, part('language-window-variant-de'))
+        expect(server.sendAction).toHaveBeenCalledOnce()
+        expect(marker()).toBe('ready')
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(marker()).toBe('ready')
+
+        await click(view, part('language-window-close'))
+        expect(marker()).toBeNull()
+      })
+    })
+
+    it('W17 keeps focus on the dialog when the pressed row goes away under its write', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-full'))
+        await click(view, part('language-window-variant-ru_UA'))
+        expect(server.sendAction).toHaveBeenCalledOnce()
+
+        await view.update(() =>
+          server.languages(
+            WINDOW_LANGUAGES.filter((language) => language.code !== 'ru'),
+          ),
+        )
+        await view.settle()
+        expect(maybe('language-window-variant-ru_UA')).toBeNull()
+        expect(document.activeElement).toBe(dialog())
+
+        await view.update(() => server.reply('fail'))
+        await view.settle()
+        expect(body()).not.toBeNull()
+        expect(document.activeElement).toBe(dialog())
+        expect(document.activeElement).not.toBe(document.body)
       })
     })
   })

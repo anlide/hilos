@@ -3,18 +3,30 @@ hilosLanguageMenu and draws nothing when that signal is null (tab language not
 yet resolved). The icon is bi-translate, named "Language: English" and so on;
 the menu is the current language, then browser suggestions, a separator, and
 "All languages…". The current language is checked with aria-checked and active;
-suggestions are menuitemradio; "All languages…" is menuitem. Selecting any row
-closes the menu and does not pick; picking connects in HIL-2304. "All
-languages…" then opens the shell's language window (HIL-114), which gives focus
-back to the icon when it closes. Open/close, outside-click, Escape and arrow-roving mirror
-HilosThemeMenu. Bootstrap classes only, no CSS of its own. -->
+suggestions are menuitemradio; "All languages…" is menuitem. A row chooses what
+it shows — the current one too: the menu closes and gives focus back to the
+icon, then the choice goes to the server (HIL-2304), a guest's to this
+browser's session and a signed-in person's to the account; nothing is applied
+here, the server's next handshake moves the language and the check. While it
+is out the icon is disabled and busy, with the deferred spinner on it, and it
+takes focus back when the answer comes; a refusal is the action's toast. As
+with the theme, the icon is disabled under impersonation — described by the
+strip — and without a connection, here for a guest too, because a guest's
+choice goes to the server as well — described by the connection status. "All
+languages…" opens the shell's language window (HIL-114), which gives focus
+back to the icon when it closes. Open/close, outside-click, Escape and
+arrow-roving mirror HilosThemeMenu. Bootstrap classes only, no CSS of its own. -->
 <script setup lang="ts">
 import {
+  HILOS_CONNECTION_STATUS_TEXT_ID,
+  HILOS_IMPERSONATION_STRIP_TEXT_ID,
   hilosImpersonation,
   hilosLanguageMenu,
   hilosSignedIn,
   LANGUAGE_MENU_COPY,
   openLanguageWindow,
+  sendHilosLanguageChoice,
+  type HilosLanguageChoice,
 } from '@hilos/core/base'
 import {
   computed,
@@ -27,10 +39,28 @@ import {
 } from 'vue'
 
 import { useSignal } from './useSignal.js'
+import { useConnectionInteraction } from './hilosConnectionInteraction.js'
+import { useTrackedAction } from './useTrackedAction.js'
 
 const menuModel = useSignal(hilosLanguageMenu)
 const signedIn = useSignal(hilosSignedIn)
 const impersonation = useSignal(hilosImpersonation)
+const interaction = useConnectionInteraction()
+const unavailable = useSignal(interaction.unavailable)
+const action = useTrackedAction()
+const busy = computed(() => action.busy.value)
+const loading = computed(() => action.loading.value)
+const toggleDescribedBy = computed(() => {
+  const descriptions = []
+  if (impersonation.value !== null) {
+    descriptions.push(HILOS_IMPERSONATION_STRIP_TEXT_ID)
+  }
+  if (unavailable.value) {
+    descriptions.push(HILOS_CONNECTION_STATUS_TEXT_ID)
+  }
+
+  return descriptions.length > 0 ? descriptions.join(' ') : undefined
+})
 
 const open = ref(false)
 const menuId = useId()
@@ -64,7 +94,12 @@ function focusItem(which: 'first' | 'last'): void {
 }
 
 function openMenu(focus: 'first' | 'last' | 'none' = 'none'): void {
-  if (hilosLanguageMenu.get() === null) {
+  if (
+    action.busy.value ||
+    hilosLanguageMenu.get() === null ||
+    hilosImpersonation.get() !== null ||
+    interaction.unavailable.get()
+  ) {
     return
   }
   open.value = true
@@ -81,6 +116,29 @@ function close(returnFocus = false): void {
   if (returnFocus) {
     toggleButton.value?.focus()
   }
+}
+
+/**
+ * A row chooses what it shows: the menu hands focus back to the icon, then the
+ * choice goes to the server, which answers with the new language.
+ *
+ * @param choice The language and region the row stands for.
+ */
+function choose(choice: HilosLanguageChoice): void {
+  if (interaction.unavailable.get()) {
+    return
+  }
+  if (
+    action.busy.value ||
+    hilosLanguageMenu.get() === null ||
+    hilosImpersonation.get() !== null
+  ) {
+    close(true)
+
+    return
+  }
+  close(true)
+  void action.run(sendHilosLanguageChoice(choice))
 }
 
 /** "All languages…": the menu hands focus back to the icon, then the window opens. */
@@ -162,6 +220,27 @@ watch(menuModel, async (next) => {
 // Sign-in, sign-out, start or stop impersonation closes an open menu.
 watch([signedIn, impersonation], () => close(true))
 
+// Native disabled removes focus during the action. Return it only after Vue
+// has re-enabled the button; this watcher stops with the component's scope.
+watch(
+  busy,
+  (next, previous) => {
+    if (
+      next ||
+      !previous ||
+      hilosLanguageMenu.get() === null ||
+      hilosImpersonation.get() !== null
+    ) {
+      return
+    }
+    const button = toggleButton.value
+    if (button?.isConnected && !button.disabled) {
+      button.focus()
+    }
+  },
+  { flush: 'post' },
+)
+
 onMounted(() => document.addEventListener('click', onDocumentClick))
 onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
 </script>
@@ -171,8 +250,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
     <button
       ref="toggleButton"
       type="button"
-      class="btn btn-link nav-link d-inline-flex align-items-center p-0 fs-5"
+      class="btn btn-link nav-link d-inline-flex align-items-center p-0 fs-5 position-relative"
       data-id="nav-language"
+      :disabled="busy || impersonation !== null || unavailable"
+      :aria-describedby="toggleDescribedBy"
+      :aria-busy="busy || undefined"
       aria-haspopup="menu"
       :aria-expanded="open"
       :aria-controls="menuId"
@@ -183,7 +265,18 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       @keydown.up.prevent="openMenu('last')"
       @keydown.esc.prevent="close(true)"
     >
-      <i class="bi bi-translate" aria-hidden="true"></i>
+      <i
+        class="bi bi-translate"
+        :class="{ invisible: loading }"
+        aria-hidden="true"
+      ></i>
+      <span
+        v-if="loading"
+        class="position-absolute top-50 start-50 translate-middle spinner-border spinner-border-sm"
+        role="status"
+        data-id="nav-language-loading"
+        ><span class="visually-hidden">Loading…</span></span
+      >
     </button>
     <div
       v-show="open"
@@ -207,8 +300,12 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
           row.countryName ? `${row.name}, ${row.countryName}` : undefined
         "
         :class="{ active: row.languageCode === menuModel.current.languageCode }"
+        :disabled="busy || unavailable"
+        :aria-describedby="
+          unavailable ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+        "
         :data-id="`nav-language-option-${row.languageCode}`"
-        @click="close(true)"
+        @click="choose(row.choice)"
       >
         <span aria-hidden="true" :class="{ invisible: !row.flag }">{{
           row.flag || '🏳'

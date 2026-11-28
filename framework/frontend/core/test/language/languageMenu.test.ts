@@ -25,6 +25,7 @@ const english: HilosAvailableLanguage = {
   locales: [
     { id: 10, code: 'en-US', countryCode: 'us', countryName: 'United States' },
     { id: 11, code: 'en-GB', countryCode: 'gb', countryName: 'United Kingdom' },
+    { id: 12, code: 'en', countryCode: null, countryName: null },
   ],
 }
 
@@ -117,6 +118,7 @@ describe('languageMenu', () => {
       localeId: null,
       countryName: null,
       flag: '',
+      choice: { languageId: 1, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
       {
@@ -126,6 +128,7 @@ describe('languageMenu', () => {
         localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        choice: { languageId: 2, localeId: 20 },
       },
       {
         languageId: 3,
@@ -134,6 +137,7 @@ describe('languageMenu', () => {
         localeId: null,
         countryName: null,
         flag: '',
+        choice: { languageId: 3, localeId: null },
       },
     ])
   })
@@ -154,6 +158,7 @@ describe('languageMenu', () => {
       localeId: 11,
       countryName: 'United Kingdom',
       flag: '🇬🇧',
+      choice: { languageId: 1, localeId: 11 },
     })
   })
 
@@ -169,6 +174,7 @@ describe('languageMenu', () => {
         localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        choice: { languageId: 2, localeId: 20 },
       },
     ])
   })
@@ -185,6 +191,7 @@ describe('languageMenu', () => {
         localeId: null,
         countryName: null,
         flag: '',
+        choice: { languageId: 3, localeId: null },
       },
     ])
   })
@@ -201,6 +208,7 @@ describe('languageMenu', () => {
         localeId: null,
         countryName: null,
         flag: '',
+        choice: { languageId: 3, localeId: null },
       },
     ])
   })
@@ -253,6 +261,7 @@ describe('languageMenu', () => {
         localeId: null,
         countryName: null,
         flag: '',
+        choice: { languageId: 1, localeId: null },
       },
       suggestions: [],
     })
@@ -273,6 +282,7 @@ describe('languageMenu', () => {
       localeId: null,
       countryName: null,
       flag: '',
+      choice: { languageId: 99, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
       {
@@ -282,8 +292,35 @@ describe('languageMenu', () => {
         localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        choice: { languageId: 2, localeId: 20 },
       },
     ])
+  })
+
+  it('chooses the variant a row shows, or the language alone', () => {
+    const tags = ['ru-UA', 'de-CH']
+    const suggested = resolveLanguageMenu(tabEnglish, mockLanguages, tags)
+    const atGb = resolveLanguageMenu(
+      { ...tabEnglish, localeId: 11, localeCode: 'en-GB' },
+      mockLanguages,
+      tags,
+    )
+    const atNoCountry = resolveLanguageMenu(
+      { ...tabEnglish, localeId: 12, localeCode: 'en' },
+      mockLanguages,
+      tags,
+    )
+
+    expect(suggested?.suggestions.map((row) => row.choice)).toEqual([
+      { languageId: 2, localeId: 20 },
+      { languageId: 3, localeId: null },
+    ])
+    expect(atGb?.current.choice).toEqual({ languageId: 1, localeId: 11 })
+    expect(atNoCountry?.current.localeId).toBe(12)
+    expect(atNoCountry?.current.choice).toEqual({
+      languageId: 1,
+      localeId: null,
+    })
   })
 
   it('returns null when tab is null', () => {

@@ -411,6 +411,7 @@ export {
   expectCountryPageHead,
   readI18nRowId,
   emulateBrowserLanguages,
+  expectLanguageWindowReady,
   expectLanguagePageHead,
   expectDefaultLanguageHeader,
   expectDeletedCountryCard,

@@ -4,6 +4,10 @@ import {
 } from './availableLanguages.js'
 import { hilosBrowserLanguages } from './browserLanguages.js'
 import { countryFlag } from './countryFlag.js'
+import {
+  hilosLanguageChoice,
+  type HilosLanguageChoice,
+} from './languageChoiceState.js'
 import { suggestBrowserLanguages } from './languageMenu.js'
 import { hilosTabLanguage, type HilosTabLanguage } from './tabLanguageState.js'
 import {
@@ -45,6 +49,8 @@ export interface HilosLanguageWindowSuggestion {
   readonly countryName: string | null
   readonly flag: string
   readonly marked: boolean
+  /** What pressing the suggestion chooses: its language and its variant, if any. */
+  readonly choice: HilosLanguageChoice
 }
 
 /** One region of a language; the country name is null for a locale without a country. */
@@ -54,6 +60,8 @@ export interface HilosLanguageWindowVariant {
   readonly countryName: string | null
   readonly flag: string
   readonly pressed: boolean
+  /** What pressing the variant chooses: its language and this region, "No region" too. */
+  readonly choice: HilosLanguageChoice
 }
 
 /** One available language with its regions, in the order of the list. */
@@ -65,6 +73,8 @@ export interface HilosLanguageWindowLanguage {
   readonly markedCountryName: string | null
   readonly markedWithoutRegion: boolean
   readonly variants: readonly HilosLanguageWindowVariant[]
+  /** What pressing the language in the simple view chooses: the language alone. */
+  readonly choice: HilosLanguageChoice
 }
 
 /** What the window shows: the browser's suggestions and every available language. */
@@ -110,18 +120,39 @@ export function closeLanguageWindow(): void {
 }
 
 /**
- * The mark the window shows for the tab: its language, with no region.
+ * The mark the window shows: the person's choice (mockup CUR).
  *
- * A region is marked only when the person chose it; the region the tab was
- * fitted to is not (mockup CUR). The browser makes no choice until HIL-2304,
- * so the tab's own region is never marked.
+ * A chosen language in the list is marked, with its chosen region when that
+ * region is among the language's variants and alone otherwise. A choice that is
+ * not available now has already been replaced by the default the tab speaks,
+ * so the mark shows what is in effect: the tab's language, with no region — as
+ * when nothing was chosen. The region the tab was fitted to is never marked.
  *
+ * @param choice The person's choice, or null when nothing was chosen.
  * @param tab The tab's active language and region, or null when it has none.
- * @returns The mark, or null when the tab has no language.
+ * @param languages Available languages from the server, or null before loaded.
+ * @returns The mark, or null when no available language is chosen and the tab
+ *   has no language.
  */
 export function languageWindowMark(
+  choice: HilosLanguageChoice | null,
   tab: HilosTabLanguage | null,
+  languages: readonly HilosAvailableLanguage[] | null,
 ): HilosLanguageWindowMark | null {
+  const chosen =
+    choice === null
+      ? undefined
+      : languages?.find((language) => language.id === choice.languageId)
+  if (choice !== null && chosen !== undefined) {
+    const regionAvailable = chosen.locales.some(
+      (locale) => locale.id === choice.localeId,
+    )
+
+    return {
+      languageId: chosen.id,
+      localeId: regionAvailable ? choice.localeId : null,
+    }
+  }
   if (tab === null) {
     return null
   }
@@ -160,6 +191,7 @@ function resolveWindowLanguage(
       countryName: locale.countryCode === null ? null : locale.countryName,
       flag: flagOf(locale.countryCode),
       pressed: markedLocaleId !== null && markedLocaleId === locale.id,
+      choice: { languageId: language.id, localeId: locale.id },
     }),
   )
 
@@ -172,6 +204,7 @@ function resolveWindowLanguage(
       variants.find((variant) => variant.pressed)?.countryName ?? null,
     markedWithoutRegion: marked && markedLocaleId === null,
     variants,
+    choice: { languageId: language.id, localeId: null },
   }
 }
 
@@ -213,6 +246,7 @@ export function resolveLanguageWindow(
         mark !== null &&
         mark.languageId === language.id &&
         mark.localeId === localeId,
+      choice: { languageId: language.id, localeId },
     }
   })
 
@@ -229,10 +263,16 @@ export function resolveLanguageWindow(
  * of languages arrives.
  */
 export const hilosLanguageWindowContent: ReadonlySignal<HilosLanguageWindowContent | null> =
-  computedSignal(() =>
-    resolveLanguageWindow(
-      languageWindowMark(hilosTabLanguage.get()),
-      hilosAvailableLanguages.languages.get(),
+  computedSignal(() => {
+    const languages = hilosAvailableLanguages.languages.get()
+
+    return resolveLanguageWindow(
+      languageWindowMark(
+        hilosLanguageChoice.get(),
+        hilosTabLanguage.get(),
+        languages,
+      ),
+      languages,
       hilosBrowserLanguages.get(),
-    ),
-  )
+    )
+  })

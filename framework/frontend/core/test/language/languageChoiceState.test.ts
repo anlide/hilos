@@ -13,9 +13,13 @@ import {
   bindLanguageChoiceState,
   hilosLanguageChoice,
   sendHilosGuestLanguageChoice,
+  sendHilosLanguageChoice,
   type HilosLanguageChoice,
 } from '../../src/language/languageChoiceState.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { bindSessionScope } from '../../src/session/sessionScope.js'
+import { bindSignOut } from '../../src/session/signOut.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
 
 const GERMAN: HilosLanguageChoice = { languageId: 2, localeId: 7 }
@@ -51,10 +55,14 @@ function fakeConnection() {
         listener(signal)
       }
     },
-    reply(event: 'actionSuccess' | 'actionError', requestId: string): void {
+    reply(
+      event: 'actionSuccess' | 'actionError',
+      requestId: string,
+      action = 'hilos_guest_language_choice',
+    ): void {
       for (const listener of replyListeners.get(event) ?? []) {
         listener({
-          action: 'hilos_guest_language_choice',
+          action,
           requestId,
           reason: 'This language is not available.',
         } as never)
@@ -91,12 +99,19 @@ function scriptedSocket(): WebSocketLike & {
  * A handshake response's payload whose data node carries `languageChoice`.
  *
  * @param languageChoice The node, or anything a broken server might send.
+ * @param currentUser The person behind the session, null for a guest.
  */
-function response(languageChoice: unknown) {
-  return { entities: { currentUser: null }, data: { languageChoice } }
+function response(
+  languageChoice: unknown,
+  currentUser: { id: number; name: string } | null = null,
+) {
+  return { entities: { currentUser }, data: { languageChoice } }
 }
 
+const PERSON = { id: 1, name: 'Ada' }
+
 let release: (() => void) | null = null
+let releaseSession: (() => void) | null = null
 
 function start() {
   const connection = fakeConnection()
@@ -111,6 +126,16 @@ function start() {
   return { ...connection, actions }
 }
 
+/** Bind the choice beside the session the shell follows, as bootHilos does. */
+function startWithSession() {
+  const connection = start()
+  const scopes = new ScopeManager()
+  bindSessionScope(connection as unknown as HilosConnection, scopes)
+  releaseSession = bindSignOut(scopes, connection.actions)
+
+  return connection
+}
+
 /** Record every change of the choice from now on. */
 function changes(): (HilosLanguageChoice | null)[] {
   const seen: (HilosLanguageChoice | null)[] = []
@@ -122,6 +147,8 @@ function changes(): (HilosLanguageChoice | null)[] {
 afterEach(() => {
   release?.()
   release = null
+  releaseSession?.()
+  releaseSession = null
   vi.useRealTimers()
 })
 
@@ -265,6 +292,87 @@ describe("sending a guest's choice", () => {
 
     await failure
     expect(hilosLanguageChoice.get()).toEqual(GERMAN)
+  })
+})
+
+describe("sending a person's choice", () => {
+  it('refuses before binding and after release', () => {
+    expect(() => sendHilosLanguageChoice(GERMAN)).toThrow(
+      'sendHilosLanguageChoice() before bindLanguageChoiceState()',
+    )
+    start()
+    release?.()
+    expect(() => sendHilosLanguageChoice(GERMAN)).toThrow(
+      'sendHilosLanguageChoice() before bindLanguageChoiceState()',
+    )
+  })
+
+  it.each([GERMAN, ENGLISH])(
+    "writes %o to a signed-in person's account and waits for the server frame",
+    async (choice) => {
+      const connection = startWithSession()
+      connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(null, PERSON))
+
+      const handle = sendHilosLanguageChoice({
+        ...choice,
+        label: 'not on the wire',
+      } as HilosLanguageChoice)
+
+      expect(connection.sendAction).toHaveBeenCalledExactlyOnceWith(
+        'hilos_language_choice',
+        choice,
+        handle.requestId,
+      )
+      connection.reply(
+        'actionSuccess',
+        handle.requestId,
+        'hilos_language_choice',
+      )
+      await handle.done
+      expect(hilosLanguageChoice.get()).toBeNull()
+
+      connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(choice, PERSON))
+      expect(hilosLanguageChoice.get()).toEqual(choice)
+    },
+  )
+
+  it.each([GERMAN, ENGLISH])(
+    "writes %o to a guest's browser session and waits for the server frame",
+    async (choice) => {
+      const connection = startWithSession()
+      connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(null))
+
+      const handle = sendHilosLanguageChoice(choice)
+
+      expect(connection.sendAction).toHaveBeenCalledExactlyOnceWith(
+        'hilos_guest_language_choice',
+        choice,
+        handle.requestId,
+      )
+      connection.reply('actionSuccess', handle.requestId)
+      await handle.done
+      expect(hilosLanguageChoice.get()).toBeNull()
+    },
+  )
+
+  it('follows the session from one press to the next', () => {
+    const connection = startWithSession()
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(null, PERSON))
+    const signedIn = sendHilosLanguageChoice(GERMAN)
+
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(null))
+    const guest = sendHilosLanguageChoice(GERMAN)
+
+    expect(connection.sendAction.mock.calls).toEqual([
+      ['hilos_language_choice', GERMAN, signedIn.requestId],
+      ['hilos_guest_language_choice', GERMAN, guest.requestId],
+    ])
+    connection.reply(
+      'actionSuccess',
+      signedIn.requestId,
+      'hilos_language_choice',
+    )
+    connection.reply('actionSuccess', guest.requestId)
   })
 })
 

@@ -1,5 +1,11 @@
 // Shared LanguageMenu test cases across view layers.
-import { hilosLanguageWindowView } from '@hilos/core/base'
+import {
+  HILOS_CONNECTION_STATUS_TEXT_ID,
+  HILOS_IMPERSONATION_STRIP_TEXT_ID,
+  hilosLanguageWindowView,
+  hilosToasts,
+  type HilosTabLanguage,
+} from '@hilos/core/base'
 
 import {
   byId,
@@ -7,11 +13,29 @@ import {
   DEFAULT_TAB_LANGUAGE,
   GERMAN_TAB_LANGUAGE,
   key,
+  LANGUAGE_CHOICE_REFUSAL,
   shown,
   type LanguageMenuRunner,
   type LanguageMenuView,
   type WithLanguageMenu,
 } from './languageMenuFixtures.js'
+
+/** Russian for Ukraine, the tab language the server answers with after the choice. */
+const RUSSIAN_TAB_LANGUAGE: HilosTabLanguage = {
+  ...DEFAULT_TAB_LANGUAGE,
+  languageId: 2,
+  languageCode: 'ru',
+  localeId: 3,
+  localeCode: 'ru_UA',
+}
+
+/** What a refused, timed-out or dropped choice toasts, in the server's words or the lifecycle's. */
+const FAILURE_MESSAGES = {
+  fail: LANGUAGE_CHOICE_REFUSAL,
+  timeout: 'The action timed out. Please try again.',
+  disconnected:
+    'The connection dropped before the action completed. Please try again.',
+} as const
 
 function toggle(view: LanguageMenuView): HTMLButtonElement {
   return byId(view.root, 'nav-language')
@@ -41,6 +65,15 @@ async function press(
   name: string,
 ): Promise<void> {
   await view.update(() => key(target, name))
+}
+
+/** A deliberate focus move makes the later completion's focus return observable. */
+function focusElsewhere(view: LanguageMenuView): HTMLButtonElement {
+  const outside = view.root.appendChild(document.createElement('button'))
+  outside.textContent = 'Elsewhere'
+  outside.focus()
+
+  return outside
 }
 
 export function registerLanguageMenuCases(
@@ -220,7 +253,7 @@ export function registerLanguageMenuCases(
       })
     })
 
-    it('C07 closes on row click without dispatching actions or mutating browser state', async () => {
+    it("C07 closes the menu on a row press, then sends that row's guest choice; All languages… sends nothing", async () => {
       await withLanguageMenu({}, async (view) => {
         const button = toggle(view)
         await click(view, button)
@@ -228,8 +261,15 @@ export function registerLanguageMenuCases(
 
         await click(view, row(view, 'ru'))
         expect(shown(menu(view))).toBe(false)
+        expect(button.getAttribute('aria-expanded')).toBe('false')
+        expect(view.server.sendAction).toHaveBeenCalledExactlyOnceWith(
+          'hilos_guest_language_choice',
+          { languageId: 2, localeId: 3 },
+          '1',
+        )
+        await view.update(() => view.server.reply('success'))
+        await view.settle()
         expect(document.activeElement).toBe(button)
-        expect(view.server.sendAction).not.toHaveBeenCalled()
 
         await click(view, button)
         expect(shown(menu(view))).toBe(true)
@@ -238,7 +278,7 @@ export function registerLanguageMenuCases(
         expect(hilosLanguageWindowView.get()).toBe('simple')
         expect(shown(menu(view))).toBe(false)
         expect(document.activeElement).toBe(button)
-        expect(view.server.sendAction).not.toHaveBeenCalled()
+        expect(view.server.sendAction).toHaveBeenCalledOnce()
       })
     })
 
@@ -310,7 +350,7 @@ export function registerLanguageMenuCases(
       })
     })
 
-    it('C10 closes on sign-in, sign-out, and impersonation start/stop', async () => {
+    it('C10 closes on sign-in, sign-out and impersonation start, and stays closed when it stops', async () => {
       await withLanguageMenu({ account: false }, async (view) => {
         const { server } = view
         const button = toggle(view)
@@ -329,19 +369,204 @@ export function registerLanguageMenuCases(
         expect(shown(menu(view))).toBe(false)
         expect(document.activeElement).toBe(button)
 
-        // Impersonation start closes menu
+        // Impersonation start closes menu; the icon turns off with it
+        const opened = menu(view)
         await click(view, button)
         expect(shown(menu(view))).toBe(true)
         await view.update(() => server.impersonate())
         expect(shown(menu(view))).toBe(false)
-        expect(document.activeElement).toBe(button)
+        expect(button.getAttribute('aria-expanded')).toBe('false')
+        expect(button.disabled).toBe(true)
+        expect(opened?.contains(document.activeElement)).toBe(false)
 
-        // Impersonation stop closes menu
-        await click(view, button)
-        expect(shown(menu(view))).toBe(true)
+        // Impersonation stop leaves it closed and turns the icon back on
         await view.update(() => server.stopImpersonation())
         expect(shown(menu(view))).toBe(false)
+        expect(button.getAttribute('aria-expanded')).toBe('false')
+        expect(button.disabled).toBe(false)
+        expect(view.server.sendAction).not.toHaveBeenCalled()
+      })
+    })
+
+    it("C11 sends a signed-in person's choice to the account, the current row's too", async () => {
+      await withLanguageMenu({ account: true }, async (view) => {
+        const button = toggle(view)
+        await click(view, button)
+        await click(view, row(view, 'de'))
+        expect(shown(menu(view))).toBe(false)
+        expect(view.server.sendAction).toHaveBeenCalledExactlyOnceWith(
+          'hilos_language_choice',
+          { languageId: 3, localeId: null },
+          '1',
+        )
+        await view.update(() => view.server.reply('success'))
+        await view.settle()
         expect(document.activeElement).toBe(button)
+
+        await click(view, button)
+        await click(view, row(view, 'en'))
+        expect(shown(menu(view))).toBe(false)
+        expect(view.server.sendAction).toHaveBeenLastCalledWith(
+          'hilos_language_choice',
+          { languageId: 1, localeId: 1 },
+          '2',
+        )
+        expect(view.server.sendAction).toHaveBeenCalledTimes(2)
+      })
+    })
+
+    it('C12 holds the icon busy until the answer and moves the language only with the server frame', async () => {
+      await withLanguageMenu({}, async (view) => {
+        const { server } = view
+        const button = toggle(view)
+        await click(view, button)
+        const ru = row(view, 'ru')
+        const de = row(view, 'de')
+        // Native clicks before the next redraw: only the first is sent.
+        await view.update(() => {
+          ru.click()
+          de.click()
+        })
+        expect(server.sendAction).toHaveBeenCalledOnce()
+        expect(shown(menu(view))).toBe(false)
+        expect(button.disabled).toBe(true)
+        expect(button.getAttribute('aria-busy')).toBe('true')
+        expect(
+          view.root.querySelector('[data-id="nav-language-loading"]'),
+        ).toBeNull()
+
+        await press(view, button, 'ArrowDown')
+        await view.keyboardFlush()
+        expect(shown(menu(view))).toBe(false)
+
+        await view.advance(299)
+        expect(
+          view.root.querySelector('[data-id="nav-language-loading"]'),
+        ).toBeNull()
+        await view.advance(1)
+        const spinner = byId(view.root, 'nav-language-loading')
+        expect(spinner.getAttribute('role')).toBe('status')
+        expect(spinner.textContent?.trim()).toBe('Loading…')
+        expect(button.contains(spinner)).toBe(true)
+        expect(button.getAttribute('aria-label')).toBe('Language: English')
+
+        focusElsewhere(view)
+        await view.update(() => server.reply('success'))
+        await view.settle()
+        expect(button.disabled).toBe(false)
+        expect(button.hasAttribute('aria-busy')).toBe(false)
+        expect(
+          view.root.querySelector('[data-id="nav-language-loading"]'),
+        ).toBeNull()
+        expect(document.activeElement).toBe(button)
+        expect(button.getAttribute('aria-label')).toBe('Language: English')
+        expect(hilosToasts.toasts.get()).toEqual([])
+
+        await view.update(() =>
+          server.handshake(RUSSIAN_TAB_LANGUAGE, null, {
+            languageId: 2,
+            localeId: 3,
+          }),
+        )
+        expect(button.getAttribute('aria-label')).toBe('Language: Русский')
+        await click(view, button)
+        expect(row(view, 'ru').getAttribute('aria-checked')).toBe('true')
+        expect(row(view, 'en').getAttribute('aria-checked')).toBe('false')
+        expect(server.sendAction).toHaveBeenCalledOnce()
+      })
+    })
+
+    for (const outcome of ['fail', 'timeout', 'disconnected'] as const) {
+      it(`C13 keeps the language on ${outcome} and says so in the action's toast`, async () => {
+        await withLanguageMenu({ shell: true }, async (view) => {
+          const { server } = view
+          const button = toggle(view)
+          await click(view, button)
+          await click(view, row(view, 'ru'))
+          expect(server.sendAction).toHaveBeenCalledOnce()
+          focusElsewhere(view)
+
+          if (outcome === 'fail') {
+            await view.update(() => server.reply('fail'))
+          } else if (outcome === 'timeout') {
+            await view.advance(30_000)
+          } else {
+            await view.update(() => server.state('reconnecting'))
+          }
+          await view.settle()
+
+          expect(hilosToasts.toasts.get()).toMatchObject([
+            { message: FAILURE_MESSAGES[outcome], severity: 'error' },
+          ])
+          expect(shown(menu(view))).toBe(false)
+          expect(button.hasAttribute('aria-busy')).toBe(false)
+          expect(button.getAttribute('aria-label')).toBe('Language: English')
+          if (outcome !== 'disconnected') {
+            expect(button.disabled).toBe(false)
+            expect(document.activeElement).toBe(button)
+            await click(view, button)
+            expect(row(view, 'en').getAttribute('aria-checked')).toBe('true')
+          }
+        })
+      })
+    }
+
+    it('C14 turns the icon and rows off without a connection for a guest too, described by the connection status, and sends nothing', async () => {
+      await withLanguageMenu({ shell: true }, async (view) => {
+        const { server } = view
+        await click(view, toggle(view))
+        const opened = menu(view)
+        const ru = row(view, 'ru')
+        await view.update(() => {
+          server.state('disconnected')
+          // No framework flush between this raw frame and the stale click.
+          ru.click()
+        })
+        expect(server.sendAction).not.toHaveBeenCalled()
+        expect(menu(view)).toBe(opened)
+        expect(toggle(view).disabled).toBe(true)
+        expect(toggle(view).getAttribute('aria-describedby')).toBe(
+          HILOS_CONNECTION_STATUS_TEXT_ID,
+        )
+        expect(
+          view.root.querySelector(`#${HILOS_CONNECTION_STATUS_TEXT_ID}`),
+        ).not.toBeNull()
+        for (const code of ['en', 'ru', 'de']) {
+          expect(row(view, code).disabled).toBe(true)
+          expect(row(view, code).getAttribute('aria-describedby')).toBe(
+            HILOS_CONNECTION_STATUS_TEXT_ID,
+          )
+        }
+
+        await press(view, opened!, 'Escape')
+        expect(shown(menu(view))).toBe(false)
+        await press(view, toggle(view), 'ArrowDown')
+        await view.keyboardFlush()
+        expect(shown(menu(view))).toBe(false)
+        expect(server.sendAction).not.toHaveBeenCalled()
+
+        await view.update(() => server.state('connected'))
+        expect(toggle(view).disabled).toBe(false)
+        expect(toggle(view).getAttribute('aria-describedby')).toBeNull()
+        await click(view, toggle(view))
+        expect(row(view, 'ru').disabled).toBe(false)
+        expect(row(view, 'ru').getAttribute('aria-describedby')).toBeNull()
+      })
+    })
+
+    it('C15 keeps a takeover icon visible, natively disabled and described by the strip, refusing keyboard opening', async () => {
+      await withLanguageMenu({ account: true }, async (view) => {
+        await view.update(() => view.server.impersonate())
+        expect(shown(toggle(view))).toBe(true)
+        expect(toggle(view).disabled).toBe(true)
+        expect(toggle(view).getAttribute('aria-describedby')).toBe(
+          HILOS_IMPERSONATION_STRIP_TEXT_ID,
+        )
+        await press(view, toggle(view), 'ArrowDown')
+        await view.keyboardFlush()
+        expect(toggle(view).getAttribute('aria-expanded')).toBe('false')
+        expect(shown(menu(view))).toBe(false)
+        expect(view.server.sendAction).not.toHaveBeenCalled()
       })
     })
   })

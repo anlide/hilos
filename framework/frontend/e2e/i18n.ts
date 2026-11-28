@@ -66,6 +66,32 @@ export async function readI18nRowId(
   return id
 }
 
+/**
+ * The hidden marker the language window keeps inside itself while it is open:
+ * `loading` until the list of languages has arrived, then `ready`. A closed
+ * window draws no marker.
+ */
+const LANGUAGE_WINDOW_STATE = 'hilos-language-window-state'
+
+/**
+ * Wait until the open language window has drawn itself from the list of
+ * languages, the tab's language and the person's choice. A test of the window
+ * starts here: before `ready` the window shows a placeholder, and its rows,
+ * their marks and their pressed variants are not there to find yet.
+ *
+ * @param expect The calling spec's Playwright expect.
+ * @param page The browser with the language window open.
+ */
+export async function expectLanguageWindowReady(
+  expect: Expect,
+  page: Page,
+): Promise<void> {
+  await expect(page.getByTestId(LANGUAGE_WINDOW_STATE)).toHaveAttribute(
+    'data-state',
+    'ready',
+  )
+}
+
 // The countries section's page key and address, the country tabs' page keys
 // and the server's 404 catalog. This folder does not import the core, so the
 // words are copied. A live deletion adds the line on the frame and the screen

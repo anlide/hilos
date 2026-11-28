@@ -49,6 +49,10 @@ const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
           await vi.advanceTimersByTimeAsync(0)
           await nextTick()
         },
+        async advance(milliseconds) {
+          await vi.advanceTimersByTimeAsync(milliseconds)
+          await nextTick()
+        },
         unmount,
       })
     } finally {

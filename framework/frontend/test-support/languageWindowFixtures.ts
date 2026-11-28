@@ -34,6 +34,7 @@ export interface LanguageWindowView {
   readonly server: LanguageWindowServer
   update(change: () => void): Promise<void>
   settle(): Promise<void>
+  advance(milliseconds: number): Promise<void>
   unmount(): Promise<void>
 }
 

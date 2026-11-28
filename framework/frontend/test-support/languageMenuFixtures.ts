@@ -7,11 +7,13 @@ import {
   bindAvailableLanguagesScope,
   bindBrowserLanguages,
   bindImpersonation,
+  bindLanguageChoiceState,
   bindSessionScope,
   bindSignOut,
   bindTabLanguageState,
   closeLanguageWindow,
   hilosAvailableLanguages,
+  hilosToasts,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
   ScopeManager,
@@ -22,6 +24,7 @@ import {
   type ConnectionState,
   type HilosAvailableLanguage,
   type HilosConnection,
+  type HilosLanguageChoice,
   type HilosTabLanguage,
   type ProtectedModeStatus,
 } from '@hilos/core/base'
@@ -42,12 +45,26 @@ export interface LanguageMenuInput {
   shell?: boolean
 }
 
+/** The refusal the fake server sends for a language choice. */
+export const LANGUAGE_CHOICE_REFUSAL = 'This language is not available.'
+
+/** Raw frames do not flush a framework: stale events can follow in one turn. */
 export interface LanguageMenuServer {
   readonly connection: HilosConnection
   readonly sendAction: ReturnType<
     typeof vi.fn<(action: string, data: unknown, requestId?: string) => boolean>
   >
-  handshake(tabLanguage: HilosTabLanguage | null, userId?: number | null): void
+  /**
+   * A handshake answer. Who is signed in and the person's choice are restated
+   * from the previous answer unless given.
+   */
+  handshake(
+    tabLanguage: HilosTabLanguage | null,
+    userId?: number | null,
+    languageChoice?: HilosLanguageChoice | null,
+  ): void
+  /** The reply to the last action sent, or to the one the request id names. */
+  reply(outcome: 'success' | 'fail', requestId?: string): void
   languages(list: readonly HilosAvailableLanguage[]): void
   browserLanguages(tags: readonly string[]): void
   impersonate(): void
@@ -222,6 +239,7 @@ export async function withLanguageMenuState(
   let releaseSession: (() => void) | undefined
   let releaseImpersonation: (() => void) | undefined
   let releaseTabLanguage: (() => void) | undefined
+  let releaseLanguageChoice: (() => void) | undefined
   let releaseBrowserLanguages: (() => void) | undefined
 
   let currentBrowserLanguages: readonly string[] =
@@ -236,6 +254,7 @@ export async function withLanguageMenuState(
   })
 
   vi.useFakeTimers()
+  hilosToasts.clear()
 
   try {
     const actions = new ActionLifecycle(
@@ -245,6 +264,7 @@ export async function withLanguageMenuState(
     releaseSession = bindSignOut(scopes, actions)
     releaseImpersonation = bindImpersonation(scopes, actions)
     releaseTabLanguage = bindTabLanguageState(connection)
+    releaseLanguageChoice = bindLanguageChoiceState(connection, actions)
     releaseBrowserLanguages = bindBrowserLanguages()
 
     bindAvailableLanguagesScope(
@@ -254,12 +274,18 @@ export async function withLanguageMenuState(
     )
 
     let currentUserId: number | null = input.account ? 1 : null
+    let currentChoice: HilosLanguageChoice | null = null
 
     const server: LanguageMenuServer = {
       connection,
       sendAction,
-      handshake(tabLanguage, userId = currentUserId) {
+      handshake(
+        tabLanguage,
+        userId = currentUserId,
+        languageChoice = currentChoice,
+      ) {
         currentUserId = userId
+        currentChoice = languageChoice
         emit('projectSignal', {
           type: SIGNAL_HANDSHAKE_RESPONSE,
           data: {
@@ -268,8 +294,16 @@ export async function withLanguageMenuState(
             },
             data: {
               tabLanguage,
+              languageChoice,
             },
           },
+        })
+      },
+      reply(outcome, requestId = sendAction.mock.lastCall?.[2]) {
+        emit(outcome === 'success' ? 'actionSuccess' : 'actionError', {
+          action: sendAction.mock.lastCall?.[0],
+          requestId,
+          reason: LANGUAGE_CHOICE_REFUSAL,
         })
       },
       languages(list) {
@@ -311,9 +345,12 @@ export async function withLanguageMenuState(
     await steps(server)
   } finally {
     try {
+      // Settle any abandoned action after the adapter has destroyed its surface.
       emit('state', 'disconnected')
       await Promise.resolve()
+      await Promise.resolve()
       releaseTabLanguage?.()
+      releaseLanguageChoice?.()
       releaseBrowserLanguages?.()
       releaseSession?.()
       releaseImpersonation?.()
@@ -322,6 +359,7 @@ export async function withLanguageMenuState(
       // open the next one.
       closeLanguageWindow()
       listeners.clear()
+      hilosToasts.clear()
     } finally {
       stylesheet.remove()
       vi.restoreAllMocks()

@@ -5,6 +5,7 @@ import {
   cancelI18nName,
   emulateBrowserLanguages,
   expectCountryDeleteDescription,
+  expectLanguageWindowReady,
 } from '../i18n.js'
 
 const once = {
@@ -204,5 +205,40 @@ describe('emulateBrowserLanguages', () => {
     expect(navigator.languages).toEqual([...tags])
     expect(Object.isFrozen(navigator.languages)).toBe(true)
     expect(navigator.language).toBe('ru-UA')
+  })
+})
+
+describe('expectLanguageWindowReady', () => {
+  /** Reads the marker's attribute from the DOM once, as a settled expect would. */
+  const settled = ((locator: { id: string }) => ({
+    toHaveAttribute: async (name: string, value: string) => {
+      const markers = [...document.querySelectorAll('[data-id]')].filter(
+        (node) => node.getAttribute('data-id') === locator.id,
+      )
+      expect(markers).toHaveLength(1)
+      expect(markers[0]!.getAttribute(name)).toBe(value)
+    },
+  })) as unknown as Expect
+  const page = {
+    getByTestId: (id: string) => ({ id }),
+  } as unknown as Page
+
+  it('waits for the window marker to report ready', async () => {
+    document.body.innerHTML =
+      '<div data-id="language-window">' +
+      '<div data-id="hilos-language-window-state" data-state="ready" hidden></div></div>'
+    await expectLanguageWindowReady(settled, page)
+  })
+
+  it.each([
+    [
+      'a window still loading its list',
+      '<div data-id="language-window">' +
+        '<div data-id="hilos-language-window-state" data-state="loading" hidden></div></div>',
+    ],
+    ['a closed window', '<div data-id="nav-language"></div>'],
+  ])('rejects %s', async (_name, markup) => {
+    document.body.innerHTML = markup
+    await expect(expectLanguageWindowReady(settled, page)).rejects.toThrow()
   })
 })

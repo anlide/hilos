@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  ActionLifecycle,
+  type ActionLifecycleSource,
+} from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
   hilosAvailableLanguages,
   type HilosAvailableLanguage,
 } from '../../src/language/availableLanguages.js'
 import { bindBrowserLanguages } from '../../src/language/browserLanguages.js'
+import {
+  bindLanguageChoiceState,
+  type HilosLanguageChoice,
+} from '../../src/language/languageChoiceState.js'
 import {
   closeLanguageWindow,
   hilosLanguageWindowContent,
@@ -142,22 +150,133 @@ describe('languageWindow', () => {
   })
 
   describe('languageWindowMark', () => {
+    /** Ukrainian is not in the list: switched off or removed since it was chosen. */
+    const ukrainian = { languageId: 5, localeId: 50 }
+
     it('marks nothing for a tab without a language', () => {
-      expect(languageWindowMark(null)).toBeNull()
+      expect(languageWindowMark(null, null, languages)).toBeNull()
+      expect(languageWindowMark(ukrainian, null, languages)).toBeNull()
     })
 
-    it('marks the tab language without its fitted region', () => {
-      expect(languageWindowMark(tabEnglish)).toEqual({
+    it('marks the tab language without its fitted region when nothing is chosen', () => {
+      expect(languageWindowMark(null, tabEnglish, languages)).toEqual({
         languageId: 1,
         localeId: null,
       })
       expect(
-        languageWindowMark({
-          ...tabEnglish,
-          localeId: 11,
-          localeCode: 'en-US',
-        }),
+        languageWindowMark(
+          null,
+          { ...tabEnglish, localeId: 11, localeCode: 'en-US' },
+          languages,
+        ),
       ).toEqual({ languageId: 1, localeId: null })
+    })
+
+    it('marks the chosen language and region over the tab language', () => {
+      expect(
+        languageWindowMark(
+          { languageId: 2, localeId: 21 },
+          tabEnglish,
+          languages,
+        ),
+      ).toEqual({ languageId: 2, localeId: 21 })
+      expect(
+        languageWindowMark(
+          { languageId: 2, localeId: null },
+          tabEnglish,
+          languages,
+        ),
+      ).toEqual({ languageId: 2, localeId: null })
+    })
+
+    it('marks the chosen language alone when its region is not available', () => {
+      expect(
+        languageWindowMark(
+          { languageId: 2, localeId: 22 },
+          tabEnglish,
+          languages,
+        ),
+      ).toEqual({ languageId: 2, localeId: null })
+    })
+
+    it('marks the tab language without a region for a language not available', () => {
+      expect(languageWindowMark(ukrainian, tabEnglish, languages)).toEqual({
+        languageId: 1,
+        localeId: null,
+      })
+    })
+  })
+
+  describe("the window's marks of a choice", () => {
+    /**
+     * The window the tab shows for a choice, the tab speaking English.
+     *
+     * @param choice The person's choice, or null when nothing was chosen.
+     */
+    function windowFor(choice: HilosLanguageChoice | null) {
+      return resolveLanguageWindow(
+        languageWindowMark(choice, tabEnglish, languages),
+        languages,
+        browserTags,
+      )
+    }
+
+    it('presses a chosen region and marks its suggestion', () => {
+      const content = windowFor({ languageId: 2, localeId: 21 })
+
+      const russianRow = content?.languages[1]
+      expect(russianRow?.marked).toBe(true)
+      expect(russianRow?.markedCountryName).toBe('Ukraine')
+      expect(russianRow?.markedWithoutRegion).toBe(false)
+      expect(
+        russianRow?.variants.map((variant) => [
+          variant.localeCode,
+          variant.pressed,
+        ]),
+      ).toEqual([
+        ['ru', false],
+        ['ru-UA', true],
+      ])
+      expect(
+        content?.suggestions.map((row) => [row.localeId, row.marked]),
+      ).toEqual([
+        [21, true],
+        [11, false],
+        [null, false],
+      ])
+      expect(content?.languages[0]?.marked).toBe(false)
+    })
+
+    it('marks a chosen language without a region', () => {
+      const content = windowFor({ languageId: 2, localeId: null })
+
+      const russianRow = content?.languages[1]
+      expect(russianRow?.marked).toBe(true)
+      expect(russianRow?.markedWithoutRegion).toBe(true)
+      expect(russianRow?.markedCountryName).toBeNull()
+      expect(
+        russianRow?.variants.map((variant) => variant.pressed),
+      ).not.toContain(true)
+      expect(content?.suggestions.map((row) => row.marked)).not.toContain(true)
+    })
+
+    it('marks a chosen language alone when its region is not available', () => {
+      expect(windowFor({ languageId: 2, localeId: 22 })).toEqual(
+        windowFor({ languageId: 2, localeId: null }),
+      )
+    })
+
+    it('marks the tab language without a region for a language not available', () => {
+      const content = windowFor({ languageId: 5, localeId: 50 })
+
+      expect(content).toEqual(windowFor(null))
+      expect(content?.languages.map((row) => row.marked)).toEqual([
+        true,
+        false,
+        false,
+        false,
+      ])
+      expect(content?.languages[0]?.markedWithoutRegion).toBe(true)
     })
   })
 
@@ -179,6 +298,7 @@ describe('languageWindow', () => {
             countryName: 'Ukraine',
             flag: '🇺🇦',
             marked: false,
+            choice: { languageId: 2, localeId: 21 },
           },
           {
             languageId: 1,
@@ -188,6 +308,7 @@ describe('languageWindow', () => {
             countryName: 'United States',
             flag: '🇺🇸',
             marked: false,
+            choice: { languageId: 1, localeId: 11 },
           },
           {
             languageId: 3,
@@ -197,6 +318,7 @@ describe('languageWindow', () => {
             countryName: null,
             flag: '',
             marked: false,
+            choice: { languageId: 3, localeId: null },
           },
         ],
         languages: [
@@ -214,6 +336,7 @@ describe('languageWindow', () => {
                 countryName: null,
                 flag: '',
                 pressed: false,
+                choice: { languageId: 1, localeId: 10 },
               },
               {
                 localeId: 11,
@@ -221,8 +344,10 @@ describe('languageWindow', () => {
                 countryName: 'United States',
                 flag: '🇺🇸',
                 pressed: false,
+                choice: { languageId: 1, localeId: 11 },
               },
             ],
+            choice: { languageId: 1, localeId: null },
           },
           {
             languageId: 2,
@@ -238,6 +363,7 @@ describe('languageWindow', () => {
                 countryName: null,
                 flag: '',
                 pressed: false,
+                choice: { languageId: 2, localeId: 20 },
               },
               {
                 localeId: 21,
@@ -245,8 +371,10 @@ describe('languageWindow', () => {
                 countryName: 'Ukraine',
                 flag: '🇺🇦',
                 pressed: false,
+                choice: { languageId: 2, localeId: 21 },
               },
             ],
+            choice: { languageId: 2, localeId: null },
           },
           {
             languageId: 3,
@@ -262,8 +390,10 @@ describe('languageWindow', () => {
                 countryName: null,
                 flag: '',
                 pressed: false,
+                choice: { languageId: 3, localeId: 30 },
               },
             ],
+            choice: { languageId: 3, localeId: null },
           },
           {
             languageId: 4,
@@ -273,6 +403,7 @@ describe('languageWindow', () => {
             markedCountryName: null,
             markedWithoutRegion: false,
             variants: [],
+            choice: { languageId: 4, localeId: null },
           },
         ],
       })
@@ -339,6 +470,7 @@ describe('languageWindow', () => {
           countryName: null,
           flag: '',
           marked: true,
+          choice: { languageId: 3, localeId: null },
         },
       ])
     })
@@ -426,6 +558,7 @@ describe('languageWindow', () => {
       'navigator',
     )
     let unbindTab: (() => void) | null = null
+    let unbindChoice: (() => void) | null = null
 
     function fakeConnection() {
       const listeners = new Set<(signal: ProjectSignal) => void>()
@@ -460,6 +593,8 @@ describe('languageWindow', () => {
     afterEach(() => {
       unbindTab?.()
       unbindTab = null
+      unbindChoice?.()
+      unbindChoice = null
       hilosAvailableLanguages.clear()
       if (originalNavigator !== undefined) {
         Object.defineProperty(globalThis, 'navigator', originalNavigator)
@@ -508,6 +643,47 @@ describe('languageWindow', () => {
       hilosAvailableLanguages.clear()
 
       expect(hilosLanguageWindowContent.get()).toBeNull()
+    })
+
+    it("follows the person's choice", () => {
+      const conn = fakeConnection()
+      unbindTab = bindTabLanguageState(conn as unknown as HilosConnection)
+      unbindChoice = bindLanguageChoiceState(
+        conn as unknown as HilosConnection,
+        new ActionLifecycle(conn as unknown as ActionLifecycleSource),
+      )
+      askBrowserFor(['ru-UA'])
+      hilosAvailableLanguages.ingest(languages)
+
+      conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+        data: {
+          tabLanguage: tabEnglish,
+          languageChoice: { languageId: 2, localeId: 21 },
+        },
+      })
+
+      const chosen = hilosLanguageWindowContent.get()
+      expect(chosen?.languages.map((row) => row.marked)).toEqual([
+        false,
+        true,
+        false,
+        false,
+      ])
+      expect(chosen?.languages[1]?.markedCountryName).toBe('Ukraine')
+      expect(chosen?.suggestions.map((row) => row.marked)).toEqual([true])
+
+      conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+        data: { tabLanguage: tabEnglish, languageChoice: null },
+      })
+
+      const unchosen = hilosLanguageWindowContent.get()
+      expect(unchosen?.languages.map((row) => row.marked)).toEqual([
+        true,
+        false,
+        false,
+        false,
+      ])
+      expect(unchosen?.languages[0]?.markedWithoutRegion).toBe(true)
     })
   })
 })

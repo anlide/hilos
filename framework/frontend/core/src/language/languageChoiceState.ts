@@ -16,8 +16,10 @@ import {
   type HilosConnection,
 } from '../connection/HilosConnection.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../protocol/constants.js'
+import { hilosSignedIn } from '../session/signOut.js'
 import { createSignal, type ReadonlySignal } from '../state/signal.js'
 
+const LANGUAGE_CHOICE_ACTION = 'hilos_language_choice'
 const GUEST_LANGUAGE_CHOICE_ACTION = 'hilos_guest_language_choice'
 
 /** A chosen language, with the region's id null when no variant was chosen. */
@@ -49,6 +51,7 @@ export const hilosLanguageChoice: ReadonlySignal<HilosLanguageChoice | null> =
 
 interface LanguageChoiceBinding {
   release(): void
+  sendAccountChoice(choice: HilosLanguageChoice): ActionHandle
   sendGuestChoice(choice: HilosLanguageChoice): ActionHandle
 }
 
@@ -93,6 +96,32 @@ export function sendHilosGuestLanguageChoice(
 }
 
 /**
+ * Ask to keep a person's choice: the one door the header menu, the language
+ * window and the profile row press. Who writes it follows the session — a
+ * signed-in person's account, otherwise a guest's browser session — and the
+ * server checks the choice itself. Nothing is applied here: the language, the
+ * marks, `lang` and the formats move only by the server's next handshake
+ * response.
+ *
+ * @param choice The language, and the region when a variant was chosen.
+ * @returns The tracked handle of the write.
+ * @throws Error When no language-choice binding exists — a programming error.
+ */
+export function sendHilosLanguageChoice(
+  choice: HilosLanguageChoice,
+): ActionHandle {
+  if (activeBinding === null) {
+    throw new Error(
+      'sendHilosLanguageChoice() before bindLanguageChoiceState(): bootHilos binds the language choice.',
+    )
+  }
+
+  return hilosSignedIn.get()
+    ? activeBinding.sendAccountChoice(choice)
+    : activeBinding.sendGuestChoice(choice)
+}
+
+/**
  * Bind the tab's language choice before the socket opens. The tab knows no
  * choice until its connection's first response; every later response from the
  * current socket replaces it. A second bind releases the first; the returned
@@ -126,6 +155,8 @@ export function bindLanguageChoiceState(
 
   let bound = true
   const binding: LanguageChoiceBinding = {
+    sendAccountChoice: ({ languageId, localeId }) =>
+      actions.dispatch(LANGUAGE_CHOICE_ACTION, { languageId, localeId }),
     sendGuestChoice: ({ languageId, localeId }) =>
       actions.dispatch(GUEST_LANGUAGE_CHOICE_ACTION, { languageId, localeId }),
     release(): void {

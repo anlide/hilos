@@ -116,11 +116,12 @@ const timeZoneValues = [
 /** The tab's language and region, shared by the base. */
 const tabLanguageValues = ['bindTabLanguageState', 'hilosTabLanguage']
 const tabLanguageTypes = ['HilosLocaleFormats', 'HilosTabLanguage']
-/** The choice that language was built from, and the guest's way to make one. */
+/** The choice that language was built from, and the ways to make one. */
 const languageChoiceValues = [
   'bindLanguageChoiceState',
   'hilosLanguageChoice',
   'sendHilosGuestLanguageChoice',
+  'sendHilosLanguageChoice',
 ]
 const languageChoiceTypes = ['HilosLanguageChoice']
 const languageMenuValues = [

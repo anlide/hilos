@@ -141,12 +141,11 @@ Ukraine → still `ru-UA`.
 What counts as a choice:
 
 - Picking a language in the simple view of the language window chooses the
-  language only; the region keeps following its ladder
-  (not in the code yet — HIL-2304).
+  language only; the region keeps following its ladder.
 - Picking a variant in the full view, or taking a suggestion, chooses the
-  language and the region (not in the code yet — HIL-2304).
+  language and the region.
 - Opening and closing the window chooses nothing, and there is no "back to
-  automatic" command (not in the code yet — HIL-2304).
+  automatic" command.
 
 Where a choice lives:
 
@@ -185,15 +184,19 @@ session row, a signed-in person's from the account, the same pair as
 stored, even when it is not available now and the tab shows another language;
 null means nothing was chosen or the project lacks the I18N feature. A signed-in
 person's session row may still hold a guest choice; it is not read. The mark of
-the language window moves by this frame of the server, not by the press
-(not in the code yet — HIL-2304).
+the language window moves by this frame of the server, not by the press.
 
 In the browser the core reads the node off every response of the current socket
 and publishes it as `hilosLanguageChoice` from `@hilos/core`, one for a guest
-and a signed-in person alike: it is what the window marks
-(not in the code yet — HIL-2304). A response without the node or with a
-malformed one keeps the last answer. A guest's choice is sent with
-`sendHilosGuestLanguageChoice()`; success applies nothing in the browser.
+and a signed-in person alike: it is what the window marks. A choice whose
+language is not available, or none, marks the tab's language without a region;
+a chosen region that is not available leaves the chosen language marked alone.
+A response without the node or with a malformed one keeps the last answer.
+A press in the header menu or the language window sends the choice with
+`sendHilosLanguageChoice()`: a signed-in tab sends `hilos_language_choice`, a
+guest's tab `hilos_guest_language_choice`, as `sendHilosGuestLanguageChoice()`
+does. Success applies nothing in the browser. A row that shows a country
+chooses that variant; a row without one chooses the language alone.
 
 Sign-in, sign-up and sign-out follow this table
 (not in the code yet — HIL-2305).
@@ -335,8 +338,7 @@ browser when a locale of the language it names is
 [available](#what-is-available): the variant it names — only with its locale,
 its language and its country switched on — or the language's countryless
 locale, rungs 3 and 4 of [the region ladder](#the-region-ladder). It also
-reaches a tab from the person's choice
-(not in the code yet — HIL-2298, HIL-2304). A stand's browser names
+reaches a tab from the person's choice. A stand's browser names
 `en-US` or `en-GB`, and the stand keeps the countries `us` and `gb` switched
 off, so a stand's tab writes in the formats of the countryless `en` locale. An
 administrator's edit of a locale's formats reaches an open tab with that tab's
