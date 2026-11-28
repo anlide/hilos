@@ -15,7 +15,7 @@ present, `entry.yml`; roblox-game-server adds `garbd.yml` and `haproxy.yml`,
 concert-tickets adds `proxy.yml`, and the Galera scripts both mount live in
 `framework/docker/galera/`. The services
 inside a part do not join the aggregate themselves; only the services that
-extend them do. Compose 5.6.1, pinned in the
+extend them do. Compose 5.8.0, pinned in the
 harness, resolves this model directly, including `!reset` and `!override`.
 
 Every local node replaces `env_file` with the tracked demo `.env.example`,
@@ -139,8 +139,8 @@ Every invocation builds `framework/docker/Dockerfile.cluster-harness` with
 Docker's normal cache and without `--pull`, then runs that invocation's exact
 image ID in a disposable `--rm --init` container. The first build happens
 automatically; unchanged inputs use cached layers on later invocations. The
-image pins Python 3.12.16 on Alpine 3.24.3, Docker CLI 29.9.2, Compose 5.6.1
-and Buildx 0.38.1. It reads the current Python sources from the repository mount.
+image pins Python 3.12.16 on Alpine 3.24.4, Docker CLI 29.10.1, Compose 5.8.0
+and Buildx 0.39.1. It reads the current Python sources from the repository mount.
 The launcher preserves arguments, standard streams, exit codes and signals;
 build output goes to stderr, leaving `inspect` stdout as JSON. The container
 has temporary `HOME` and `DOCKER_CONFIG`, and Python bytecode is not written

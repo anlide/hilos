@@ -12,7 +12,7 @@ name: hilos-hilos-website-test${HILOS_STAND_SUFFIX:-}
 services:
   hilos-website-mysql-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+    image: mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
     container_name: hilos-website-mysql-test${HILOS_STAND_SUFFIX:-}
     # How the runner's artifact collector finds this container: the demos spell
     # their database service differently, so it is asked for by role rather than
@@ -177,7 +177,7 @@ services:
   # this container writes.
   hilos-website-frontend-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: node:26.13.0-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9
+    image: node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
     container_name: hilos-website-frontend-cli-test${HILOS_STAND_SUFFIX:-}
     volumes:
       - ../../..:/hilos

@@ -2,7 +2,7 @@
 # without SQL. The pinned MariaDB image carries no garbd. The arbitrator comes from the MariaDB
 # repository that image already has configured, in exactly the version of the galera-4 library
 # the image ships, so the arbitrator and the data members run one Galera.
-FROM mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+FROM mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends "galera-arbitrator-4=$(dpkg-query -W -f='${Version}' galera-4)" \

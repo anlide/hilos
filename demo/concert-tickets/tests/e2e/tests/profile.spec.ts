@@ -28,6 +28,7 @@ import {
   expectProfilePasswordCaption,
   watchDeliveryFrames,
   waitDeliveryBoundary,
+  expectSessionRotation,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { declareOAuthAccount } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 import {
@@ -835,7 +836,9 @@ test('ends one other browser session from the sessions page', async ({
     const account = await createTestUser(expect, pageA)
     const pageB = await contextB.newPage()
     await gotoPage(expect, pageB, '/profile/sessions')
-    await login(expect, pageB, account.email)
+    await expectSessionRotation(expect, pageB, () =>
+      login(expect, pageB, account.email),
+    )
     await expect(pageB.getByTestId('profile-sessions')).toBeVisible()
 
     await gotoPage(expect, pageB, '/profile/sign-in')

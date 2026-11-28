@@ -110,7 +110,7 @@ services:
   # backup receiver up, which `composer run test:framework:up` is for.
   mysql-framework-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+    image: mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
     container_name: hilos-mysql-framework-test${HILOS_STAND_SUFFIX:-}
     # How the runner's artifact collector finds this container: the stands spell their
     # database service several ways, so it is asked for by role rather than guessed at by
@@ -153,7 +153,7 @@ services:
   # It uses the same database names as the primary service on a separate server.
   mysql-framework-remote-test: &framework-test-database
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+    image: mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
     container_name: hilos-mysql-framework-remote-test${HILOS_STAND_SUFFIX:-}
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-hilos_root_pass}

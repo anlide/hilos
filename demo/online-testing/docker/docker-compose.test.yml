@@ -14,7 +14,7 @@ name: hilos-online-testing-test${HILOS_STAND_SUFFIX:-}
 services:
   online-testing-mysql-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+    image: mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
     container_name: online-testing-mysql-test${HILOS_STAND_SUFFIX:-}
     # How the runner's artifact collector finds this container: the demos spell
     # their database service differently, so it is asked for by role rather than
@@ -59,7 +59,7 @@ services:
   # e2e runner reads it here. No host ports: nothing outside the stack talks to it.
   online-testing-mailpit-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: axllent/mailpit:v1.33.0@sha256:9b3a463be15354c0f0eba91697d80e3e0d8a5623ef0e627cacc836bc17fd5231
+    image: axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
     container_name: online-testing-mailpit-test${HILOS_STAND_SUFFIX:-}
     environment:
       # A test relay authenticates nobody and encrypts nothing; the daemon
@@ -174,7 +174,7 @@ services:
   # online-testing-nginx-test serves.
   online-testing-frontend-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}
-    image: node:26.13.0-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9
+    image: node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
     container_name: online-testing-frontend-cli-test${HILOS_STAND_SUFFIX:-}
     volumes:
       - ../../..:/hilos

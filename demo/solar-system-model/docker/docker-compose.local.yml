@@ -23,7 +23,7 @@ services:
   # MySQL: inside the network use solar-system-model-mysql-local:3306. From host
   # use localhost:${MYSQL_HOST_PORT} (default 33077).
   solar-system-model-mysql-local:
-    image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+    image: mariadb:11.4.14@sha256:3142de550b6cd60c30636e2b260eb2f923fe10a5675e88dc86a8ea09eacda8c5
     container_name: solar-system-model-mysql-local
     ports:
       # Host-side of every publish binds to loopback by default; set
@@ -52,7 +52,7 @@ services:
   # and its web UI is published on the host, so a code is read where a person
   # can see it.
   solar-system-model-mailpit-local:
-    image: axllent/mailpit:v1.33.0@sha256:9b3a463be15354c0f0eba91697d80e3e0d8a5623ef0e627cacc836bc17fd5231
+    image: axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
     container_name: solar-system-model-mailpit-local
     environment:
       # A local relay authenticates nobody and encrypts nothing; the daemon
@@ -230,7 +230,7 @@ services:
   # install first so a fresh checkout or an SDK re-vendor is picked up. The host
   # port is this demo's own, so every local stack can run side by side.
   solar-system-model-frontend-local:
-    image: node:26.13.0-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9
+    image: node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
     container_name: solar-system-model-frontend-local
     volumes:
       - ../../..:/hilos
@@ -253,7 +253,7 @@ services:
   # Profile cli so it never starts with the stack — invoked per command via
   # `run --rm` (see the composer frontend:* scripts).
   solar-system-model-frontend-cli-local:
-    image: node:26.13.0-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9
+    image: node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9
     container_name: solar-system-model-frontend-cli-local
     volumes:
       - ../../..:/hilos
