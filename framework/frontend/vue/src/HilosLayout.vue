@@ -3,8 +3,9 @@ app frame a project fills rather than re-implements. It renders the top navigati
 bar carrying the project's brand, nav, actions, and user slots, the project's own
 header icons first in the right-hand group (the #actions slot: drawn with no
 wrapper of its own, outside the collapsible nav panel so it stays in the row on a
-narrow screen, and not drawn under maintenance), the shell's theme icon after
-them (it disappears when switching is off and under maintenance), the framework
+narrow screen, and not drawn under maintenance), the shell's language icon
+(while the tab knows its language) and theme icon after them (which disappears
+when switching is off, and neither is drawn under maintenance), the framework
 admin entry (the gear linking to the Hilos dashboard,
 drawn for an admin and, in the admin view mode, for a viewer), the live connection
 indicator the SDK owns (core-and-connection.md), after its tracked sign-out
@@ -110,6 +111,7 @@ import HilosLink from './HilosLink.vue'
 import LoadingButton from './LoadingButton.vue'
 import HilosMaintenance from './HilosMaintenance.vue'
 import HilosTakeoverScope from './HilosTakeoverScope.vue'
+import HilosLanguageMenu from './HilosLanguageMenu.vue'
 import HilosThemeMenu from './HilosThemeMenu.vue'
 import HilosToastHost from './HilosToastHost.vue'
 import type { HilosToastCorner } from './hilosToastCorner.js'
@@ -677,6 +679,7 @@ const footerHref = (page: string): string => HILOS_PAGE_ROUTES[page] ?? '/'
         >
           <template v-if="!underMaintenance">
             <slot name="actions" />
+            <HilosLanguageMenu />
             <HilosThemeMenu />
             <HilosLink
               v-if="adminAccess !== 'none'"

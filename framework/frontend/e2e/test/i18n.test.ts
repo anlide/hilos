@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
-import type { Expect, Locator, Page } from '@playwright/test'
+import type { BrowserContext, Expect, Locator, Page } from '@playwright/test'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cancelI18nName, expectCountryDeleteDescription } from '../i18n.js'
+import {
+  cancelI18nName,
+  emulateBrowserLanguages,
+  expectCountryDeleteDescription,
+} from '../i18n.js'
 
 const once = {
   poll: (read: () => Promise<unknown>) => ({
@@ -172,5 +176,33 @@ describe('country deletion description oracle', () => {
     await expect(
       expectCountryDeleteDescription(once, page, 'qz'),
     ).rejects.toThrow()
+  })
+})
+
+describe('emulateBrowserLanguages', () => {
+  it('registers an init script on the browser context with the provided language tags', async () => {
+    let scriptFn: ((tags: string[]) => void) | undefined
+    let scriptArg: string[] | undefined
+    const context = {
+      addInitScript: vi.fn(
+        async (script: (tags: string[]) => void, arg: string[]) => {
+          scriptFn = script
+          scriptArg = arg
+        },
+      ),
+    } as unknown as BrowserContext
+
+    const tags = ['ru-UA', 'uk', 'en-US', 'de-CH'] as const
+    await emulateBrowserLanguages(context, tags)
+
+    expect(context.addInitScript).toHaveBeenCalledOnce()
+    expect(scriptArg).toEqual([...tags])
+
+    expect(scriptFn).toBeTypeOf('function')
+    scriptFn!(scriptArg!)
+
+    expect(navigator.languages).toEqual([...tags])
+    expect(Object.isFrozen(navigator.languages)).toBe(true)
+    expect(navigator.language).toBe('ru-UA')
   })
 })

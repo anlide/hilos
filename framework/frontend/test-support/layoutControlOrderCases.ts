@@ -22,11 +22,32 @@ type BindLayoutControlOrderSession = (
   router: HilosRouter,
 ) => LayoutControlOrderSession
 
+const TAB_LANGUAGE = {
+  languageId: 1,
+  languageCode: 'en',
+  rtl: false,
+  localeId: 1,
+  localeCode: 'en_GB',
+  formats: {
+    date: 'DD/MM/YYYY',
+    time: 'HH:mm',
+    number: '1,234.56',
+    phone: '+44 20 7946 0991',
+    address: 'Street, City',
+    measurement: 'metric' as const,
+    collation: 'und',
+  },
+}
+
 const CONTROL_ORDER_CASES = [
   [
     'guest',
     {
-      data: { adminViewMode: false, accountStanding: null },
+      data: {
+        adminViewMode: false,
+        accountStanding: null,
+        tabLanguage: TAB_LANGUAGE,
+      },
       entities: { currentUser: null, impersonatedBy: null },
     },
     false,
@@ -48,6 +69,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
+        tabLanguage: TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob' },
@@ -73,6 +95,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
+        tabLanguage: TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob', admin: true },
@@ -86,7 +109,11 @@ const CONTROL_ORDER_CASES = [
   [
     'view',
     {
-      data: { adminViewMode: true, accountStanding: null },
+      data: {
+        adminViewMode: true,
+        accountStanding: null,
+        tabLanguage: TAB_LANGUAGE,
+      },
       entities: { currentUser: null, impersonatedBy: null },
     },
     true,
@@ -108,6 +135,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
+        tabLanguage: TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob' },
@@ -168,6 +196,7 @@ export function registerLayoutControlOrderCases(
           }
           const ids = [
             'project-action',
+            'nav-language',
             'nav-theme',
             'nav-admin',
             'user-bell',

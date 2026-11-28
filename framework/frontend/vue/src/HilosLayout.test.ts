@@ -17,6 +17,7 @@ import {
   bindAccountStanding,
   bindAdminAccess,
   bindLegalReconsent,
+  bindTabLanguageState,
   createSignal,
   bindImpersonation,
   bindSessionScope,
@@ -172,6 +173,7 @@ function bindSession(router: HilosRouter = routerOn('main')) {
   const unbindAdminAccess = bindAdminAccess(scopes)
   const unbindReconsent = bindLegalReconsent(scopes, actions)
   const unbindAccessLoss = bindAccessLoss(scopes, router)
+  const unbindTabLanguage = bindTabLanguageState(handshakes)
 
   return {
     source,
@@ -183,6 +185,7 @@ function bindSession(router: HilosRouter = routerOn('main')) {
       unbindAdminAccess()
       unbindReconsent()
       unbindAccessLoss()
+      unbindTabLanguage()
     },
     handshake(payload: Record<string, unknown>): void {
       const signal = {

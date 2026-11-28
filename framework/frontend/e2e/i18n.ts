@@ -1,5 +1,5 @@
 import { expectBreadcrumbLabels } from './breadcrumb.js'
-import type { Expect, Locator, Page } from '@playwright/test'
+import type { BrowserContext, Expect, Locator, Page } from '@playwright/test'
 
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
 import { clickSubmit, typeInto } from './input.js'
@@ -7,6 +7,35 @@ import { gotoPage, PAGE_READY } from './page.js'
 import type { PageErrorFrameLog } from './pageErrorFrames.js'
 import { shownByTestId } from './table.js'
 import { dismissToasts } from './toasts.js'
+
+/**
+ * Emulate the browser's preferred languages for newly opened pages in a context.
+ *
+ * Playwright's `locale` context option configures only a single language tag,
+ * whereas real browsers request an ordered list of languages.
+ *
+ * @param context The browser context to configure.
+ * @param tags The ordered BCP 47 language tags preferred by the browser.
+ */
+export async function emulateBrowserLanguages(
+  context: BrowserContext,
+  tags: readonly string[],
+): Promise<void> {
+  await context.addInitScript(
+    (tags: string[]) => {
+      const frozen = Object.freeze([...tags])
+      Object.defineProperty(navigator, 'languages', {
+        value: frozen,
+        configurable: true,
+      })
+      Object.defineProperty(navigator, 'language', {
+        value: tags[0] ?? '',
+        configurable: true,
+      })
+    },
+    [...tags],
+  )
+}
 
 /**
  * Read a persisted i18n row's primary id from its ordinary list before cold entry.

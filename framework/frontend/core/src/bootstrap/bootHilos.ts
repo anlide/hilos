@@ -51,6 +51,7 @@ import { bindLegalReconsent } from '../legal/legalReconsent.js'
 import { bindAdminAccess } from '../session/adminAccess.js'
 import { bindImpersonation } from '../session/impersonation.js'
 import { bindSignOut } from '../session/signOut.js'
+import { bindBrowserLanguages } from '../language/browserLanguages.js'
 import { bindTabLanguageState } from '../language/tabLanguageState.js'
 import { bindThemeState } from '../theme/themeState.js'
 import { bindTimeZoneState } from '../timeZone/timeZoneState.js'
@@ -158,6 +159,9 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // response names it, and a project without I18N is told null, which leaves the
   // document's lang as the page was served.
   bindTabLanguageState(config.connection)
+  // Languages requested by the browser, used for menu and modal suggestions.
+  // Read immediately and updated on 'languagechange'; no option, like tab language.
+  bindBrowserLanguages()
   // No option to switch on: a project that carries sessions carries their toasts
   // (HIL-768), and a project without them is never sent a frame. One behavior
   // rather than a flag nobody would ever want off.

@@ -116,6 +116,22 @@ const timeZoneValues = [
 /** The tab's language and region, shared by the base. */
 const tabLanguageValues = ['bindTabLanguageState', 'hilosTabLanguage']
 const tabLanguageTypes = ['HilosLocaleFormats', 'HilosTabLanguage']
+const languageMenuValues = [
+  'bindBrowserLanguages',
+  'countryFlag',
+  'formatHilosLanguageLabel',
+  'hilosBrowserLanguages',
+  'hilosLanguageMenu',
+  'LANGUAGE_MENU_COPY',
+  'readBrowserLanguages',
+  'resolveLanguageMenu',
+  'suggestBrowserLanguages',
+]
+const languageMenuTypes = [
+  'HilosLanguageMenu',
+  'HilosLanguageMenuRow',
+  'HilosLanguageSuggestion',
+]
 const legalOverviewTypes = ['HilosLegalOverview']
 /** The shared revision reader belongs only to the lazy Legal section. */
 const legalRevisionValues = ['createHilosLegalRevision']
@@ -1263,6 +1279,9 @@ describe('core public entries', () => {
     for (const name of tabLanguageValues) {
       expect(base, name).toHaveProperty(name)
     }
+    for (const name of languageMenuValues) {
+      expect(base, name).toHaveProperty(name)
+    }
     for (const name of [
       ...pageHeadValues,
       ...licenseDependenciesValues,
@@ -1561,6 +1580,34 @@ describe('core public entries', () => {
     for (const name of [...tabLanguageValues, ...tabLanguageTypes]) {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(tabLanguageExports.get(name))
+    }
+    const browserLanguagesExports = exportsOf('language/browserLanguages.ts')
+    for (const name of [
+      'bindBrowserLanguages',
+      'hilosBrowserLanguages',
+      'readBrowserLanguages',
+    ]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(
+        browserLanguagesExports.get(name),
+      )
+    }
+    const countryFlagExports = exportsOf('language/countryFlag.ts')
+    expect(baseExports.get('countryFlag'), 'countryFlag').toBeDefined()
+    expect(baseExports.get('countryFlag'), 'countryFlag').toBe(
+      countryFlagExports.get('countryFlag'),
+    )
+    const languageMenuExports = exportsOf('language/languageMenu.ts')
+    for (const name of [
+      'formatHilosLanguageLabel',
+      'hilosLanguageMenu',
+      'LANGUAGE_MENU_COPY',
+      'resolveLanguageMenu',
+      'suggestBrowserLanguages',
+      ...languageMenuTypes,
+    ]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(languageMenuExports.get(name))
     }
     const profileHeadExports = exportsOf('profile/profileHead.ts')
     for (const name of [...profileHeadValues, ...profileHeadTypes]) {

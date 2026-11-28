@@ -411,6 +411,22 @@ export {
   type HilosTabLanguage,
 } from '../language/tabLanguageState.js'
 export {
+  bindBrowserLanguages,
+  hilosBrowserLanguages,
+  readBrowserLanguages,
+} from '../language/browserLanguages.js'
+export { countryFlag } from '../language/countryFlag.js'
+export {
+  formatHilosLanguageLabel,
+  hilosLanguageMenu,
+  LANGUAGE_MENU_COPY,
+  resolveLanguageMenu,
+  suggestBrowserLanguages,
+  type HilosLanguageMenu,
+  type HilosLanguageMenuRow,
+  type HilosLanguageSuggestion,
+} from '../language/languageMenu.js'
+export {
   PageSubscription,
   type PageSubscriptionConnection,
 } from '../subscription/PageSubscription.js'

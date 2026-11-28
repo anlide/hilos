@@ -57,8 +57,8 @@ owner's decision of 2026-11-26. Switching a country off says the product does
 not work there, so nothing offers that country's variants.
 
 The list every tab holds includes only available languages and locales.
-The header's language menu will show only available choices
-(not in the code yet — HIL-2301). The language window will follow the same rule
+The header's language menu shows only available choices.
+The language window will follow the same rule
 (not in the code yet — HIL-114).
 No rung of either ladder takes a language or a locale that is not available.
 
@@ -249,7 +249,11 @@ Editions on language addresses and `hreflang` — HIL-130.
   when available (not in the code yet — HIL-2280).
 - The menu's suggestions come from the browser only, never from the country:
   the whole variant when it is available, otherwise the language without a
-  region (not in the code yet — HIL-2301).
+  region. The header menu reads them from `navigator.languages`
+  (`hilosBrowserLanguages` in `@hilos/core`, following `languagechange`), not
+  from `Accept-Language`: one per language in browser order, with the current
+  language not repeated; the rule is `suggestBrowserLanguages`, shared with the
+  window.
 - The window's suggestions follow the same rule
   (not in the code yet — HIL-114).
 
@@ -448,7 +452,6 @@ retells this rule for the code that orders a send; this section is the canon.
 These keys are pointers to later work, not implementation markers:
 
 - What carries a guest's choice in the browser — HIL-2299.
-- Where the menu takes the browser's suggestions from — HIL-2301.
 - When switching a country off reaches the open tabs — HIL-2315.
 - The region and the translation of letters — HIL-2281.
 - Translation of the interface and a preview of a switched-off language —
