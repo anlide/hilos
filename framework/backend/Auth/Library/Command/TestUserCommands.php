@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Auth\Library\Command;
 
 use Hilos\Auth\PhoneNumber;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Database\Database;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\AccountLanguageChoice;
 use Hilos\Legal\LegalCatalogResolver;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\WiringRefusal;
@@ -26,13 +28,21 @@ final class TestUserCommands extends AbstractLibraryCommands
      * @param ?string $passwordHash Precomputed password hash, or null for magic-link sign-in
      * @param ?string $themePick Account theme choice, or null for an uninitialized choice
      * @param ?string $phone Optional canonical E.164 SMS identity
+     * @param ?string $languageCode Optional ISO 639-1 language code
+     * @param ?string $localeCode Optional regional dialect code
      * @return int Created person's id
      * @throws InvalidFormatException When the email, hash or phone is malformed
-     * @throws ValidationException When the theme choice is unknown
+     * @throws ValidationException When the theme choice, language or region is invalid
      * @throws HilosException When account creation, the transaction or the project hook fails
      */
-    public function create(string $email, ?string $passwordHash, ?string $themePick, ?string $phone): int
-    {
+    public function create(
+        string $email,
+        ?string $passwordHash,
+        ?string $themePick,
+        ?string $phone,
+        ?string $languageCode = null,
+        ?string $localeCode = null,
+    ): int {
         $email = strtolower(trim($email));
         if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
             throw new InvalidFormatException('Enter a valid email address');
@@ -47,6 +57,25 @@ final class TestUserCommands extends AbstractLibraryCommands
             throw new InvalidFormatException('Provide a canonical E.164 phone number');
         }
 
+        $languageId = null;
+        $localeId = null;
+        if ($languageCode !== null) {
+            if (!Hilos::hasFeature(HilosFeature::I18N)) {
+                throw new ValidationException(AccountLanguageChoice::UNAVAILABLE_REFUSAL);
+            }
+            if (!isset(Hilos::$db->languages[$languageCode])) {
+                throw new ValidationException(AccountLanguageChoice::LANGUAGE_REFUSAL);
+            }
+            $language = Hilos::$db->languages[$languageCode];
+            $languageId = $language->id;
+            if ($localeCode !== null) {
+                if (!isset(Hilos::$db->locales[$localeCode])) {
+                    throw new ValidationException(AccountLanguageChoice::REGION_REFUSAL);
+                }
+                $localeId = Hilos::$db->locales[$localeCode]->id;
+            }
+        }
+
         $revisions = [];
         foreach (LegalCatalogResolver::documents() as $document) {
             $revisions[$document->value] = LegalCatalogResolver::latestRevision($document)->id;
@@ -54,7 +83,12 @@ final class TestUserCommands extends AbstractLibraryCommands
 
         Database::transactionStart();
         try {
-            $userId = $this->library->createUser($this->displayNameFromEmail($email), $themePick);
+            $userId = $this->library->createUser(
+                $this->displayNameFromEmail($email),
+                $themePick,
+                $languageId,
+                $localeId,
+            );
             if ($passwordHash === null) {
                 Hilos::$db->identities->createMagicLinkIdentity($userId, $email);
             } else {

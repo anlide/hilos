@@ -14,6 +14,8 @@ const COMMAND_TIMEOUT_MS = 5_000
  * @param {string|null} [options.passwordHash] Null selects a passwordless account.
  * @param {'light'|'dark'|'system'|null} [options.themePick] Account theme choice.
  * @param {string|null} [options.phone] Optional verified E.164 SMS identity.
+ * @param {string|null} [options.languageCode] Language code such as ru.
+ * @param {string|null} [options.localeCode] Locale code such as ru-UA or ru; needs languageCode.
  * @param {string} [host] Explicit cluster host instead of COMMAND_HOST.
  * @returns {Promise<{userId: number, email: string, name: string}>}
  * @throws {Error} When the command fails or returns an invalid account.
@@ -24,6 +26,8 @@ export async function seedTestUser(
     passwordHash = FIXTURE_PASSWORD_HASH,
     themePick = null,
     phone = null,
+    languageCode = null,
+    localeCode = null,
   },
   host,
 ) {
@@ -36,6 +40,8 @@ export async function seedTestUser(
     passwordHash,
     themePick,
     phone,
+    languageCode,
+    localeCode,
   })
   if (
     reply === null ||

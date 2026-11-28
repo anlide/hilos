@@ -601,11 +601,17 @@ final class CodeSendProgressTestUsersAgent extends AbstractUsersLibraryAgent
     /**
      * @param string $displayName Proposed account name
      * @param ?string $themePick Guest theme choice, or null when not chosen
+     * @param ?int $languageId Stored language ID; null when not chosen
+     * @param ?int $localeId Stored regional dialect ID; null when not chosen
      * @return int Never returns
      * @throws LogicException Always: the fixture library makes no users
      */
-    public function createUser(string $displayName, ?string $themePick): int
-    {
+    public function createUser(
+        string $displayName,
+        ?string $themePick,
+        ?int $languageId = null,
+        ?int $localeId = null,
+    ): int {
         throw new LogicException('The fixture library makes no users');
     }
 

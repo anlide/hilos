@@ -56,6 +56,7 @@ use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
 use Hilos\Auth\Library\DTO\ThemeAdoptActionDTO;
 use Hilos\Auth\Library\DTO\ThemePickActionDTO;
 use Hilos\Auth\Library\DTO\TimeZonePickActionDTO;
+use Hilos\I18n\AccountLanguageChoice;
 use Hilos\Auth\Library\DTO\AuthOtherSessionsEndSignalData;
 use Hilos\Auth\Library\DTO\AuthPasswordChangedSignalData;
 use Hilos\Auth\Library\DTO\AuthRecoveryGrantedSignalData;
@@ -777,7 +778,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
     private const string LANGUAGE_CHOICE_SESSION_REFUSAL = 'Language choice requires your current signed-in session';
 
     /** Refusal of a language choice when I18N is not enabled. */
-    private const string LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL = 'Language choice is not available here.';
+    private const string LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL = AccountLanguageChoice::UNAVAILABLE_REFUSAL;
 
     /**
      * Action name of the dispatch running right now, or null outside one.
@@ -1776,12 +1777,17 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         $passwordHash = $data->payload[TestUserCommandConstants::FIELD_PASSWORD_HASH] ?? null;
         $themePick = $data->payload[TestUserCommandConstants::FIELD_THEME_PICK] ?? null;
         $phone = $data->payload[TestUserCommandConstants::FIELD_PHONE] ?? null;
+        $languageCode = $data->payload[TestUserCommandConstants::FIELD_LANGUAGE_CODE] ?? null;
+        $localeCode = $data->payload[TestUserCommandConstants::FIELD_LOCALE_CODE] ?? null;
         if (!is_string($email)
             || !array_key_exists(TestUserCommandConstants::FIELD_PASSWORD_HASH, $data->payload)
             || ($passwordHash !== null && !is_string($passwordHash))
             || !array_key_exists(TestUserCommandConstants::FIELD_THEME_PICK, $data->payload)
             || ($themePick !== null && !is_string($themePick))
-            || ($phone !== null && !is_string($phone))) {
+            || ($phone !== null && !is_string($phone))
+            || ($languageCode !== null && (!is_string($languageCode) || $languageCode === ''))
+            || ($localeCode !== null && (!is_string($localeCode) || $localeCode === ''))
+            || ($localeCode !== null && $languageCode === null)) {
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Invalid fixture user payload'));
 
             return;
@@ -1789,7 +1795,14 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
 
         $email = strtolower(trim($email));
         try {
-            $userId = new TestUserCommands($this)->create($email, $passwordHash, $themePick, $phone);
+            $userId = new TestUserCommands($this)->create(
+                $email,
+                $passwordHash,
+                $themePick,
+                $phone,
+                $languageCode,
+                $localeCode,
+            );
             $displayName = Hilos::$db->users[$userId]->name;
         } catch (WiringRefusal $refusal) {
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Cannot read fixture data here: ' . $refusal->getMessage()));
@@ -2610,14 +2623,20 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
      *
      * @param string $displayName Name to show for the new account
      * @param ?string $themePick Guest browser's theme choice, or null when they never picked
+     * @param ?int $languageId Stored language ID; null when not chosen
+     * @param ?int $localeId Stored regional dialect ID; null when not chosen
      * @return int Durable id of the created user
      * @throws EmptyValueException When the display name is empty
-     * @throws ValidationException When the theme choice is outside the theme catalog
+     * @throws ValidationException When the theme choice is outside the theme catalog or language choice is invalid
      * @throws HilosException When the insert fails
      */
-    public function createUser(string $displayName, ?string $themePick): int
-    {
-        return (int)Hilos::$db->users->actions->createWithName($displayName, $themePick)->id;
+    public function createUser(
+        string $displayName,
+        ?string $themePick,
+        ?int $languageId = null,
+        ?int $localeId = null,
+    ): int {
+        return (int)Hilos::$db->users->actions->createWithName($displayName, $themePick, $languageId, $localeId)->id;
     }
 
     /**

@@ -1755,7 +1755,9 @@ spec's `expect` first, then its `Page`.
 
 For ordinary People/session preconditions, `createTestUser` creates a verified
 fixture account through `test:user:create` and binds the already connected
-browser session through `test:session:bind`, without an auth flow.
+browser session through `test:session:bind`, without an auth flow. Both
+`createTestUser` and `seedTestUser` accept `languageCode` and `localeCode`
+to set up an account with its language without UI.
 `createTestAdmin` uses that preparation and grants admin; `grantAdminToSelf`
 uses `admin:create` for the current browser session. These setup helpers do
 not perform a real UI sign-in or promise its action journal.

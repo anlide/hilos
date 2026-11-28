@@ -14,6 +14,8 @@ export interface TestUserOptions {
   passwordless?: boolean
   phone?: string | null
   themePick?: 'light' | 'dark' | 'system' | null
+  languageCode?: string | null
+  localeCode?: string | null
   commandHost?: string
 }
 
@@ -33,6 +35,8 @@ export async function createTestUser(
     passwordless = false,
     phone = null,
     themePick = null,
+    languageCode = null,
+    localeCode = null,
     commandHost,
   }: TestUserOptions = {},
 ): Promise<SignedInUser> {
@@ -42,6 +46,8 @@ export async function createTestUser(
       passwordHash: passwordless ? null : FIXTURE_PASSWORD_HASH,
       phone,
       themePick,
+      languageCode,
+      localeCode,
     },
     commandHost,
   )

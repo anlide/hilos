@@ -11,6 +11,7 @@ use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\HilosException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\I18n\AccountLanguageChoice;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -83,13 +84,19 @@ class UsersActions extends DbActions
      *
      * @param string $name Display name for the new account
      * @param ?string $themePick Guest browser's theme choice, or null when they never picked
+     * @param ?int $languageId Stored language ID, or null when not chosen
+     * @param ?int $localeId Stored regional dialect ID, or null when not chosen
      * @return User Created user
      * @throws EmptyValueException When the name is empty or blank
-     * @throws ValidationException When the theme choice is outside the theme catalog
+     * @throws ValidationException When the theme choice is outside the theme catalog, or language/region choice is invalid
      * @throws HilosException On database error
      */
-    public function createWithName(string $name, ?string $themePick = null): User
-    {
+    public function createWithName(
+        string $name,
+        ?string $themePick = null,
+        ?int $languageId = null,
+        ?int $localeId = null,
+    ): User {
         $this->ensureCanCreate();
 
         $displayName = trim($name);
@@ -99,6 +106,12 @@ class UsersActions extends DbActions
         if ($themePick !== null && !in_array($themePick, ThemeSettingsCatalog::THEME_VALUES, true)) {
             throw new ValidationException(ThemeSettingsCatalog::THEME_VALUE_REFUSAL);
         }
+        if ($languageId === null && $localeId !== null) {
+            throw new ValidationException(AccountLanguageChoice::REGION_REFUSAL);
+        }
+        if ($languageId !== null) {
+            AccountLanguageChoice::assertChoosable($languageId, $localeId);
+        }
 
         $objectClass = $this->objectCollection::OBJECT_CLASS;
         $user = $objectClass::create();
@@ -106,6 +119,8 @@ class UsersActions extends DbActions
         $user->lastActivity = TimeHelper::nowMs();
         $user->themePick = $themePick;
         $user->themePickInitialized = $themePick !== null;
+        $user->languageId = $languageId;
+        $user->localeId = $localeId;
         $user->sync();
 
         $this->addObjectToCollection($user);

@@ -59,6 +59,8 @@ it('creates a password fixture with explicit null phone and theme defaults', asy
       passwordHash: FIXTURE_PASSWORD_HASH,
       themePick: null,
       phone: null,
+      languageCode: null,
+      localeCode: null,
     },
   })
   expect(connect).toHaveBeenCalledExactlyOnceWith(9000, 'command.test')
@@ -73,6 +75,8 @@ it.each([null, 'light', 'dark', 'system'] as const)(
       passwordHash: null,
       themePick,
       phone: '+15555550123',
+      languageCode: null,
+      localeCode: null,
     }
     const { reply, request } = exchange(() => seedTestUser(payload), USER)
 
@@ -97,6 +101,30 @@ it('forwards an explicitly supplied password hash', async () => {
     passwordHash,
     themePick: null,
     phone: null,
+    languageCode: null,
+    localeCode: null,
+  })
+  await expect(reply).resolves.toEqual(USER)
+})
+
+it('forwards language and locale codes', async () => {
+  const { reply, request } = exchange(
+    () =>
+      seedTestUser({
+        email: USER.email,
+        languageCode: 'ru',
+        localeCode: 'ru-UA',
+      }),
+    USER,
+  )
+
+  expect(request.payload).toEqual({
+    email: USER.email,
+    passwordHash: FIXTURE_PASSWORD_HASH,
+    themePick: null,
+    phone: null,
+    languageCode: 'ru',
+    localeCode: 'ru-UA',
   })
   await expect(reply).resolves.toEqual(USER)
 })

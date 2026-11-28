@@ -322,12 +322,14 @@ rebound.
 | `test:session:bind` | `daemon` | Bind an idle anonymous fixture session to an existing user through the sessions library |
 
 ```text
-test:user:create <email> <passwordHash|none> [--phone=<E.164>] [--theme=light|dark|system]
+test:user:create <email> <passwordHash|none> [--phone=<E.164>] [--theme=light|dark|system] [--language=<code>] [--locale=<code>]
 test:session:bind <sessionToken> <userId>
 ```
 
 `test:user:create` accepts a recognized password hash, or `none` for a magic-link identity.
 The optional phone creates a verified SMS identity; the account theme defaults to `null`.
+--language and --locale give the account its language and region by code (ru, ru-UA); a
+locale needs its language; the same checks and words as a person's own choice.
 The user, identity and current legal acceptances are written in one transaction, and the
 users-library hook runs after commit. It creates a new fixture rather than upserting an
 existing identity. Success prints JSON with `userId`, `email` and `name`; it does not print

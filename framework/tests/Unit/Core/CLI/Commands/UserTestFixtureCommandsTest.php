@@ -46,14 +46,78 @@ final class UserTestFixtureCommandsTest extends TestCase
     /** @return iterable<string, array{bool, array, array, array, array}> Literal request contracts */
     public static function requests(): iterable
     {
-        yield 'password defaults' => [true, [], [' Fixture@Example.test ', self::FIXTURE_PASSWORD_HASH], ['phone', 'theme'],
-            ['email' => 'fixture@example.test', 'passwordHash' => self::FIXTURE_PASSWORD_HASH, 'themePick' => null, 'phone' => null]];
-        yield 'magic link and SMS' => [true, ['phone' => '+48123456789', 'theme' => 'dark'], ['fixture@example.test', 'none'],
-            ['phone', 'theme'], ['email' => 'fixture@example.test', 'passwordHash' => null, 'themePick' => 'dark', 'phone' => '+48123456789']];
+        yield 'password defaults' => [
+            true,
+            [],
+            [' Fixture@Example.test ', self::FIXTURE_PASSWORD_HASH],
+            ['phone', 'theme', 'language', 'locale'],
+            [
+                'email' => 'fixture@example.test',
+                'passwordHash' => self::FIXTURE_PASSWORD_HASH,
+                'themePick' => null,
+                'phone' => null,
+                'languageCode' => null,
+                'localeCode' => null,
+            ],
+        ];
+        yield 'magic link and SMS' => [
+            true,
+            ['phone' => '+48123456789', 'theme' => 'dark'],
+            ['fixture@example.test', 'none'],
+            ['phone', 'theme', 'language', 'locale'],
+            [
+                'email' => 'fixture@example.test',
+                'passwordHash' => null,
+                'themePick' => 'dark',
+                'phone' => '+48123456789',
+                'languageCode' => null,
+                'localeCode' => null,
+            ],
+        ];
         foreach (['light', 'system'] as $theme) {
-            yield $theme => [true, ['theme' => $theme], ['fixture@example.test', 'none'], ['phone', 'theme'],
-                ['email' => 'fixture@example.test', 'passwordHash' => null, 'themePick' => $theme, 'phone' => null]];
+            yield $theme => [
+                true,
+                ['theme' => $theme],
+                ['fixture@example.test', 'none'],
+                ['phone', 'theme', 'language', 'locale'],
+                [
+                    'email' => 'fixture@example.test',
+                    'passwordHash' => null,
+                    'themePick' => $theme,
+                    'phone' => null,
+                    'languageCode' => null,
+                    'localeCode' => null,
+                ],
+            ];
         }
+        yield 'language and locale' => [
+            true,
+            ['language' => 'ru', 'locale' => 'ru-UA'],
+            ['fixture@example.test', 'none'],
+            ['phone', 'theme', 'language', 'locale'],
+            [
+                'email' => 'fixture@example.test',
+                'passwordHash' => null,
+                'themePick' => null,
+                'phone' => null,
+                'languageCode' => 'ru',
+                'localeCode' => 'ru-UA',
+            ],
+        ];
+        yield 'language only' => [
+            true,
+            ['language' => 'ru'],
+            ['fixture@example.test', 'none'],
+            ['phone', 'theme', 'language', 'locale'],
+            [
+                'email' => 'fixture@example.test',
+                'passwordHash' => null,
+                'themePick' => null,
+                'phone' => null,
+                'languageCode' => 'ru',
+                'localeCode' => null,
+            ],
+        ];
         yield 'session bind' => [false, [], [self::TOKEN, '42'], [], ['sessionToken' => self::TOKEN, 'userId' => 42]];
     }
 
@@ -99,6 +163,13 @@ final class UserTestFixtureCommandsTest extends TestCase
         foreach ([null, false, 42, '', '+01234567890', '48123456789', '+48 123456789', '+123', '+1234567890123456'] as $i => $phone) {
             yield 'phone ' . $i => [true, ['phone' => $phone], ['fixture@example.test', 'none']];
         }
+        foreach (['RUS', 'r', '12'] as $i => $language) {
+            yield 'language ' . $i => [true, ['language' => $language], ['fixture@example.test', 'none']];
+        }
+        foreach (['ru_UA', 'ru-ua', 'ru-USA'] as $i => $locale) {
+            yield 'locale ' . $i => [true, ['language' => 'ru', 'locale' => $locale], ['fixture@example.test', 'none']];
+        }
+        yield 'locale without language' => [true, ['locale' => 'ru-UA'], ['fixture@example.test', 'none']];
         foreach ([0, 42, true, false, null, [], '0', '-1', '01', '1.0', '1e2', ' 42', "42\n", str_repeat('9', 30)] as $i => $id) {
             yield 'user id ' . $i => [false, [], [self::TOKEN, $id]];
         }
