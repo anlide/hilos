@@ -155,6 +155,8 @@ use Hilos\Users\DTO\UserEmailChangeSignalData;
 use Hilos\Users\DTO\UserIdentityUnlinkDoneSignalData;
 use Hilos\Users\DTO\UserIdentityUnlinkSignalData;
 use Hilos\Users\DTO\UserIdentityProviderNameWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Users\DTO\UserLastBrowserTimeZoneWriteSignalData;
 use Hilos\Users\DTO\UserNotificationChannelSetSignalData;
 use Hilos\Users\DTO\UserNotificationReadSignalData;
@@ -806,6 +808,21 @@ final class HilosSignalConstants
      * Carried by {@see UserTimeZoneWriteDoneSignalData}; resumes the coordinator's waiting action.
      */
     public const string HILOS_USER_TIME_ZONE_WRITE_DONE = 'hilos_user_time_zone_write_done';
+
+    /**
+     * Coordinator → the person's agent: write an exact language and optional locale (HIL-2298).
+     *
+     * Carried by {@see UserLanguageWriteSignalData}; the owner answers under the ask's replySignal.
+     * Sent when a person chooses a language in the browser (HIL-2304).
+     */
+    public const string HILOS_USER_LANGUAGE_WRITE = 'hilos_user_language_write';
+
+    /**
+     * The person's agent → users library: the language is written, or why it was refused (HIL-2298).
+     *
+     * Carried by {@see UserLanguageWriteDoneSignalData}; resumes the coordinator's waiting action.
+     */
+    public const string HILOS_USER_LANGUAGE_WRITE_DONE = 'hilos_user_language_write_done';
 
     /**
      * Sessions library → the person at the keyboard's agent: remember the usable zone a browser named (HIL-1582).
@@ -1929,6 +1946,13 @@ final class HilosSignalConstants
      * @see TimeZonePickActionDTO Browser choice without identity fields
      */
     public const string HILOS_TIME_ZONE_PICK = 'hilos_time_zone_pick';
+
+    /**
+     * Client → users library: save the current signed-in person's language and, optionally, its region.
+     *
+     * @see LanguageChoiceActionDTO Browser choice without identity fields
+     */
+    public const string HILOS_LANGUAGE_CHOICE = 'hilos_language_choice';
 
     /** Client → sessions library: end one other session owned by the acting user. */
     public const string HILOS_SESSION_END = 'hilos_session_end';

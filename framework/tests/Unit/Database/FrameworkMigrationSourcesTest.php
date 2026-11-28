@@ -84,6 +84,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
                 '20261109000848893922_HIL-1918_bootstrap_moments/migration_claim',
                 '20261109120150360881_HIL-1919_session_moments/session',
                 '20261110024242374685_HIL-1924_people_moments/user',
+                '20261127144500000000_HIL-2298_add_user_language/user',
             ],
             array_map(
                 static fn (FrameworkMigrationPart $part): string => $part->key(),
@@ -161,6 +162,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
             '20261110024242374685_HIL-1924_people_moments/user_photo',
             '20261110024242374685_HIL-1924_people_moments/user_rename',
             '20261112235132210121_HIL-1939_account_deletion_start/account_deletion',
+            '20261127144500000000_HIL-2298_add_user_language/user',
         ], array_map(static fn (FrameworkMigrationPart $part): string => $part->key(), $parts));
         $parts = array_slice($parts, 2, count($units));
         $this->assertSame($units, array_column($parts, 'unit'));
@@ -171,9 +173,11 @@ final class FrameworkMigrationSourcesTest extends TestCase
             $this->assertFalse($part->introducesUnit);
             $unit = $schema->unit($part->unit);
             $this->assertSame(
-                $part->unit === 'account_deletion'
-                    ? 'd9e8325f5c37e8a452bead3a59daa64eae3b17891fdb67ae78ca45ce727ca03c'
-                    : FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->upPath)),
+                match ($part->unit) {
+                    'account_deletion' => 'd9e8325f5c37e8a452bead3a59daa64eae3b17891fdb67ae78ca45ce727ca03c',
+                    'user' => '9e248877ef4aad87445467fd804516743ebe606c1fcd4e3709b18f559bf311c1',
+                    default => FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->upPath)),
+                },
                 $part->afterStubUpSha256,
             );
             $this->assertSame(FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->downPath)), $part->afterStubDownSha256);

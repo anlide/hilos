@@ -34,6 +34,8 @@ use Hilos\HilosException;
  * @property-read bool $themePickInitialized Whether an account choice was ever saved, including a reset
  * @property-read ?string $timeZone Exact IANA time zone; null for Automatic
  * @property-read ?string $lastBrowserTimeZone Last usable IANA time zone a browser of this person named; null when none has
+ * @property-read ?int $languageId Stored language ID; null when not chosen
+ * @property-read ?int $localeId Stored regional dialect ID; null when not chosen
  * @property-read UserActions $actions Actions for write operations on this user
  */
 class User extends DbItem
@@ -59,6 +61,8 @@ class User extends DbItem
             ObjectUser::themePickInitialized => $this->_object->themePickInitialized,
             ObjectUser::timeZone => $this->_object->timeZone,
             ObjectUser::lastBrowserTimeZone => $this->_object->lastBrowserTimeZone,
+            ObjectUser::languageId => $this->_object->languageId,
+            ObjectUser::localeId => $this->_object->localeId,
             default => parent::__get($name),
         };
     }

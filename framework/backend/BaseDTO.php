@@ -217,6 +217,28 @@ abstract class BaseDTO
     }
 
     /**
+     * Reads a required integer field whose value may explicitly be null.
+     *
+     * @param array<string, mixed> $data Payload the DTO is being built from
+     * @param string $key Payload key holding the field
+     * @return ?int Integer value, or the explicitly supplied null
+     * @throws InvalidFormatException When the key is absent or holds neither an integer nor null
+     */
+    protected static function requireNullableInt(array $data, string $key): ?int
+    {
+        if (!array_key_exists($key, $data)) {
+            throw new InvalidFormatException('Payload carries no integer or null under key ' . $key);
+        }
+
+        $value = $data[$key];
+        if ($value !== null && (!is_int($value) || is_bool($value))) {
+            throw new InvalidFormatException('Payload carries no integer or null under key ' . $key);
+        }
+
+        return $value;
+    }
+
+    /**
      * Reads a required payload field whose value may explicitly be null.
      *
      * Absence is still a broken payload: null is one of the values the sender may choose,

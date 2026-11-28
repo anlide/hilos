@@ -35,4 +35,22 @@ final class UserTest extends TestCase
             $this->assertSame($expected, $user->toArray(false, false));
         }
     }
+
+    public function testViewExposesLanguageIdAndLocaleId(): void
+    {
+        $object = ObjectUser::fromEntity(EntityUser::fromRow([
+            'id' => 7,
+            'name' => 'Ann',
+            'admin' => true,
+            'theme_pick_initialized' => false,
+            'language_id' => 3,
+            'locale_id' => 42,
+        ]));
+        $user = new User($object);
+
+        $this->assertSame(3, $user->languageId);
+        $this->assertSame(42, $user->localeId);
+        $this->assertSame(3, $object->languageId);
+        $this->assertSame(42, $object->localeId);
+    }
 }

@@ -622,11 +622,12 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      *
      * The language and the region are decided here for each tab on every session-state frame -
      * connecting, signing in, signing out, a re-sent state - and written on the tab's connection
-     * row before the response leaves ({@see settleTabLanguage()}). They are decided with what the
-     * tab's browser asked for (HIL-2309), with the country of its connection (HIL-2311) and with the
-     * language of the address of its page (HIL-2313), which the row remembers from the moment the tab
-     * connected. Neither deciding them nor a write of them the row cannot take now fails the response:
-     * a tab that cannot be told its language is told null.
+     * row before the response leaves ({@see settleTabLanguage()}). They are decided with the
+     * choice of an authenticated person (HIL-2298), what the tab's browser asked for (HIL-2309),
+     * the country of its connection (HIL-2311) and the language of the address of its page (HIL-2313),
+     * which the row remembers from the moment the tab connected. Neither deciding them nor a write
+     * of them the row cannot take now fails the response: a tab that cannot be told its language
+     * is told null.
      *
      * It lives here, and every send path goes through it, so that no project can ship a
      * response without the stamp. That guarantee used to come from a final method on the
@@ -671,7 +672,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         } elseif ($state->userId === null) {
             DataExportGroup::leave($acceptKey, $this->getAgentSignalSource());
         }
-        $tabLanguage = $this->settleTabLanguage($acceptKey, $state);
+        $tabLanguage = $this->settleTabLanguage($acceptKey, $state, $identity->selfLanguageId, $identity->selfLocaleId);
 
         $this->sendToUser(
             $signalName,
@@ -745,6 +746,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             selfThemePick: $user->themePick,
             selfThemePickInitialized: $user->themePickInitialized,
             selfTimeZone: $user->timeZone,
+            selfLanguageId: $user->languageId,
+            selfLocaleId: $user->localeId,
             impersonatorId: $impersonator !== null ? (int)$impersonator->id : null,
             impersonatorName: $impersonator?->name,
         );
@@ -2086,10 +2089,11 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     /**
      * Decides the language and the region one tab shows and writes them on its connection row (HIL-109).
      *
-     * The choice of the person is not read yet - the account's and the guest's join later (HIL-2298,
-     * HIL-2299) - so the ladder decides from the reference, the tab's address, browser and country alone. A
-     * project without the I18N feature has no language to decide and writes nothing. The row is written
-     * before the response leaves, and the master holds the response behind that write
+     * The choice of an authenticated person is their account choice (HIL-2298); a guest choice is not
+     * substituted for them. For a guest without a person, null is passed (the guest choice branch joins
+     * in HIL-2299). The ladder decides from that choice, the reference, the tab's address, browser and
+     * its country. A project without the I18N feature has no language to decide and writes nothing. The
+     * row is written before the response leaves, and the master holds the response behind that write
      * ({@see WorkerManager::readsBehindRtWrites()}), so a reader of the row learns the language no later
      * than the browser does; a frame that restates the request, the country, the address and the
      * language the row holds leaves the row alone.
@@ -2127,6 +2131,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @param string $acceptKey Accept key of the tab's connection
      * @param SessionStateSignalData $state Session state frame the response answers; its headers and its country belong to its
      *     initiator
+     * @param ?int $chosenLanguageId Account or guest chosen language id, or null for none
+     * @param ?int $chosenLocaleId Account or guest chosen locale id, or null for none
      * @return ?TabLanguage The tab's language and region; null without the I18N feature, while the default
      *     language has no row, when the ladder or the read of the tab's row failed, or when the row could not take the write
      * @throws RtActionsCollectionNameNullException When the connections collection name is unavailable
@@ -2135,8 +2141,12 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @throws InvalidArgumentException When the queued RT-sync signal of the language write cannot be named
      * @throws HilosException Whatever the project's read of its own connection fields raises
      */
-    private function settleTabLanguage(string $acceptKey, SessionStateSignalData $state): ?TabLanguage
-    {
+    private function settleTabLanguage(
+        string $acceptKey,
+        SessionStateSignalData $state,
+        ?int $chosenLanguageId = null,
+        ?int $chosenLocaleId = null,
+    ): ?TabLanguage {
         if (!Hilos::hasFeature(HilosFeature::I18N)) {
             return null;
         }
@@ -2156,7 +2166,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             $browser = $state->acceptLanguage !== null && $acceptKey === $state->initiatorAcceptKey()
                 ? BrowserLanguages::fromAcceptLanguage($state->acceptLanguage)
                 : BrowserLanguages::fromStored(($connections[$acceptKey] ?? null)?->browserLanguages);
-            $tabLanguage = TabLanguageLadder::resolve(null, null, $browser, $country, $address);
+            $tabLanguage = TabLanguageLadder::resolve($chosenLanguageId, $chosenLocaleId, $browser, $country, $address);
         } catch (WiringRefusal) {
             $this->logAgentError('The tab language could not be decided: a read of the language reference or of the tab\'s row was refused');
             $tabLanguage = null;

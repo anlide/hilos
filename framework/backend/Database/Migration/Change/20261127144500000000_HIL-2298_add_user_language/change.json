@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261127144500000000_HIL-2298_add_user_language",
+    "parts": [
+        {
+            "unit": "user",
+            "up": "add_user_language.sql",
+            "down": "add_user_language_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261110024242374685_HIL-1924_people_moments",
+                    "unit": "user"
+                }
+            ],
+            "afterStubUpSha256": "e29cf7f0b3eb0471ca62167763dcbc4795a1967cd5ecc90318c20932ce3b5b08",
+            "afterStubDownSha256": "c51fdef7a88ead7047c9c14f60f39df9955251291c267b7cca94927fa318df35"
+        }
+    ]
+}

@@ -77,6 +77,12 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
     /** Last usable zone a browser of the person named (HIL-1582); the pass must clear it from the probe row. */
     private const string PROBE_USER_LAST_BROWSER_TIME_ZONE = 'America/New_York';
 
+    /** Personal preference the pass must clear from the probe row (HIL-2298). */
+    private const int PROBE_USER_LANGUAGE_ID = 1;
+
+    /** Personal preference the pass must clear from the probe row (HIL-2298). */
+    private const int PROBE_USER_LOCALE_ID = 1;
+
     /** Token the probe session is written with, so the pass has a session row to purge. */
     private const string PROBE_SESSION_TOKEN = 'pii-coverage-probe-session';
 
@@ -197,6 +203,8 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             );
             $this->assertSame(self::PROBE_USER_TIME_ZONE, self::probeUserTimeZone($probeId));
             $this->assertSame(self::PROBE_USER_LAST_BROWSER_TIME_ZONE, self::probeUserLastBrowserTimeZone($probeId));
+            $this->assertSame(self::PROBE_USER_LANGUAGE_ID, self::probeUserLanguageId($probeId));
+            $this->assertSame(self::PROBE_USER_LOCALE_ID, self::probeUserLocaleId($probeId));
             $this->assertSame(1, self::probeSessionCount());
             $this->assertSame(1, self::probeTransferCount($probeId));
             foreach ($statements as $statement) {
@@ -208,6 +216,8 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             $this->assertSame('User ' . $probeId, self::probeUserName($probeId));
             $this->assertNull(self::probeUserTimeZone($probeId));
             $this->assertNull(self::probeUserLastBrowserTimeZone($probeId));
+            $this->assertNull(self::probeUserLanguageId($probeId));
+            $this->assertNull(self::probeUserLocaleId($probeId));
             $this->assertSame(0, self::probeSessionCount());
             $this->assertSame(0, self::probeTransferCount($probeId));
         } finally {
@@ -244,11 +254,13 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
     private static function insertProbeUser(): int
     {
         Database::sqlRun(
-            'INSERT INTO `hilos_user` (`name`, `time_zone`, `last_browser_time_zone`) VALUES (?, ?, ?)',
+            'INSERT INTO `hilos_user` (`name`, `time_zone`, `last_browser_time_zone`, `language_id`, `locale_id`) VALUES (?, ?, ?, ?, ?)',
             SqlParamCollection::fromArray([
                 self::PROBE_USER_NAME,
                 self::PROBE_USER_TIME_ZONE,
                 self::PROBE_USER_LAST_BROWSER_TIME_ZONE,
+                self::PROBE_USER_LANGUAGE_ID,
+                self::PROBE_USER_LOCALE_ID,
             ]),
         );
         Database::sql(
@@ -277,8 +289,36 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
 
     /**
      * @param int $probeId Primary key of the probe row
-     * @return ?string Stored time zone, or null after anonymization
+     * @return ?int Stored language id, or null after anonymization
+     * @throws DatabaseException When the query fails
      */
+    private static function probeUserLanguageId(int $probeId): ?int
+    {
+        Database::sql(
+            'SELECT `language_id` FROM `hilos_user` WHERE `id` = ?',
+            SqlParamCollection::fromArray([$probeId]),
+        );
+        $languageId = Database::field('language_id');
+
+        return $languageId === null ? null : (int)$languageId;
+    }
+
+    /**
+     * @param int $probeId Primary key of the probe row
+     * @return ?int Stored locale id, or null after anonymization
+     * @throws DatabaseException When the query fails
+     */
+    private static function probeUserLocaleId(int $probeId): ?int
+    {
+        Database::sql(
+            'SELECT `locale_id` FROM `hilos_user` WHERE `id` = ?',
+            SqlParamCollection::fromArray([$probeId]),
+        );
+        $localeId = Database::field('locale_id');
+
+        return $localeId === null ? null : (int)$localeId;
+    }
+
     private static function probeUserTimeZone(int $probeId): ?string
     {
         Database::sql(

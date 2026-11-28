@@ -18,6 +18,7 @@ use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -27,11 +28,16 @@ use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
+use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\MeasurementSystem;
+use Hilos\I18n\Weekday;
 use Hilos\Notification\DTO\NotificationEmitSignalData;
 use Hilos\Notification\HilosNotifier;
 use Hilos\Runtime\RtRowReader;
@@ -58,7 +64,10 @@ use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Utils\Helpers\TimeHelper;
+use ReflectionProperty;
 
 /**
  * The ordinary edits of one person are written by that person's agent and by nobody else (HIL-1404).
@@ -80,6 +89,8 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
 
     /** Accept key standing in for the admin's browser. */
     private const string ACCEPT_KEY = 'accept-1';
+    private const array I18N_TABLES = ['hilos_language', 'hilos_country', 'hilos_locale'];
+    private const string REFERENCE_OWNER = 'test-agent:person-edits-reference';
 
     private PersonEditsTestUsersLibrary $users;
 
@@ -93,12 +104,23 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
     /** Runtime restored after a case mounts its administrator browsers. */
     private ?RtContext $previousRt = null;
 
+    private string $previousAppClass;
+
     /**
      * @throws HilosException When the schema reset or the context build fails
      */
     protected function setUp(): void
     {
         parent::setUp();
+
+        self::runI18nStubs(down: true);
+        self::runI18nStubs(down: false);
+        $this->previousAppClass = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, PersonEditsTestHilos::class);
+        foreach ([HilosDbContext::languages, HilosDbContext::countries, HilosDbContext::locales] as $collection) {
+            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::REFERENCE_OWNER);
+        }
+        $this->seedI18nReference();
 
         $this->previousRouter = Hilos::$sr;
         $this->previousNotify = Hilos::$notify;
@@ -121,6 +143,9 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
             TruthSourceRegistry::unregisterAgent($agentId);
             SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($agentId));
         }
+        TruthSourceRegistry::unregisterAgent(self::REFERENCE_OWNER);
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
+        self::runI18nStubs(down: true);
         Hilos::$notify = $this->previousNotify;
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
@@ -495,6 +520,178 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
         self::assertSame('Europe/Warsaw', self::personRow($userId)['time_zone']);
         self::assertSame($activity, self::personRow($userId)['last_activity']);
         self::assertSame('Europe/Warsaw', Hilos::$db->users[$userId]->timeZone);
+    }
+
+    /** Exact language and locale persist without touching activity time. */
+    public function testTheOwnerWritesExactLanguageAndLocaleAndRestatesIdempotentRepeats(): void
+    {
+        $userId = self::seedPerson('Ada', admin: false);
+        $activity = 1790858096000;
+        Database::sqlRun('UPDATE `hilos_user` SET `last_activity` = ? WHERE `id` = ?', [$activity, $userId]);
+
+        foreach ([
+            [1, 1],
+            [1, null],
+        ] as [$languageId, $localeId]) {
+            $ask = new UserLanguageWriteSignalData(
+                $userId, $languageId, $localeId, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+                self::ACCEPT_KEY, 'request-language', 'language', 'Saved',
+            );
+            $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+            $this->assertThemeRestate($userId);
+            $answer = $this->answer(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE);
+            self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $answer);
+            self::assertNull($answer->error);
+            self::assertSame($ask, $answer->ask);
+            self::assertSame($languageId, self::personRow($userId)['language_id']);
+            self::assertSame($localeId, self::personRow($userId)['locale_id']);
+            self::assertSame($activity, self::personRow($userId)['last_activity']);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            // Repeated write with unchanged values restates without modifying the row.
+            $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+            $repeatRestate = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($repeatRestate);
+            self::assertSame(HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE, $repeatRestate->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $repeatRestate->data);
+            self::assertInstanceOf(UserSessionsRestateSignalData::class, $repeatRestate->data->data);
+            self::assertSame($userId, $repeatRestate->data->data->userId);
+            $repeatDone = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($repeatDone);
+            self::assertSame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE, $repeatDone->signalName->getName());
+            self::assertInstanceOf(AgentSignalData::class, $repeatDone->data);
+            self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $repeatDone->data->data);
+            self::assertNull($repeatDone->data->data->error);
+            self::assertSame($ask, $repeatDone->data->data->ask);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The unchanged value must not sync the row');
+            self::assertSame($languageId, self::personRow($userId)['language_id']);
+            self::assertSame($localeId, self::personRow($userId)['locale_id']);
+            self::assertSame($activity, self::personRow($userId)['last_activity']);
+        }
+    }
+
+    /** A foreign frame cannot mutate language or locale. */
+    public function testAForeignFrameCannotSetLanguage(): void
+    {
+        $userId = self::seedPerson('Ada', admin: false);
+        $otherId = self::seedPerson('Grace', admin: false);
+        $otherAgent = $this->personAgent($otherId);
+
+        foreach ([$this->users->getId(), $otherAgent->getId()] as $foreignId) {
+            try {
+                ExecutionContext::run(
+                    new ExecutionFrame(agentId: $foreignId),
+                    static fn () => Hilos::$db->users[$userId]->actions->setLanguage(1, 1),
+                );
+                self::fail('A foreign frame must not edit the language');
+            } catch (WriteNotAllowedException $refusal) {
+                self::assertStringContainsString($foreignId, $refusal->getMessage());
+            }
+            self::assertNull(self::personRow($userId)['language_id']);
+            self::assertNull(self::personRow($userId)['locale_id']);
+            self::assertNull(self::personRow($userId)['last_activity']);
+            self::assertNull(Hilos::$db->users[$userId]->languageId);
+            self::assertNull(Hilos::$db->users[$userId]->localeId);
+        }
+    }
+
+    /** An ask delivered to the wrong owner cannot retarget either person's row. */
+    public function testALanguageFrameForAnotherPersonIsRefused(): void
+    {
+        $userId = self::seedPerson('Ada', admin: false);
+        $otherId = self::seedPerson('Grace', admin: false);
+        try {
+            $this->asPerson($userId, static fn ($agent) => $agent->onSignalAgent(
+                new AgentSignalData(data: new UserLanguageWriteSignalData(
+                    $otherId, 1, 1, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+                    self::ACCEPT_KEY, null, 'language', null,
+                )),
+                '',
+                HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE,
+            ));
+            self::fail('The agent must reject a language write naming another person');
+        } catch (AgentException $refusal) {
+            self::assertStringContainsString("user #{$otherId} reached the agent of user #{$userId}", $refusal->getMessage());
+        }
+
+        self::assertNull(self::personRow($otherId)['language_id']);
+        self::assertNull(self::personRow($otherId)['locale_id']);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /** @throws HilosException When a frame or fixture query fails */
+    public function testALanguageOfAMissingPersonIsRefusedBeforeTheWriteAndTheRestate(): void
+    {
+        $userId = self::seedPerson('Gone', admin: false);
+        Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$userId]);
+        $ask = new UserLanguageWriteSignalData(
+            $userId, 1, 1, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE, self::ACCEPT_KEY, null, 'language', null,
+        );
+
+        $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+
+        $answer = $this->onlyAnswer(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE);
+        self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $answer);
+        self::assertSame($ask, $answer->ask);
+        self::assertSame("No such user: {$userId}", $answer->error);
+        self::assertNull($answer->errorType);
+        self::assertNull($answer->errorDetail);
+    }
+
+    /** When the I18N feature is not declared, language write is refused. */
+    public function testLanguageChoiceWithoutI18nFeatureIsRefused(): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, PersonEditsWithoutI18nTestHilos::class);
+        try {
+            $userId = self::seedPerson('Ada', admin: false);
+            $ask = new UserLanguageWriteSignalData(
+                $userId, 1, 1, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+                self::ACCEPT_KEY, 'req-no-i18n', 'language', 'Saved',
+            );
+            $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+            $answer = $this->onlyAnswer(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE);
+            self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $answer);
+            self::assertSame('Language choice is not available here.', $answer->error);
+            self::assertNull(self::personRow($userId)['language_id']);
+            self::assertNull(self::personRow($userId)['locale_id']);
+        } finally {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, PersonEditsTestHilos::class);
+        }
+    }
+
+    /** A disabled language or an unknown language is refused. */
+    public function testDisabledOrUnknownLanguageIsRefused(): void
+    {
+        $userId = self::seedPerson('Ada', admin: false);
+        foreach ([2, 999] as $disabledOrUnknownLanguageId) {
+            $ask = new UserLanguageWriteSignalData(
+                $userId, $disabledOrUnknownLanguageId, null, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+                self::ACCEPT_KEY, 'req-lang-off', 'language', 'Saved',
+            );
+            $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+            $answer = $this->onlyAnswer(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE);
+            self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $answer);
+            self::assertSame('Choose a language that is switched on.', $answer->error);
+            self::assertNull(self::personRow($userId)['language_id']);
+        }
+    }
+
+    /** A disabled locale, an unknown locale or a locale belonging to another language is refused. */
+    public function testDisabledOrMismatchedLocaleIsRefused(): void
+    {
+        $userId = self::seedPerson('Ada', admin: false);
+        // 3 is disabled locale ($disabledLocale), 2 is locale of language 2 ($deLocale), 999 is unknown
+        foreach ([3, 2, 999] as $invalidLocaleId) {
+            $ask = new UserLanguageWriteSignalData(
+                $userId, 1, $invalidLocaleId, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+                self::ACCEPT_KEY, 'req-loc-off', 'language', 'Saved',
+            );
+            $this->deliverToPerson($this->frame(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, $ask));
+            $answer = $this->onlyAnswer(HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE);
+            self::assertInstanceOf(UserLanguageWriteDoneSignalData::class, $answer);
+            self::assertSame('Choose a region of this language that is switched on.', $answer->error);
+            self::assertNull(self::personRow($userId)['locale_id']);
+        }
     }
 
     /**
@@ -904,13 +1101,15 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
 
     /**
      * @param string $name Agent-signal name the frame travels under
-     * @param UserRenameSignalData|UserAdminWriteSignalData|UserBlockWriteSignalData|UserThemePickWriteSignalData|UserTimeZoneWriteSignalData $ask Ask
+     * @param UserRenameSignalData|UserAdminWriteSignalData|UserBlockWriteSignalData
+     *     |UserThemePickWriteSignalData|UserTimeZoneWriteSignalData|UserLanguageWriteSignalData $ask Ask
      * @return SignalDTO The frame as the coordinator would have queued it
      * @throws HilosException When the frame cannot be queued or taken back
      */
     private function frame(
         string $name,
-        UserRenameSignalData|UserAdminWriteSignalData|UserBlockWriteSignalData|UserThemePickWriteSignalData|UserTimeZoneWriteSignalData $ask,
+        UserRenameSignalData|UserAdminWriteSignalData|UserBlockWriteSignalData
+            |UserThemePickWriteSignalData|UserTimeZoneWriteSignalData|UserLanguageWriteSignalData $ask,
     ): SignalDTO
     {
         $this->sessions->sendToAgent($name, $ask);
@@ -1077,6 +1276,65 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
         return $userId;
     }
 
+    /** Runs up or down stubs for i18n reference tables. */
+    private static function runI18nStubs(bool $down): void
+    {
+        foreach ($down ? array_reverse(self::I18N_TABLES) : self::I18N_TABLES as $table) {
+            $filename = $down ? "create_{$table}_down.sql" : "create_{$table}.sql";
+            $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/{$filename}";
+            Database::sqlRun((string)file_get_contents($stub));
+        }
+    }
+
+    /** Seeds languages and locales for i18n tests. */
+    private function seedI18nReference(): void
+    {
+        ExecutionContext::run(new ExecutionFrame(agentId: self::REFERENCE_OWNER), static function (): void {
+            $en = Hilos::$db->languages->actions->create('en', 'English', false);
+            $en->actions->switchOn();
+
+            $us = Hilos::$db->countries->actions->create('us', '$', 'USD');
+            $us->actions->switchOn();
+
+            $enUs = Hilos::$db->locales->actions->create(
+                $en,
+                $us,
+                new LocaleFormats(
+                    'YYYY-MM-DD', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX',
+                    'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+                ),
+            );
+            $enUs->actions->switchOn();
+
+            $de = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+
+            $deCountry = Hilos::$db->countries->actions->create('de', '€', 'EUR');
+            $deCountry->actions->switchOn();
+
+            $deLocale = Hilos::$db->locales->actions->create(
+                $de,
+                $deCountry,
+                new LocaleFormats(
+                    'YYYY-MM-DD', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX',
+                    'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+                ),
+            );
+            $deLocale->actions->switchOn();
+
+            $gb = Hilos::$db->countries->actions->create('gb', '£', 'GBP');
+            $gb->actions->switchOn();
+
+            Hilos::$db->locales->actions->create(
+                $en,
+                $gb,
+                new LocaleFormats(
+                    'YYYY-MM-DD', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX',
+                    'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+                ),
+            );
+        });
+    }
+
     /**
      * @param int $userId Person to read
      * @return array<string, mixed> Name and both flags, past every in-memory collection
@@ -1085,15 +1343,30 @@ final class UserAgentPersonEditsIntegrationTest extends HilosSessionIntegrationT
     private static function personRow(int $userId): array
     {
         Database::sql(
-            'SELECT `name`, `admin`, `block`, `last_activity`, `theme_pick`, `theme_pick_initialized`, `time_zone` FROM `hilos_user` WHERE `id` = ?',
+            'SELECT `name`, `admin`, `block`, `last_activity`, `theme_pick`, `theme_pick_initialized`,'
+                . ' `time_zone`, `language_id`, `locale_id` FROM `hilos_user` WHERE `id` = ?',
             [$userId],
         );
         $row = Database::row();
         self::assertNotNull($row);
         $row['last_activity'] = $row['last_activity'] === null ? null : (int)$row['last_activity'];
+        $row['language_id'] = $row['language_id'] === null ? null : (int)$row['language_id'];
+        $row['locale_id'] = $row['locale_id'] === null ? null : (int)$row['locale_id'];
 
         return $row;
     }
+}
+
+/** Fixture project with the I18N feature for person edits test. */
+abstract class PersonEditsTestHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::I18N];
+}
+
+/** Fixture project without the I18N feature. */
+abstract class PersonEditsWithoutI18nTestHilos extends Hilos
+{
+    protected const array FEATURES = [];
 }
 
 /** The framework's users library under a test name, with nothing overridden. */

@@ -22,6 +22,8 @@ use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use PHPUnit\Framework\TestCase;
 
 /** The frames between a coordinator and the person's agent survive the wire whole (HIL-1404). */
@@ -370,5 +372,58 @@ final class UserEditSignalDataTest extends TestCase
         $ask = new UserTimeZoneWriteSignalData(7, 'Definitely/Not_A_Zone', 'done', 'key-1', null, 'set', null);
 
         self::assertSame('Definitely/Not_A_Zone', $ask->timeZone);
+    }
+
+    public function testALanguageWriteAnswerSeparatesPublicRefusalFromTechnicalDetails(): void
+    {
+        $ask = new UserLanguageWriteSignalData(7, 1, 10, 'language_write_done', 'key-1', null, 'user_language_set', null);
+        $done = UserLanguageWriteDoneSignalData::to($ask, ActionRefusal::fromThrowable(new DatabaseException('disk full')));
+
+        $restored = UserLanguageWriteDoneSignalData::fromArray($done->toArray());
+
+        self::assertSame(SignalConstants::ACTION_FAILED_REASON, $restored->error);
+        self::assertSame('DatabaseException', $restored->errorType);
+        self::assertSame('disk full', $restored->errorDetail);
+        self::assertNotSame($restored->error, $restored->errorDetail);
+        self::assertSame($ask->toArray(), $restored->ask->toArray());
+    }
+
+    public function testALanguageWriteAskForNoPersonIsRefused(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+
+        new UserLanguageWriteSignalData(0, 1, null, 'done', 'key-1', null, 'set', null);
+    }
+
+    public function testALanguageWriteAskForANegativePersonIsRefused(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+
+        new UserLanguageWriteSignalData(-1, 1, null, 'done', 'key-1', null, 'set', null);
+    }
+
+    public function testALanguageWriteAskRoundTripsBothLanguageAndLocale(): void
+    {
+        $ask = new UserLanguageWriteSignalData(7, 1, 10, 'done', 'key-1', 'req-1', 'set', 'Saved');
+        $restored = UserLanguageWriteSignalData::fromArray($ask->toArray());
+
+        self::assertSame(7, $restored->userId);
+        self::assertSame(1, $restored->languageId);
+        self::assertSame(10, $restored->localeId);
+        self::assertSame('done', $restored->replySignal);
+        self::assertSame('key-1', $restored->acceptKey);
+        self::assertSame('req-1', $restored->requestId);
+        self::assertSame('set', $restored->action);
+        self::assertSame('Saved', $restored->successMessage);
+    }
+
+    public function testALanguageWriteAskRoundTripsWithNullLocale(): void
+    {
+        $ask = new UserLanguageWriteSignalData(7, 2, null, 'done', 'key-1', null, 'set', null);
+        $restored = UserLanguageWriteSignalData::fromArray($ask->toArray());
+
+        self::assertSame(7, $restored->userId);
+        self::assertSame(2, $restored->languageId);
+        self::assertNull($restored->localeId);
     }
 }

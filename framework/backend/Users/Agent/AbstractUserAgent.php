@@ -200,6 +200,8 @@ use Hilos\Users\DTO\UserStepUpRecordDoneSignalData;
 use Hilos\Users\DTO\UserStepUpRecordSignalData;
 use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
 use Hilos\WiringRefusal;
@@ -313,6 +315,10 @@ abstract class AbstractUserAgent extends AbstractAgent
         HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => [
             AgentSignalConfigKey::INDEX_FIELD => UserTimeZoneWriteSignalData::userId,
             AgentSignalConfigKey::DTO => UserTimeZoneWriteSignalData::class,
+        ],
+        HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => [
+            AgentSignalConfigKey::INDEX_FIELD => UserLanguageWriteSignalData::userId,
+            AgentSignalConfigKey::DTO => UserLanguageWriteSignalData::class,
         ],
         HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => [
             AgentSignalConfigKey::INDEX_FIELD => UserLastBrowserTimeZoneWriteSignalData::userId,
@@ -1035,6 +1041,17 @@ abstract class AbstractUserAgent extends AbstractAgent
 
                 $this->refuseAnotherPerson($timeZoneWrite->userId, $name);
                 $this->handleTimeZoneWrite($timeZoneWrite);
+
+                return;
+
+            case HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE:
+                $languageWrite = $data->data;
+                if (!$languageWrite instanceof UserLanguageWriteSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, UserLanguageWriteSignalData::class, $languageWrite);
+                }
+
+                $this->refuseAnotherPerson($languageWrite->userId, $name);
+                $this->handleLanguageWrite($languageWrite);
 
                 return;
 
@@ -2043,6 +2060,23 @@ abstract class AbstractUserAgent extends AbstractAgent
     }
 
     /**
+     * Writes the chosen language and optional locale to this person's row without touching activity time.
+     *
+     * @param int $languageId Stored language ID
+     * @param ?int $localeId Stored regional dialect ID, or null
+     * @throws ItemNotFoundForUpdateException When the person's row has no persisted id
+     * @throws ValidationException When the language or locale is invalid or switched off, or I18N is not enabled
+     * @throws LogicException When the people collection's class constants are not configured
+     * @throws InvalidArgumentException When a stored row is not the collection's object type
+     * @throws DatabaseException When the person's row is not there, or cannot be loaded
+     * @throws HilosException On database or truth-source failure while writing the language
+     */
+    protected function writeLanguage(int $languageId, ?int $localeId): void
+    {
+        Hilos::$db->users[$this->userId]->actions->setLanguage($languageId, $localeId);
+    }
+
+    /**
      * Remembers the last usable zone a browser of this person named, without touching activity time (HIL-1582).
      *
      * The person's own zone choice stays as it is. Whether the account may be written was settled at
@@ -2771,6 +2805,30 @@ abstract class AbstractUserAgent extends AbstractAgent
         }
 
         $this->sendToAgent($ask->replySignal, UserTimeZoneWriteDoneSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * Announces a successful write, including a repeat; announcement failure keeps success intact.
+     *
+     * @param UserLanguageWriteSignalData $ask Language and the coordinator's waiting action
+     * @throws InvalidArgumentException When the answer frame cannot be named or queued
+     */
+    private function handleLanguageWrite(UserLanguageWriteSignalData $ask): void
+    {
+        $refusal = $this->flagRefusal(fn () => $this->writeLanguage($ask->languageId, $ask->localeId), 'Language');
+
+        if ($refusal === null) {
+            try {
+                $this->sendToAgent(
+                    HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE,
+                    new UserSessionsRestateSignalData($this->userId),
+                );
+            } catch (Throwable $failure) {
+                $this->logAgentError("Language restate for #{$this->userId} failed: {$failure->getMessage()}");
+            }
+        }
+
+        $this->sendToAgent($ask->replySignal, UserLanguageWriteDoneSignalData::to($ask, $refusal));
     }
 
     /**

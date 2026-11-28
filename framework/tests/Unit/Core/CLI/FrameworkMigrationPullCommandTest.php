@@ -64,7 +64,7 @@ final class FrameworkMigrationPullCommandTest extends TestCase
         self::assertNull($manager->answerWithoutRunning());
         [$code, $output] = $this->capture(fn (): int => $manager->run());
         self::assertSame(ExitCode::SUCCESS, $code, $output);
-        self::assertSame(2, substr_count($output, ': created 20 files'));
+        self::assertSame(2, substr_count($output, ': created 22 files'));
         foreach (['one', 'two'] as $name) {
             $files = glob($this->track($name) . '/002_framework_install_setting*.sql');
             self::assertCount(2, $files);
@@ -122,6 +122,14 @@ final class FrameworkMigrationPullCommandTest extends TestCase
             self::assertSame(['user'], $change->units);
             self::assertCount(1, $change->parts);
             self::assertSame('20261110024242374685_HIL-1924_people_moments/user', $change->parts[0]->key());
+            $changes = glob($this->track($name)
+                . '/012_framework_change_e45ce6b0f6d3efe010ca656ba84056601f5c10c1dd5db4bfb621dc31702da1c0*.sql');
+            self::assertCount(2, $changes);
+            $change = FrameworkMigrationOrigin::parsePair(file_get_contents($changes[0]), file_get_contents($changes[1]));
+            self::assertSame(FrameworkMigrationOrigin::CHANGE, $change->kind);
+            self::assertSame(['user'], $change->units);
+            self::assertCount(1, $change->parts);
+            self::assertSame('20261127144500000000_HIL-2298_add_user_language/user', $change->parts[0]->key());
         }
         [$repeat, $repeatOutput] = $this->capture(fn (): int => $manager->run());
         self::assertSame(ExitCode::SUCCESS, $repeat);

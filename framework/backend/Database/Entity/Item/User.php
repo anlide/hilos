@@ -27,6 +27,8 @@ class User extends Entity
     public const string theme_pick_initialized = 'theme_pick_initialized';
     public const string time_zone = 'time_zone';
     public const string last_browser_time_zone = 'last_browser_time_zone';
+    public const string language_id = 'language_id';
+    public const string locale_id = 'locale_id';
 
     // Table meta information
     public const string _table = 'hilos_user';
@@ -43,6 +45,8 @@ class User extends Entity
         self::theme_pick_initialized,
         self::time_zone,
         self::last_browser_time_zone,
+        self::language_id,
+        self::locale_id,
     ];
 
     public const array _moments = [self::last_activity];
@@ -58,6 +62,8 @@ class User extends Entity
         self::theme_pick_initialized => PhpType::BOOLEAN->value,
         self::time_zone => PhpType::STRING->value,
         self::last_browser_time_zone => PhpType::STRING->value,
+        self::language_id => PhpType::INTEGER->value,
+        self::locale_id => PhpType::INTEGER->value,
     ];
 
     // Indexes
@@ -65,6 +71,7 @@ class User extends Entity
         'idx_user_admin' => [Entity::INDEX_COLUMNS => [self::admin]],
         'idx_user_block' => [Entity::INDEX_COLUMNS => [self::block]],
         'idx_user_last_activity' => [Entity::INDEX_COLUMNS => [self::last_activity]],
+        'idx_user_language' => [Entity::INDEX_COLUMNS => [self::language_id]],
     ];
 
     public const string _setVia = Entity::SET_STANDALONE;
@@ -76,6 +83,8 @@ class User extends Entity
         self::name => AnonymizationStrategy::FAKE_NAME,
         self::time_zone => AnonymizationStrategy::NULLIFY,
         self::last_browser_time_zone => AnonymizationStrategy::NULLIFY,
+        self::language_id => AnonymizationStrategy::NULLIFY,
+        self::locale_id => AnonymizationStrategy::NULLIFY,
     ];
 
     public const array _piiNotPersonal = [
@@ -97,4 +106,6 @@ class User extends Entity
     public bool $theme_pick_initialized;
     public ?string $time_zone = null;
     public ?string $last_browser_time_zone = null;
+    public ?int $language_id = null;
+    public ?int $locale_id = null;
 }

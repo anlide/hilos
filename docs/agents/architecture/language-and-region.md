@@ -80,7 +80,7 @@ Take the first rung that fits, top down:
    ([On A Language Address](#on-a-language-address)).
 2. **The person's own choice.** For a guest, the choice made in this browser
    (not in the code yet — HIL-2299); for a signed-in person, the language of
-   the account (not in the code yet — HIL-2298).
+   the account (`hilos_user.language_id`).
 3. **The browser.** The first available language of `Accept-Language`, taken by
    weight.
 4. **The country of the connection.** The language of the locale that country
@@ -112,8 +112,7 @@ fits, top down:
 
 1. The person's chosen variant of this language, when it is available. The
    choice reaches the ladder later, as on rung 2 of the language ladder:
-   a guest's (not in the code yet — HIL-2299), an account's
-   (not in the code yet — HIL-2298).
+   a guest's (not in the code yet — HIL-2299), an account's (`hilos_user.locale_id`).
 2. The variant of this language for the country of the connection.
 3. The first available variant of this language that the browser names.
 4. The countryless locale of this language, when it is available.
@@ -156,11 +155,13 @@ Where a choice lives:
   The server knows a guest's choice for every tab, because it needs it to move
   tabs, to record the choice at sign-up and to write a letter
   (not in the code yet — HIL-2299).
-- **A signed-in person:** the choice lives in the account — the language and,
-  when one was chosen, the variant (not in the code yet — HIL-2298).
+- **A signed-in person:** the choice lives in the account — `hilos_user.language_id`
+  and, when a variant was chosen, `hilos_user.locale_id`. The browser changes it through
+  the `hilos_language_choice` action with `{languageId, localeId}`. Each handshake response
+  carries `currentUser.languageId` and `currentUser.localeId`. The ladder input is the
+  choice of the account; a guest choice is not substituted for a signed-in person.
   All of that person's tabs, on every device and every node, switch at once
-  and without a reload, by the same path the theme takes; see
-  [theme.md](theme.md) (not in the code yet — HIL-2298).
+  and without a reload, by the same path the theme takes; see [theme.md](theme.md).
   The check of that path on a cluster — HIL-2320.
 
 Sign-in, sign-up and sign-out follow this table

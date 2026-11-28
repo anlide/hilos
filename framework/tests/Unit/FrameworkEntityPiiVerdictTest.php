@@ -188,6 +188,18 @@ final class FrameworkEntityPiiVerdictTest extends TestCase
         $this->assertNotContains(User::last_browser_time_zone, User::_piiNotPersonal);
     }
 
+    public function testUserLanguageIdIsPersonalAndNullified(): void
+    {
+        $this->assertSame(AnonymizationStrategy::NULLIFY, User::_pii[User::language_id]);
+        $this->assertNotContains(User::language_id, User::_piiNotPersonal);
+    }
+
+    public function testUserLocaleIdIsPersonalAndNullified(): void
+    {
+        $this->assertSame(AnonymizationStrategy::NULLIFY, User::_pii[User::locale_id]);
+        $this->assertNotContains(User::locale_id, User::_piiNotPersonal);
+    }
+
     public function testDeliveryRoutingDimensionIsPersonalAndNullifiedWithoutChangingErrorMasking(): void
     {
         self::assertSame([

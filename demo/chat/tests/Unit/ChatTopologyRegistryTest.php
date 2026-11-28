@@ -236,6 +236,7 @@ use Hilos\Auth\Library\DTO\ConfirmSecondFactorActionDTO;
 use Hilos\Auth\Library\DTO\DetectIdentifierActionDTO;
 use Hilos\Auth\Library\DTO\ThemeAdoptActionDTO;
 use Hilos\Auth\Library\DTO\ThemePickActionDTO;
+use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
 use Hilos\Auth\Library\DTO\TimeZonePickActionDTO;
 use Hilos\Auth\Library\DTO\LegalAcceptActionDTO;
 use Hilos\Auth\Library\DTO\LegalConsentActionDTO;
@@ -518,6 +519,8 @@ use Hilos\Users\DTO\UserStepUpRecordDoneSignalData;
 use Hilos\Users\DTO\UserStepUpRecordSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
 use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
 use Hilos\Users\DTO\UserLastBrowserTimeZoneWriteSignalData;
@@ -2178,6 +2181,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_USER_BLOCK_WRITE => HilosAgentType::HILOS_USER,
             HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => HilosAgentType::HILOS_USER,
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => HilosAgentType::HILOS_USER,
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => HilosAgentType::HILOS_USER,
             HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => HilosAgentType::HILOS_USER,
             HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => HilosAgentType::HILOS_USER,
             HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => HilosAgentType::HILOS_USER,
@@ -2226,6 +2230,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_USER_THEME_PICK_ADOPT_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_USER_THEME_PICK_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_OAUTH_LOGIN_READY => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_USER_ADMIN_RENAME => HilosAgentType::HILOS_USERS_LIBRARY,
@@ -2509,6 +2514,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_USER_BLOCK_WRITE => 'userId',
             HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => 'userId',
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => 'userId',
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => 'userId',
             HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => 'userId',
             HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => 'userId',
             HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => 'userId',
@@ -2617,6 +2623,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_USER_BLOCK_WRITE => UserBlockWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => UserThemePickWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => UserTimeZoneWriteSignalData::class,
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => UserLanguageWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => UserLastBrowserTimeZoneWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => UserIdentityProviderNameWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => UserPasswordRehashSignalData::class,
@@ -2665,6 +2672,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_USER_THEME_PICK_ADOPT_DONE => UserThemePickWriteDoneSignalData::class,
             HilosSignalConstants::HILOS_USER_THEME_PICK_DONE => UserThemePickWriteDoneSignalData::class,
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE_DONE => UserTimeZoneWriteDoneSignalData::class,
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE => UserLanguageWriteDoneSignalData::class,
             HilosSignalConstants::HILOS_OAUTH_LOGIN_READY => OAuthLoginReadySignalData::class,
             HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => AccountDeletionSetSignalData::class,
             HilosSignalConstants::HILOS_USER_ADMIN_RENAME => AdminRenameSignalData::class,
@@ -2836,6 +2844,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_THEME_ADOPT => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_THEME_PICK => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_TIME_ZONE_PICK => HilosAgentType::HILOS_USERS_LIBRARY,
+            HilosSignalConstants::HILOS_LANGUAGE_CHOICE => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_LEGAL_CONSENT => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_LEGAL_RECONSENT => HilosAgentType::HILOS_USERS_LIBRARY,
             HilosSignalConstants::HILOS_LEGAL_ACCEPT => HilosAgentType::HILOS_USERS_LIBRARY,
@@ -2947,6 +2956,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_THEME_ADOPT => ThemeAdoptActionDTO::class,
             HilosSignalConstants::HILOS_THEME_PICK => ThemePickActionDTO::class,
             HilosSignalConstants::HILOS_TIME_ZONE_PICK => TimeZonePickActionDTO::class,
+            HilosSignalConstants::HILOS_LANGUAGE_CHOICE => LanguageChoiceActionDTO::class,
             HilosSignalConstants::HILOS_LEGAL_CONSENT => LegalConsentActionDTO::class,
             HilosSignalConstants::HILOS_LEGAL_RECONSENT => LegalReconsentActionDTO::class,
             HilosSignalConstants::HILOS_LEGAL_ACCEPT => LegalAcceptActionDTO::class,
@@ -3268,6 +3278,13 @@ final class ChatTopologyRegistryTest extends TestCase
         $agentClass = AgentRegistry::workerClass(Hilos::AGENTS[HilosAgentType::HILOS_USERS_LIBRARY]);
         self::assertNotNull($agentClass);
         self::assertContains(HilosSignalConstants::HILOS_TIME_ZONE_PICK, $agentClass::AUTH_ACTIONS);
+    }
+
+    public function testLanguageChoiceRequiresAuthentication(): void
+    {
+        $agentClass = AgentRegistry::workerClass(Hilos::AGENTS[HilosAgentType::HILOS_USERS_LIBRARY]);
+        self::assertNotNull($agentClass);
+        self::assertContains(HilosSignalConstants::HILOS_LANGUAGE_CHOICE, $agentClass::AUTH_ACTIONS);
     }
 
     public function testProjectTopologyPassesStartupValidation(): void

@@ -24,6 +24,8 @@ use Hilos\Database\Object\Collection\Users as ObjectUsers;
  * @property bool $themePickInitialized
  * @property ?string $timeZone Exact IANA time zone; null for Automatic
  * @property ?string $lastBrowserTimeZone Last usable IANA time zone a browser of this person named; null when none has
+ * @property ?int $languageId Stored language ID; null when not chosen
+ * @property ?int $localeId Stored regional dialect ID; null when not chosen
  */
 class User extends Object_
 {
@@ -39,6 +41,8 @@ class User extends Object_
     public const string themePickInitialized = 'themePickInitialized';
     public const string timeZone = 'timeZone';
     public const string lastBrowserTimeZone = 'lastBrowserTimeZone';
+    public const string languageId = 'languageId';
+    public const string localeId = 'localeId';
 
     /**
      * Returns the value of a user object property by name.
@@ -59,6 +63,8 @@ class User extends Object_
             self::themePickInitialized => $this->entity->theme_pick_initialized,
             self::timeZone => $this->entity->time_zone,
             self::lastBrowserTimeZone => $this->entity->last_browser_time_zone,
+            self::languageId => $this->entity->language_id,
+            self::localeId => $this->entity->locale_id,
             default => parent::__get($property),
         };
     }
@@ -81,6 +87,8 @@ class User extends Object_
             self::themePickInitialized => $this->entity->theme_pick_initialized = (bool)$value,
             self::timeZone => $this->entity->time_zone = $value === null ? null : (string)$value,
             self::lastBrowserTimeZone => $this->entity->last_browser_time_zone = $value === null ? null : (string)$value,
+            self::languageId => $this->entity->language_id = $value === null ? null : (int)$value,
+            self::localeId => $this->entity->locale_id = $value === null ? null : (int)$value,
             default => parent::__set($property, $value),
         };
     }

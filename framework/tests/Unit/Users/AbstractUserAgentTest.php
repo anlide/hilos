@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Users;
 
 use Hilos\Users\DTO\UserIdentityAddSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use ArrayObject;
 use Hilos\Auth\AccountOperation\AccountMergeAdmissionManifest;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
@@ -400,6 +401,7 @@ final class AbstractUserAgentTest extends TestCase
             HilosSignalConstants::HILOS_USER_BLOCK_WRITE => UserBlockWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_THEME_PICK_WRITE => UserThemePickWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE => UserTimeZoneWriteSignalData::class,
+            HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE => UserLanguageWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_LAST_BROWSER_TIME_ZONE_WRITE => UserLastBrowserTimeZoneWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_IDENTITY_PROVIDER_NAME_WRITE => UserIdentityProviderNameWriteSignalData::class,
             HilosSignalConstants::HILOS_USER_PASSWORD_REHASH => UserPasswordRehashSignalData::class,

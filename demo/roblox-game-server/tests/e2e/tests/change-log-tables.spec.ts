@@ -108,7 +108,7 @@ test('opens Tracked tables from Change Log, filters journal labels and reads sch
     0,
   )
   await expect(page.getByTestId('hilos-viewport-table')).toHaveCount(1)
-  await expect(page.getByTestId('hilos-table-count')).toHaveText('1 – 9 of 9')
+  await expect(page.getByTestId('hilos-table-count')).toHaveText('1 – 11 of 11')
   await expect(page.getByRole('table')).toHaveAccessibleName('hilos_user')
   const columnsPayload = expectMetadataEntry(
     frames,
@@ -122,7 +122,7 @@ test('opens Tracked tables from Change Log, filters journal labels and reads sch
     windows: {
       hilosChangeLogTableColumns: {
         limit: 25,
-        totalCount: 9,
+        totalCount: 11,
         totalExact: true,
         rowsBefore: 0,
         rows: expect.arrayContaining([
@@ -217,7 +217,7 @@ test('opens Tracked tables from Change Log, filters journal labels and reads sch
       body: 'hilos-change-log-table-columns',
       content: 'last_activity',
       otherBody: 'hilos-change-log-table-triggers',
-      count: '1 – 9 of 9',
+      count: '1 – 11 of 11',
     },
     {
       kind: 'triggers',

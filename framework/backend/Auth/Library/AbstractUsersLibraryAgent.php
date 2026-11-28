@@ -52,6 +52,7 @@ use Hilos\Auth\Library\Command\RecoveryCommands;
 use Hilos\Auth\Library\Command\SecondFactorCommands;
 use Hilos\Auth\Library\Command\StepUpCommands;
 use Hilos\Auth\Library\Command\UserRenameCommands;
+use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
 use Hilos\Auth\Library\DTO\ThemeAdoptActionDTO;
 use Hilos\Auth\Library\DTO\ThemePickActionDTO;
 use Hilos\Auth\Library\DTO\TimeZonePickActionDTO;
@@ -263,6 +264,8 @@ use Hilos\Users\DTO\UserSecondFactorWaitWriteDoneSignalData;
 use Hilos\Users\DTO\UserStepUpRecordDoneSignalData;
 use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -453,6 +456,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_USER_THEME_PICK_ADOPT_DONE => UserThemePickWriteDoneSignalData::class,
         HilosSignalConstants::HILOS_USER_THEME_PICK_DONE => UserThemePickWriteDoneSignalData::class,
         HilosSignalConstants::HILOS_USER_TIME_ZONE_WRITE_DONE => UserTimeZoneWriteDoneSignalData::class,
+        HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE => UserLanguageWriteDoneSignalData::class,
         HilosSignalConstants::HILOS_OAUTH_LOGIN_READY => OAuthLoginReadySignalData::class,
         HilosSignalConstants::HILOS_ACCOUNT_DELETION_SET => AccountDeletionSetSignalData::class,
         HilosSignalConstants::HILOS_USER_ADMIN_RENAME => AdminRenameSignalData::class,
@@ -499,6 +503,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_THEME_ADOPT => ThemeAdoptActionDTO::class,
         HilosSignalConstants::HILOS_THEME_PICK => ThemePickActionDTO::class,
         HilosSignalConstants::HILOS_TIME_ZONE_PICK => TimeZonePickActionDTO::class,
+        HilosSignalConstants::HILOS_LANGUAGE_CHOICE => LanguageChoiceActionDTO::class,
         HilosSignalConstants::HILOS_LEGAL_CONSENT => LegalConsentActionDTO::class,
         HilosSignalConstants::HILOS_LEGAL_RECONSENT => LegalReconsentActionDTO::class,
         HilosSignalConstants::HILOS_LEGAL_ACCEPT => LegalAcceptActionDTO::class,
@@ -665,6 +670,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_THEME_ADOPT,
         HilosSignalConstants::HILOS_THEME_PICK,
         HilosSignalConstants::HILOS_TIME_ZONE_PICK,
+        HilosSignalConstants::HILOS_LANGUAGE_CHOICE,
         HilosSignalConstants::HILOS_PASSKEY_REGISTER_OPTIONS,
         HilosSignalConstants::HILOS_PASSKEY_REGISTER_CONFIRM,
         HilosSignalConstants::PROFILE_SECOND_FACTOR_ENROLL_START,
@@ -766,6 +772,12 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
 
     /** Refusal of a time zone choice without the caller's current signed-in session. */
     private const string TIME_ZONE_PICK_SESSION_REFUSAL = 'Time zone choice requires your current signed-in session';
+
+    /** Refusal of a language choice without the caller's current signed-in session. */
+    private const string LANGUAGE_CHOICE_SESSION_REFUSAL = 'Language choice requires your current signed-in session';
+
+    /** Refusal of a language choice when I18N is not enabled. */
+    private const string LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL = 'Language choice is not available here.';
 
     /**
      * Action name of the dispatch running right now, or null outside one.
@@ -1346,6 +1358,15 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, UserTimeZoneWriteDoneSignalData::class, $zoneWritten);
                 }
                 $this->resumeAction($zoneWritten->ask, $zoneWritten->error, static fn () => null);
+
+                return;
+
+            case HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE:
+                $languageWritten = $data->data;
+                if (!$languageWritten instanceof UserLanguageWriteDoneSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, UserLanguageWriteDoneSignalData::class, $languageWritten);
+                }
+                $this->resumeAction($languageWritten->ask, $languageWritten->error, static fn () => null);
 
                 return;
 
@@ -2783,6 +2804,14 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
 
                 return null;
 
+            case HilosSignalConstants::HILOS_LANGUAGE_CHOICE:
+                if (!$dto instanceof LanguageChoiceActionDTO) {
+                    throw new InvalidActionPayloadException($action, LanguageChoiceActionDTO::class, $dto);
+                }
+                $this->chooseLanguage($acceptKey, $dto);
+
+                return null;
+
             case HilosSignalConstants::HILOS_DETECT_IDENTIFIER:
                 if (!$dto instanceof DetectIdentifierActionDTO) {
                     throw new InvalidActionPayloadException($action, DetectIdentifierActionDTO::class, $dto);
@@ -3685,6 +3714,47 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
             acceptKey: $acceptKey,
             requestId: $this->currentActionRequestId(),
             action: HilosSignalConstants::HILOS_TIME_ZONE_PICK,
+            successMessage: null,
+        ));
+    }
+
+    /**
+     * Hands an authenticated language choice to the person's agent.
+     *
+     * @param string $acceptKey Live connection submitting an explicit choice
+     * @param LanguageChoiceActionDTO $dto Language choice, with no client-supplied identity
+     * @throws ValidationException When I18N is not enabled, or the connection has no ordinary current session, or the person is gone or merged
+     * @throws LogicException When a collection's class constants are not configured
+     * @throws InvalidArgumentException When a loaded row has the wrong type, or the ask cannot be queued
+     * @throws DatabaseException When the session, person or merge cannot be read
+     */
+    private function chooseLanguage(string $acceptKey, LanguageChoiceActionDTO $dto): void
+    {
+        if (!Hilos::hasFeature(HilosFeature::I18N)) {
+            throw new ValidationException(self::LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL);
+        }
+
+        $connection = Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey);
+        if ($connection?->sessionToken === null || $connection->userId === null) {
+            throw new ValidationException(self::LANGUAGE_CHOICE_SESSION_REFUSAL);
+        }
+
+        $session = Hilos::$db->sessions->findByToken($connection->sessionToken);
+        if ($session?->userId === null || $session->userId !== $connection->userId
+            || $session->impersonatorUserId !== null
+            || ($session->expiresAt !== null && $session->expiresAt <= TimeHelper::nowMs())
+        ) {
+            throw new ValidationException(self::LANGUAGE_CHOICE_SESSION_REFUSAL);
+        }
+
+        $this->askPersonAgent($session->userId, HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE, new UserLanguageWriteSignalData(
+            userId: $session->userId,
+            languageId: $dto->languageId,
+            localeId: $dto->localeId,
+            replySignal: HilosSignalConstants::HILOS_USER_LANGUAGE_WRITE_DONE,
+            acceptKey: $acceptKey,
+            requestId: $this->currentActionRequestId(),
+            action: HilosSignalConstants::HILOS_LANGUAGE_CHOICE,
             successMessage: null,
         ));
     }

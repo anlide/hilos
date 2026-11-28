@@ -49,6 +49,7 @@ use Hilos\Users\DTO\UserPhotoRemoveSignalData;
 use Hilos\Users\DTO\UserRenameSignalData;
 use Hilos\Users\DTO\UserThemePickWriteSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
+use Hilos\Users\DTO\UserLanguageWriteSignalData;
 use Hilos\Users\DTO\UserSecondFactorCodesIssueSignalData;
 use Hilos\Users\DTO\UserSecondFactorResetRequestSignalData;
 use Hilos\Users\DTO\UserSecondFactorEnrollConfirmSignalData;
@@ -141,6 +142,7 @@ trait PersonAgentFrames
             $ask instanceof UserBlockWriteSignalData,
             $ask instanceof UserThemePickWriteSignalData,
             $ask instanceof UserTimeZoneWriteSignalData,
+            $ask instanceof UserLanguageWriteSignalData,
             $ask instanceof UserLastBrowserTimeZoneWriteSignalData,
             $ask instanceof UserIdentityProviderNameWriteSignalData,
             $ask instanceof UserPasswordRehashSignalData,

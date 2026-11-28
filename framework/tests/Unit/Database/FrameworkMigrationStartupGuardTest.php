@@ -436,6 +436,15 @@ final class FrameworkMigrationStartupGuardTest extends TestCase
             $part->downSql,
             [$part],
         ));
+        $part = new FrameworkMigrationCatalog()->part('20261127144500000000_HIL-2298_add_user_language', 'user');
+        $this->writePair('012_user_language.sql', $this->pair(
+            'user_language',
+            FrameworkMigrationOrigin::CHANGE,
+            ['user'],
+            $part->upSql,
+            $part->downSql,
+            [$part],
+        ));
         $persistenceCalled = false;
         EntrypointPrelude::run(StartupCoreHilos::class, $this->root, static function () use (&$persistenceCalled): void {
             $persistenceCalled = true;

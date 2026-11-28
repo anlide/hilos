@@ -24,6 +24,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
     /** Deletion stub snapshot the HIL-1924 part was published with; the HIL-1939 part declares the current one. */
     private const string ACCOUNT_DELETION_MOMENTS_UP_SHA256 = 'd9e8325f5c37e8a452bead3a59daa64eae3b17891fdb67ae78ca45ce727ca03c';
 
+    /** User stub snapshot the HIL-1924 part was published with; the HIL-2298 part declares the current one. */
+    private const string USER_MOMENTS_UP_SHA256 = '9e248877ef4aad87445467fd804516743ebe606c1fcd4e3709b18f559bf311c1';
+
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
 
     /** Operation stub snapshot the HIL-1987 parts were published with; later operation parts declare the current one. */
@@ -841,10 +844,11 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 self::assertFalse($source->introducesUnit);
                 self::assertSame($key === 'user'
                     ? ['20261022124515804554_HIL-1582_browser_time_zones/user'] : [], $source->requires);
-                self::assertSame($key === 'account_deletion'
-                    ? self::ACCOUNT_DELETION_MOMENTS_UP_SHA256
-                    : FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->upPath)),
-                    $source->afterStubUpSha256);
+                self::assertSame(match ($key) {
+                    'account_deletion' => self::ACCOUNT_DELETION_MOMENTS_UP_SHA256,
+                    'user' => self::USER_MOMENTS_UP_SHA256,
+                    default => FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->upPath)),
+                }, $source->afterStubUpSha256);
                 self::assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->downPath)),
                     $source->afterStubDownSha256);
                 $origins[] = $change;

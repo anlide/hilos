@@ -18,16 +18,21 @@ Written Ahead Of Its Code*).
 
 The person is the framework's table `hilos_user`, with the columns `id`, `name`,
 `admin`, `block`, `last_activity`, `theme_pick`, `time_zone`,
-`last_browser_time_zone`. Its Entity declares
+`last_browser_time_zone`, `language_id`, `locale_id`. Its Entity declares
 `Entity::SET_STANDALONE` with `_setRoot = true` — a person belongs to
 nobody's set and is the root other tables hang their sets on — and the verdicts
-`FAKE_NAME` on `name` and `NULLIFY` on `time_zone` and `last_browser_time_zone`.
+`FAKE_NAME` on `name` and `NULLIFY` on `time_zone`, `last_browser_time_zone`,
+`language_id`, and `locale_id`.
 The collection key `users` is mounted by `HilosDbContext`. The core `user` schema
 unit is selected independently of admin features. `time_zone` and
 `last_browser_time_zone` are nullable `VARCHAR(64)` with default `NULL`; the second
 is kept apart from the person's own choice and off every browser payload. The
 person's agent writes into it the last usable zone a browser of the person
-reported. In a catalog-initialized project, run `db:framework:pull` and apply its
+reported. `language_id` and `locale_id` are nullable `INT UNSIGNED` with default `NULL`,
+keeping the person's chosen language and optional regional format; they carry the
+index `idx_user_language (language_id)`. They are soft references without foreign keys,
+as language and locale catalog tables exist only when the optional I18N feature is
+activated, while `hilos_user` is always present in the core. In a catalog-initialized project, run `db:framework:pull` and apply its
 generated project migrations for the current `create_hilos_user.sql` form and
 subsequent changes; see the
 [migration canon](../orm/migrations.md#framework-tables-in-a-project-hil-1326).
@@ -83,6 +88,22 @@ It answers with `hilos_user_time_zone_write_done`
 the [users library](../../../framework/backend/Auth/Library/AbstractUsersLibraryAgent.php)
 resumes the original action from that done frame. On a successful write,
 including a repeat, the agent requests
+`hilos_user_sessions_restate`, which refreshes that person's sessions and tabs.
+
+The nullable `hilos_user.language_id` and `hilos_user.locale_id` choices (persisting and
+recording the account language and regional format choice) are also written by the
+person's own agent. The
+[AbstractUserAgent](../../../framework/backend/Users/Agent/AbstractUserAgent.php)
+handles the internal `hilos_user_language_write` ask, carried by
+[UserLanguageWriteSignalData](../../../framework/backend/Users/DTO/UserLanguageWriteSignalData.php).
+It checks that `userId` is its own and writes through
+[UserActions::setLanguage()](../../../framework/backend/Database/Actions/Item/UserActions.php).
+It answers with `hilos_user_language_write_done`
+([UserLanguageWriteDoneSignalData](../../../framework/backend/Users/DTO/UserLanguageWriteDoneSignalData.php));
+the [users library](../../../framework/backend/Auth/Library/AbstractUsersLibraryAgent.php)
+resumes the original action (`hilos_language_choice`, carried by
+[LanguageChoiceActionDTO](../../../framework/backend/Auth/Library/DTO/LanguageChoiceActionDTO.php))
+from that done frame. On a successful write, including a repeat, the agent requests
 `hilos_user_sessions_restate`, which refreshes that person's sessions and tabs.
 
 The libraries judge those edits and do what follows them;
@@ -390,6 +411,10 @@ named before it has to exist. `hilos_change_log` is an unwritten placeholder
 without an Entity or writer; HIL-351 replaces it with partitioned receipts in a
 separate database, where MariaDB cannot install these keys
 ([change-log.md](change-log.md)).
+`language_id` and `locale_id` on `hilos_user` are soft references without foreign keys
+onto `hilos_language` and `hilos_locale`: those catalog tables exist only when the
+I18N feature is configured and selected in a project, whereas `hilos_user` is core
+framework infrastructure present in every installation.
 
 The rule "framework stubs never FK across the framework/project boundary" was
 revoked by the owner on 2026-09-24 — decision E, in the owner's words:
