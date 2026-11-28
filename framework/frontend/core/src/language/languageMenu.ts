@@ -8,7 +8,7 @@ import { countryFlag } from './countryFlag.js'
 import { hilosTabLanguage, type HilosTabLanguage } from './tabLanguageState.js'
 import { computedSignal, type ReadonlySignal } from '../state/signal.js'
 
-/** Copy shared by the header language menu and the full selection dialog. */
+/** Copy of the header language menu. */
 export const LANGUAGE_MENU_COPY = {
   menu: 'Language',
   allLanguages: 'All languages…',

@@ -4,7 +4,9 @@ bar carrying the project's brand, nav, actions, and user slots, the project's ow
 header icons first in the right-hand group (the #actions slot: drawn with no
 wrapper of its own, outside the collapsible nav panel so it stays in the row on a
 narrow screen, and not drawn under maintenance), the shell's language icon
-(while the tab knows its language) and theme icon after them (which disappears
+(while the tab knows its language; its "All languages…" opens the tab's one
+language window, which the shell mounts beside the OAuth waiting modal over any
+page, HIL-114) and theme icon after them (which disappears
 when switching is off, and neither is drawn under maintenance), the framework
 admin entry (the gear linking to the Hilos dashboard,
 drawn for an admin and, in the admin view mode, for a viewer), the live connection
@@ -57,6 +59,7 @@ import {
   createConnectionInteractionState,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   formatHilosDeletionStrip,
+  closeLanguageWindow,
   closeLegalReconsent,
   formatHilosLegalReconsentBadge,
   HILOS_FOOTER_LINKS,
@@ -116,6 +119,7 @@ import HilosThemeMenu from './HilosThemeMenu.vue'
 import HilosToastHost from './HilosToastHost.vue'
 import type { HilosToastCorner } from './hilosToastCorner.js'
 import HilosOAuthWaitModal from './auth/HilosOAuthWaitModal.vue'
+import HilosLanguageWindow from './HilosLanguageWindow.vue'
 import HilosModal from './HilosModal.vue'
 import HilosLegalReconsent from './legal/HilosLegalReconsent.vue'
 import { hilosRouterKey } from './hilosRouterKey.js'
@@ -460,8 +464,9 @@ watch(
     navOpen.value = false
   },
 )
-watch(underMaintenance, () => {
+watch(underMaintenance, (held) => {
   navOpen.value = false
+  if (held) closeLanguageWindow()
 })
 const toggleNav = async (): Promise<void> => {
   navOpen.value = !navOpen.value
@@ -979,6 +984,10 @@ const footerHref = (page: string): string => HILOS_PAGE_ROUTES[page] ?? '/'
     wait belongs to the shell too: the page underneath stays subscribed and alive,
     and no project mounts anything (HIL-633). -->
     <HilosOAuthWaitModal />
+    <!-- The tab's language window stands over whatever page is open, so it belongs
+    to the shell too: the header menu's "All languages…" opens it, no project
+    mounts it, and maintenance takes it away with the rest of the shell (HIL-114). -->
+    <HilosLanguageWindow v-if="!underMaintenance" />
     <!-- The "the terms have changed" window (HIL-500): over the page, never over
     work in progress — the core raises it on a sign-in in this tab only; after
     that the icon in the header is the way back to it. Focus lands on the dialog,

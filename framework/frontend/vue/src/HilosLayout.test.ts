@@ -55,6 +55,7 @@ import { registerLayoutReconsentLoadingCases } from '../../test-support/layoutRe
 import { registerLayoutImpersonationCases } from '../../test-support/layoutImpersonationCases.js'
 import { registerLayoutSignOutCases } from '../../test-support/layoutSignOutCases.js'
 import { registerLayoutThemeCases } from '../../test-support/layoutThemeCases.js'
+import { registerLayoutLanguageWindowCases } from '../../test-support/layoutLanguageWindowCases.js'
 import { registerLayoutViewModeCases } from '../../test-support/layoutViewModeCases.js'
 import { registerLayoutAdminGearCases } from '../../test-support/layoutAdminGearCases.js'
 import { registerLayoutFooterCases } from '../../test-support/layoutFooterCases.js'
@@ -537,6 +538,12 @@ describe('HilosLayout connection interaction (HIL-1651)', () => {
 })
 
 registerLayoutThemeCases('Vue', { describe, it, expect }, mountLayoutChrome)
+
+registerLayoutLanguageWindowCases(
+  'Vue',
+  { describe, it, expect },
+  mountLayoutChrome,
+)
 
 registerLayoutViewModeCases(
   'Vue',

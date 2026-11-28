@@ -1,4 +1,6 @@
 // Shared LanguageMenu test cases across view layers.
+import { hilosLanguageWindowView } from '@hilos/core/base'
+
 import {
   byId,
   DEFAULT_AVAILABLE_LANGUAGES,
@@ -233,6 +235,7 @@ export function registerLanguageMenuCases(
         expect(shown(menu(view))).toBe(true)
 
         await click(view, row(view, 'all'))
+        expect(hilosLanguageWindowView.get()).toBe('simple')
         expect(shown(menu(view))).toBe(false)
         expect(document.activeElement).toBe(button)
         expect(view.server.sendAction).not.toHaveBeenCalled()

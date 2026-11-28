@@ -58,8 +58,9 @@ not work there, so nothing offers that country's variants.
 
 The list every tab holds includes only available languages and locales.
 The header's language menu shows only available choices.
-The language window will follow the same rule
-(not in the code yet — HIL-114).
+The language window follows the same rule. The application shell mounts one
+window per tab, and any surface opens it with `openLanguageWindow()` in
+`@hilos/core` — today the menu's "All languages…".
 No rung of either ladder takes a language or a locale that is not available.
 
 The reflow creates known countries switched off and with no default locale,
@@ -255,8 +256,8 @@ Editions on language addresses and `hreflang` — HIL-130.
   from `Accept-Language`: one per language in browser order, with the current
   language not repeated; the rule is `suggestBrowserLanguages`, shared with the
   window.
-- The window's suggestions follow the same rule
-  (not in the code yet — HIL-114).
+- The window's suggestions follow the same rule but keep the current language
+  among them; a suggestion is marked only when it is exactly the tab's mark.
 
 ## The Formats A Reader Sees
 

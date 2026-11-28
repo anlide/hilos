@@ -69,6 +69,7 @@
   "src/language/browserLanguages.ts",
   "src/language/countryFlag.ts",
   "src/language/languageMenu.ts",
+  "src/language/languageWindow.ts",
   "src/language/tabLanguageState.ts",
   "src/layout.ts",
   "src/legal/legalAgreements.ts",

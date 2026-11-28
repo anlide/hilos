@@ -132,6 +132,24 @@ const languageMenuTypes = [
   'HilosLanguageMenuRow',
   'HilosLanguageSuggestion',
 ]
+const languageWindowValues = [
+  'closeLanguageWindow',
+  'hilosLanguageWindowContent',
+  'hilosLanguageWindowView',
+  'LANGUAGE_WINDOW_COPY',
+  'languageWindowMark',
+  'openLanguageWindow',
+  'resolveLanguageWindow',
+  'showLanguageWindowView',
+]
+const languageWindowTypes = [
+  'HilosLanguageWindowContent',
+  'HilosLanguageWindowLanguage',
+  'HilosLanguageWindowMark',
+  'HilosLanguageWindowSuggestion',
+  'HilosLanguageWindowVariant',
+  'HilosLanguageWindowView',
+]
 const legalOverviewTypes = ['HilosLegalOverview']
 /** The shared revision reader belongs only to the lazy Legal section. */
 const legalRevisionValues = ['createHilosLegalRevision']
@@ -1282,6 +1300,9 @@ describe('core public entries', () => {
     for (const name of languageMenuValues) {
       expect(base, name).toHaveProperty(name)
     }
+    for (const name of languageWindowValues) {
+      expect(base, name).toHaveProperty(name)
+    }
     for (const name of [
       ...pageHeadValues,
       ...licenseDependenciesValues,
@@ -1608,6 +1629,11 @@ describe('core public entries', () => {
     ]) {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(languageMenuExports.get(name))
+    }
+    const languageWindowExports = exportsOf('language/languageWindow.ts')
+    for (const name of [...languageWindowValues, ...languageWindowTypes]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(languageWindowExports.get(name))
     }
     const profileHeadExports = exportsOf('profile/profileHead.ts')
     for (const name of [...profileHeadValues, ...profileHeadTypes]) {

@@ -427,6 +427,22 @@ export {
   type HilosLanguageSuggestion,
 } from '../language/languageMenu.js'
 export {
+  closeLanguageWindow,
+  hilosLanguageWindowContent,
+  hilosLanguageWindowView,
+  LANGUAGE_WINDOW_COPY,
+  languageWindowMark,
+  openLanguageWindow,
+  resolveLanguageWindow,
+  showLanguageWindowView,
+  type HilosLanguageWindowContent,
+  type HilosLanguageWindowLanguage,
+  type HilosLanguageWindowMark,
+  type HilosLanguageWindowSuggestion,
+  type HilosLanguageWindowVariant,
+  type HilosLanguageWindowView,
+} from '../language/languageWindow.js'
+export {
   PageSubscription,
   type PageSubscriptionConnection,
 } from '../subscription/PageSubscription.js'

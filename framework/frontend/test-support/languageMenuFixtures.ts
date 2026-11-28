@@ -10,6 +10,7 @@ import {
   bindSessionScope,
   bindSignOut,
   bindTabLanguageState,
+  closeLanguageWindow,
   hilosAvailableLanguages,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
@@ -317,6 +318,9 @@ export async function withLanguageMenuState(
       releaseSession?.()
       releaseImpersonation?.()
       hilosAvailableLanguages.clear()
+      // The window's view is module state of the core: a case left open must not
+      // open the next one.
+      closeLanguageWindow()
       listeners.clear()
     } finally {
       stylesheet.remove()

@@ -4,8 +4,9 @@ yet resolved). The icon is bi-translate, named "Language: English" and so on;
 the menu is the current language, then browser suggestions, a separator, and
 "All languages…". The current language is checked with aria-checked and active;
 suggestions are menuitemradio; "All languages…" is menuitem. Selecting any row
-closes the menu and does not pick; picking connects in HIL-2304 and the full
-modal in HIL-114. Open/close, outside-click, Escape and arrow-roving mirror
+closes the menu and does not pick; picking connects in HIL-2304. "All
+languages…" then opens the shell's language window (HIL-114), which gives focus
+back to the icon when it closes. Open/close, outside-click, Escape and arrow-roving mirror
 HilosThemeMenu. Bootstrap classes only, no CSS of its own. -->
 <script setup lang="ts">
 import {
@@ -13,6 +14,7 @@ import {
   hilosLanguageMenu,
   hilosSignedIn,
   LANGUAGE_MENU_COPY,
+  openLanguageWindow,
 } from '@hilos/core/base'
 import {
   computed,
@@ -79,6 +81,12 @@ function close(returnFocus = false): void {
   if (returnFocus) {
     toggleButton.value?.focus()
   }
+}
+
+/** "All languages…": the menu hands focus back to the icon, then the window opens. */
+function openAllLanguages(): void {
+  close(true)
+  openLanguageWindow()
 }
 
 function toggle(): void {
@@ -221,7 +229,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
         class="dropdown-item"
         role="menuitem"
         data-id="nav-language-all"
-        @click="close(true)"
+        @click="openAllLanguages"
       >
         {{ LANGUAGE_MENU_COPY.allLanguages }}
       </button>
