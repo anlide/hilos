@@ -76,9 +76,9 @@ use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\BrowserLanguages;
-use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\LanguageAddresses;
+use Hilos\I18n\TabLanguageChoice;
 use Hilos\I18n\TabLanguageLadder;
 use Hilos\WiringRefusal;
 use LogicException as NativeLogicException;
@@ -625,7 +625,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * connecting, signing in, signing out, a re-sent state - and written on the tab's connection
      * row before the response leaves ({@see settleTabLanguage()}). They are decided with the
      * choice of an authenticated person (HIL-2298) or, for a guest, the choice kept on its browser
-     * session (HIL-2299), what the tab's browser asked for (HIL-2309),
+     * session (HIL-2299), read by the one rule the i18n library's pass over open tabs reads it by
+     * ({@see TabLanguageChoice::of()}, HIL-2315), what the tab's browser asked for (HIL-2309),
      * the country of its connection (HIL-2311) and the language of the address of its page (HIL-2313),
      * which the row remembers from the moment the tab connected. A project without the I18N feature has
      * no choice to hand over, a person's or a guest's. Neither deciding them nor a write
@@ -650,11 +651,11 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @param HandshakeResponseSignalData $identity Who the session is, as handshakeIdentity() builds it
      * @param SessionStateSignalData $state Session state frame the response answers
      * @throws InvalidArgumentException When the signal name is empty, the card's export membership
-     *     cannot be announced, the session row read for the card does not match its collection, or the
-     *     queued RT-sync signal of the language write cannot be named
-     * @throws DatabaseException When the session behind the card, or a sign-in method, impersonation
-     *     or theme setting cannot be read
-     * @throws LogicException When the session collection is not configured
+     *     cannot be announced, the session row read for the card or a row read for the language choice does not
+     *     match its collection, or the queued RT-sync signal of the language write cannot be named
+     * @throws DatabaseException When the session behind the card or the language choice, the person behind the choice,
+     *     or a sign-in method, impersonation or theme setting cannot be read
+     * @throws LogicException When the session or user collection is not configured
      * @throws SettingException When a sign-in method, impersonation or theme setting is invalid
      * @throws RtActionsCollectionNameNullException When the connections collection name is unavailable
      * @throws RtActionsStateCollectionNullException When the connections state collection is unavailable
@@ -675,7 +676,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         } elseif ($state->userId === null) {
             DataExportGroup::leave($acceptKey, $this->getAgentSignalSource());
         }
-        $choice = $this->ownLanguageChoice($identity, $state);
+        $choice = TabLanguageChoice::of($identity->selfId, $state->sessionToken);
         $tabLanguage = $this->settleTabLanguage($acceptKey, $state, $choice?->languageId, $choice?->localeId);
 
         $this->sendToUser(
@@ -699,36 +700,6 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
                 ->withTabLanguage($tabLanguage?->toArray())
                 ->withLanguageChoice($choice?->toArray()),
         );
-    }
-
-    /**
-     * Reads the person's own language choice: a signed-in person's off the account, a guest's off
-     * this browser's session row (HIL-2299). The session row of a signed-in person is not read.
-     *
-     * The pair is handed over as stored: a language switched off or deleted since still reads as the
-     * one that was chosen, and the ladder that receives it finds it unavailable and goes down.
-     *
-     * @param HandshakeResponseSignalData $identity Who the session is, as handshakeIdentity() builds it
-     * @param SessionStateSignalData $state Session state frame the response answers
-     * @return ?LanguageChoice Stored choice, or null when nothing was chosen or the project lacks the I18N feature
-     * @throws DatabaseException When the session row cannot be read
-     * @throws LogicException When the session collection is not configured
-     * @throws InvalidArgumentException When the session row read does not match its collection
-     */
-    private function ownLanguageChoice(HandshakeResponseSignalData $identity, SessionStateSignalData $state): ?LanguageChoice
-    {
-        if (!Hilos::hasFeature(HilosFeature::I18N)) {
-            return null;
-        }
-        if ($identity->selfId !== null) {
-            return $identity->selfLanguageId === null ? null : new LanguageChoice($identity->selfLanguageId, $identity->selfLocaleId);
-        }
-        $session = Hilos::$db->sessions->findByToken($state->sessionToken);
-        if ($session?->languageId === null) {
-            return null;
-        }
-
-        return new LanguageChoice($session->languageId, $session->localeId);
     }
 
     /**

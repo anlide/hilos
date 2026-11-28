@@ -155,6 +155,7 @@ use Hilos\Auth\Session\DTO\SessionToastReadingActionDTO;
 use Hilos\Auth\Session\DTO\SessionToastsSignalData;
 use Hilos\Auth\Session\DTO\SessionsEndOthersActionDTO;
 use Hilos\Auth\Session\DTO\SessionsSweptSignalData;
+use Hilos\Auth\Session\DTO\TabSessionsRestateSignalData;
 use Hilos\Auth\Session\DTO\UserSessionsEndRequestSignalData;
 use Hilos\Auth\Session\DeferredSessionCarryoverQueue;
 use Hilos\Auth\Session\Exception\SessionNotOnConnectionException;
@@ -243,6 +244,7 @@ use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastSta
 use Hilos\Runtime\State\Item\OAuthPendingLogin;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Collection\RecoveryWaitersActions;
+use Hilos\Runtime\View\Collection\HilosSessionConnections;
 use Hilos\Runtime\View\Item\HilosOAuthTrip;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -561,6 +563,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_PROFILE_NAME_BEGIN => ProfileNameBeginSignalData::class,
         HilosSignalConstants::HILOS_PROFILE_NAME_ADVANCE => ProfileNameAdvanceSignalData::class,
         HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE => UserSessionsRestateSignalData::class,
+        HilosSignalConstants::HILOS_TAB_SESSIONS_RESTATE => TabSessionsRestateSignalData::class,
         HilosSignalConstants::HILOS_USER_ADMIN_WRITE_DONE => UserAdminWriteDoneSignalData::class,
         HilosSignalConstants::HILOS_USER_ADMIN_COMMAND_DONE => UserAdminCommandDoneSignalData::class,
         HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE => UserAdminCreateDoneSignalData::class,
@@ -2745,6 +2748,59 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
+     * Restates the sessions of the tabs the i18n library names, after a reference switch moved their language or region.
+     *
+     * One frame goes per session, not per tab: a session's state reaches every tab of that session anyway, and the
+     * project adds the sockets this copy does not list yet ({@see HilosSessionConnections::acceptKeysForSessionFrame()}).
+     * The ask names tabs and not tokens, so that a session token never leaves for the reference library, and so that
+     * a tab whose token rotated meanwhile is read here as it stands now. No action is answered.
+     *
+     * Nothing is thrown: the signal expects no reply, so a failure has nowhere to be raised to and is only logged.
+     *
+     * @param list<string> $acceptKeys Tabs whose sessions are restated
+     */
+    private function restateSessionsOfTabs(array $acceptKeys): void
+    {
+        $connections = Hilos::$rt?->sessionConnectionsSource();
+        if ($connections === null) {
+            return;
+        }
+
+        try {
+            $sessionTokens = [];
+            foreach ($acceptKeys as $acceptKey) {
+                $sessionToken = $connections->get($acceptKey)?->sessionToken;
+                if ($sessionToken !== null && $sessionToken !== '') {
+                    $sessionTokens[$sessionToken] = $sessionToken;
+                }
+            }
+
+            foreach ($sessionTokens as $sessionToken) {
+                $session = Hilos::$db->sessions->findByToken($sessionToken);
+                if ($session === null) {
+                    continue;
+                }
+                $sessionKeys = $this->sessionConnectionKeys($sessionToken);
+                if ($sessionKeys === []) {
+                    continue;
+                }
+                $this->publishSessionState(new SessionStateSignalData(
+                    sessionToken: $sessionToken,
+                    sessionId: $session->id,
+                    userId: $session->userId,
+                    acceptKeys: $sessionKeys,
+                    pendingAck: $this->sessionPendingAck($session),
+                    pendingAuthStep: $this->pendingAuthStepFor($session),
+                ));
+            }
+        } catch (WiringRefusal $refusal) {
+            $this->logAgentError("Session restate for tabs cannot be announced here: {$refusal->getMessage()}");
+        } catch (Throwable $e) {
+            $this->logAgentError("Session restate for tabs was not announced: {$e->getMessage()}");
+        }
+    }
+
+    /**
      * Resolves a browser or operator's session token to a live session row.
      *
      * Finds the session for the daemon-carried cookie token, creating an anonymous
@@ -4614,6 +4670,15 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, UserSessionsRestateSignalData::class, $restate);
                 }
                 $this->restateSessionsOf($restate->userId);
+
+                return;
+
+            case HilosSignalConstants::HILOS_TAB_SESSIONS_RESTATE:
+                $tabs = $data->data;
+                if (!$tabs instanceof TabSessionsRestateSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, TabSessionsRestateSignalData::class, $tabs);
+                }
+                $this->restateSessionsOfTabs($tabs->acceptKeys);
 
                 return;
 

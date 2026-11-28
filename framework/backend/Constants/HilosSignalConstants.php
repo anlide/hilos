@@ -53,6 +53,7 @@ use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Auth\Session\DTO\SessionToastsSignalData;
 use Hilos\Auth\Session\DTO\SessionsSweptSignalData;
+use Hilos\Auth\Session\DTO\TabSessionsRestateSignalData;
 use Hilos\Auth\Session\DTO\UserSessionsEndRequestSignalData;
 use Hilos\Auth\StepUp\DTO\StepUpConfirmedSignalData;
 use Hilos\Auth\StepUp\StepUpConfirmations;
@@ -2728,6 +2729,14 @@ final class HilosSignalConstants
 
     /** Users library → sessions library: refresh every open session of this person. */
     public const string HILOS_USER_SESSIONS_RESTATE = 'hilos_user_sessions_restate';
+
+    /**
+     * I18n library → sessions library: refresh the sessions of these tabs, whose language or region a reference
+     * switch just changed.
+     *
+     * @see TabSessionsRestateSignalData
+     */
+    public const string HILOS_TAB_SESSIONS_RESTATE = 'hilos_tab_sessions_restate';
 
     /**
      * Project → uploads agent: hand these complete uploads of one connection over to the files

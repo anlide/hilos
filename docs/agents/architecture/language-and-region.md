@@ -390,20 +390,40 @@ decides how to write it down.
 
 ## Switching Off
 
-- **A language.** Every open tab where it is active moves to the default
-  language at once, with no click from the person
-  (not in the code yet — HIL-2315).
-  The choice is not erased: when the language is switched on again, the tabs
-  of those who chose it return (not in the code yet — HIL-2315).
+- **A language.** Every open tab where it is active moves at once, with no
+  click from the person: a tab whose person chose it moves to the default
+  language, and a tab the ladder gave it moves wherever the ladder leads now.
+  The choice is not erased and waits: when the language is switched on again,
+  every tab it left returns.
   The reply to that switch-off says how many tabs moved
   (not in the code yet — HIL-2316).
 - **A chosen variant.** The language stays, and the region ladder picks the
-  region again (not in the code yet — HIL-2315).
+  region again at once; when the variant is switched on again, the tab
+  returns to it.
 - **A country.** Its variants stop being available. A chosen variant of that
-  country is treated as a switched-off variant. When that reaches the open
-  tabs — HIL-2315.
+  country is treated as a switched-off variant, and the open tabs move at
+  once, the same way; when the country is switched on again, they return.
 - **The default language** cannot be switched off, so a tab always has a
   language to move to.
+
+How a switch reaches the open tabs: after any committed write of languages,
+locales or countries, the i18n library, on its next tick, decides both ladders
+again for every open tab from what that tab has — the person's choice, and what
+its connection row remembers: the browser's request, the country of the
+connection and the language of the page's address
+([`TabLanguageReassessment`](../../../framework/backend/I18n/TabLanguageReassessment.php)).
+The choice is read by the same rule the handshake response reads it by
+([`TabLanguageChoice`](../../../framework/backend/I18n/TabLanguageChoice.php)).
+The tabs whose outcome differs from what their row keeps are named in one
+`hilos_tab_sessions_restate` frame, `{acceptKeys}`, to the sessions library,
+which restates the sessions of those tabs; the project answers each of them
+with a new `handshake_response` and writes the row in it. A write that moves
+nobody sends nothing, and several writes before one tick send one frame.
+
+A new rung of either ladder owes this pass its input: what a tab's row does not
+remember, the pass cannot see. Such a rung keeps its input on the row beside
+the others, as the browser's request, the country and the address language are
+kept.
 
 ## Deleting A Chosen Language
 
@@ -495,7 +515,6 @@ retells this rule for the code that orders a send; this section is the canon.
 
 These keys are pointers to later work, not implementation markers:
 
-- When switching a country off reaches the open tabs — HIL-2315.
 - The region and the translation of letters — HIL-2281.
 - Translation of the interface and a preview of a switched-off language —
   HIL-2280.

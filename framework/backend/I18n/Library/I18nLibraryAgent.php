@@ -28,6 +28,7 @@ use Hilos\I18n\DTO\I18nTestLocaleCreateDTO;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\LocaleTemplates;
+use Hilos\I18n\TabLanguageReassessment;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Logger;
@@ -210,7 +211,10 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     }
 
     /**
-     * Sends one update for catalog writes committed since the previous tick.
+     * Sends one update for catalog writes committed since the previous tick, and carries them to the open tabs.
+     *
+     * The pass over the open tabs is caught and logged: the write it follows is committed already, and a
+     * failure of the pass neither undoes it nor stops the tick ({@see TabLanguageReassessment}).
      *
      * @throws HilosException When a reference read or group delivery fails
      * @throws NativeLogicException When a project item factory rejects a returned row
@@ -219,16 +223,22 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     {
         parent::onTick();
         AvailableLanguagesAudience::onAgentTick($this);
+        try {
+            TabLanguageReassessment::onAgentTick($this);
+        } catch (Throwable $e) {
+            $this->logAgentError('Tab language reassessment failed: ' . $e->getMessage());
+        }
     }
 
     /**
-     * Discards pending catalog notifications on stop.
+     * Discards pending catalog notifications and the pending pass over the open tabs on stop.
      *
      * @throws HilosException When inherited agent cleanup fails
      */
     public function onStop(): void
     {
         AvailableLanguagesAudience::reset();
+        TabLanguageReassessment::reset();
         parent::onStop();
     }
 
