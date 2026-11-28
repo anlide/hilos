@@ -95,4 +95,18 @@ class Users extends DbCollection
     {
         return $this->getObjectCollection()?->namesByIds($ids) ?? [];
     }
+
+    /**
+     * Accounts whose chosen language is this one, folded accounts included; a guest's choice lives on the session and is not counted.
+     *
+     * @param int $languageId Language primary id
+     * @return int Number of accounts that chose the language
+     * @throws DatabaseException When the query fails
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When collection classes are not configured
+     */
+    public function countChoosingLanguage(int $languageId): int
+    {
+        return $this->getObjectCollection()?->countChoosingLanguage($languageId) ?? 0;
+    }
 }

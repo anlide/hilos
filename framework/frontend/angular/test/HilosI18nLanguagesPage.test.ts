@@ -106,7 +106,7 @@ describe('HilosI18nLanguagesPage', () => {
     expect(h.el('i18n-languages-link-qx')?.tagName).toBe('SPAN')
   })
 
-  it.each(['default', 'locales', 'names'] as const)(
+  it.each(['default', 'chosen', 'locales', 'names'] as const)(
     'refuses a %s deletion with distinct descriptions and native reason buttons in both projections',
     (deleteReason) => {
       const h = setup([

@@ -37,7 +37,7 @@ final class HilosI18nLanguagesTableRow extends AbstractTableRow
      * @param bool $isDefault Whether this is the installation default
      * @param bool $isOwn Whether the code is absent from the built-in catalog
      * @param bool $canDelete Whether the current deletion verdict permits removal
-     * @param ?string $deleteReason Default, locales or names; null when deletion is allowed
+     * @param ?string $deleteReason Default, chosen, locales or names; null when deletion is allowed
      * @param ?string $deleteDisabledReason Full sentence why deletion is off, or null when deletion is allowed
      * @throws InvalidFormatException When a row ID is not positive
      */

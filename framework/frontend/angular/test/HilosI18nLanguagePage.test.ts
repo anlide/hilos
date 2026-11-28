@@ -385,7 +385,7 @@ describe('HilosI18nLanguagePage', () => {
     expect(languageName(h)).toEqual(['Language', 'Language'])
   })
 
-  it.each(['default', 'locales', 'names'] as const)(
+  it.each(['default', 'chosen', 'locales', 'names'] as const)(
     'shows the live %s deletion hint beside its disabled control',
     (deleteReason) => {
       const h = setup()

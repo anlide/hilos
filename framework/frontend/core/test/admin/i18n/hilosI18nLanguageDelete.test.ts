@@ -16,7 +16,12 @@ describe('language deletion', () => {
     expect(
       hilosI18nLanguageDelete({ canDelete: true, deleteReason: null }),
     ).toEqual({ disabled: false, reason: null })
-    for (const deleteReason of ['default', 'locales', 'names'] as const) {
+    for (const deleteReason of [
+      'default',
+      'chosen',
+      'locales',
+      'names',
+    ] as const) {
       expect(
         hilosI18nLanguageDelete({ canDelete: false, deleteReason }),
       ).toEqual({

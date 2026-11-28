@@ -35,7 +35,7 @@ interface LanguageSlot {
   isDefault: boolean
   isOwn: boolean
   canDelete: boolean
-  deleteReason: 'default' | 'locales' | 'names' | null
+  deleteReason: 'default' | 'chosen' | 'locales' | 'names' | null
   deleteDisabledReason: string | null
 }
 
@@ -43,6 +43,7 @@ interface LanguageSlot {
 const SERVER_REASONS = {
   default:
     'This language cannot be deleted because it is the default language.',
+  chosen: 'This language cannot be deleted because people have chosen it.',
   locales: 'This language cannot be deleted because it has locales.',
   names:
     'This language cannot be deleted because names written by a person reference it.',
@@ -248,7 +249,7 @@ describe('HilosI18nLanguagesPage', () => {
     view.unmount()
   })
 
-  it.each(['default', 'locales', 'names'] as const)(
+  it.each(['default', 'chosen', 'locales', 'names'] as const)(
     'keeps the accessible %s refusal in distinct table and card action groups',
     async (deleteReason) => {
       const c = context([

@@ -13,16 +13,19 @@ import {
   settleRemovedRow,
   shownByTestId,
   typeInto,
+  uniqueEmail,
   watchI18nLivePages,
 } from '../../../../../framework/frontend/e2e/index.js'
 import {
   clearLocale,
   deleteLanguage,
+  switchLanguageOn,
 } from '../../../../../framework/frontend/scripts/i18n.mjs'
 import {
   i18nFixtures,
   type I18nFixtureScope,
 } from '../../../../../framework/frontend/scripts/i18nFixtures.mjs'
+import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 
 const test = base.extend<{ i18n: I18nFixtureScope }>({ i18n: i18nFixtures })
 
@@ -32,6 +35,7 @@ test('language.life', async ({ page, i18n }) => {
   test.slow()
   await i18n.ownLanguage('pt')
   await i18n.ownLanguage('cy')
+  await i18n.ownLanguage('it')
   const addRequests = countSentFrames(page, 'hilos_i18n_language_add')
   const updates = countSentFrames(page, 'hilos_i18n_language_update')
   await grantAdminToSelf(expect, page)
@@ -453,6 +457,29 @@ test('language.life', async ({ page, i18n }) => {
       await expect(remove).toBeDisabled()
     }
     await clearLocale(locale.code)
+  })
+
+  await test.step("Refuse deleting a language a person chose while its window was open, in the server's words", async () => {
+    await switchLanguageOn('it')
+    const card = `/hilos/i18n/language/${(languageIds['it'] ??= await readI18nRowId(expect, page, 'language', 'it'))}`
+    await gotoPage(expect, page, card, PAGE_READY)
+    await clickSubmit(expect, page.getByTestId('language-card-delete'))
+    const window = page.getByTestId('i18n-language-delete-window')
+    await expect(window).toBeVisible()
+    await seedTestUser({ email: uniqueEmail(), languageCode: 'it' })
+    await clickSubmit(expect, page.getByTestId('i18n-language-delete-confirm'))
+    await expect(page.getByTestId('i18n-language-delete-error')).toHaveText(
+      "Language 'it' cannot be deleted: 1 person has chosen it.",
+    )
+    await expect(window).toBeVisible()
+    await expect(page.getByTestId('hilos-toast-success')).toHaveCount(0)
+    await clickSubmit(expect, page.getByTestId('i18n-language-delete-cancel'))
+    await expect(window).toHaveCount(0)
+    await gotoPage(expect, page, card, PAGE_READY)
+    await expect(page.getByTestId('language-card-delete')).toBeDisabled()
+    await expect(page.getByTestId('language-card-delete-reason')).toHaveText(
+      'Cannot delete: people have chosen this language.',
+    )
   })
 
   await test.step('Cancel then confirm deletion from the card and delete the custom language from the list', async () => {

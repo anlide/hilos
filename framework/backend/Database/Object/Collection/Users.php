@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Object\Collection;
 
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Database\Entity\Collection\Users as EntityUsers;
 use Hilos\Database\Entity\Item\User as EntityUser;
 use Hilos\Database\Object\Item\User as ObjectUser;
@@ -106,5 +108,19 @@ class Users extends Objects
             $names[(int)$row[EntityUser::id]] = (string)$row[EntityUser::name];
         }
         return $names;
+    }
+
+    /**
+     * Accounts whose chosen language is this one, folded accounts included; a guest's choice lives on the session and is not counted.
+     *
+     * @param int $languageId Language primary id
+     * @return int Number of accounts that chose the language
+     * @throws DatabaseException When the query fails
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When collection classes are not configured
+     */
+    public function countChoosingLanguage(int $languageId): int
+    {
+        return $this->countByColumn(EntityUser::language_id, $languageId);
     }
 }

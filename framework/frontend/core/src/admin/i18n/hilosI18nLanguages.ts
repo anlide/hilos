@@ -50,7 +50,7 @@ const languageSlotSchema = z.object({
   [HilosI18nLanguageRowKey.isOwn]: z.boolean(),
   [HilosI18nLanguageRowKey.canDelete]: z.boolean(),
   [HilosI18nLanguageRowKey.deleteReason]: z
-    .enum(['default', 'locales', 'names'])
+    .enum(['default', 'chosen', 'locales', 'names'])
     .nullable(),
   [HilosI18nLanguageRowKey.deleteDisabledReason]: z.string().nullable(),
 })
@@ -74,7 +74,7 @@ export interface HilosI18nLanguageRow {
   /** Whether the current server verdict permits deletion. */
   readonly canDelete: boolean
   /** The first blocking dependency, or null when deletion is allowed. */
-  readonly deleteReason: 'default' | 'locales' | 'names' | null
+  readonly deleteReason: 'default' | 'chosen' | 'locales' | 'names' | null
   /** The server's sentence for {@link deleteReason}, or null when deletion is allowed. */
   readonly deleteDisabledReason: string | null
 }

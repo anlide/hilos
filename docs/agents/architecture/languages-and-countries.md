@@ -232,6 +232,8 @@ one line; no extra column protects that gap (owner's decision, 2026-09-12).
   the library calls the existing item delete action, answers after commit, and accepts
   an already absent fixture. The default-language and database reference guards still
   apply; the command neither removes dependent rows nor supplies the section's delete UI.
+  It does not count people's choices: it deletes a language a test person chose, and that
+  person's choice then reads as the default language.
 - The language card switches on a disabled language through a confirmation
   window. It shows the number of names and whether the countryless locale is
   missing, switched off or switched on. A missing or switched-off countryless
@@ -511,8 +513,9 @@ or while a country selects the locale as its default. The deletion checks below
 will give those refusals their user-facing text.
 
 - A language can be deleted only when it has no locales and no names written
-  by a person, whether naming that language or written in it. Locked country
-  names written in it also refuse deletion.
+  by a person, whether naming that language or written in it, and no account
+  has chosen it. Locked country names written in it also refuse deletion. A
+  guest's choice, kept on the browser session, does not hold deletion.
 - Catalog country names in that language do not block deletion and go with
   it: the unlocked base names and the language are removed in one transaction.
   A refusal or failed write rolls back both the rows and their ORM memory.
@@ -521,6 +524,18 @@ will give those refusals their user-facing text.
   `hilos_i18n_language_delete` on the card and
   `hilos_i18n_language_row_delete` on the list — take only `languageId` and
   call that item action. They acknowledge success with `Language <native name> (<code>) deleted.`
+- Both page actions ask the language's deletion verdict before calling the item
+  action, outside its transaction. The default language is refused first, with
+  its own text. A language chosen in an account is refused with
+  `Language '<code>' cannot be deleted: 1 person has chosen it.` or
+  `Language '<code>' cannot be deleted: <N> people have chosen it.`; the number
+  counts accounts, folded ones included, through
+  `Hilos::$db->users->countChoosingLanguage()` and never reaches the wire. The
+  item action and the test cleanup commands do not count choices: a test person
+  whose language was removed reads the default language, as any tab whose chosen
+  language is not available does. A person who chooses the language between the
+  verdict and the removal is left the same way. A new door that deletes a language
+  must ask the verdict itself and refuse a chosen language.
 - Deleting a locale is refused while it is switched on or selected as any
   country's default locale, even when that country is switched off. Any language
   or country name override referring to the locale also refuses deletion,
@@ -549,9 +564,12 @@ will give those refusals their user-facing text.
 - The Vue list's last actions column and the card's State section open one
   shared confirmation dialog. The list focuses the fresh row on open and
   releases it on close or unmount. The row and card expose the live server
-  hint `canDelete` / `deleteReason`, ordered known, locales, names. Any locale
+  hint `canDelete` / `deleteReason`, for a language ordered default, chosen,
+  locales, names, and for a country ordered known, locales, names. Any locale
   or name change refreshes the row hint, including deletion of the last
-  reference; the hint never replaces the server's write-time check.
+  reference. People's choices do not redraw it: `chosen` is counted when the
+  row or the card is built, and the server counts again on delete. The hint
+  never replaces the server's write-time check.
 - A late blocked hint leaves an open confirmation available for the server's
   refusal. An idle dialog whose source disappears stays open with
   `Deleted elsewhere.` and Cancel. During its own request, the dialog keeps
@@ -559,10 +577,9 @@ will give those refusals their user-facing text.
   on success, and only then navigates from the card to the list. Any failure
   remains in the dialog. A viewer can open it, but cannot confirm deletion.
 
-For names, see *The Lock On An Edited Name*. A language chosen in an account
-is refused by HIL-2306, see
-[Deleting A Chosen Language](language-and-region.md#deleting-a-chosen-language);
-one referenced by a translation string — HIL-2280.
+For names, see *The Lock On An Edited Name*; for a chosen language,
+[Deleting A Chosen Language](language-and-region.md#deleting-a-chosen-language).
+A language referenced by a translation string — HIL-2280.
 
 ## Addresses
 

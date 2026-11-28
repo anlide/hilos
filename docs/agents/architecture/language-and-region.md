@@ -408,10 +408,14 @@ decides how to write it down.
 ## Deleting A Chosen Language
 
 The server refuses to delete a language while it is chosen in at least one
-account, and the refusal names the number of those accounts
-(not in the code yet — HIL-2306).
-By the owner's decision of 2026-11-26, guests' choices are not counted
-(not in the code yet — HIL-2306).
+account, and the refusal names the number of those accounts. Both delete
+actions — `hilos_i18n_language_delete` on the card and
+`hilos_i18n_language_row_delete` on the list — refuse it; its deletion reason
+is `chosen`, and the accounts are counted by
+`Hilos::$db->users->countChoosingLanguage()`.
+By the owner's decision of 2026-11-26, guests' choices are not counted. The
+refusal's words, the order of the reasons and what the removal itself checks:
+[Deleting](languages-and-countries.md#deleting).
 
 ## The Country Of A Connection
 

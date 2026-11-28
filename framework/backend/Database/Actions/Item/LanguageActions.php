@@ -87,6 +87,9 @@ class LanguageActions extends DbActions
     /**
      * Removes the language and its unlocked base country names in one transaction.
      *
+     * People's choices are not counted here: the admin's delete actions refuse a chosen language before calling this;
+     * test cleanup removes a language under its people, whose choice then reads as the default language.
+     *
      * @throws ItemNotFoundForDeleteException When the row has no persisted id
      * @throws ObjectCollectionNullException When the item is detached from its collection
      * @throws DefaultLanguageProtectedException When this is the configured default language
@@ -111,10 +114,10 @@ class LanguageActions extends DbActions
         Database::transactionStart();
         try {
             $summary = Hilos::$db->languages->cardSummary($this->object->id);
-            if ($summary->deleteReason === LanguageCardSummary::DELETE_LOCALES) {
+            if ($summary->dependencyReason === LanguageCardSummary::DELETE_LOCALES) {
                 throw new ValidationException("Language '{$this->object->code}' cannot be deleted: it has locales.");
             }
-            if ($summary->deleteReason === LanguageCardSummary::DELETE_NAMES) {
+            if ($summary->dependencyReason === LanguageCardSummary::DELETE_NAMES) {
                 throw new ValidationException("Language '{$this->object->code}' cannot be deleted: manual names reference it.");
             }
 

@@ -403,6 +403,8 @@ final class HilosI18nLanguagesTable extends TableDefinition implements MultiRowV
         return match ($deleteReason) {
             LanguageCardSummary::DELETE_DEFAULT
                 => 'This language cannot be deleted because it is the default language.',
+            LanguageCardSummary::DELETE_CHOSEN
+                => 'This language cannot be deleted because people have chosen it.',
             LanguageCardSummary::DELETE_LOCALES
                 => 'This language cannot be deleted because it has locales.',
             LanguageCardSummary::DELETE_NAMES

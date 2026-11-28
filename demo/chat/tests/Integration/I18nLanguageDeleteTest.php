@@ -40,6 +40,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\CountryName as EntityCountryName;
 use Hilos\Database\Entity\Item\Language as EntityLanguage;
+use Hilos\Database\Entity\Item\User as EntityUser;
 use Hilos\Database\Exception\SqlRuntime\ForeignKeyConstraintException;
 use Hilos\Database\View\Item\Country;
 use Hilos\Database\View\Item\CountryName;
@@ -47,6 +48,7 @@ use Hilos\Database\View\Item\Language;
 use Hilos\Database\View\Item\LanguageName;
 use Hilos\Database\View\Item\Locale;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\LanguageCardSummary;
 use Hilos\I18n\Exception\DefaultLanguageProtectedException;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\Library\I18nLibraryAgent;
@@ -60,6 +62,9 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
 {
     private I18nLibraryAgent $agent;
     private string|false $previousDefaultLanguage;
+
+    /** @var list<int> People this case let choose a language, removed in teardown */
+    private array $choosingUserIds = [];
 
     /** @throws HilosException When fixture cleanup or creation fails */
     protected function setUp(): void
@@ -97,6 +102,10 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
         RtTruthSourceRegistry::unregisterAgent($this->agent->getId());
         Hilos::$sr = null;
         $this->clearFixtures();
+        if ($this->choosingUserIds !== []) {
+            Database::sqlRun('DELETE FROM hilos_user WHERE id IN (' . implode(',', $this->choosingUserIds) . ')');
+            $this->choosingUserIds = [];
+        }
         TruthSourceRegistry::unregisterAgent($this->agent->getId());
         putenv($this->previousDefaultLanguage === false
             ? EnvConstants::HILOS_DEFAULT_LANGUAGE->name
@@ -303,6 +312,64 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
         } finally {
             Hilos::$sr = $previousRouter;
         }
+    }
+
+    /** @return iterable<string, array{string}> Both test cleanup commands that remove a language */
+    public static function cleanupCommands(): iterable
+    {
+        yield 'delete' => [CliCommands::I18N_TEST_LANGUAGE_DELETE];
+        yield 'clear' => [CliCommands::I18N_TEST_LANGUAGE_CLEAR];
+    }
+
+    /**
+     * Test cleanup removes a language under its people; the person keeps the stored choice.
+     *
+     * @param string $command Cleanup command that removes the language
+     * @throws HilosException When the command, its reply or a fixture write fails
+     */
+    #[DataProvider('cleanupCommands')]
+    public function testCleanupCommandsDeleteALanguageAPersonChose(string $command): void
+    {
+        $languageId = Hilos::$db->languages['fr']->id;
+        $personId = $this->choose('fr', 1)[0];
+        self::assertSame(LanguageCardSummary::DELETE_CHOSEN, Hilos::$db->languages->cardSummary($languageId)->deleteReason);
+        $previousRouter = Hilos::$sr;
+        Hilos::$sr = new SignalRouter();
+        try {
+            $this->underAgent($this->agent, function () use ($command): void {
+                $this->agent->onSignalCommand(new CommandRequestDTO('language-cleanup-chosen', $command, [
+                    I18nTestCommandConstants::FIELD_CODE => 'fr',
+                ]), '', '');
+            });
+            $reply = $this->drainCommandReply();
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
+        self::assertTrue($reply->isOk());
+        self::assertSame(['code' => 'fr'], $reply->payload);
+        self::assertArrayNotHasKey('fr', Hilos::$db->languages);
+        self::assertSame(1, EntityUser::count([EntityUser::id => $personId, EntityUser::language_id => $languageId]));
+    }
+
+    /**
+     * A guest's choice lives on the browser session and does not hold deletion.
+     *
+     * @param bool $fromList Whether deletion is submitted from a table row
+     * @throws HilosException When a fixture write or the dispatch fails
+     */
+    #[DataProvider('pageDoors')]
+    public function testAGuestChoiceDoesNotHoldDeletion(bool $fromList): void
+    {
+        $this->underAgent($this->agent, static fn () => Hilos::$db->languages['fr']->actions->switchOn());
+        $guest = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', __METHOD__ . uniqid('', true)), 0, 32));
+        $guest->actions->setLanguage(Hilos::$db->languages['fr']->id, null);
+        self::assertTrue(Hilos::$db->languages->cardSummary(Hilos::$db->languages['fr']->id)->canDelete);
+
+        $success = $this->dispatchDelete($fromList, 'fr');
+
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $success);
+        self::assertSame('Language Français (fr) deleted.', $success->message);
+        self::assertArrayNotHasKey('fr', Hilos::$db->languages);
     }
 
     /** @throws HilosException When the fixture or filtered query fails */
@@ -512,6 +579,11 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
                 'writing' => "Language 'fr' cannot be deleted: manual names reference it.",
                 'country' => "Language 'fr' cannot be deleted: manual names reference it.",
                 'missing' => 'Unknown language: 999999',
+                'chosen' => "Language 'fr' cannot be deleted: 1 person has chosen it.",
+                'chosen-two' => "Language 'fr' cannot be deleted: 2 people have chosen it.",
+                'chosen-locale' => "Language 'fr' cannot be deleted: 1 person has chosen it.",
+                'chosen-off' => "Language 'fr' cannot be deleted: 1 person has chosen it.",
+                'default-chosen' => "Default language 'en' cannot be deleted",
             ] as $scenario => $message) {
                 yield $door . ' ' . $scenario => [$fromList, $scenario, $message];
             }
@@ -533,6 +605,7 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
             Hilos::$db->countryNames->actions->createCatalogBase(Hilos::$db->countries['us'], Hilos::$db->languages['fr'], 'États-Unis');
             switch ($scenario) {
                 case 'locale':
+                case 'chosen-locale':
                     self::createLocale(Hilos::$db->languages['fr'], null);
                     break;
                 case 'named':
@@ -546,8 +619,24 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
                     break;
             }
         });
+        switch ($scenario) {
+            case 'chosen':
+            case 'chosen-locale':
+                $this->choose('fr', 1);
+                break;
+            case 'chosen-two':
+                $this->choose('fr', 2);
+                break;
+            case 'chosen-off':
+                $this->choose('fr', 1);
+                $this->underAgent($this->agent, static fn () => Hilos::$db->languages['fr']->actions->switchOff());
+                break;
+            case 'default-chosen':
+                $this->choose('en', 1);
+                break;
+        }
         $code = match ($scenario) {
-            'default' => 'en',
+            'default', 'default-chosen' => 'en',
             'missing' => 'zz',
             default => 'fr',
         };
@@ -627,6 +716,26 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
             }
         }
         self::fail('The tracked delete did not answer');
+    }
+
+    /**
+     * Switches the language on and lets people choose it in their accounts, as a sign-up with a choice does.
+     *
+     * @param string $code Language code
+     * @param int $people How many accounts choose it
+     * @return list<int> The choosing people's ids
+     * @throws HilosException When switching on or an account write fails
+     */
+    private function choose(string $code, int $people): array
+    {
+        $this->underAgent($this->agent, static fn () => Hilos::$db->languages[$code]->actions->switchOn());
+        $ids = [];
+        for ($person = 1; $person <= $people; ++$person) {
+            $ids[] = Hilos::$db->users->actions->createWithName("Language chooser {$person}", null, Hilos::$db->languages[$code]->id)->id;
+        }
+        array_push($this->choosingUserIds, ...$ids);
+
+        return $ids;
     }
 
     /** @return CommandReplyDTO Reply from the existing library command */

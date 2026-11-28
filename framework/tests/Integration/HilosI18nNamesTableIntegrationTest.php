@@ -50,8 +50,9 @@ use Hilos\Tables\I18n\HilosI18nNameTableRow;
  */
 final class HilosI18nNamesTableIntegrationTest extends FrameworkIntegrationTestCase
 {
+    /** People are here because removing a language asks its card, which counts the accounts that chose it. */
     private const array TABLES = [
-        'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
+        'hilos_user', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
     ];
     private const string OWNER_AGENT_ID = 'test-agent:i18n-names';
 

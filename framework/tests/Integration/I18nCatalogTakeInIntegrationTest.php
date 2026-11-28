@@ -52,8 +52,9 @@ use Hilos\Socket\Command\DTO\CommandRequestDTO;
  */
 final class I18nCatalogTakeInIntegrationTest extends FrameworkIntegrationTestCase
 {
+    /** People are here because removing a language asks its card, which counts the accounts that chose it. */
     private const array TABLES = [
-        'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
+        'hilos_user', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
         'hilos_i18n_reflow',
     ];
     private const string OWNER_AGENT_ID = 'test-agent:i18n-library';

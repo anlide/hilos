@@ -155,6 +155,32 @@ final class I18nLanguageCardTest extends IntegrationTestCase
         ], $snapshot[PagePayload::data][LanguageCardBrowserData::DATA]);
     }
 
+    /** A language chosen in an account shows the chosen reason; neither the count nor the dependency verdict is on the wire. */
+    public function testSummaryOfAChosenLanguageCarriesTheChosenReasonWithoutItsCount(): void
+    {
+        $this->underAgent($this->agent, static function (): void {
+            Hilos::$db->languages->actions->create('en', 'English', false);
+            Hilos::$db->languages->actions->create('qx', 'Own language', false);
+            Hilos::$db->languages['qx']->actions->switchOn();
+        });
+        $person = Hilos::$db->users->actions->createWithName('Card chooser', null, Hilos::$db->languages['qx']->id);
+        try {
+            $snapshot = Hilos::$browser->buildSubscribeSnapshot(
+                LanguageDetailPage::PAGE,
+                'i18n-language-card-chosen',
+                new PageRouteParams(['languageId' => (string)Hilos::$db->languages['qx']->id]),
+            )->toArray();
+            $summary = $snapshot[PagePayload::data][LanguageCardBrowserData::DATA][LanguageCardBrowserData::FIELD_SUMMARY];
+
+            self::assertFalse($summary['canDelete']);
+            self::assertSame(LanguageCardSummary::DELETE_CHOSEN, $summary['deleteReason']);
+            self::assertArrayNotHasKey('chosenCount', $summary);
+            self::assertArrayNotHasKey('dependencyReason', $summary);
+        } finally {
+            Database::sqlRun('DELETE FROM hilos_user WHERE id = ?', [$person->id]);
+        }
+    }
+
     public function testTwoSubscriptionsReceiveRenameAndDependentChangesFromTheSameCardSource(): void
     {
         $admin = Hilos::$db->users->actions->createWithName('Language card admin');

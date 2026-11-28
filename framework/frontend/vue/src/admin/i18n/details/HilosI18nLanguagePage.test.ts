@@ -140,7 +140,7 @@ afterEach(() => {
 })
 
 describe('HilosI18nLanguagePage', () => {
-  it.each(['default', 'locales', 'names'] as const)(
+  it.each(['default', 'chosen', 'locales', 'names'] as const)(
     'shows the %s delete reason beside the disabled card control',
     async (deleteReason) => {
       const h = harness()

@@ -23,7 +23,7 @@ export const languageCardSchema = z.strictObject({
     nameCount: z.number().int().nonnegative(),
     countrylessLocale: z.enum(['missing', 'off', 'on']),
     canDelete: z.boolean(),
-    deleteReason: z.enum(['default', 'locales', 'names']).nullable(),
+    deleteReason: z.enum(['default', 'chosen', 'locales', 'names']).nullable(),
   }),
 })
 

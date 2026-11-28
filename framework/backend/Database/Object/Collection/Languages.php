@@ -60,6 +60,7 @@ class Languages extends Objects
             countrylessLocaleEnabled: Hilos::$db->locales->countrylessEnabled($languageId),
             hasManualLanguageName: Hilos::$db->languageNames->hasManualNameForLanguage($languageId),
             hasLockedCountryName: Hilos::$db->countryNames->hasLockedNameInLanguage($languageId),
+            chosenCount: Hilos::$db->users->countChoosingLanguage($languageId),
         );
     }
 

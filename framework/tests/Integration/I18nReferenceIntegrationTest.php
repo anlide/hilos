@@ -68,8 +68,9 @@ use PHPUnit\Framework\Attributes\DataProvider;
 /** Reference rows and their action doors against the live framework schema. */
 final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
 {
+    /** People are here because a language's card counts the accounts that chose it. */
     private const array TABLES = [
-        'hilos_setting', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
+        'hilos_user', 'hilos_setting', 'hilos_language', 'hilos_country', 'hilos_locale', 'hilos_language_name', 'hilos_country_name',
     ];
     private const string OWNER_AGENT_ID = 'test-agent:i18n-library';
 
@@ -288,7 +289,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertSame(LanguageCardSummary::COUNTRYLESS_OFF, $card->countrylessLocale);
             self::assertSame(LanguageCardSummary::DELETE_LOCALES, $card->deleteReason);
             self::assertSame(Country::DELETE_LOCALES, $country->deleteReason());
-        });
+        }, 1);
 
         $setting->actions->updateValue('two');
         $language->actions->update('Renamed', false);
@@ -300,7 +301,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertTrue(Hilos::$db->locales->countrylessEnabled($language->id));
             self::assertSame(LanguageCardSummary::COUNTRYLESS_ON, Hilos::$db->languages->cardSummary($language->id)->countrylessLocale);
             self::assertSame(1, Hilos::$db->languages->cardSummary($language->id)->enabledLocaleCount);
-        });
+        }, 2);
         $locale->actions->switchOff();
         $locale->actions->delete();
         $regional->actions->delete();
@@ -310,7 +311,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertSame(0, Hilos::$db->languages->cardSummary($language->id)->enabledLocaleCount);
             self::assertTrue(Hilos::$db->languages->cardSummary($language->id)->canDelete);
             self::assertNull($country->deleteReason());
-        });
+        }, 2);
         $setting->actions->delete();
         $language->actions->delete();
         $country->actions->delete();
@@ -411,7 +412,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertNull(Hilos::$db->countryNames->findOverride($country->id, $writing->id, -1));
             self::assertNull(Hilos::$db->languageNames->findBase($writing->id, $named->id));
             self::assertNull(Hilos::$db->languageNames->findOverride($named->id, $writing->id, -1));
-        });
+        }, 2);
 
         $countrySubset = Hilos::$db->countryNames->overridesFor($country->id, $writing->id);
         $languageSubset = Hilos::$db->languageNames->overridesFor($named->id, $writing->id);
@@ -443,7 +444,7 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertSame(0, Hilos::$db->languageNames->countBaseNamesForLanguage($named->id));
             self::assertNull($emptyCountry->deleteReason());
             self::assertTrue(Hilos::$db->languages->cardSummary($named->id)->canDelete);
-        });
+        }, 1);
     }
 
     /** Persisted foreign writes reach all six warm helper paths through the real sync applicator. */
@@ -1810,13 +1811,16 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         return (int) Database::sql("SHOW SESSION STATUS LIKE 'Com_select'")->firstRow()['Value'];
     }
 
-    /** @param Closure(): void $read Warm lookups whose reads must be silent and query-free */
-    private function assertQuietReads(Closure $read): void
+    /**
+     * @param Closure(): void $read Warm lookups whose reads must be silent and query-free
+     * @param int $languageCards Language cards read inside, each asking the database how many people chose the language
+     */
+    private function assertQuietReads(Closure $read, int $languageCards = 0): void
     {
         $selects = self::selectCount();
         $changes = $this->changes->count;
         $read();
-        self::assertSame($selects, self::selectCount(), 'Warm helpers must not SELECT');
+        self::assertSame($selects + $languageCards, self::selectCount(), 'Warm helpers must not SELECT beyond the people count of a card');
         self::assertSame($changes, $this->changes->count, 'Reads must not announce source changes');
     }
 

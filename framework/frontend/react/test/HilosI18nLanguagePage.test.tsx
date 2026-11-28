@@ -191,7 +191,7 @@ describe('React language card', () => {
       )
     },
   )
-  it.each(['default', 'locales', 'names'] as const)(
+  it.each(['default', 'chosen', 'locales', 'names'] as const)(
     'shows the live %s deletion hint with its disabled control',
     (deleteReason) => {
       const h = setup()

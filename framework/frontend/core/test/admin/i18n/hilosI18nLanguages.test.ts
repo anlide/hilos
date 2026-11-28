@@ -55,7 +55,7 @@ describe('resolveHilosI18nLanguageRow', () => {
     })
   })
 
-  it.each(['default', 'locales', 'names', null] as const)(
+  it.each(['default', 'chosen', 'locales', 'names', null] as const)(
     'reads deletion verdict %s without adding a sortable column',
     (deleteReason) => {
       const resolved = resolveHilosI18nLanguageRow(

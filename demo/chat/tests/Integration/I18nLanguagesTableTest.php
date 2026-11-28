@@ -62,6 +62,7 @@ final class I18nLanguagesTableTest extends IntegrationTestCase
     private const string DEFAULT_REFUSAL = 'This language cannot be deleted because it is the default language.';
     private const string LOCALES_REFUSAL = 'This language cannot be deleted because it has locales.';
     private const string NAMES_REFUSAL = 'This language cannot be deleted because names written by a person reference it.';
+    private const string CHOSEN_REFUSAL = 'This language cannot be deleted because people have chosen it.';
 
     private I18nLibraryAgent $agent;
     private string|false $previousDefaultLanguage;
@@ -153,6 +154,27 @@ final class I18nLanguagesTableTest extends IntegrationTestCase
         self::assertTrue($table->containsRow((string) Hilos::$db->languages['qx']->id, new TableQueryDTO(search: 'qx')));
         self::assertFalse($table->containsRow((string) Hilos::$db->languages['qx']->id, new TableQueryDTO(search: 'zzzz-absent')));
         self::assertFalse($table->containsRow('missing', new TableQueryDTO()));
+    }
+
+    /** A language chosen in an account is refused on its row, without the number of people. */
+    public function testTheRowOfAChosenLanguageCarriesTheChosenReason(): void
+    {
+        $this->underAgent($this->agent, static function (): void {
+            Hilos::$db->languages->actions->create('en', 'English', false);
+            Hilos::$db->languages->actions->create('qx', 'Qx own tongue', false);
+            Hilos::$db->languages['qx']->actions->switchOn();
+        });
+        $person = Hilos::$db->users->actions->createWithName('Qx chooser', null, Hilos::$db->languages['qx']->id);
+        try {
+            $table = new HilosI18nLanguagesTable();
+            $chosen = $this->rowByCode($table->getPage(new TableQueryDTO(sort: $table->defaultSort()))->rows, 'qx');
+
+            self::assertFalse($chosen->canDelete);
+            self::assertSame('chosen', $chosen->deleteReason);
+            self::assertSame(self::CHOSEN_REFUSAL, $chosen->deleteDisabledReason);
+        } finally {
+            Database::sqlRun('DELETE FROM hilos_user WHERE id = ?', [$person->id]);
+        }
     }
 
     /** Old primary keys stay removed when a new row takes the same code. */
