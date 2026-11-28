@@ -38,6 +38,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
     private const string SESSION_MOMENTS = '20261109120150360881_HIL-1919_session_moments';
     private const string PERSON_MOMENTS = '20261110024242374685_HIL-1924_people_moments';
     private const string USER_LANGUAGE = '20261127144500000000_HIL-2298_add_user_language';
+    private const string SESSION_LANGUAGE = '20261128162044802820_HIL-2299_add_session_language';
     private const string EARLY = '20261019120000000000_HIL-1519_early';
     private const string LATE = '20261022120000000000_HIL-1519_late';
 
@@ -115,7 +116,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
             [self::TIME_ZONE . '/user', self::BROWSER_TIME_ZONES . '/session', self::BROWSER_TIME_ZONES . '/user',
                 self::BOOTSTRAP_MOMENTS . '/admin_view_mode_latch', self::BOOTSTRAP_MOMENTS . '/database_marker',
                 self::BOOTSTRAP_MOMENTS . '/migration_claim', self::SESSION_MOMENTS . '/session', self::PERSON_MOMENTS . '/user',
-                self::USER_LANGUAGE . '/user'],
+                self::USER_LANGUAGE . '/user', self::SESSION_LANGUAGE . '/session'],
             array_map(static fn (FrameworkMigrationPart $part): string => $part->key(), $pair->origin->parts),
         );
         $up = $this->stub('user') . "\n" . $this->stub('session');
@@ -275,7 +276,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
 
     public function testPartAddedLaterWithEarlierIdIsMissingByExactSetAfterBaseline(): void
     {
-        $this->change(self::LATE, 'session', [[self::SESSION_MOMENTS, 'session']]);
+        $this->change(self::LATE, 'session', [[self::SESSION_LANGUAGE, 'session']]);
         $project = $this->project('exact-set');
         $this->assertFalse($this->installer()->executeBaseline($project)->hasFailures());
         $baseline = $this->sqlSnapshot($project);
@@ -283,7 +284,7 @@ final class FrameworkMigrationBaselineTest extends TestCase
         $this->assertSame(
             [self::TIME_ZONE, self::LATE, self::BROWSER_TIME_ZONES, self::BROWSER_TIME_ZONES,
                 self::BOOTSTRAP_MOMENTS, self::BOOTSTRAP_MOMENTS, self::BOOTSTRAP_MOMENTS, self::SESSION_MOMENTS, self::PERSON_MOMENTS,
-                self::USER_LANGUAGE],
+                self::USER_LANGUAGE, self::SESSION_LANGUAGE],
             array_column($origin->parts, 'changeId'),
         );
         $this->assertStringNotContainsString('ALTER session', $this->body($baseline['001_framework_baseline.sql']));

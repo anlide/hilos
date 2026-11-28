@@ -21,6 +21,7 @@ use Hilos\Database\Object\Collection\Sessions as ObjectSessions;
 use Hilos\Database\Object\Item\Session as ObjectSession;
 use Hilos\Database\View\Item\Session;
 use Hilos\HilosException;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Utils\Helpers\TimeHelper;
 
 /**
@@ -516,6 +517,36 @@ class SessionActions extends DbActions
         }
 
         $this->object->browserTimeZone = $browserTimeZone;
+        $this->object->sync();
+    }
+
+    /**
+     * Stores the language a guest of this browser chose and, optionally, a region of it (HIL-2299).
+     *
+     * Refuses a choice that is not offered to people with the same words as the account's own choice
+     * ({@see UserActions::setLanguage()}), and writes nothing when the pair is already the stored one.
+     * Writes the two fields only: lastSeenAt and the expiry are the caller's {@see touch()}.
+     *
+     * @param int $languageId Stored language ID
+     * @param ?int $localeId Stored regional dialect ID, or null when only the language is chosen
+     * @throws ItemNotFoundForUpdateException When the session is not persisted (id is null)
+     * @throws ValidationException When I18N is off, or the language or the region is missing or switched off
+     * @throws HilosException On database error
+     */
+    public function setLanguage(int $languageId, ?int $localeId): void
+    {
+        $this->ensureCanWrite();
+
+        if ($this->object->id === null) {
+            throw new ItemNotFoundForUpdateException('Session not found for setLanguage (id is null)');
+        }
+        LanguageChoiceAvailability::assertChoosable($languageId, $localeId);
+        if ($this->object->languageId === $languageId && $this->object->localeId === $localeId) {
+            return;
+        }
+
+        $this->object->languageId = $languageId;
+        $this->object->localeId = $localeId;
         $this->object->sync();
     }
 

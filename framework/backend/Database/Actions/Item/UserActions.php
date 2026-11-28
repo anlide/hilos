@@ -6,7 +6,6 @@ namespace Hilos\Database\Actions\Item;
 
 use DateTimeZone;
 use Hilos\Auth\Session\BrowserTimeZone;
-use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\View\Item\User;
 use Hilos\Core\Exception\EmptyValueException;
@@ -16,9 +15,9 @@ use Hilos\Core\Exception\ValueTooShortException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
-use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\Utils\Helpers\TimeHelper;
 
@@ -190,19 +189,7 @@ class UserActions extends DbActions
         if ($this->object->id === null) {
             throw new ItemNotFoundForUpdateException('User not found for setLanguage (id is null)');
         }
-        if (!Hilos::hasFeature(HilosFeature::I18N)) {
-            throw new ValidationException('Language choice is not available here.');
-        }
-        $language = Hilos::$db->languages->offsetExists($languageId) ? Hilos::$db->languages[$languageId] : null;
-        if ($language === null || !$language->enabled) {
-            throw new ValidationException('Choose a language that is switched on.');
-        }
-        if ($localeId !== null) {
-            $locale = Hilos::$db->locales->offsetExists($localeId) ? Hilos::$db->locales[$localeId] : null;
-            if ($locale === null || $locale->languageId !== $languageId || !Hilos::$db->locales->isAvailable($locale)) {
-                throw new ValidationException('Choose a region of this language that is switched on.');
-            }
-        }
+        LanguageChoiceAvailability::assertChoosable($languageId, $localeId);
         if ($this->object->languageId === $languageId && $this->object->localeId === $localeId) {
             return;
         }

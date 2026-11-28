@@ -41,6 +41,8 @@ use Hilos\Database\SqlParamCollection;
  * @property ?int $blockedUserId
  * @property bool $blockedSignedIn
  * @property ?string $browserTimeZone IANA time zone the browser named on its last connection; null when it named none usable
+ * @property ?int $languageId Language a guest of this browser chose; null when none was chosen
+ * @property ?int $localeId Region of that language a guest chose; null when only the language or nothing was
  */
 class Session extends Object_
 {
@@ -67,6 +69,8 @@ class Session extends Object_
     public const string blockedUserId = 'blockedUserId';
     public const string blockedSignedIn = 'blockedSignedIn';
     public const string browserTimeZone = 'browserTimeZone';
+    public const string languageId = 'languageId';
+    public const string localeId = 'localeId';
 
     /**
      * Returns the value of a session object property by name.
@@ -75,7 +79,7 @@ class Session extends Object_
      *     lastSeenAt, expiresAt, pendingRegistrationIdentifier, pendingRegistrationSince, pendingAck,
      *     pendingSecondFactorUserId, pendingSecondFactorMode, pendingSecondFactorUntil,
      *     pendingSecondFactorAttempts, pendingSecondFactorAck, deviceName, ipAddress, blockedUserId,
-     *     blockedSignedIn, browserTimeZone)
+     *     blockedSignedIn, browserTimeZone, languageId, localeId)
      * @return mixed Property value or parent method result
      * @throws DatabaseException If entity access fails
      */
@@ -102,6 +106,8 @@ class Session extends Object_
             self::blockedUserId => $this->entity->blocked_user_id,
             self::blockedSignedIn => $this->entity->blocked_signed_in,
             self::browserTimeZone => $this->entity->browser_time_zone,
+            self::languageId => $this->entity->language_id,
+            self::localeId => $this->entity->locale_id,
             default => parent::__get($property),
         };
     }
@@ -141,6 +147,8 @@ class Session extends Object_
             self::blockedUserId => $this->entity->blocked_user_id = $value === null ? null : (int)$value,
             self::blockedSignedIn => $this->entity->blocked_signed_in = (bool)$value,
             self::browserTimeZone => $this->entity->browser_time_zone = $value === null ? null : (string)$value,
+            self::languageId => $this->entity->language_id = $value === null ? null : (int)$value,
+            self::localeId => $this->entity->locale_id = $value === null ? null : (int)$value,
             default => parent::__set($property, $value),
         };
     }
@@ -156,7 +164,9 @@ class Session extends Object_
      * through the session state frame and the handshake response, not this row. `ipAddress` is kept off too and
      * reaches the browser by no other road: whether a screen shows the address a session came from is the redraw's
      * decision (D-166). `browserTimeZone` is excluded from this generic projection; the explicit profile sessions
-     * browser lists select it through the View getter for the session's own row.
+     * browser lists select it through the View getter for the session's own row. `languageId` and `localeId` are
+     * excluded too: they are server-side, and the browser receives a guest's choice only as `data.languageChoice` of the
+     * handshake response.
      *
      * @return array<string, mixed> Key => value array
      */

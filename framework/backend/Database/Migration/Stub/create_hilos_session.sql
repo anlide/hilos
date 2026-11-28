@@ -97,6 +97,16 @@
 -- off the row already in hand. Purged with the table, so it needs no anonymization
 -- strategy of its own.
 --
+-- `language_id` and `locale_id` (HIL-2299) are the language a guest of this browser chose
+-- for itself, and the region of that language when one was chosen too; `locale_id` NULL
+-- means only the language was chosen, both NULL that nothing was. Memory ABOUT this session
+-- by the same argument as the groups above: a reload, a new tab and a restarted daemon open
+-- on the choice, and it goes with the row. They are soft references without a foreign key,
+-- as on `hilos_user`: the language and locale tables exist only in a project with I18N,
+-- while this table exists in every one, and a language deleted since reads as an id that is
+-- not available. No index: they are read off the row already in hand. Written only by the
+-- sessions library. Purged with the table, so they need no anonymization strategy of their own.
+--
 -- The five moments of the row (`created_at`, `last_seen_at`, `expires_at`,
 -- `pending_registration_since`, `pending_second_factor_until`) are signed BIGINT epoch
 -- milliseconds (HIL-1919), with no time zone and no database writer: the application stamps
@@ -127,6 +137,8 @@ CREATE TABLE `hilos_session` (
     `blocked_user_id` INT UNSIGNED DEFAULT NULL,
     `blocked_signed_in` TINYINT(1) NOT NULL DEFAULT 0,
     `browser_time_zone` VARCHAR(64) NULL DEFAULT NULL,
+    `language_id` INT UNSIGNED NULL DEFAULT NULL,
+    `locale_id` INT UNSIGNED NULL DEFAULT NULL,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_session_token` (`token`),
     KEY `idx_session_user` (`user_id`),

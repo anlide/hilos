@@ -454,6 +454,19 @@ final class EntrypointPreludeTest extends TestCase
         if (file_put_contents($track . '/010_' . $change->name . '_down.sql', $change->downSql) === false) {
             $this->fail('Cannot write user language down source');
         }
+        $part = new FrameworkMigrationCatalog()->part('20261128162044802820_HIL-2299_add_session_language', 'session');
+        $change = new FrameworkMigrationPair(
+            'session_language',
+            FrameworkMigrationOrigin::forBodies(FrameworkMigrationOrigin::CHANGE, ['session'], [$part], $part->upSql, $part->downSql),
+            $part->upSql,
+            $part->downSql,
+        );
+        if (file_put_contents($track . '/011_' . $change->name . '.sql', $change->upSql) === false) {
+            $this->fail('Cannot write session language up source');
+        }
+        if (file_put_contents($track . '/011_' . $change->name . '_down.sql', $change->downSql) === false) {
+            $this->fail('Cannot write session language down source');
+        }
     }
 
     private function root(): string

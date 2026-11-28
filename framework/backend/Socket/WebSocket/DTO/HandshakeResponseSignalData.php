@@ -17,6 +17,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\Theme\DTO\ThemeSettingsSignalData;
 use Hilos\Users\AccountStanding;
@@ -152,6 +153,12 @@ use Hilos\Users\AccountStandingResolver;
  * brings the language. The framework decides it where it stamps the response
  * ({@see AbstractAgent::sendHandshakeResponse()}), on every session-state frame, and the
  * connection row remembers the same pair of ids.
+ *
+ * `languageChoice` is the person's own choice that `tabLanguage` was built from (HIL-2299), in the
+ * shape {@see LanguageChoice::toArray()} writes: a guest's from the browser session, a signed-in
+ * person's from the account - the same pair as `currentUser.languageId`/`localeId`. It is handed over
+ * as stored, even when it is not available now and the tab shows another language. The key is
+ * written on every response; null means nothing was chosen or the project lacks the I18N feature.
  */
 final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInterface
 {
@@ -195,6 +202,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
     public const string impersonationPolicy = 'impersonationPolicy';
     public const string themeSettings = 'themeSettings';
     public const string tabLanguage = 'tabLanguage';
+    public const string languageChoice = 'languageChoice';
 
     /**
      * Creates handshake response signal data.
@@ -242,6 +250,9 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
      *     or null before the framework stamp
      * @param ?array<string, mixed> $tabLanguage Language and region of the tab as {@see TabLanguage::toArray()} writes them,
      *     or null without the I18N feature, before the default language has a row, or before the framework stamp
+     * @param ?array{languageId: int, localeId: ?int} $languageChoice Choice the tab's language was built from as
+     *     {@see LanguageChoice::toArray()} writes it, or null when nothing was chosen, without the I18N feature,
+     *     or before the framework stamp
      * @param ?string $selfPhoto Variant URL of the person's published photo, or null for initials
      * @param ?string $selfThemePick Stored theme choice, or null when there is no personal position
      * @param bool $selfThemePickInitialized Whether an account choice was ever saved, including a reset
@@ -270,6 +281,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
         public readonly ?array $impersonationPolicy = null,
         public readonly ?array $themeSettings = null,
         public readonly ?array $tabLanguage = null,
+        public readonly ?array $languageChoice = null,
         public readonly ?string $selfThemePick = null,
         public readonly bool $selfThemePickInitialized = false,
         public readonly ?string $selfTimeZone = null,
@@ -319,6 +331,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -361,6 +374,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -403,6 +417,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -448,6 +463,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -489,6 +505,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -530,6 +547,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -565,6 +583,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -606,6 +625,49 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $tabLanguage,
+            languageChoice: $this->languageChoice,
+        );
+    }
+
+    /**
+     * Returns the same response carrying the language choice the tab's language was built from (HIL-2299).
+     *
+     * A guest's is the pair on the browser session, a signed-in person's the pair on the account; it is
+     * handed over as stored, even when it is not available now. Null is written as it is - nothing was
+     * chosen, or the project lacks the I18N feature.
+     *
+     * @param ?array{languageId: int, localeId: ?int} $languageChoice Choice as {@see LanguageChoice::toArray()} writes it, or null
+     * @return self The same response carrying that choice
+     * @throws InvalidArgumentException When the access-loss reason is unknown or the identity is authenticated
+     */
+    public function withLanguageChoice(?array $languageChoice): self
+    {
+        return new self(
+            accessLossReason: $this->accessLossReason,
+            selfThemePick: $this->selfThemePick,
+            selfThemePickInitialized: $this->selfThemePickInitialized,
+            selfTimeZone: $this->selfTimeZone,
+            selfLanguageId: $this->selfLanguageId,
+            selfLocaleId: $this->selfLocaleId,
+            selfId: $this->selfId,
+            selfName: $this->selfName,
+            selfAdmin: $this->selfAdmin,
+            selfPhoto: $this->selfPhoto,
+            impersonatorId: $this->impersonatorId,
+            impersonatorName: $this->impersonatorName,
+            pendingAck: $this->pendingAck,
+            serverTimeMs: $this->serverTimeMs,
+            pendingAuthStep: $this->pendingAuthStep,
+            codeDelivery: $this->codeDelivery,
+            authMethods: $this->authMethods,
+            passkeyAllowsUnproven: $this->passkeyAllowsUnproven,
+            accountBlocked: $this->accountBlocked,
+            accountStanding: $this->accountStanding,
+            adminViewMode: $this->adminViewMode,
+            impersonationPolicy: $this->impersonationPolicy,
+            themeSettings: $this->themeSettings,
+            tabLanguage: $this->tabLanguage,
+            languageChoice: $languageChoice,
         );
     }
 
@@ -662,6 +724,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $this->impersonationPolicy,
             themeSettings: $this->themeSettings,
             tabLanguage: $this->tabLanguage,
+            languageChoice: $this->languageChoice,
         );
     }
 
@@ -708,6 +771,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
                 self::impersonationPolicy => $this->impersonationPolicy,
                 self::themeSettings => $this->themeSettings,
                 self::tabLanguage => $this->tabLanguage,
+                self::languageChoice => $this->languageChoice,
             ],
         ];
     }
@@ -762,6 +826,10 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
         if ($tabLanguage !== null) {
             $tabLanguage = TabLanguage::fromArray($tabLanguage)->toArray();
         }
+        $languageChoice = self::optionalArray($section, self::languageChoice);
+        if ($languageChoice !== null) {
+            $languageChoice = LanguageChoice::fromArray($languageChoice)->toArray();
+        }
         $accessLossReason = self::requireNullableString($section, self::accessLossReason);
         if ($currentUser === null) {
             return new static(
@@ -778,6 +846,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
                 impersonationPolicy: $impersonationPolicy,
                 themeSettings: $themeSettings,
                 tabLanguage: $tabLanguage,
+                languageChoice: $languageChoice,
             );
         }
 
@@ -806,6 +875,7 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             impersonationPolicy: $impersonationPolicy,
             themeSettings: $themeSettings,
             tabLanguage: $tabLanguage,
+            languageChoice: $languageChoice,
         );
     }
 

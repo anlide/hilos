@@ -154,6 +154,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
             ],
             themeSettings: ['switchingEnabled' => true, 'defaultTheme' => 'dark'],
             tabLanguage: self::tabLanguage(),
+            languageChoice: ['languageId' => 3, 'localeId' => null],
             accessLossReason: $reason,
         );
         $copies = [
@@ -164,6 +165,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
             $frame->withImpersonationPolicy($frame->impersonationPolicy),
             $frame->withThemeSettings($frame->themeSettings),
             $frame->withTabLanguage($frame->tabLanguage),
+            $frame->withLanguageChoice($frame->languageChoice),
             $frame->withSessionContext(self::SERVER_TIME_MS, self::PENDING_AUTH_STEP, self::CODE_DELIVERY, self::AUTH_METHODS, true),
             $frame->withAccessLossReason($reason),
         ];
@@ -347,6 +349,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'impersonationPolicy' => null,
                     'themeSettings' => null,
                     'tabLanguage' => null,
+                    'languageChoice' => null,
                 ],
             ],
             $data->toArray(),
@@ -485,6 +488,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'impersonationPolicy' => null,
                     'themeSettings' => null,
                     'tabLanguage' => null,
+                    'languageChoice' => null,
                 ],
             ],
             $data->toArray(),
@@ -543,6 +547,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'impersonationPolicy' => null,
                     'themeSettings' => null,
                     'tabLanguage' => null,
+                    'languageChoice' => null,
                 ],
             ],
             $data->toArray(),
@@ -587,6 +592,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                 'impersonationPolicy' => null,
                 'themeSettings' => null,
                 'tabLanguage' => null,
+                'languageChoice' => null,
             ],
             $data->toArray()['data'],
         );
@@ -662,6 +668,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                 'impersonationPolicy' => null,
                 'themeSettings' => null,
                 'tabLanguage' => null,
+                'languageChoice' => null,
             ],
             $data->toArray()['data'],
         );
@@ -1075,6 +1082,90 @@ final class HandshakeResponseSignalDataTest extends TestCase
     {
         $payload = new HandshakeResponseSignalData()->withTabLanguage(self::tabLanguage())->toArray();
         unset($payload['data']['tabLanguage'][$member]);
+
+        $this->expectException(InvalidFormatException::class);
+
+        HandshakeResponseSignalData::fromArray($payload);
+    }
+
+    /**
+     * The choice key is written on every response too (HIL-2299): null is "nothing chosen", and a
+     * browser that read a missing key as unchanged would keep the choice of a session it left.
+     */
+    public function testLanguageChoiceKeyIsWrittenOnEveryResponseNullIncluded(): void
+    {
+        $responses = [
+            new HandshakeResponseSignalData(),
+            new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria'),
+            new HandshakeResponseSignalData()->withLanguageChoice(null),
+            new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')->withLanguageChoice(null),
+        ];
+
+        foreach ($responses as $response) {
+            $this->assertArrayHasKey('languageChoice', $response->toArray()['data']);
+            $this->assertNull($response->toArray()['data']['languageChoice']);
+            $this->assertNull(HandshakeResponseSignalData::fromArray($response->toArray())->languageChoice);
+        }
+    }
+
+    public function testLanguageChoiceTravelsInGuestAndSignedInHandshakesAndReadsBack(): void
+    {
+        $guest = new HandshakeResponseSignalData()->withLanguageChoice(['languageId' => 3, 'localeId' => null]);
+        $signedIn = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria', selfLanguageId: 3, selfLocaleId: 11)
+            ->withLanguageChoice(['languageId' => 3, 'localeId' => 11]);
+
+        $this->assertSame(['languageId' => 3, 'localeId' => null], $guest->toArray()['data']['languageChoice']);
+        $this->assertSame(
+            ['languageId' => 3, 'localeId' => null],
+            HandshakeResponseSignalData::fromArray($guest->toArray())->languageChoice,
+        );
+        $this->assertSame(['languageId' => 3, 'localeId' => 11], $signedIn->toArray()['data']['languageChoice']);
+        $this->assertSame(
+            ['languageId' => 3, 'localeId' => 11],
+            HandshakeResponseSignalData::fromArray($signedIn->toArray())->languageChoice,
+        );
+        $this->assertNull($signedIn->withLanguageChoice(null)->languageChoice);
+    }
+
+    public function testLanguageChoiceSurvivesEveryOtherStamp(): void
+    {
+        $data = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')
+            ->withLanguageChoice(['languageId' => 3, 'localeId' => 11])
+            ->withTabLanguage(self::tabLanguage())
+            ->withSessionContext(self::SERVER_TIME_MS, null, self::CODE_DELIVERY, self::AUTH_METHODS, self::PASSKEY_ALLOWS_UNPROVEN)
+            ->withPendingAck(null)
+            ->withAccountBlocked(null)
+            ->withAccountStanding(self::STANDING)
+            ->withAdminViewMode(true)
+            ->withImpersonationPolicy([
+                'viewOnly' => false,
+                'carryAdmin' => true,
+                'allowed' => true,
+                'accountAccess' => false,
+                'blocked' => true,
+                'frozen' => true,
+                'equal' => true,
+            ])
+            ->withThemeSettings(['switchingEnabled' => false, 'defaultTheme' => 'light']);
+
+        $this->assertSame(['languageId' => 3, 'localeId' => 11], $data->languageChoice);
+        $this->assertSame(['languageId' => 3, 'localeId' => 11], HandshakeResponseSignalData::fromArray($data->toArray())->languageChoice);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> Choice nodes the parser refuses */
+    public static function malformedLanguageChoices(): iterable
+    {
+        yield 'no localeId' => [['languageId' => 3]];
+        yield 'no languageId' => [['localeId' => 11]];
+        yield 'string language' => [['languageId' => '3', 'localeId' => null]];
+    }
+
+    /** @param array<string, mixed> $choice Malformed choice node */
+    #[DataProvider('malformedLanguageChoices')]
+    public function testRoundtripRejectsAMalformedLanguageChoiceNode(array $choice): void
+    {
+        $payload = new HandshakeResponseSignalData()->toArray();
+        $payload['data']['languageChoice'] = $choice;
 
         $this->expectException(InvalidFormatException::class);
 

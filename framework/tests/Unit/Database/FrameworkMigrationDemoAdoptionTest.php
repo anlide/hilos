@@ -27,6 +27,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
     /** User stub snapshot the HIL-1924 part was published with; the HIL-2298 part declares the current one. */
     private const string USER_MOMENTS_UP_SHA256 = '9e248877ef4aad87445467fd804516743ebe606c1fcd4e3709b18f559bf311c1';
 
+    /** Session stub snapshot the HIL-1919 part was published with; the HIL-2299 part declares the current one. */
+    private const string SESSION_MOMENTS_UP_SHA256 = '23f447ec772e747c535d9f74208b2c8ff91fd8461341a1745ea0d7fb53ea37ad';
+
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
 
     /** Operation stub snapshot the HIL-1987 parts were published with; later operation parts declare the current one. */
@@ -695,7 +698,9 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 self::assertSame($partKey, $change->parts[0]->key());
                 $source = $catalog->part($changeId, $key);
                 self::assertFalse($source->introducesUnit);
-                self::assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->upPath)),
+                self::assertSame($key === 'session'
+                    ? self::SESSION_MOMENTS_UP_SHA256
+                    : FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->upPath)),
                     $source->afterStubUpSha256);
                 self::assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit($key)->downPath)),
                     $source->afterStubDownSha256);

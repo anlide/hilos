@@ -57,6 +57,12 @@ use Hilos\Database\PhpType;
  * session without a browser. It is not the person's own choice (`hilos_user.time_zone`); a missing
  * or unusable report clears only this column. Server-side only, never part of the browser row.
  *
+ * `language_id` and `locale_id` are the language a guest of this browser chose for itself, and the
+ * region of that language when one was chosen too (HIL-2299); a null `locale_id` means only the
+ * language was chosen. Soft references without a foreign key, as on `hilos_user`: the language
+ * tables exist only with I18N. Written only by the session holder; server-side only, never part of
+ * the browser row.
+ *
  * The five moments are signed epoch milliseconds (HIL-1919) and the application writes each of them:
  * null means no deadline or no wait, and 0 is the epoch rather than absence. A new anonymous row takes
  * `created_at` and `last_seen_at` from one computed moment, because their equality is what says that
@@ -87,6 +93,8 @@ class Session extends Entity
     public const string blocked_user_id = 'blocked_user_id';
     public const string blocked_signed_in = 'blocked_signed_in';
     public const string browser_time_zone = 'browser_time_zone';
+    public const string language_id = 'language_id';
+    public const string locale_id = 'locale_id';
 
     public const string _table = 'hilos_session';
     public const string _primary = self::id;
@@ -111,6 +119,8 @@ class Session extends Entity
         self::blocked_user_id,
         self::blocked_signed_in,
         self::browser_time_zone,
+        self::language_id,
+        self::locale_id,
     ];
 
     public const array _moments = [
@@ -142,6 +152,8 @@ class Session extends Entity
         self::blocked_user_id => PhpType::INTEGER->value,
         self::blocked_signed_in => PhpType::BOOLEAN->value,
         self::browser_time_zone => PhpType::STRING->value,
+        self::language_id => PhpType::INTEGER->value,
+        self::locale_id => PhpType::INTEGER->value,
     ];
 
     public const array _foreign = [
@@ -201,4 +213,6 @@ class Session extends Entity
     public ?int $blocked_user_id = null;
     public bool $blocked_signed_in = false;
     public ?string $browser_time_zone = null;
+    public ?int $language_id = null;
+    public ?int $locale_id = null;
 }

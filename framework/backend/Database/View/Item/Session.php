@@ -39,6 +39,8 @@ use Hilos\HilosException;
  * @property-read ?int $blockedUserId Blocked account this browser lost or was refused, or null when it holds no such card
  * @property-read bool $blockedSignedIn Whether that card threw a signed-in browser out (true) or refused a sign-in (false)
  * @property-read ?string $browserTimeZone IANA time zone the browser named on its last connection, or null when it named none usable
+ * @property-read ?int $languageId Language a guest of this browser chose, or null when none was chosen
+ * @property-read ?int $localeId Region of that language a guest chose, or null when only the language or nothing was
  * @property-read SessionActions $actions Actions for write operations on this session
  */
 class Session extends DbItem
@@ -75,6 +77,8 @@ class Session extends DbItem
             ObjectSession::blockedUserId => $this->_object->blockedUserId,
             ObjectSession::blockedSignedIn => $this->_object->blockedSignedIn,
             ObjectSession::browserTimeZone => $this->_object->browserTimeZone,
+            ObjectSession::languageId => $this->_object->languageId,
+            ObjectSession::localeId => $this->_object->localeId,
             default => parent::__get($name),
         };
     }

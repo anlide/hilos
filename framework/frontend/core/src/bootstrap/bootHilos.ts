@@ -52,6 +52,7 @@ import { bindAdminAccess } from '../session/adminAccess.js'
 import { bindImpersonation } from '../session/impersonation.js'
 import { bindSignOut } from '../session/signOut.js'
 import { bindBrowserLanguages } from '../language/browserLanguages.js'
+import { bindLanguageChoiceState } from '../language/languageChoiceState.js'
 import { bindTabLanguageState } from '../language/tabLanguageState.js'
 import { bindThemeState } from '../theme/themeState.js'
 import { bindTimeZoneState } from '../timeZone/timeZoneState.js'
@@ -159,6 +160,9 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // response names it, and a project without I18N is told null, which leaves the
   // document's lang as the page was served.
   bindTabLanguageState(config.connection)
+  // The choice that language was built from, which the language window marks,
+  // and the door a guest's choice leaves by. No option either.
+  bindLanguageChoiceState(config.connection, config.actions)
   // Languages requested by the browser, used for menu and modal suggestions.
   // Read immediately and updated on 'languagechange'; no option, like tab language.
   bindBrowserLanguages()

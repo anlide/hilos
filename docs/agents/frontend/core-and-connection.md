@@ -318,6 +318,10 @@ the erase cannot honor would be a lie in the list. It is dealt with on the serve
 half of the erase, which ends this browser's session and hands it a new one — so
 the cookie value does change, by the same rotation machinery a sign-in uses.
 
+A guest's choice of language is not a browser value either: it is kept on the
+server's session row, so the same half of the erase, the new session, takes it
+away ([language-and-region.md](../architecture/language-and-region.md#a-persons-choice)).
+
 Nothing here is read at render time. A declaration is data and the sweep is a
 click handler, which is what lets `/privacy` be prerendered with the erase block
 whole and inert until the SPA mounts.

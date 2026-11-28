@@ -80,7 +80,7 @@ Take the first rung that fits, top down:
    that language for everyone, a signed-in person included
    ([On A Language Address](#on-a-language-address)).
 2. **The person's own choice.** For a guest, the choice made in this browser
-   (not in the code yet — HIL-2299); for a signed-in person, the language of
+   (`hilos_session.language_id`); for a signed-in person, the language of
    the account (`hilos_user.language_id`).
 3. **The browser.** The first available language of `Accept-Language`, taken by
    weight.
@@ -113,7 +113,7 @@ fits, top down:
 
 1. The person's chosen variant of this language, when it is available. The
    choice reaches the ladder later, as on rung 2 of the language ladder:
-   a guest's (not in the code yet — HIL-2299), an account's (`hilos_user.locale_id`).
+   a guest's (`hilos_session.locale_id`), an account's (`hilos_user.locale_id`).
 2. The variant of this language for the country of the connection.
 3. The first available variant of this language that the browser names.
 4. The countryless locale of this language, when it is available.
@@ -152,10 +152,23 @@ Where a choice lives:
 
 - **A guest:** the choice lives in this browser — a reload and a new tab keep
   it, the other tabs of this browser follow it, and another browser starts
-  from the ladders (not in the code yet — HIL-2299).
+  from the ladders. It is kept on the browser's session row,
+  `hilos_session.language_id` and, when a variant was chosen,
+  `hilos_session.locale_id`, so it survives a closed tab and a restarted daemon.
+  The browser changes it through the `hilos_guest_language_choice` action with
+  `{languageId, localeId}`, sent to the sessions library, the row's only writer;
+  a signed-in tab is refused there, and so is a choice that is not
+  [available](#what-is-available), in the same words as the account's. The same
+  choice again writes nothing and is still answered. A choice is activity of the
+  session: it moves `last_seen_at` and the expiry as a handshake does, so the
+  weekly sweep of browsers that never came back leaves a browser that chose its
+  language on its only visit. After the write the library restates the session to
+  every tab of it on every master, and each tab receives a new handshake response
+  with its new language. The choice lives as long as the session does, with no
+  sweep of its own; "Erase" on /privacy ends the session and hands the browser a
+  new one, and the choice goes with the old row.
   The server knows a guest's choice for every tab, because it needs it to move
-  tabs, to record the choice at sign-up and to write a letter
-  (not in the code yet — HIL-2299).
+  tabs, to record the choice at sign-up and to write a letter.
 - **A signed-in person:** the choice lives in the account — `hilos_user.language_id`
   and, when a variant was chosen, `hilos_user.locale_id`. The browser changes it through
   the `hilos_language_choice` action with `{languageId, localeId}`. Each handshake response
@@ -164,6 +177,23 @@ Where a choice lives:
   All of that person's tabs, on every device and every node, switch at once
   and without a reload, by the same path the theme takes; see [theme.md](theme.md).
   The check of that path on a cluster — HIL-2320.
+
+Every handshake response carries `data.languageChoice`, `{languageId, localeId}`
+or null: the choice the tab's language was built from — a guest's from the
+session row, a signed-in person's from the account, the same pair as
+`currentUser.languageId` and `currentUser.localeId`. It is handed over as
+stored, even when it is not available now and the tab shows another language;
+null means nothing was chosen or the project lacks the I18N feature. A signed-in
+person's session row may still hold a guest choice; it is not read. The mark of
+the language window moves by this frame of the server, not by the press
+(not in the code yet — HIL-2304).
+
+In the browser the core reads the node off every response of the current socket
+and publishes it as `hilosLanguageChoice` from `@hilos/core`, one for a guest
+and a signed-in person alike: it is what the window marks
+(not in the code yet — HIL-2304). A response without the node or with a
+malformed one keeps the last answer. A guest's choice is sent with
+`sendHilosGuestLanguageChoice()`; success applies nothing in the browser.
 
 Sign-in, sign-up and sign-out follow this table
 (not in the code yet — HIL-2305).
@@ -306,7 +336,7 @@ browser when a locale of the language it names is
 its language and its country switched on — or the language's countryless
 locale, rungs 3 and 4 of [the region ladder](#the-region-ladder). It also
 reaches a tab from the person's choice
-(not in the code yet — HIL-2298, HIL-2299, HIL-2304). A stand's browser names
+(not in the code yet — HIL-2298, HIL-2304). A stand's browser names
 `en-US` or `en-GB`, and the stand keeps the countries `us` and `gb` switched
 off, so a stand's tab writes in the formats of the countryless `en` locale. An
 administrator's edit of a locale's formats reaches an open tab with that tab's
@@ -459,7 +489,6 @@ retells this rule for the code that orders a send; this section is the canon.
 
 These keys are pointers to later work, not implementation markers:
 
-- What carries a guest's choice in the browser — HIL-2299.
 - When switching a country off reaches the open tabs — HIL-2315.
 - The region and the translation of letters — HIL-2281.
 - Translation of the interface and a preview of a switched-off language —

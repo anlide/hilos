@@ -1,0 +1,16 @@
+{
+    "format": 1,
+    "id": "20261128162044802820_HIL-2299_add_session_language",
+    "parts": [
+        {
+            "unit": "session",
+            "up": "add_session_language.sql",
+            "down": "add_session_language_down.sql",
+            "requires": [
+                {"changeId": "20261109120150360881_HIL-1919_session_moments", "unit": "session"}
+            ],
+            "afterStubUpSha256": "5edafd5b167293850234e64adf061d09f1bbbd11011d059f84031fc7cf93f090",
+            "afterStubDownSha256": "266759368da3c7656ed84f4435275d2a140c539aea98a2165606e465d3f12128"
+        }
+    ]
+}

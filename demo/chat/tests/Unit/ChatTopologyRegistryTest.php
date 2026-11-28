@@ -293,6 +293,7 @@ use Hilos\Auth\Session\DTO\BrowserEraseActionDTO;
 use Hilos\Auth\Session\DTO\DeferredSessionCarryoverHandoverSignalData;
 use Hilos\Auth\Session\DTO\DismissAccountBlockedActionDTO;
 use Hilos\Auth\Session\DTO\DismissSessionAckActionDTO;
+use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\DismissSessionToastActionDTO;
 use Hilos\Auth\Session\DTO\ImpersonateRequestSignalData;
 use Hilos\Auth\Session\DTO\ImpersonateStopActionDTO;
@@ -2924,6 +2925,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_TOAST_READING => HilosAgentType::HILOS_SESSIONS_LIBRARY,
             HilosSignalConstants::HILOS_OAUTH_RESUME => HilosAgentType::HILOS_SESSIONS_LIBRARY,
             HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL => HilosAgentType::HILOS_SESSIONS_LIBRARY,
+            HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE => HilosAgentType::HILOS_SESSIONS_LIBRARY,
             NotificationAction::MARK_READ => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
             NotificationAction::MARK_ALL_READ => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
             NotificationPreferenceAction::CHANNEL_SET => HilosAgentType::HILOS_NOTIFICATIONS_LIBRARY,
@@ -3037,6 +3039,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_TOAST_READING => SessionToastReadingActionDTO::class,
             HilosSignalConstants::HILOS_OAUTH_RESUME => OAuthResumeActionDTO::class,
             HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL => ProfileFlowCancelActionDTO::class,
+            HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE => GuestLanguageChoiceActionDTO::class,
             NotificationAction::MARK_READ => NotificationMarkReadPayloadDTO::class,
             NotificationAction::MARK_ALL_READ => NotificationMarkAllReadPayloadDTO::class,
             NotificationPreferenceAction::CHANNEL_SET => NotificationChannelPreferenceActionDTO::class,

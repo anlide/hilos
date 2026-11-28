@@ -411,6 +411,12 @@ export {
   type HilosTabLanguage,
 } from '../language/tabLanguageState.js'
 export {
+  bindLanguageChoiceState,
+  hilosLanguageChoice,
+  sendHilosGuestLanguageChoice,
+  type HilosLanguageChoice,
+} from '../language/languageChoiceState.js'
+export {
   bindBrowserLanguages,
   hilosBrowserLanguages,
   readBrowserLanguages,

@@ -76,6 +76,7 @@ use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\BrowserLanguages;
+use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\LanguageAddresses;
 use Hilos\I18n\TabLanguageLadder;
@@ -616,16 +617,18 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * installation can deliver a one-time code at all, the sign-in methods it offers and
      * whether a passkey may start an account on an unconfirmed address, the success ack
      * the socket still owes, the "Access closed" card the session holds, the standing of the
-     * person the session acts as, whether this node is in the admin view mode, and the language
-     * and the region the tab shows (HIL-486, HIL-422, HIL-830, HIL-427, HIL-1105, HIL-289,
-     * HIL-945, HIL-1253, HIL-109).
+     * person the session acts as, whether this node is in the admin view mode, the language and
+     * the region the tab shows, and the person's own language choice they were built from
+     * (HIL-486, HIL-422, HIL-830, HIL-427, HIL-1105, HIL-289, HIL-945, HIL-1253, HIL-109, HIL-2299).
      *
      * The language and the region are decided here for each tab on every session-state frame -
      * connecting, signing in, signing out, a re-sent state - and written on the tab's connection
      * row before the response leaves ({@see settleTabLanguage()}). They are decided with the
-     * choice of an authenticated person (HIL-2298), what the tab's browser asked for (HIL-2309),
+     * choice of an authenticated person (HIL-2298) or, for a guest, the choice kept on its browser
+     * session (HIL-2299), what the tab's browser asked for (HIL-2309),
      * the country of its connection (HIL-2311) and the language of the address of its page (HIL-2313),
-     * which the row remembers from the moment the tab connected. Neither deciding them nor a write
+     * which the row remembers from the moment the tab connected. A project without the I18N feature has
+     * no choice to hand over, a person's or a guest's. Neither deciding them nor a write
      * of them the row cannot take now fails the response: a tab that cannot be told its language
      * is told null.
      *
@@ -672,7 +675,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         } elseif ($state->userId === null) {
             DataExportGroup::leave($acceptKey, $this->getAgentSignalSource());
         }
-        $tabLanguage = $this->settleTabLanguage($acceptKey, $state, $identity->selfLanguageId, $identity->selfLocaleId);
+        $choice = $this->ownLanguageChoice($identity, $state);
+        $tabLanguage = $this->settleTabLanguage($acceptKey, $state, $choice?->languageId, $choice?->localeId);
 
         $this->sendToUser(
             $signalName,
@@ -692,8 +696,39 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
                 ->withAdminViewMode(Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true)
                 ->withImpersonationPolicy(ImpersonationPolicySignalData::current()->toArray())
                 ->withThemeSettings(ThemeSettingsSignalData::current()->toArray())
-                ->withTabLanguage($tabLanguage?->toArray()),
+                ->withTabLanguage($tabLanguage?->toArray())
+                ->withLanguageChoice($choice?->toArray()),
         );
+    }
+
+    /**
+     * Reads the person's own language choice: a signed-in person's off the account, a guest's off
+     * this browser's session row (HIL-2299). The session row of a signed-in person is not read.
+     *
+     * The pair is handed over as stored: a language switched off or deleted since still reads as the
+     * one that was chosen, and the ladder that receives it finds it unavailable and goes down.
+     *
+     * @param HandshakeResponseSignalData $identity Who the session is, as handshakeIdentity() builds it
+     * @param SessionStateSignalData $state Session state frame the response answers
+     * @return ?LanguageChoice Stored choice, or null when nothing was chosen or the project lacks the I18N feature
+     * @throws DatabaseException When the session row cannot be read
+     * @throws LogicException When the session collection is not configured
+     * @throws InvalidArgumentException When the session row read does not match its collection
+     */
+    private function ownLanguageChoice(HandshakeResponseSignalData $identity, SessionStateSignalData $state): ?LanguageChoice
+    {
+        if (!Hilos::hasFeature(HilosFeature::I18N)) {
+            return null;
+        }
+        if ($identity->selfId !== null) {
+            return $identity->selfLanguageId === null ? null : new LanguageChoice($identity->selfLanguageId, $identity->selfLocaleId);
+        }
+        $session = Hilos::$db->sessions->findByToken($state->sessionToken);
+        if ($session?->languageId === null) {
+            return null;
+        }
+
+        return new LanguageChoice($session->languageId, $session->localeId);
     }
 
     /**

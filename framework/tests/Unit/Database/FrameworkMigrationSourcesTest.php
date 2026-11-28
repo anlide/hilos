@@ -85,6 +85,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
                 '20261109120150360881_HIL-1919_session_moments/session',
                 '20261110024242374685_HIL-1924_people_moments/user',
                 '20261127144500000000_HIL-2298_add_user_language/user',
+                '20261128162044802820_HIL-2299_add_session_language/session',
             ],
             array_map(
                 static fn (FrameworkMigrationPart $part): string => $part->key(),
@@ -122,6 +123,10 @@ final class FrameworkMigrationSourcesTest extends TestCase
         $catalog->verifyCurrentStubs($units);
     }
 
+    /**
+     * The session stub has moved on since (HIL-2299): the session part keeps the snapshot it was
+     * published with, and the chain goes on in the part that adds the guest's language choice.
+     */
     public function testRealSessionMomentsCarryBothPartsInTheirChainsWithCurrentStubHashes(): void
     {
         $schema = new FrameworkSchemaCatalog();
@@ -135,9 +140,25 @@ final class FrameworkMigrationSourcesTest extends TestCase
         foreach ([$session, $circle] as $part) {
             $this->assertFalse($part->introducesUnit);
             $unit = $schema->unit($part->unit);
-            $this->assertSame(FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->upPath)), $part->afterStubUpSha256);
+            $this->assertSame(
+                $part->unit === 'session'
+                    ? '23f447ec772e747c535d9f74208b2c8ff91fd8461341a1745ea0d7fb53ea37ad'
+                    : FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->upPath)),
+                $part->afterStubUpSha256,
+            );
             $this->assertSame(FrameworkMigrationOrigin::bodyHash(file_get_contents($unit->downPath)), $part->afterStubDownSha256);
         }
+        $language = $catalog->part('20261128162044802820_HIL-2299_add_session_language', 'session');
+        $this->assertSame([$change . '/session'], $language->requires);
+        $this->assertFalse($language->introducesUnit);
+        $this->assertSame(
+            FrameworkMigrationOrigin::bodyHash(file_get_contents($schema->unit('session')->upPath)),
+            $language->afterStubUpSha256,
+        );
+        $this->assertSame(
+            FrameworkMigrationOrigin::bodyHash(file_get_contents($schema->unit('session')->downPath)),
+            $language->afterStubDownSha256,
+        );
         $catalog->verifyCurrentStubs(['session', 'verifier_circle']);
     }
 

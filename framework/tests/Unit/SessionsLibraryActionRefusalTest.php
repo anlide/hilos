@@ -9,6 +9,7 @@ use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\DTO\BrowserEraseActionDTO;
 use Hilos\Auth\Session\DTO\DismissAccountBlockedActionDTO;
 use Hilos\Auth\Session\DTO\DismissSessionAckActionDTO;
+use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\ImpersonateStopActionDTO;
 use Hilos\Auth\Session\DTO\LogoutActionDTO;
 use Hilos\Auth\Session\DTO\SessionEndActionDTO;
@@ -90,6 +91,7 @@ final class SessionsLibraryActionRefusalTest extends TestCase
             'dismiss ack' => [HilosSignalConstants::HILOS_DISMISS_SESSION_ACK, new DismissSessionAckActionDTO()],
             'dismiss blocked card' => [HilosSignalConstants::HILOS_DISMISS_ACCOUNT_BLOCKED, new DismissAccountBlockedActionDTO()],
             'impersonate stop' => [HilosSignalConstants::HILOS_IMPERSONATE_STOP, new ImpersonateStopActionDTO()],
+            'guest language choice' => [HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE, new GuestLanguageChoiceActionDTO(1, null)],
         ];
     }
 

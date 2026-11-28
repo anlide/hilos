@@ -116,6 +116,13 @@ const timeZoneValues = [
 /** The tab's language and region, shared by the base. */
 const tabLanguageValues = ['bindTabLanguageState', 'hilosTabLanguage']
 const tabLanguageTypes = ['HilosLocaleFormats', 'HilosTabLanguage']
+/** The choice that language was built from, and the guest's way to make one. */
+const languageChoiceValues = [
+  'bindLanguageChoiceState',
+  'hilosLanguageChoice',
+  'sendHilosGuestLanguageChoice',
+]
+const languageChoiceTypes = ['HilosLanguageChoice']
 const languageMenuValues = [
   'bindBrowserLanguages',
   'countryFlag',
@@ -1297,6 +1304,9 @@ describe('core public entries', () => {
     for (const name of tabLanguageValues) {
       expect(base, name).toHaveProperty(name)
     }
+    for (const name of languageChoiceValues) {
+      expect(base, name).toHaveProperty(name)
+    }
     for (const name of languageMenuValues) {
       expect(base, name).toHaveProperty(name)
     }
@@ -1601,6 +1611,11 @@ describe('core public entries', () => {
     for (const name of [...tabLanguageValues, ...tabLanguageTypes]) {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(tabLanguageExports.get(name))
+    }
+    const languageChoiceExports = exportsOf('language/languageChoiceState.ts')
+    for (const name of [...languageChoiceValues, ...languageChoiceTypes]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(languageChoiceExports.get(name))
     }
     const browserLanguagesExports = exportsOf('language/browserLanguages.ts')
     for (const name of [

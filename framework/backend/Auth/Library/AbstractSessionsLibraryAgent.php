@@ -138,6 +138,7 @@ use Hilos\Auth\Session\DTO\DeferredSessionCarryoverHandoverSignalData;
 use Hilos\Auth\Session\DTO\DismissAccountBlockedActionDTO;
 use Hilos\Auth\Session\DTO\DismissSessionAckActionDTO;
 use Hilos\Auth\Session\DTO\DismissSessionToastActionDTO;
+use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\ImpersonateRequestSignalData;
 use Hilos\Auth\Session\DTO\ImpersonateStopActionDTO;
 use Hilos\Auth\Session\DTO\LogoutActionDTO;
@@ -231,6 +232,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Country\IpCountryFile;
 use Hilos\I18n\I18nTestCommandConstants;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Legal\Exception\LegalException;
 use Hilos\Notification\Library\AbstractNotificationsLibraryAgent;
 use Hilos\Pages\Users\AbstractHilosUserPage;
@@ -333,6 +335,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
     /** Refusal of a write over an account folded into another one (HIL-1199). */
     public const string MERGED_ACCOUNT_REFUSED_MESSAGE = 'This account was merged into another one';
+
+    /** Refusal of a guest's language choice from a signed-in tab: the account keeps that one (HIL-2299). */
+    public const string GUEST_LANGUAGE_SIGNED_IN_MESSAGE = 'A signed-in person chooses the language for the account';
 
     /** Refusal of sign-in and ordinary actions of an account whose erasure has begun (HIL-1939). */
     public const string ERASING_ACCOUNT_REFUSED_MESSAGE = 'This account is being deleted.';
@@ -611,6 +616,12 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * {@see HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL} is the Discard of a profile window
      * (HIL-1182), and authenticated for the same reason: the flow it ends was started by the
      * signed-in person, and the record it takes away is this session's.
+     *
+     * {@see HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE} is a guest choosing the language of
+     * this browser (HIL-2299), and it passes both halves the way the erase does: the right it needs
+     * is no stronger than having a session - the person choosing is nobody yet - and what it writes
+     * is the session row this library holds. A signed-in tab is refused here: its choice is the
+     * account's.
      */
     public const array AGENT_ACTIONS = [
         HilosSignalConstants::HILOS_LOGOUT => LogoutActionDTO::class,
@@ -625,6 +636,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_TOAST_READING => SessionToastReadingActionDTO::class,
         HilosSignalConstants::HILOS_OAUTH_RESUME => OAuthResumeActionDTO::class,
         HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL => ProfileFlowCancelActionDTO::class,
+        HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE => GuestLanguageChoiceActionDTO::class,
     ];
 
     /** Actions that require an authenticated user in the acting session. */
@@ -3932,6 +3944,81 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
+     * Remembers the language a guest chose for this browser, and moves every tab of it there (HIL-2299).
+     *
+     * The pair goes onto the session row, which this library alone writes; whose row it is comes from
+     * the pressing tab's own session, never from the payload. A signed-in session is refused - its
+     * choice is the account's - and so is a pair nobody may choose now, with the words of
+     * {@see LanguageChoiceAvailability}: the row stays as it was and no tab is told anything. The same
+     * pair again writes nothing, but is still answered, so a second press is harmless.
+     *
+     * A choice is activity of the session: the row is touched as on a handshake, so a browser that
+     * chose its language on its only visit is not swept as one that never came back. Then the session
+     * is re-published the way {@see republishSessionAck()} does it - the other tabs without an answer,
+     * the pressing one with it - and each tab receives a new handshake response that carries the choice
+     * and the tab language built from it. There is no transaction: one row is written, and the frame
+     * leaves through {@see Database::afterCommit()} at once. A token no session answers to has no tab to
+     * tell; the dispatcher's own acknowledgement answers the press then.
+     *
+     * @param string $sessionToken Session cookie token of the browser that chose
+     * @param string $acceptKey Accept key of the connection that pressed
+     * @param GuestLanguageChoiceActionDTO $dto Chosen language and, optionally, its region
+     * @param ?string $requestId Request id of the action waiting on this ending, or null when nobody waits
+     * @param string $action Action name the state frame answers
+     * @throws ValidationException When the session is signed in, or the choice is not available
+     * @throws InvalidArgumentException When the state frame cannot be named
+     * @throws HilosException On database or runtime failure
+     */
+    private function chooseGuestLanguage(
+        string $sessionToken,
+        string $acceptKey,
+        GuestLanguageChoiceActionDTO $dto,
+        ?string $requestId,
+        string $action,
+    ): void {
+        $session = Hilos::$db->sessions->findByToken($sessionToken);
+        if ($session === null) {
+            return;
+        }
+        if ($session->userId !== null) {
+            throw new ValidationException(self::GUEST_LANGUAGE_SIGNED_IN_MESSAGE);
+        }
+
+        $session->actions->setLanguage($dto->languageId, $dto->localeId);
+        $session->actions->touch();
+
+        $ack = $this->sessionPendingAck($session);
+        $step = $this->pendingAuthStepFor($session);
+        $answered = $requestId !== null ? $acceptKey : null;
+        $others = array_values(array_filter(
+            $this->sessionConnectionKeys($sessionToken),
+            static fn (string $key): bool => $key !== $answered,
+        ));
+        if ($others !== []) {
+            $this->publishSessionState(new SessionStateSignalData(
+                sessionToken: $sessionToken,
+                sessionId: $session->id,
+                userId: $session->userId,
+                acceptKeys: $others,
+                pendingAck: $ack,
+                pendingAuthStep: $step,
+            ));
+        }
+        if ($answered !== null) {
+            $this->publishSessionState(new SessionStateSignalData(
+                sessionToken: $sessionToken,
+                sessionId: $session->id,
+                userId: $session->userId,
+                acceptKeys: [$answered],
+                pendingAck: $ack,
+                pendingAuthStep: $step,
+                requestId: $requestId,
+                action: $action,
+            ));
+        }
+    }
+
+    /**
      * Takes the "Access closed" card down in every tab of a browser: its Sign out button (HIL-289).
      *
      * Shaped like {@see clearSessionAck()}: the mark on the row is lowered and the frame that
@@ -5891,6 +5978,14 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidActionPayloadException($action, DismissSessionAckActionDTO::class, $dto);
                 }
                 $this->clearSessionAck($sessionToken, $acceptKey, $this->currentActionRequestId(), $action);
+
+                return null;
+
+            case HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE:
+                if (!$dto instanceof GuestLanguageChoiceActionDTO) {
+                    throw new InvalidActionPayloadException($action, GuestLanguageChoiceActionDTO::class, $dto);
+                }
+                $this->chooseGuestLanguage($sessionToken, $acceptKey, $dto, $this->currentActionRequestId(), $action);
 
                 return null;
 

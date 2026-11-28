@@ -43,6 +43,7 @@ use Hilos\Auth\SecondFactor\SecondFactorTrustRestrictionSweep;
 use Hilos\Auth\Session\DTO\AccountBlockChangedSignalData;
 use Hilos\Auth\Session\DTO\DeferredSessionCarryoverHandoverSignalData;
 use Hilos\Auth\Session\DTO\DismissAccountBlockedActionDTO;
+use Hilos\Auth\Session\DTO\GuestLanguageChoiceActionDTO;
 use Hilos\Auth\Session\DTO\ImpersonateRequestSignalData;
 use Hilos\Auth\Session\DTO\ProfileFlowCancelActionDTO;
 use Hilos\Auth\Session\DTO\ProfileFlowsSignalData;
@@ -1873,6 +1874,14 @@ final class HilosSignalConstants
      * flow left on this session, so clear it from every socket of the session (HIL-422).
      */
     public const string HILOS_DISMISS_SESSION_ACK = 'hilos_dismiss_session_ack';
+
+    /**
+     * Client → sessions library (page-independent): remember this browser's language and,
+     * optionally, its region for a guest (HIL-2299).
+     *
+     * @see GuestLanguageChoiceActionDTO Browser choice without identity fields
+     */
+    public const string HILOS_GUEST_LANGUAGE_CHOICE = 'hilos_guest_language_choice';
 
     /**
      * Client → sessions library (page-independent): the person pressed Sign out on the "Access
