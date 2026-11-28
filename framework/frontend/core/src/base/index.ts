@@ -774,6 +774,7 @@ export {
   hilosProfileSectionIcon,
   hilosProfileSectionId,
   type HilosProfileBinding,
+  type HilosProfileLanguageLine,
   type HilosProfilePageContext,
   type HilosProfileRootStore,
 } from '../profile/profileRoot.js'

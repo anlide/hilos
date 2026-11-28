@@ -198,6 +198,11 @@ guest's tab `hilos_guest_language_choice`, as `sendHilosGuestLanguageChoice()`
 does. Success applies nothing in the browser. A row that shows a country
 chooses that variant; a row without one chooses the language alone.
 
+The profile's Language row reads `hilosLanguageChoice` and shows the native
+name and the country of the chosen variant; with no choice in force it shows
+the tab's language marked as automatic; Change opens the shell's window
+(`openLanguageWindow`).
+
 Sign-in, sign-up and sign-out follow this table
 (not in the code yet — HIL-2305).
 

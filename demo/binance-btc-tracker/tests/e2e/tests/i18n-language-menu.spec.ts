@@ -142,6 +142,46 @@ test('the header language menu reflects browser languages and updates live on co
   })
 })
 
+test("a signed-in person's profile shows the account's language and region, and Change opens the language window", async ({
+  page,
+  i18n,
+}) => {
+  await i18n.exampleInstallation()
+  await switchCountryOn('gb')
+  i18n.defer(() => switchCountryOff('gb'))
+  await createTestUser(expect, page, {
+    languageCode: 'en',
+    localeCode: 'en-GB',
+  })
+  await gotoPage(expect, page, '/profile', PAGE_READY)
+
+  const simpleWindow = page.getByRole('dialog', {
+    name: 'Language',
+    exact: true,
+  })
+  const anyWindow = page.getByRole('dialog')
+
+  await test.step("The Language row shows the account's language and region", async () => {
+    await expect(page.getByTestId('profile-language')).toHaveText(
+      'English · United Kingdom',
+    )
+  })
+
+  await test.step('Change opens the language window in its simple view', async () => {
+    await page.getByTestId('profile-language-change').click()
+    await expect(simpleWindow).toBeVisible()
+    await expect(
+      page.getByTestId('language-window-language-en'),
+    ).toHaveAttribute('aria-current', 'true')
+  })
+
+  await test.step('Closing returns focus to Change', async () => {
+    await page.keyboard.press('Escape')
+    await expect(anyWindow).toHaveCount(0)
+    await expect(page.getByTestId('profile-language-change')).toBeFocused()
+  })
+})
+
 test("a guest's choice moves this browser's tabs at once and survives a reload and a new tab", async ({
   context,
   page,

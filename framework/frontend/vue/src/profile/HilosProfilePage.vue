@@ -1,4 +1,4 @@
-<!-- The profile root (HIL-1169): the person's own line, the Account rows (Name, Email, Time zone, Theme), the shared profile head and the danger zone. -->
+<!-- The profile root (HIL-1169): the person's own line, the Account rows (Name, Email, Language, Time zone, Theme), the shared profile head and the danger zone. Change on Language opens the shell's language window. -->
 <script setup lang="ts">
 import {
   computedSignal,
@@ -9,6 +9,7 @@ import {
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   hilosImpersonation,
   hilosSignedIn,
+  openLanguageWindow,
   HILOS_PROFILE_ROOT_COPY as COPY,
   type HilosProfileBinding,
   type HilosProfilePageContext,
@@ -32,6 +33,7 @@ root.start()
 const signedIn = useSignal(root.signedIn)
 const verifiedEmail = useSignal(root.verifiedEmail)
 const theme = useSignal(root.theme)
+const language = useSignal(root.language)
 const timeZone = useSignal(root.timeZone)
 const impersonation = useSignal(hilosImpersonation)
 const themeOpen = ref(false)
@@ -61,6 +63,12 @@ onUnmounted(() => {
   email.dispose()
   timeZonePicker.dispose()
 })
+
+function openLanguage(): void {
+  if (hilosSignedIn.get() && hilosImpersonation.get() === null) {
+    openLanguageWindow()
+  }
+}
 
 function openTimeZone(): void {
   if (hilosSignedIn.get() && hilosImpersonation.get() === null) {
@@ -114,6 +122,37 @@ function openTimeZone(): void {
           @click="email.open(verifiedEmail)"
           >{{ COPY.change }}</LoadingButton
         >
+      </div>
+      <div
+        v-if="language"
+        class="d-flex align-items-center gap-3 py-3 border-bottom"
+        data-id="profile-language-row"
+      >
+        <i
+          class="bi bi-translate fs-5 text-body-secondary"
+          aria-hidden="true"
+        ></i>
+        <div class="flex-grow-1 text-break">
+          <div class="fw-semibold small">{{ COPY.language }}</div>
+          <div class="small text-body-secondary" data-id="profile-language">
+            <span :lang="language.languageCode">{{ language.name }}</span
+            ><template v-if="language.detail">
+              · {{ language.detail }}</template
+            >
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-outline-secondary btn-sm"
+          :disabled="impersonation !== null"
+          :aria-describedby="
+            impersonation ? HILOS_IMPERSONATION_STRIP_TEXT_ID : undefined
+          "
+          data-id="profile-language-change"
+          @click="openLanguage"
+        >
+          {{ COPY.change }}
+        </button>
       </div>
       <div
         class="d-flex align-items-center gap-3 py-3 border-bottom"

@@ -2,6 +2,18 @@
 // and catalog navigation on every profile page.
 import { type ActionLifecycle } from '../connection/actionLifecycle.js'
 import { type HilosConnection } from '../connection/HilosConnection.js'
+import {
+  hilosAvailableLanguages,
+  type HilosAvailableLanguage,
+} from '../language/availableLanguages.js'
+import {
+  hilosLanguageChoice,
+  type HilosLanguageChoice,
+} from '../language/languageChoiceState.js'
+import {
+  hilosTabLanguage,
+  type HilosTabLanguage,
+} from '../language/tabLanguageState.js'
 import { HilosPages } from '../routing/hilosPages.js'
 import { sessionUserId } from '../session/sessionScope.js'
 import { type ScopeManager } from '../state/ScopeManager.js'
@@ -46,6 +58,7 @@ export const HILOS_PROFILE_ROOT_COPY = {
   account: 'Account',
   name: 'Name',
   email: 'Email',
+  language: 'Language',
   timeZone: 'Time zone',
   theme: 'Theme',
   automatic: 'automatic',
@@ -96,6 +109,80 @@ export function hilosProfileSectionId(page: string): string {
   return `profile-${page.replace(SECTION_PAGE_PREFIX, '').replaceAll('_', '-')}`
 }
 
+/**
+ * The Language row. `name` is the language's own name, or its code when the
+ * list has no row for it. `languageCode` is that name's `lang`. `detail` is
+ * the country of the chosen variant, `HILOS_PROFILE_ROOT_COPY.automatic` when
+ * no choice is in effect, or null when only a language was chosen or the
+ * variant names no country.
+ */
+export interface HilosProfileLanguageLine {
+  /** The language's own name, or its code when the list has no row for it. */
+  readonly name: string
+  /** The code the name is written in, for the name's `lang`. */
+  readonly languageCode: string
+  /**
+   * The country of the chosen variant,
+   * `HILOS_PROFILE_ROOT_COPY.automatic` when no choice is in effect, or null
+   * when only a language was chosen or the variant names no country.
+   */
+  readonly detail: string | null
+}
+
+/**
+ * Resolve the Language row from the person's choice, not from the language
+ * picked for the tab. A choice still in the list keeps that language and the
+ * country of its variant — or no country, when the variant is gone or has
+ * none. With no choice, or a chosen language missing from the list, the row
+ * names the tab's language and marks it automatic. The sample is `current`
+ * of `resolveLanguageMenu`, where a tab language missing from the list is
+ * named by its code; here the choice comes first and the tab is only the
+ * fallback.
+ *
+ * Exported for the core tests. It does not leave through `@hilos/core/base`.
+ *
+ * @param choice The person's stored choice, or null when nothing was chosen.
+ * @param tab The tab's language, or null before it arrives or without I18N.
+ * @param languages Languages available now, or null before the list arrives.
+ * @returns The row, or null when the tab or the list has not arrived.
+ */
+export function resolveProfileLanguage(
+  choice: HilosLanguageChoice | null,
+  tab: HilosTabLanguage | null,
+  languages: readonly HilosAvailableLanguage[] | null,
+): HilosProfileLanguageLine | null {
+  if (tab === null || languages === null) {
+    return null
+  }
+
+  const chosen =
+    choice === null
+      ? undefined
+      : languages.find((language) => language.id === choice.languageId)
+
+  if (choice !== null && chosen !== undefined) {
+    return {
+      name: chosen.nativeName,
+      languageCode: chosen.code,
+      detail:
+        choice.localeId === null
+          ? null
+          : (chosen.locales.find((locale) => locale.id === choice.localeId)
+              ?.countryName ?? null),
+    }
+  }
+
+  const tabLanguage = languages.find(
+    (language) => language.id === tab.languageId,
+  )
+
+  return {
+    name: tabLanguage?.nativeName ?? tab.languageCode,
+    languageCode: tabLanguage?.code ?? tab.languageCode,
+    detail: HILOS_PROFILE_ROOT_COPY.automatic,
+  }
+}
+
 /** The profile Overview's account facts and its caller-owned shared head. */
 export interface HilosProfileRootStore {
   /** The shared head borrowed by the view; this root owns its lifetime. */
@@ -129,6 +216,11 @@ export interface HilosProfileRootStore {
    * the default; null while switching is off, and there is no row.
    */
   readonly theme: ReadonlySignal<string | null>
+  /**
+   * The Language row — the person's choice, or the tab's language marked as
+   * automatic. Null when there is no row.
+   */
+  readonly language: ReadonlySignal<HilosProfileLanguageLine | null>
   /**
    * The Time zone row's line — the person's own zone, or the browser's zone
    * (falling back to project or UTC) marked as automatic.
@@ -175,6 +267,13 @@ export function createHilosProfileRootStore(
 
       return choice.isDefault ? `${label} · ${THEME_COPY.default}` : label
     }),
+    language: computedSignal(() =>
+      resolveProfileLanguage(
+        hilosLanguageChoice.get(),
+        hilosTabLanguage.get(),
+        hilosAvailableLanguages.languages.get(),
+      ),
+    ),
     timeZone: computedSignal(() => {
       const own = hilosOwnTimeZone.get()
       const browser = hilosBrowserTimeZone.get()

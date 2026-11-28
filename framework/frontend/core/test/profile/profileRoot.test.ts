@@ -1,12 +1,28 @@
 // Covers the profile root's state (HIL-1169): the row icons and ids, the
 // shared head and removal of summary sources, the
-// verified address the Email row shows, the Theme row line (HIL-1434), and the
-// Security row once two-step verification is turned off for everyone
-// (HIL-1303).
+// verified address the Email row shows, the Language row, the Theme row line
+// (HIL-1434), and the Security row once two-step verification is turned off
+// for everyone (HIL-1303).
 import { describe, expect, it, vi } from 'vitest'
-import { ActionLifecycle } from '../../src/connection/actionLifecycle.js'
+import {
+  ActionLifecycle,
+  type ActionLifecycleSource,
+} from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import {
+  hilosAvailableLanguages,
+  type HilosAvailableLanguage,
+} from '../../src/language/availableLanguages.js'
+import {
+  bindLanguageChoiceState,
+  type HilosLanguageChoice,
+} from '../../src/language/languageChoiceState.js'
+import {
+  bindTabLanguageState,
+  type HilosTabLanguage,
+} from '../../src/language/tabLanguageState.js'
 import { HILOS_PROFILE_IDENTITIES_LIST } from '../../src/profile/profileIdentities.js'
+import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
 import {
   type HandshakeSignal,
   type ProjectSignal,
@@ -16,7 +32,9 @@ import {
   HILOS_PROFILE_ROOT_COPY,
   hilosProfileSectionIcon,
   hilosProfileSectionId,
+  resolveProfileLanguage,
   type HilosProfileBinding,
+  type HilosProfileLanguageLine,
 } from '../../src/profile/profileRoot.js'
 import { type HilosProfileSignInIdentitySource } from '../../src/profile/profileSignInMethods.js'
 import { HilosPages } from '../../src/routing/hilosPages.js'
@@ -474,7 +492,8 @@ describe('profile root store', () => {
     }
   })
 
-  it('exposes time zone and automatic copy words', () => {
+  it('exposes language, time zone, and automatic copy words', () => {
+    expect(HILOS_PROFILE_ROOT_COPY.language).toBe('Language')
     expect(HILOS_PROFILE_ROOT_COPY.timeZone).toBe('Time zone')
     expect(HILOS_PROFILE_ROOT_COPY.automatic).toBe('automatic')
   })
@@ -618,6 +637,283 @@ describe('profile root store', () => {
       releaseTimeZone()
       vi.restoreAllMocks()
       vi.unstubAllGlobals()
+    }
+  })
+})
+
+const englishLanguage: HilosAvailableLanguage = {
+  id: 1,
+  code: 'en',
+  nativeName: 'English',
+  locales: [
+    { id: 10, code: 'en', countryCode: null, countryName: null },
+    {
+      id: 11,
+      code: 'en-GB',
+      countryCode: 'gb',
+      countryName: 'United Kingdom',
+    },
+  ],
+}
+
+const russianLanguage: HilosAvailableLanguage = {
+  id: 2,
+  code: 'ru',
+  nativeName: 'Русский',
+  locales: [
+    { id: 20, code: 'ru', countryCode: null, countryName: null },
+    { id: 21, code: 'ru-UA', countryCode: 'ua', countryName: 'Ukraine' },
+  ],
+}
+
+const profileLanguages: readonly HilosAvailableLanguage[] = [
+  englishLanguage,
+  russianLanguage,
+]
+
+const tabEnglish: HilosTabLanguage = {
+  languageId: 1,
+  languageCode: 'en',
+  rtl: false,
+  localeId: null,
+  localeCode: null,
+  formats: {
+    date: 'MM/DD/YYYY',
+    time: 'hh:mm:ss A',
+    number: '1,000.00',
+    phone: '+X (XXX) XXX-XXXX',
+    address: 'House Street, City, Region Index',
+    measurement: 'imperial',
+    collation: 'und',
+    firstWeekday: 0,
+  },
+}
+
+const tabRussian: HilosTabLanguage = {
+  ...tabEnglish,
+  languageId: 2,
+  languageCode: 'ru',
+}
+
+const tabMissing: HilosTabLanguage = {
+  ...tabEnglish,
+  languageId: 99,
+  languageCode: 'de',
+}
+
+/** A connection the language binders hear: frames arrive as project signals. */
+function languageFrameConnection() {
+  const listeners = new Set<(signal: ProjectSignal) => void>()
+
+  return {
+    on(event: string, listener: (payload: never) => void): () => void {
+      if (event === 'projectSignal') {
+        listeners.add(listener as (signal: ProjectSignal) => void)
+      }
+
+      return () => {
+        listeners.delete(listener as (signal: ProjectSignal) => void)
+      }
+    },
+    emit(type: string, data: unknown): void {
+      const signal = { type, data } as ProjectSignal
+      for (const listener of listeners) {
+        listener(signal)
+      }
+    },
+  }
+}
+
+/**
+ * One handshake response carrying both language nodes.
+ *
+ * @param connection The binders' connection.
+ * @param languageChoice The person's choice, or null when none is stored.
+ * @param tabLanguage The tab's language, or null before it arrives.
+ */
+function emitLanguageFrame(
+  connection: { emit(type: string, data: unknown): void },
+  languageChoice: HilosLanguageChoice | null,
+  tabLanguage: HilosTabLanguage | null,
+): void {
+  connection.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+    entities: { currentUser: null },
+    data: { languageChoice, tabLanguage },
+  })
+}
+
+describe('profile language line', () => {
+  it('resolves the choice, then the tab, and nothing without a list or a tab', () => {
+    expect(
+      resolveProfileLanguage(
+        { languageId: 1, localeId: 11 },
+        tabEnglish,
+        profileLanguages,
+      ),
+    ).toEqual({
+      name: 'English',
+      languageCode: 'en',
+      detail: 'United Kingdom',
+    })
+
+    expect(
+      resolveProfileLanguage(
+        { languageId: 2, localeId: null },
+        tabEnglish,
+        profileLanguages,
+      ),
+    ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
+
+    expect(
+      resolveProfileLanguage(
+        { languageId: 2, localeId: 20 },
+        tabEnglish,
+        profileLanguages,
+      ),
+    ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
+
+    expect(resolveProfileLanguage(null, tabEnglish, profileLanguages)).toEqual({
+      name: 'English',
+      languageCode: 'en',
+      detail: 'automatic',
+    })
+
+    expect(
+      resolveProfileLanguage(
+        { languageId: 99, localeId: null },
+        tabEnglish,
+        profileLanguages,
+      ),
+    ).toEqual({
+      name: 'English',
+      languageCode: 'en',
+      detail: 'automatic',
+    })
+
+    expect(
+      resolveProfileLanguage(
+        { languageId: 2, localeId: 99 },
+        tabEnglish,
+        profileLanguages,
+      ),
+    ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
+
+    expect(
+      resolveProfileLanguage({ languageId: 1, localeId: 11 }, tabEnglish, null),
+    ).toBeNull()
+    expect(
+      resolveProfileLanguage(
+        { languageId: 1, localeId: 11 },
+        null,
+        profileLanguages,
+      ),
+    ).toBeNull()
+
+    expect(resolveProfileLanguage(null, tabMissing, profileLanguages)).toEqual({
+      name: 'de',
+      languageCode: 'de',
+      detail: 'automatic',
+    })
+  })
+
+  it('follows the choice, the tab, and the list live', () => {
+    const connection = languageFrameConnection()
+    const actions = new ActionLifecycle(
+      connection as unknown as ActionLifecycleSource,
+    )
+    const releaseChoice = bindLanguageChoiceState(
+      connection as unknown as HilosConnection,
+      actions,
+    )
+    const releaseTab = bindTabLanguageState(
+      connection as unknown as HilosConnection,
+    )
+    hilosAvailableLanguages.clear()
+
+    const store = rootStore(answeredScopes(), nameOnly())
+    const seen: (HilosProfileLanguageLine | null)[] = []
+    const unsubscribe = subscribeSignal(store.language, (value) => {
+      seen.push(value)
+    })
+
+    try {
+      expect(store.language.get()).toBeNull()
+
+      hilosAvailableLanguages.ingest(profileLanguages)
+      emitLanguageFrame(connection, { languageId: 1, localeId: 11 }, tabEnglish)
+      expect(store.language.get()).toEqual({
+        name: 'English',
+        languageCode: 'en',
+        detail: 'United Kingdom',
+      })
+
+      emitLanguageFrame(connection, { languageId: 2, localeId: 21 }, tabEnglish)
+      expect(store.language.get()).toEqual({
+        name: 'Русский',
+        languageCode: 'ru',
+        detail: 'Ukraine',
+      })
+
+      hilosAvailableLanguages.ingest([
+        englishLanguage,
+        {
+          id: 2,
+          code: 'ru',
+          nativeName: 'Русский',
+          locales: [
+            { id: 20, code: 'ru', countryCode: null, countryName: null },
+          ],
+        },
+      ])
+      expect(store.language.get()).toEqual({
+        name: 'Русский',
+        languageCode: 'ru',
+        detail: null,
+      })
+
+      emitLanguageFrame(connection, null, tabEnglish)
+      expect(store.language.get()).toEqual({
+        name: 'English',
+        languageCode: 'en',
+        detail: 'automatic',
+      })
+
+      emitLanguageFrame(connection, null, tabRussian)
+      expect(store.language.get()).toEqual({
+        name: 'Русский',
+        languageCode: 'ru',
+        detail: 'automatic',
+      })
+
+      expect(seen).toEqual([
+        {
+          name: 'English',
+          languageCode: 'en',
+          detail: 'United Kingdom',
+        },
+        {
+          name: 'Русский',
+          languageCode: 'ru',
+          detail: 'Ukraine',
+        },
+        { name: 'Русский', languageCode: 'ru', detail: null },
+        {
+          name: 'English',
+          languageCode: 'en',
+          detail: 'automatic',
+        },
+        {
+          name: 'Русский',
+          languageCode: 'ru',
+          detail: 'automatic',
+        },
+      ])
+    } finally {
+      unsubscribe()
+      emitLanguageFrame(connection, null, null)
+      releaseChoice()
+      releaseTab()
+      hilosAvailableLanguages.clear()
     }
   })
 })
