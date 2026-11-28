@@ -8,6 +8,8 @@ use Closure;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -47,6 +49,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Country\IpCountryFile;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Weekday;
@@ -64,6 +67,8 @@ use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
 use Hilos\Runtime\View\Collection\HilosSessionConnections;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosSessionConnection;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -384,6 +389,51 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
 
         $this->assertTabsKeepTheirCountry($restated, $expected);
         self::assertSame([], $this->languageWrites($restated));
+    }
+
+    /**
+     * A substituted country is what a handshake keeps when the IP-to-country catalog and the
+     * address are both absent, and a value that is not two uppercase letters is refused.
+     *
+     * @throws HilosException When a handshake or a delivery hop fails
+     */
+    public function testASubstitutedConnectionCountryIsWhatAHandshakeWithoutACatalogKeeps(): void
+    {
+        unlink($this->ipCountryDirectory . '/' . IpCountryFile::FILE_NAME);
+        Hilos::$fs = new TabLanguageHandshakeWithoutCatalogFsContext();
+        Hilos::$fs->configure();
+
+        $set = $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => 'AT']);
+        self::assertTrue($set->isOk());
+        self::assertSame([
+            I18nTestCommandConstants::FIELD_COUNTRY => 'AT',
+            I18nTestCommandConstants::FIELD_PREVIOUS => null,
+        ], $set->payload);
+
+        $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST);
+        $this->carryFrames();
+        self::assertSame('AT', Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->connectionCountry);
+
+        $cleared = $this->connectionCountryCommand([I18nTestCommandConstants::FIELD_COUNTRY => null]);
+        self::assertTrue($cleared->isOk());
+        self::assertNull($cleared->payload[I18nTestCommandConstants::FIELD_COUNTRY]);
+        self::assertSame('AT', $cleared->payload[I18nTestCommandConstants::FIELD_PREVIOUS]);
+
+        $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON);
+        $this->carryFrames();
+        self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_PERSON]->connectionCountry);
+
+        foreach ([
+            [I18nTestCommandConstants::FIELD_COUNTRY => 'at'],
+            [I18nTestCommandConstants::FIELD_COUNTRY => 'AT', 'other' => 1],
+        ] as $payload) {
+            $refused = $this->connectionCountryCommand($payload);
+            self::assertFalse($refused->isOk());
+            self::assertSame(
+                'Connection country must be two uppercase letters or null',
+                $refused->payload[CommandConstants::FIELD_MESSAGE],
+            );
+        }
     }
 
     /**
@@ -918,6 +968,27 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     }
 
     /**
+     * @param array<string, mixed> $payload Command boundary
+     * @return CommandReplyDTO The one reply the library queued
+     */
+    private function connectionCountryCommand(array $payload): CommandReplyDTO
+    {
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->sessions->getId()), fn () => $this->sessions->onSignalCommand(
+            new CommandRequestDTO('country-cid', CliCommands::I18N_TEST_CONNECTION_COUNTRY, $payload), '', '',
+        ));
+        $replies = [];
+        foreach ($this->carryFrames() as $frame) {
+            if ($frame->data instanceof CommandReplyDTO) {
+                $replies[] = $frame->data;
+            }
+        }
+        self::assertCount(1, $replies);
+        self::assertSame('country-cid', $replies[0]->correlationId);
+
+        return $replies[0];
+    }
+
+    /**
      * @param list<SignalDTO> $frames Observed queue
      * @return list<RtSyncUpdatedSignalData> Updates of a connection row that carry its language, region, browser request,
      *     country or address language
@@ -1125,6 +1196,15 @@ final class TabLanguageHandshakeTestConnectionsActions extends HilosSessionConne
 /** Connection changes and removal use the inherited guarded item actions. */
 final class TabLanguageHandshakeTestConnectionActions extends HilosConnectionActions
 {
+}
+
+/** A context with no ip_country directory, so a lookup has no catalog. */
+final class TabLanguageHandshakeWithoutCatalogFsContext extends FsContext
+{
+    /** Registers nothing: this case's handshake must not have an IP-to-country catalog. */
+    public function configure(): void
+    {
+    }
 }
 
 /** A context registering the case's temporary ip_country directory as the cluster's. */

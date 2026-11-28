@@ -460,6 +460,7 @@ export {
   type ThemeTestPosition,
 } from './theme.js'
 export { watchThemeFrames, type ThemeFrameLog } from './themeFrames.js'
+export { watchTabLanguages, type TabLanguageFrameLog } from './tabLanguage.js'
 export {
   attachThemeFailure,
   themeFailureActions,

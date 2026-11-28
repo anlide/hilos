@@ -81,7 +81,9 @@ use Hilos\Core\CLI\Commands\I18nTestLanguageClearCommand;
 use Hilos\Core\CLI\Commands\I18nTestCountryClearCommand;
 use Hilos\Core\CLI\Commands\I18nTestLocaleClearCommand;
 use Hilos\Core\CLI\Commands\I18nTestCountryOffCommand;
+use Hilos\Core\CLI\Commands\I18nTestConnectionCountryCommand;
 use Hilos\Core\CLI\Commands\I18nTestCountryOnCommand;
+use Hilos\Core\CLI\Commands\I18nTestCountrySetCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageOnCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageOffCommand;
 use Hilos\Core\CLI\Commands\I18nTestLanguageDeleteCommand;
@@ -307,6 +309,8 @@ class CliManager
         $this->commands[CliCommands::I18N_TEST_LOCALE_ON] = new I18nTestLocaleOnCommand();
         $this->commands[CliCommands::I18N_TEST_COUNTRY_OFF] = new I18nTestCountryOffCommand();
         $this->commands[CliCommands::I18N_TEST_COUNTRY_ON] = new I18nTestCountryOnCommand();
+        $this->commands[CliCommands::I18N_TEST_CONNECTION_COUNTRY] = new I18nTestConnectionCountryCommand();
+        $this->commands[CliCommands::I18N_TEST_COUNTRY_SET] = new I18nTestCountrySetCommand();
         $this->commands[CliCommands::THROTTLE_TEST_RESET] = new ThrottleTestResetCommand();
         $this->commands[CliCommands::BACKUP_VERIFY] = new BackupVerifyCommand();
         $this->commands[CliCommands::BACKUP_RESTORE] = new BackupRestoreCommand();

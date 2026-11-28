@@ -212,3 +212,33 @@ it.each([
     await expect(reply).resolves.toBeUndefined()
   },
 )
+
+it.each([
+  {
+    command: 'test:i18n:country:set',
+    run: () =>
+      i18n.setCountry({ code: 'at', enabled: true, defaultLocale: 'de-AT' }),
+    payload: { code: 'at', enabled: true, defaultLocale: 'de-AT' },
+    reply: {
+      code: 'at',
+      enabled: true,
+      defaultLocale: 'de-AT',
+      previous: { enabled: false, defaultLocale: null },
+    },
+  },
+  {
+    command: 'test:i18n:connection-country',
+    run: () => i18n.setConnectionCountry('AT'),
+    payload: { country: 'AT' },
+    reply: { country: 'AT', previous: null },
+  },
+])('$command returns the owner reply', async (c) => {
+  const { reply, request } = exchange(c.run, c.reply)
+
+  expect(request).toEqual({
+    correlationId: expect.any(String),
+    command: c.command,
+    payload: c.payload,
+  })
+  await expect(reply).resolves.toEqual(c.reply)
+})

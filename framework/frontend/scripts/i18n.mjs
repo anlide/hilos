@@ -184,6 +184,45 @@ export async function switchCountryOff(code) {
 }
 
 /**
+ * @typedef {object} CountryStateReply
+ * @property {string} code Two-letter country code that was written.
+ * @property {boolean} enabled Switch value that was written.
+ * @property {string|null} defaultLocale Locale that was written, or null when none.
+ * @property {{enabled: boolean, defaultLocale: string|null}} previous
+ *   Switch and locale found before the write. The locale may be null.
+ */
+
+/**
+ * Set one country's switch and default locale through its owner.
+ *
+ * @param {object} options
+ * @param {string} options.code Two-letter country code.
+ * @param {boolean} options.enabled Switch value to write.
+ * @param {string|null} options.defaultLocale Locale to write, or null when none.
+ * @returns {Promise<CountryStateReply>}
+ */
+export async function setCountry({ code, enabled, defaultLocale }) {
+  return /** @type {Promise<CountryStateReply>} */ (
+    sendCommand('test:i18n:country:set', { code, enabled, defaultLocale })
+  )
+}
+
+/**
+ * Name the country of every new connection on the stand.
+ *
+ * The substitution applies to new connections only. An open tab keeps the
+ * country it already has until it reconnects.
+ *
+ * @param {string|null} country Two uppercase letters, or null.
+ * @returns {Promise<{country: string|null, previous: string|null}>}
+ */
+export async function setConnectionCountry(country) {
+  return /** @type {Promise<{country: string|null, previous: string|null}>} */ (
+    sendCommand('test:i18n:connection-country', { country })
+  )
+}
+
+/**
  * Create the fixed language names fixture through its owner and await commit.
  *
  * @returns {Promise<void>}

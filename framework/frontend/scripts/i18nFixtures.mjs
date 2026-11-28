@@ -192,6 +192,40 @@ export function createI18nFixtureScope() {
     },
 
     /**
+     * Write a country's switch and default locale, then restore what was found.
+     *
+     * Cleanup sends the same set command with the previous switch and locale.
+     * It does not clear the row: a built-in country refuses clear.
+     *
+     * @param {string} code Two-letter country code.
+     * @param {object} state Switch and default locale to write.
+     * @param {boolean} state.enabled
+     * @param {string|null} state.defaultLocale Locale code, or null when none.
+     * @returns {Promise<import('./i18n.mjs').CountryStateReply>}
+     */
+    async countryState(code, { enabled, defaultLocale }) {
+      const reply = await commands.setCountry({ code, enabled, defaultLocale })
+      defer(() => commands.setCountry({ code, ...reply.previous }))
+      return reply
+    },
+
+    /**
+     * Borrow the country of new stand connections, then restore what was found.
+     *
+     * Cleanup sends the same command with the previous country, which may be
+     * null. The substitution applies to new connections; an open tab keeps its
+     * country until it reconnects.
+     *
+     * @param {string|null} country Two uppercase letters, or null.
+     * @returns {Promise<{country: string|null, previous: string|null}>}
+     */
+    async connectionCountry(country) {
+      const reply = await commands.setConnectionCountry(country)
+      defer(() => commands.setConnectionCountry(reply.previous))
+      return reply
+    },
+
+    /**
      * Set up the example installation from mockups for one test and arm its teardown.
      *
      * Roots are created before dependents; teardown runs in reverse order.

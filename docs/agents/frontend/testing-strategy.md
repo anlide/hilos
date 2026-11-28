@@ -1123,6 +1123,9 @@ and teardown contract without copying the whole i18n scope.
 (`I18N_EXAMPLE_INSTALLATION`) for a single test with reverse-order teardown,
 failing with refusal if any required address is already occupied.
 
+`i18n.countryState()` and `i18n.connectionCountry()` change stand state for one
+test. Cleanup restores the state each call found.
+
 From `demo/*/tests/e2e/tests/`, the real fixture binding is:
 
 ```ts

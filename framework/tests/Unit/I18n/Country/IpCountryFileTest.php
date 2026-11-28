@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\I18n\Country;
 
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos;
@@ -147,6 +148,53 @@ final class IpCountryFileTest extends TestCase
 
         self::assertSame('GB', $countries->countryOf('81.2.69.160'));
         self::assertSame('', file_get_contents($this->logFile));
+    }
+
+    public function testAnOverrideAnswersWithoutACatalogAndForANullAddressAndTheFileIsNotRead(): void
+    {
+        Hilos::$fs = new IpCountryTestFsContext(null);
+        Hilos::$fs->configure();
+        $countries = new IpCountryFile();
+
+        self::assertNull($countries->overrideCountryForTest('AT'));
+        self::assertSame('AT', $countries->countryOf(null));
+        self::assertSame('AT', $countries->countryOf('81.2.69.160'));
+        self::assertSame('', file_get_contents($this->logFile));
+
+        $this->useTheDirectory();
+        $this->putTheTestFile();
+        self::assertSame('AT', $countries->overrideCountryForTest(null));
+        self::assertSame('GB', $countries->countryOf('81.2.69.160'));
+        self::assertSame('', file_get_contents($this->logFile));
+    }
+
+    public function testAnOverrideReturnsThePreviousCountryAndNullReadsTheMissingFile(): void
+    {
+        $this->useTheDirectory();
+        $countries = new IpCountryFile();
+
+        self::assertNull($countries->overrideCountryForTest('DE'));
+        self::assertSame('DE', $countries->overrideCountryForTest('AT'));
+        self::assertSame('AT', $countries->overrideCountryForTest(null));
+        self::assertNull($countries->countryOf('81.2.69.160'));
+        self::assertSame('', file_get_contents($this->logFile));
+    }
+
+    public function testAnOverrideRefusesACountryThatIsNotTwoUppercaseLetters(): void
+    {
+        Hilos::$fs = new IpCountryTestFsContext(null);
+        Hilos::$fs->configure();
+        $countries = new IpCountryFile();
+
+        foreach (['at', 'AUT', ''] as $country) {
+            try {
+                $countries->overrideCountryForTest($country);
+                self::fail($country . ' was accepted');
+            } catch (InvalidArgumentException $exception) {
+                self::assertSame('A connection country is two uppercase letters', $exception->getMessage());
+            }
+        }
+        self::assertNull($countries->countryOf(null));
     }
 
     private function useTheDirectory(): void

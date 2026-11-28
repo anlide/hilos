@@ -322,6 +322,67 @@ it('restores a borrowed known country with off after clearing its own locale', a
   expect(commands.clearCountry).not.toHaveBeenCalled()
 })
 
+it('restores borrowed country state and connection country before a locale created first', async () => {
+  const events: string[] = []
+  vi.spyOn(commands, 'createLocale').mockResolvedValue({
+    id: 43,
+    code: 'qx_DE',
+    enabled: true,
+  })
+  vi.mocked(commands.clearLocale).mockImplementation(async (code) => {
+    events.push(`clear:${code}`)
+    return { code }
+  })
+  vi.spyOn(commands, 'setCountry').mockImplementation(async (options) => {
+    events.push(
+      `country:${options.code}:${options.enabled}:${options.defaultLocale ?? 'null'}`,
+    )
+    return {
+      code: options.code,
+      enabled: options.enabled,
+      defaultLocale: options.defaultLocale,
+      previous: { enabled: false, defaultLocale: null },
+    }
+  })
+  vi.spyOn(commands, 'setConnectionCountry').mockImplementation(
+    async (country) => {
+      events.push(`connection:${country ?? 'null'}`)
+      return { country, previous: null }
+    },
+  )
+
+  await i18nFixtures({}, async (scope) => {
+    await scope.locale({ languageId: 41, countryId: 42, enabled: true })
+    await expect(
+      scope.countryState('at', { enabled: true, defaultLocale: 'de-AT' }),
+    ).resolves.toEqual({
+      code: 'at',
+      enabled: true,
+      defaultLocale: 'de-AT',
+      previous: { enabled: false, defaultLocale: null },
+    })
+    await expect(scope.connectionCountry('AT')).resolves.toEqual({
+      country: 'AT',
+      previous: null,
+    })
+  })
+
+  expect(events).toEqual([
+    'country:at:true:de-AT',
+    'connection:AT',
+    'connection:null',
+    'country:at:false:null',
+    'clear:qx_DE',
+  ])
+  expect(commands.setCountry).toHaveBeenNthCalledWith(2, {
+    code: 'at',
+    enabled: false,
+    defaultLocale: null,
+  })
+  expect(commands.setConnectionCountry).toHaveBeenNthCalledWith(2, null)
+  expect(commands.clearCountry).not.toHaveBeenCalled()
+})
+
 it('awaits each LIFO action before starting the next and drains the stack once', async () => {
   const scope = createI18nFixtureScope()
   const events: string[] = []

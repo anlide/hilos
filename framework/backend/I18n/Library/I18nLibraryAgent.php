@@ -67,6 +67,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         CliCommands::I18N_TEST_LOCALE_ON,
         CliCommands::I18N_TEST_COUNTRY_OFF,
         CliCommands::I18N_TEST_COUNTRY_ON,
+        CliCommands::I18N_TEST_COUNTRY_SET,
         CliCommands::I18N_TEST_LANGUAGE_NAMES_SEED,
         CliCommands::I18N_TEST_LANGUAGE_NAMES_CLEAR,
         CliCommands::I18N_TEST_COUNTRY_NAMES_SEED,
@@ -143,6 +144,9 @@ final class I18nLibraryAgent extends AbstractHilosAgent
                 return;
             case CliCommands::I18N_TEST_COUNTRY_ON:
                 $this->handleCountryOnCommand($data);
+                return;
+            case CliCommands::I18N_TEST_COUNTRY_SET:
+                $this->handleCountrySetCommand($data);
                 return;
             case CliCommands::I18N_TEST_LANGUAGE_NAMES_SEED:
                 $this->handleLanguageNamesSeedCommand($data);
@@ -1067,6 +1071,98 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
             I18nTestCommandConstants::FIELD_CODE => $definition->code,
             I18nTestCommandConstants::FIELD_ENABLED => $enabled,
+        ]));
+    }
+
+    /**
+     * Sets one country's switch and default locale, the country step of a stand (HIL-2311).
+     *
+     * previous is what cleanup sends back through this same call to restore what it found.
+     * Cleanup does not delete a built-in country: test:i18n:country:clear refuses with
+     * "A built-in country cannot be removed by test cleanup.", so this call puts it back.
+     *
+     * @param CommandRequestDTO $data Request with a country code, an enabled flag and a default locale or null
+     * @throws HilosException When the command reply cannot be sent
+     */
+    private function handleCountrySetCommand(CommandRequestDTO $data): void
+    {
+        $payload = $data->payload;
+        $code = $payload[I18nTestCommandConstants::FIELD_CODE] ?? null;
+        $enabled = $payload[I18nTestCommandConstants::FIELD_ENABLED] ?? null;
+        $defaultLocale = array_key_exists(I18nTestCommandConstants::FIELD_DEFAULT_LOCALE, $payload)
+            ? $payload[I18nTestCommandConstants::FIELD_DEFAULT_LOCALE]
+            : false;
+        $localeAccepted = $defaultLocale === null
+            || (is_string($defaultLocale) && preg_match('/^[a-z]{2}-[A-Z]{2}$/D', $defaultLocale) === 1);
+        if (
+            count($payload) !== 3
+            || !array_key_exists(I18nTestCommandConstants::FIELD_CODE, $payload)
+            || !array_key_exists(I18nTestCommandConstants::FIELD_ENABLED, $payload)
+            || !array_key_exists(I18nTestCommandConstants::FIELD_DEFAULT_LOCALE, $payload)
+            || !is_string($code)
+            || preg_match('/^[a-z]{2}$/D', $code) !== 1
+            || !is_bool($enabled)
+            || !$localeAccepted
+        ) {
+            $this->replyToCommand(CommandReplyDTO::error(
+                $data->correlationId,
+                'The country set command requires a country code, an enabled flag and a default locale code or null',
+            ));
+
+            return;
+        }
+
+        try {
+            if (!isset(Hilos::$db->countries[$code])) {
+                $this->replyToCommand(CommandReplyDTO::error(
+                    $data->correlationId,
+                    "Country '{$code}' does not exist",
+                ));
+
+                return;
+            }
+            if ($defaultLocale !== null && !isset(Hilos::$db->locales[$defaultLocale])) {
+                $this->replyToCommand(CommandReplyDTO::error(
+                    $data->correlationId,
+                    "Locale '{$defaultLocale}' does not exist",
+                ));
+
+                return;
+            }
+
+            Database::transactionStart();
+            $previousEnabled = Hilos::$db->countries[$code]->enabled;
+            $previousDefaultLocale = Hilos::$db->countries[$code]->defaultLocale?->code;
+            if ($previousEnabled) {
+                Hilos::$db->countries[$code]->actions->switchOff();
+            }
+            Hilos::$db->countries[$code]->actions->update(
+                Hilos::$db->countries[$code]->currencySymbol,
+                Hilos::$db->countries[$code]->currencyCode,
+                $defaultLocale === null ? null : Hilos::$db->locales[$defaultLocale]->id,
+            );
+            if ($enabled) {
+                Hilos::$db->countries[$code]->actions->switchOn();
+            }
+            Database::transactionCommit();
+        } catch (WiringRefusal $refusal) {
+            Database::transactionRollback();
+            throw $refusal;
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
+            I18nTestCommandConstants::FIELD_CODE => $code,
+            I18nTestCommandConstants::FIELD_ENABLED => $enabled,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => $defaultLocale,
+            I18nTestCommandConstants::FIELD_PREVIOUS => [
+                I18nTestCommandConstants::FIELD_ENABLED => $previousEnabled,
+                I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => $previousDefaultLocale,
+            ],
         ]));
     }
 

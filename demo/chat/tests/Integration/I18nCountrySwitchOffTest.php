@@ -8,6 +8,7 @@ use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\I18n\Details\CountryDetailPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -226,6 +227,162 @@ final class I18nCountrySwitchOffTest extends IntegrationTestCase
             ]), '', '');
         });
         self::assertFalse($this->drainCommandReply()->isOk());
+    }
+
+    public function testTestCommandSetsCountrySwitchAndDefaultLocale(): void
+    {
+        $this->underAgent($this->agent, function (): void {
+            Hilos::$db->languages->actions->create('de', 'German', false);
+            Hilos::$db->languages->actions->create('en', 'English', false);
+            Hilos::$db->countries->actions->create('at', '€', 'EUR');
+            Hilos::$db->countries->actions->create('it', '€', 'EUR');
+            $this->addLocale('de', 'at');
+            $this->addLocale('en', 'at');
+            $this->addLocale('en', 'it');
+        });
+        self::assertFalse(Hilos::$db->countries['at']->enabled);
+        self::assertNull(Hilos::$db->countries['at']->defaultLocale);
+
+        $set = $this->sendCountrySet('country-set-1', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+        ]);
+        self::assertTrue($set->isOk());
+        self::assertSame([
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+            I18nTestCommandConstants::FIELD_PREVIOUS => [
+                I18nTestCommandConstants::FIELD_ENABLED => false,
+                I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => null,
+            ],
+        ], $set->payload);
+        self::assertTrue(Hilos::$db->countries['at']->enabled);
+        self::assertSame('de-AT', Hilos::$db->countries['at']->defaultLocale?->code);
+        self::assertSame('€', Hilos::$db->countries['at']->currencySymbol);
+        self::assertSame('EUR', Hilos::$db->countries['at']->currencyCode);
+
+        $repeat = $this->sendCountrySet('country-set-2', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+        ]);
+        self::assertTrue($repeat->isOk());
+        self::assertSame([
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+            I18nTestCommandConstants::FIELD_PREVIOUS => [
+                I18nTestCommandConstants::FIELD_ENABLED => true,
+                I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+            ],
+        ], $repeat->payload);
+
+        $changed = $this->sendCountrySet('country-set-3', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'en-AT',
+        ]);
+        self::assertTrue($changed->isOk());
+        self::assertSame([
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'en-AT',
+            I18nTestCommandConstants::FIELD_PREVIOUS => [
+                I18nTestCommandConstants::FIELD_ENABLED => true,
+                I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'de-AT',
+            ],
+        ], $changed->payload);
+        self::assertTrue(Hilos::$db->countries['at']->enabled);
+        self::assertSame('en-AT', Hilos::$db->countries['at']->defaultLocale?->code);
+
+        $foreign = $this->sendCountrySet('country-set-4', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'en-IT',
+        ]);
+        self::assertFalse($foreign->isOk());
+        self::assertSame(
+            'Country default locale must belong to this country',
+            $foreign->payload[CommandConstants::FIELD_MESSAGE],
+        );
+        self::assertTrue(Hilos::$db->countries['at']->enabled);
+        self::assertSame('en-AT', Hilos::$db->countries['at']->defaultLocale?->code);
+        self::assertSame('€', Hilos::$db->countries['at']->currencySymbol);
+
+        $restored = $this->sendCountrySet('country-set-5', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => false,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => null,
+        ]);
+        self::assertTrue($restored->isOk());
+        self::assertSame([
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'en-AT',
+        ], $restored->payload[I18nTestCommandConstants::FIELD_PREVIOUS]);
+        self::assertFalse(Hilos::$db->countries['at']->enabled);
+        self::assertNull(Hilos::$db->countries['at']->defaultLocale);
+        self::assertSame('EUR', Hilos::$db->countries['at']->currencyCode);
+
+        $missingCountry = $this->sendCountrySet('country-set-6', [
+            I18nTestCommandConstants::FIELD_CODE => 'zz',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => null,
+        ]);
+        self::assertFalse($missingCountry->isOk());
+        self::assertSame("Country 'zz' does not exist", $missingCountry->payload[CommandConstants::FIELD_MESSAGE]);
+        self::assertArrayNotHasKey('zz', Hilos::$db->countries);
+
+        $missingLocale = $this->sendCountrySet('country-set-7', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => true,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => 'fr-AT',
+        ]);
+        self::assertFalse($missingLocale->isOk());
+        self::assertSame("Locale 'fr-AT' does not exist", $missingLocale->payload[CommandConstants::FIELD_MESSAGE]);
+        self::assertFalse(Hilos::$db->countries['at']->enabled);
+        self::assertNull(Hilos::$db->countries['at']->defaultLocale);
+
+        $extraKey = $this->sendCountrySet('country-set-8', [
+            I18nTestCommandConstants::FIELD_CODE => 'at',
+            I18nTestCommandConstants::FIELD_ENABLED => false,
+            I18nTestCommandConstants::FIELD_DEFAULT_LOCALE => null,
+            'extra' => 1,
+        ]);
+        self::assertFalse($extraKey->isOk());
+        self::assertSame(
+            'The country set command requires a country code, an enabled flag and a default locale code or null',
+            $extraKey->payload[CommandConstants::FIELD_MESSAGE],
+        );
+        self::assertFalse(Hilos::$db->countries['at']->enabled);
+        self::assertNull(Hilos::$db->countries['at']->defaultLocale);
+    }
+
+    /**
+     * @param array<string, mixed> $payload Country-set request
+     * @return CommandReplyDTO Reply drained from the agent
+     */
+    private function sendCountrySet(string $correlationId, array $payload): CommandReplyDTO
+    {
+        $request = new CommandRequestDTO($correlationId, CliCommands::I18N_TEST_COUNTRY_SET, $payload);
+        $this->underAgent($this->agent, function () use ($request): void {
+            $this->agent->onSignalCommand($request, '', '');
+        });
+
+        return $this->drainCommandReply();
+    }
+
+    private function addLocale(string $languageCode, string $countryCode): void
+    {
+        Hilos::$db->locales->actions->create(
+            Hilos::$db->languages[$languageCode],
+            Hilos::$db->countries[$countryCode],
+            new LocaleFormats(
+                'YYYY-MM-DD', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX',
+                'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+            ),
+        );
     }
 
     private function drainCommandReply(): CommandReplyDTO

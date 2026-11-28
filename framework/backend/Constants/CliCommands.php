@@ -422,6 +422,25 @@ final class CliCommands
      */
     public const string I18N_TEST_COUNTRY_ON = 'test:i18n:country:on';
 
+    /**
+     * Wire name routed to {@see AbstractSessionsLibraryAgent}, which looks up a connection's
+     * country at the handshake (HIL-2311). While set, every new connection's country is this
+     * code and the IP-to-country file is not read; null removes it. Test-only.
+     *
+     * @var string Command: Set the country new connections are read as (test-only)
+     */
+    public const string I18N_TEST_CONNECTION_COUNTRY = 'test:i18n:connection-country';
+
+    /**
+     * Set a country's switch and default locale through the i18n library (test-only).
+     *
+     * The reply names what it found, so cleanup restores it. The CLI process has no
+     * write ownership; the library answers over the command channel.
+     *
+     * @var string Command: Set a country's switch and default locale (test-only)
+     */
+    public const string I18N_TEST_COUNTRY_SET = 'test:i18n:country:set';
+
     /** Create the fixed country names fixture through its owning library (test-only). */
     public const string I18N_TEST_COUNTRY_NAMES_SEED = 'test:i18n:country-names:seed';
 

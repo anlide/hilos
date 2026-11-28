@@ -397,6 +397,12 @@ answers under `HILOS_TRUSTED_PROXIES`. That part is in the code.
   value `HILOS_IP_COUNTRY_DIR` can override.
 - With no file, or with no such address in the file, the country is unknown
   and nothing fails.
+
+The stand has no file. An end-to-end test names the country the stand's new
+connections arrive from with `test:i18n:connection-country <country|none>`: the
+lookup answers that command past the file, and `none` clears the substitute.
+The command is test-only.
+
 - A file that cannot be read leaves one line in the log, and the country is
   unknown.
 - By the owner's decision of 2026-11-26, a new file is seen after the daemon

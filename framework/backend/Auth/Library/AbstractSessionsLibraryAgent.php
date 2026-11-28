@@ -230,6 +230,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Country\IpCountryFile;
+use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\Legal\Exception\LegalException;
 use Hilos\Notification\Library\AbstractNotificationsLibraryAgent;
 use Hilos\Pages\Users\AbstractHilosUserPage;
@@ -663,6 +664,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * The fixture bind also runs here: this holder owns the anonymous session it authenticates.
      *
+     * {@see CliCommands::I18N_TEST_CONNECTION_COUNTRY} is answered here: this holder looks up a
+     * connection's country at the handshake (HIL-2311), and the substitute has to live in that
+     * same lookup object.
+     *
      * Every AUTH project that registers the library answers these names. They operate on the
      * framework's account records, with project data supplied by the account-data owner directory.
      */
@@ -675,6 +680,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         CliCommands::ACCOUNT_MERGE,
         CliCommands::ACCOUNT_TEST_FORCE_PURGE,
         CliCommands::SESSION_TEST_BIND,
+        CliCommands::I18N_TEST_CONNECTION_COUNTRY,
     ];
 
     /**
@@ -806,8 +812,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     private ?SecondFactorTrustRestrictionSweep $trustRestrictionSweep = null;
 
     /**
-     * The IP-to-country lookup, built on the first handshake; its file lives as long as this holder (HIL-2311).
+     * The IP-to-country lookup, built on the first ask; its file lives as long as this holder (HIL-2311).
      * Not in Hilos::$rt: the bytes are an unchanging file's, a resource of this process, not shared data.
+     * A test substitute lives on this same object, so the handshake and the command share it.
      */
     private ?IpCountryFile $ipCountryFile = null;
 
@@ -1631,7 +1638,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             pendingAuthStep: $pendingAuthStep,
             rotationTicket: $resolved->rotationTicket,
             acceptLanguage: HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ACCEPT_LANGUAGE),
-            connectionCountry: ($this->ipCountryFile ??= new IpCountryFile())->countryOf($data->clientIp),
+            connectionCountry: $this->ipCountryFile()->countryOf($data->clientIp),
             pageOrigin: HttpHeaderHelper::get($data->headers, HttpConstants::HEADER_ORIGIN),
         ));
         $sessionTokenHash = StateProtectedModeRuntime::hashSessionToken($session->token);
@@ -5956,10 +5963,16 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * @param CommandRequestDTO $data Command request payload
      * @param string $source Signal source (unused)
      * @param string $name Signal name (unused)
-     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     * @throws InvalidArgumentException When the reply carries an empty correlation id, or a substituted country is not two uppercase letters
      */
     public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
     {
+        if ($data->command === CliCommands::I18N_TEST_CONNECTION_COUNTRY) {
+            $this->handleConnectionCountryCommand($data);
+
+            return;
+        }
+
         if ($data->command === CliCommands::SESSION_TEST_BIND) {
             $this->handleTestSessionBindCommand($data);
 
@@ -6003,6 +6016,53 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         }
 
         $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"));
+    }
+
+    /**
+     * The one IP-to-country lookup of this holder, built on the first ask.
+     *
+     * The handshake and {@see CliCommands::I18N_TEST_CONNECTION_COUNTRY} share it, so a substitute
+     * set by the command is what the next handshake reads.
+     *
+     * @return IpCountryFile Lookup held for the life of this agent
+     */
+    private function ipCountryFile(): IpCountryFile
+    {
+        return $this->ipCountryFile ??= new IpCountryFile();
+    }
+
+    /**
+     * Sets or clears the connection-country substitute on this holder's lookup.
+     *
+     * Test-only: {@see CliCommands::I18N_TEST_CONNECTION_COUNTRY}. The payload is one key, a
+     * two-letter country or null. Anything else is refused and the lookup is left as it was.
+     *
+     * @param CommandRequestDTO $data Command request carrying the country
+     * @throws InvalidArgumentException When the reply carries an empty correlation id, or the country is not two uppercase letters
+     */
+    private function handleConnectionCountryCommand(CommandRequestDTO $data): void
+    {
+        $country = $data->payload[I18nTestCommandConstants::FIELD_COUNTRY] ?? null;
+        $accepted = count($data->payload) === 1
+            && array_key_exists(I18nTestCommandConstants::FIELD_COUNTRY, $data->payload)
+            && (
+                $country === null
+                || (is_string($country) && preg_match('/^[A-Z]{2}$/D', $country) === 1)
+            );
+        if (!$accepted) {
+            $this->replyToCommand(CommandReplyDTO::error(
+                $data->correlationId,
+                'Connection country must be two uppercase letters or null',
+            ));
+
+            return;
+        }
+
+        $previous = $this->ipCountryFile()->overrideCountryForTest(is_string($country) ? $country : null);
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
+            I18nTestCommandConstants::FIELD_COUNTRY => $country,
+            I18nTestCommandConstants::FIELD_PREVIOUS => $previous,
+        ]));
     }
 
     /**

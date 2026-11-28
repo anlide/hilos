@@ -246,6 +246,9 @@ one line; no extra column protects that gap (owner's decision, 2026-09-12).
 - Switching a country off keeps its values: the button on the card opens a
   confirmation window with the count of locales and names, and they stay in
   place. Tests switch on a known country with `test:i18n:country:on <code>`.
+  Tests set a known country's switch and default locale with
+  `test:i18n:country:set <code> <on|off> <defaultLocale|none>`: the reply names
+  what it found, and cleanup restores that with the same call.
 - A switched-off locale is switched on from its edit window: Switch on next to
   Save turns the same modal into a confirmation step. Unsaved changes must be
   saved first; switching on an enabled locale succeeds without a write.
