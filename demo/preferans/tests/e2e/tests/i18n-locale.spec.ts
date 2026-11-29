@@ -39,8 +39,8 @@ const SUBMIT = 'i18n-locale-submit'
 const NOTICE = 'i18n-locale-notice'
 const BRITISH_FORMATS = {
   date: 'DD/MM/YYYY',
-  time: 'hh:mm:ss a',
-  number: '1.000,00',
+  time: 'HH:mm:ss',
+  number: '1,000.00',
   phone: '+XX (X) XXXX XXXX',
   address: 'Street, House, Index, City',
   measurement: 'metric',
@@ -49,7 +49,7 @@ const BRITISH_FORMATS = {
 } as const
 const EDITED_FORMATS = {
   date: 'YYYY-MM-DD',
-  time: 'HH:mm:ss',
+  time: 'hh:mm:ss a',
   number: '1 000,00',
   phone: '+XX-XXXX-XXXX',
   address: 'Street, House, City, Index',
@@ -943,7 +943,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
       if (episode === 'mine' || episode === 'theirs')
         await page
           .getByTestId('i18n-locale-field-time')
-          .selectOption('HH:mm:ss')
+          .selectOption('hh:mm:ss a')
       const beforeWriter = writerFrames.sent.length
       await clickSubmit(expect, page.getByTestId(SUBMIT))
       await expect(page.getByTestId(WINDOW)).toHaveCount(0)
@@ -960,7 +960,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
           ? {}
           : { date: episode === 'no conflict' ? 'YYYY-MM-DD' : 'DD.MM.YYYY' }),
         ...(episode === 'mine' || episode === 'theirs'
-          ? { time: 'HH:mm:ss' }
+          ? { time: 'hh:mm:ss a' }
           : {}),
       })
       await expect(observer.getByTestId(SUBMIT)).toHaveText('Save')
@@ -992,7 +992,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
         ).toHaveValue('YYYY-MM-DD')
         await expect(
           observer.getByTestId('i18n-locale-field-time'),
-        ).toHaveValue('HH:mm:ss')
+        ).toHaveValue('hh:mm:ss a')
         await expect(observer.getByTestId(SUBMIT)).toBeDisabled()
         await expect(observer.getByTestId('conflict-choices')).toBeVisible()
         await expect(observer.getByTestId('conflict-badge')).toBeVisible()
@@ -1015,7 +1015,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
         await expectI18nLocaleFormats(expect, observer, {
           ...BRITISH_FORMATS,
           date,
-          time: 'HH:mm:ss',
+          time: 'hh:mm:ss a',
         })
         expect(updates()).toBe(updatesBefore)
         if (episode === 'mine') {
@@ -1032,7 +1032,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
             languageId: request.languageId,
             countryId: request.countryId,
             localeId: expect.any(Number),
-            formats: { ...BRITISH_FORMATS, date, time: 'HH:mm:ss' },
+            formats: { ...BRITISH_FORMATS, date, time: 'hh:mm:ss a' },
           })
           expect(sent.localeId).toBeGreaterThan(0)
           expect(updates()).toBe(updatesBefore + 1)
@@ -1048,7 +1048,7 @@ test('locale.live-occupation', async ({ page, context, i18n }) => {
         await expectI18nLocaleFormats(expect, page, {
           ...BRITISH_FORMATS,
           date,
-          time: 'HH:mm:ss',
+          time: 'hh:mm:ss a',
         })
         await expect(page.getByTestId(SUBMIT)).toBeDisabled()
         await clickSubmit(expect, page.getByTestId('i18n-locale-cancel'))

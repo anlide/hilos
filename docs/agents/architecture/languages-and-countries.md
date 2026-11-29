@@ -403,8 +403,27 @@ then SHA-256; `I18nCatalogFingerprint` fixes that representation for reflow.
 The currency-code map uses current tender currencies from Unicode CLDR 48.2.
 A locale's first weekday is the CLDR 48.2 `weekData` `firstDay` of its country
 (`supplementalData.xml`); a countryless locale takes the world value `001`,
-Monday. The symbols, the locale formats and the other three groups come from the
-local hleb catalog.
+Monday. A locale's date, time and number come from Unicode CLDR 48.2 by the
+rule of CLDR fields, code → CLDR locale, and nearest template. The CLDR fields
+are gregorian `dateFormats.short`, `timeFormats.medium`, and the `latn`
+decimal and group symbols. Code → CLDR locale is the code itself when it is
+in `availableLocales.full`; otherwise language-script-country, the script taken
+from the code's `likelySubtags`; otherwise language-script when the script is
+not native to the language; otherwise the language. `zh-TW` → `zh-Hant`,
+`zh-HK` → `zh-Hant-HK`, `zh-SG` → `zh-Hans-SG`, `sr-ME` → `sr-Latn-ME`,
+`sr-BA` → `sr-Cyrl-BA`, `pa-PK` → `pa-Arab`. CLDR has no `hi-NP`, `hi-FJ` or
+`fa-TJ`, so `hi-NP` and `hi-FJ` take `hi` and `fa-TJ` takes `fa`. A locale of
+the language's native country is the language itself: `en-US` → `en`,
+`ru-RU` → `ru`, `de-DE` → `de`. The remaining seven countryless locales
+(`zh`, `es`, `hi`, `ar`, `ru`, `pt`, `fr`) take the CLDR of their own
+language. The nearest
+template follows the date order and separator; `h` or `K` means twelve hours;
+the decimal sign decides the number, and a space of any kind or an apostrophe
+becomes a space. `minimumGroupingDigits` and lakh grouping are not expressed.
+Countryless English `en` keeps the neutral `DD.MM.YYYY`, `HH:mm:ss` and
+`1,000.00` (owner, 2026-11-29). The symbols, the phone, the address, the
+measurement system, the collation and the other groups come from the local
+hleb catalog.
 The 87 country defaults preserve source hints even when a country is outside
 the 51 built-in countries or the suggested locale has no built-in row: 38
 country keys are outside that set and 21 locale references are absent. A

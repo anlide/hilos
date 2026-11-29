@@ -22,7 +22,7 @@ final class BuiltInI18nCatalogTest extends TestCase
     public function testTheShippedCatalogHasItsPinnedContentDigest(): void
     {
         self::assertSame(
-            '003cd5050bcec9d486ccf59b3ff5f0b7c327022e99c1f6f218bfad6bde809679',
+            'da06e2a9da07b32ef9186f5df530cb714cc9f79482158178f699c38492ee8d75',
             BuiltInI18nCatalog::fingerprint(),
         );
     }
@@ -117,6 +117,28 @@ final class BuiltInI18nCatalogTest extends TestCase
             'fr' => Weekday::MONDAY,
         ] as $code => $weekday) {
             self::assertSame($weekday->value, BuiltInI18nCatalog::locale($code)?->firstWeekday, $code);
+        }
+    }
+
+    public function testFormatsAreTheLocalesOfCldr(): void
+    {
+        foreach ([
+            'en-GB' => ['DD/MM/YYYY', 'HH:mm:ss', '1,000.00'],
+            'ru-RU' => ['DD.MM.YYYY', 'HH:mm:ss', '1 000,00'],
+            'sv-SE' => ['YYYY-MM-DD', 'HH:mm:ss', '1 000,00'],
+            'pt-BR' => ['DD/MM/YYYY', 'HH:mm:ss', '1.000,00'],
+            'fr-CA' => ['YYYY-MM-DD', 'HH:mm:ss', '1 000,00'],
+            'es-MX' => ['DD/MM/YYYY', 'hh:mm:ss a', '1,000.00'],
+            'de-CH' => ['DD.MM.YYYY', 'HH:mm:ss', '1 000.00'],
+            'zh-TW' => ['YYYY/MM/DD', 'hh:mm:ss a', '1,000.00'],
+            'hi-NP' => ['DD/MM/YYYY', 'hh:mm:ss a', '1,000.00'],
+            'en-US' => ['MM/DD/YYYY', 'hh:mm:ss a', '1,000.00'],
+            'en' => ['DD.MM.YYYY', 'HH:mm:ss', '1,000.00'],
+        ] as $code => [$dateFormat, $timeFormat, $numberFormat]) {
+            $locale = BuiltInI18nCatalog::locale($code);
+            self::assertSame($dateFormat, $locale?->dateFormat, $code);
+            self::assertSame($timeFormat, $locale?->timeFormat, $code);
+            self::assertSame($numberFormat, $locale?->numberFormat, $code);
         }
     }
 
