@@ -12,7 +12,6 @@ import {
   expectClusterLeaderUnchanged,
   expectClusterSingleAgents,
   expectModerationRuleShown,
-  expectSessionRotation,
   gotoPage,
   login,
   newClusterMasterPage,
@@ -87,13 +86,11 @@ for (const [index, sourceNode] of stand.masters.entries()) {
         for (const page of [author.page, observer.page]) {
           await gotoPage(expect, page, '/')
           await openSignIn(expect, page)
-          await expectSessionRotation(expect, page, async () => {
-            await login(expect, page, admin.email, PASSWORD)
-            await expect(page.getByTestId('nav-admin')).toHaveAttribute(
-              'data-access',
-              'full',
-            )
-          })
+          await login(expect, page, admin.email, PASSWORD)
+          await expect(page.getByTestId('nav-admin')).toHaveAttribute(
+            'data-access',
+            'full',
+          )
           await gotoPage(expect, page, RULES_PATH, PAGE_READY)
         }
       })
@@ -111,9 +108,7 @@ for (const [index, sourceNode] of stand.masters.entries()) {
         const user = await seedTestUser({ email: uniqueEmail() })
         await gotoPage(expect, source.page, '/')
         await openSignIn(expect, source.page)
-        await expectSessionRotation(expect, source.page, () =>
-          login(expect, source.page, user.email, PASSWORD),
-        )
+        await login(expect, source.page, user.email, PASSWORD)
         await gotoPage(expect, source.page, '/profile')
         // Only the rule carries the model key: this name cannot select its answer.
         const name = `Ordinary person ${sourceNode}`

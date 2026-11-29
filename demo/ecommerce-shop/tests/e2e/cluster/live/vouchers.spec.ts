@@ -28,7 +28,6 @@ import {
   deliveryObject,
   expectClusterSingleAgents,
   expectDocumentUnchanged,
-  expectSessionRotation,
   gotoPage,
   login,
   markDocument,
@@ -448,9 +447,7 @@ test(
       await markDocument(signInPage)
 
       await openSignIn(expect, signInPage)
-      await expectSessionRotation(expect, signInPage, () =>
-        login(expect, signInPage, user.email),
-      )
+      await login(expect, signInPage, user.email)
       expect(
         (await sessionToken(signInPage)) !== guestToken,
         'Sign-in rotated the cookie',

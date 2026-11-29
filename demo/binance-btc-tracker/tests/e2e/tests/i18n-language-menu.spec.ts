@@ -425,19 +425,15 @@ test("sign-in brings the account's language over the guest's choice, and sign-ou
   await test.step("sign-in switches the screen to the account's language without a reload", async () => {
     await markDocument(page)
     await openSignIn(expect, page)
-    // Sign-in rotates the session token; sign out only once the new socket
-    // holds the new cookie.
-    await expectSessionRotation(expect, page, () =>
-      login(expect, page, person.email, PASSWORD),
-    )
+    await login(expect, page, person.email, PASSWORD)
     await expect(html).toHaveAttribute('lang', 'de')
     await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')
     await expectDocumentUnchanged(expect, page)
   })
 
   await test.step('sign-out keeps the language, and the browser remembers it as its own', async () => {
-    // Sign-out rotates it too: a reload before the exchange would bring the old
-    // cookie and open a fresh anonymous session.
+    // Sign-out rotates the session token. A reload before the exchange would
+    // bring the old cookie and open a fresh anonymous session.
     await expectSessionRotation(expect, page, () => logout(expect, page))
     await expect(html).toHaveAttribute('lang', 'de')
     await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')

@@ -1,4 +1,5 @@
 import type { Expect, Page } from '@playwright/test'
+import { expectSessionRotationIf } from './connection.js'
 import { clickSubmit, typeInto } from './input.js'
 import { gotoPage } from './page.js'
 import { readRegisterCode, waitForMailCode } from '../scripts/mail.mjs'
@@ -278,6 +279,9 @@ export async function register(
  *
  * Signing in with a password leaves no announcement (SessionAck has no kind for
  * it — nothing was achieved beyond arriving), so the surface simply closes.
+ * After success, wait for the welcome on the new socket, which confirms the
+ * rotated session cookie is ready for navigation, reload, or an admin grant.
+ * An inline error or an account-blocked card settles a refusal immediately.
  *
  * @param expect The calling spec's Playwright expect.
  * @param page The page with the auth surface mounted.
@@ -291,8 +295,27 @@ export async function login(
   password: string = PASSWORD,
 ): Promise<void> {
   await enterIdentifierAndPassword(expect, page, email, password)
-  await clickSubmit(expect, page.getByTestId('auth-submit'))
-  await waitAuthSettled(expect, page)
+  await expectSessionRotationIf(expect, page, async () => {
+    await clickSubmit(expect, page.getByTestId('auth-submit'))
+    const markers = page.getByTestId(
+      /^(auth-surface|auth-error|account-blocked|nav-logout)$/,
+    )
+    let refused = false
+    await expect(async () => {
+      const state = await markers.evaluateAll((elements) =>
+        elements.map((element) => element.getAttribute('data-id')),
+      )
+      refused =
+        state.includes('auth-error') || state.includes('account-blocked')
+      // The blocked card also replaces the form. Require the signed-in control
+      // so a render between the two surfaces cannot settle as success.
+      const signedIn =
+        state.includes('nav-logout') && !state.includes('auth-surface')
+      expect(refused || signedIn).toBeTruthy()
+    }).toPass()
+
+    return !refused
+  })
 }
 
 /**

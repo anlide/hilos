@@ -16,7 +16,6 @@ import {
   watchDeliveryFrames,
   openSignIn,
   login,
-  expectSessionRotation,
   controlSocketReconnect,
   armSocketDrop,
   dropSocket,
@@ -1553,9 +1552,7 @@ test.describe('an active picture loses its submitting connection or person', () 
 
           if (transition === 'sign-out') {
             await openSignIn(expect, author, 'message-signin')
-            await expectSessionRotation(expect, author, () =>
-              login(expect, author, newPerson.email),
-            )
+            await login(expect, author, newPerson.email)
             await expect(author.getByTestId('self-user-id')).toHaveText(
               String(newPerson.userId),
             )

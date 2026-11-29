@@ -92,12 +92,33 @@ export async function expectSessionRotation(
   page: Page,
   action: () => Promise<void>,
 ): Promise<void> {
+  await expectSessionRotationIf(expect, page, async () => {
+    await action()
+    return true
+  })
+}
+
+/**
+ * Observe new sockets before running an action that may rotate the session.
+ * Wait for a validated welcome on the latest new socket when the action
+ * reports a rotation.
+ *
+ * @param expect The spec's assertion function.
+ * @param page The page whose live session may rotate.
+ * @param action The action and its settlement, returning whether to wait.
+ */
+export async function expectSessionRotationIf(
+  expect: Expect,
+  page: Page,
+  action: () => Promise<boolean>,
+): Promise<void> {
   let welcomedSocket = 0
   const frames = watchSocketFrames(page, (frame) => {
     if (isWelcome(frame)) welcomedSocket = frame.socket
   })
   try {
-    await action()
+    if (!(await action())) return
+
     await expect
       .poll(() => welcomedSocket > 0 && welcomedSocket === frames.sockets())
       .toBe(true)

@@ -452,9 +452,7 @@ test(
     const guestToken = await sessionToken(page)
     await test.step('sign in and see the transferred line in the account cart', async () => {
       await openSignIn(expect, page)
-      await expectSessionRotation(expect, page, () =>
-        login(expect, page, user.email),
-      )
+      await login(expect, page, user.email)
       expect(
         (await sessionToken(page)) !== guestToken,
         'Sign-in rotated the cookie',

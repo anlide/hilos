@@ -15,7 +15,6 @@ import {
   gotoPage,
   PAGE_READY,
   grantAdminToSelf,
-  expectSessionRotation,
 } from '../../../../../framework/frontend/e2e/index.js'
 
 const test = base.extend<{ cleanup: TestCleanup }>({
@@ -182,11 +181,7 @@ test('under "remind" the window rises on sign-in and the header icon keeps the r
         await logout(expect, cleanup)
       }
       await openSignIn(expect, cleanup)
-      // The auth surface closes before the rotated session cookie lands.
-      // Navigating then can lose the sign-in and leave settings refused.
-      await expectSessionRotation(expect, cleanup, async () => {
-        await login(expect, cleanup, admin.email)
-      })
+      await login(expect, cleanup, admin.email)
       await setRefusal(cleanup, 'freeze')
     } finally {
       await cleanup.close()
