@@ -4,22 +4,27 @@ Read this before declaring a table journaled or placing a column of a journaled
 table; writing to the database from a new channel — a page action, an agent
 without a person, a CLI command, a scheduled job or a migration — or handing a
 write to another agent; changing how a node installs triggers or adding a trigger
-of any kind; touching the backup dump or the restore order; or reading the journal
-for a screen.
+of any kind; touching the backup dump or the restore order; reading the journal
+for a screen; or moving journal months to the archive or back or changing the
+journal's retention.
 
 The change log lets an administrator see who did what. It is not a store of
-personal data. Phase 1 is HIL-351; the archive and custom project triggers belong
-to phase 2, HIL-1413.
+personal data. Phase 1 is HIL-351. Phase 2 covers two epics. HIL-1413 is governed
+by [The Archive](#the-archive), and HIL-2388 covers custom project triggers.
 
 Phase 1 is being built by HIL-1445 through HIL-1465. A sentence whose behavior is
 not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
+The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
+same markers.
 
 Four shared names are contracts here: the receipt variable, the journal database
 name, the trigger file format and the channel values. The owning leaf's interview
 may rename one and must update this page in the same commit. All other names
 belong to their leaf, not to this page.
+[The Archive](#the-archive) is written ahead of its leaves. A leaf whose interview
+changes one of its rules updates that section in the same commit.
 
 ## Core Rule
 
@@ -84,7 +89,7 @@ tables it journals. `JOURNALED_TABLES` in its
 list. This document keeps no per-demo inventory.
 Messages, events, attachments, guests and rename histories stay outside the
 journal. Quotes and votes are streams, not decisions.
-The column mode for a custom trigger belongs to phase 2, HIL-1413.
+The column mode for a custom trigger belongs to phase 2, HIL-2388.
 
 What `HilosFeature::CHANGE_LOG` requires — its pages, browser tables and
 page-table bindings, the section agent, its CLI command and the journal's
@@ -409,8 +414,8 @@ already complete. A node that runs past it keeps writing to `p_future`; its next
 bootstrap reorganizes that partition and moves those rows into their months.
 
 A receipt refers to a person softly, without a foreign key. MariaDB 11.4 does
-not allow foreign keys on partitioned tables, and a partition brought back from
-an archive could name a person who has been erased. See
+not allow foreign keys on partitioned tables, and a batch brought back from
+the archive could name a person who has been erased. See
 [Foreign Keys Onto The Person](people-table.md#foreign-keys-onto-the-person).
 
 The six tables are two stable dictionaries (`hilos_change_log_table`,
@@ -546,7 +551,9 @@ The command finishes with the primary connection active. A facade without the
 feature resets only the primary database and leaves every secondary database
 untouched; no project reset subclass is needed. Database DROP/CREATE stays in
 this existing offline command, outside the Entity/DbCollection row API.
-Phase 1 retains rows forever; archiving and retention belong to HIL-1413.
+By default the journal stays in the database forever. See [The Archive](#the-archive)
+for the retention term and the rules for moving months out and returning them.
+`test:db:reset` also leaves the archive empty (not in the code yet — HIL-2397).
 
 The backup creator dumps both configured connections. It records the primary
 migration level for the derived journal connection as well: asking the migrator
@@ -579,6 +586,188 @@ That shape describes a person number on every row, retention cleanup,
 `track_values`, foreign keys, and an administrator's dry run. It is superseded,
 not a worked example to copy. The framework stub now holds the six-table form;
 the receipt scope replaces the old attribution shape.
+
+## The Archive
+
+By the owner's decisions of 2026-11-22 and 2026-11-29, keep the journal in the
+database forever by default. See [Retention](#retention) for keeping rows for a
+term, [Moving A Month Out](#moving-a-month-out) for archiving older months, and
+[Returning A Month](#returning-a-month) for bringing them back on request.
+Here “the archive” means the journal's archive, and a backup's file is a “copy.”
+
+### Retention
+
+- Give the journal one setting, its only one, for a retention term or forever
+  by default, and apply the setting on every node at once (not in the code yet — HIL-2390).
+- Switching to forever stops the nightly transfer and keeps all batches already
+  in the archive listed and available to return (not in the code yet — HIL-2400).
+
+### A Batch Is The Month Of Its Receipts
+
+A receipt's `created_at` is the moment it opens in `JournalReceiptScope::run()`
+or `JournalReceiptScope::start()`. A change's `created_at` is the moment its
+trigger fires, as generated by `JournalTriggerRenderer`. A scheduled attempt
+across parts, a handover, or a write across midnight can put a receipt and its
+changes in different months. See
+[One Scheduled Attempt Across Parts](#one-scheduled-attempt-across-parts).
+
+- Group a batch by the receipts opened in one UTC month, including every change
+  under those receipts regardless of when it was written, and add changes without
+  a receipt whose own moment falls in that month ([Database Moment Storage](time-zones.md#database-moment-storage)) (not in the code yet — HIL-2391).
+- When moving an operation, take the changes written on the first of the next
+  month under its receipt out of that next month's history too (not in the code yet — HIL-2391).
+- Count receipts with all their changes when measuring a batch's records and
+  weight (not in the code yet — HIL-2390).
+
+Cutting by each row's own month would leave an operation's tail in the database.
+The Feed lists nonempty receipts and changes without a receipt, leaving that tail
+out of both groups. Table history would show the tail without who did it or
+through which channel.
+
+### The Owner And Its Directory
+
+- Give the archive its own owner, one agent per cluster in a
+  [monopolistic worker](../agent-system/monopolistic-agent.md), and start it through
+  the framework lifecycle like the section agent (not in the code yet — HIL-2390).
+  A transfer can block for minutes, so running it in the section agent would
+  leave the section's pages unanswered.
+- Declare a transfer as a long operation under the worker watchdog rule from
+  HIL-2360 (not in the code yet — HIL-2391).
+  Declare a return under the same rule (not in the code yet — HIL-2392).
+- In a project with the journal, register the archive as a `$fs`
+  [cluster directory](filesystem.md#node-or-cluster) and refuse startup if it is
+  missing or configured as a node directory (not in the code yet — HIL-2390).
+- Track each batch as moving to the archive, in the archive, returning, or
+  returned (not in the code yet — HIL-2390).
+  For a returned batch's protection, see [Returning A Month](#returning-a-month).
+- Keep archived batches indefinitely, with no deletion through retention or a
+  button.
+
+### Moving A Month Out
+
+- Transfer one month's batch from the journal database into a file in the archive
+  and leave any changes from a returned neighboring batch in the database (not in the code yet — HIL-2391).
+- Mark the batch as moving to the archive during the transfer and as in the archive
+  when it completes (not in the code yet — HIL-2391).
+- Complete an interrupted transfer without loss or duplicates after a worker is
+  killed or the leader changes (not in the code yet — HIL-2391).
+- Keep the partitions in a shape `ChangeLogPartitions::ensure()` accepts (not in the code yet — HIL-2391).
+- Leave the whole month in the database if the transfer fails (not in the code yet — HIL-2391).
+  Retry the next night and report the failure only in the Daemon section's Cron
+  table and the node log (not in the code yet — HIL-2400).
+- Keep a later change under an archived receipt in the database at the change's
+  own moment and leave the archived batch file intact (not in the code yet — HIL-2391).
+
+### The Nightly Transfer
+
+- Give the archive owner one framework cron rule per cluster with the `hilos_`
+  prefix and `CronRuleOrigin::FRAMEWORK` ([Cron](daemon-lifecycle.md#cron)) (not in the code yet — HIL-2400).
+- Move a month once the whole month is older than the retention term, so with a
+  one-year term November 2025 moves on the night leading up to December 1, 2026 (not in the code yet — HIL-2400).
+- Move eligible months oldest first, skipping batches still protected after
+  return, and move no months when retention is forever (not in the code yet — HIL-2400).
+
+### Returning A Month
+
+- Return every row of the batch to its database partition, including changes in
+  the next month, so Feed and table history show the whole operation again while
+  the archive file stays in place (not in the code yet — HIL-2392).
+- Mark the batch as returning during the operation and as returned once every
+  row is back (not in the code yet — HIL-2392).
+- Protect a returned batch from the nightly transfer and lift that protection
+  when the batch is sent back so it can be selected again (not in the code yet — HIL-2392).
+- Let an administrator send a returned batch back to the archive (not in the code yet — HIL-2406).
+- Once protection is lifted, move the batch on the next nightly run for which
+  the whole month is older than the retention term, leaving it in the database
+  while retention is forever (not in the code yet — HIL-2400).
+- Resume an interrupted return and complete it without loss or duplicates (not in the code yet — HIL-2392).
+- Leave a failed return's batch in the archive with none of its parts in the
+  database (not in the code yet — HIL-2392).
+  Show the administrator the server's refusal (not in the code yet — HIL-2405).
+
+### What The Screens See
+
+- Read Feed, table history, and the Overview counters from the database only (not in the code yet — HIL-2391).
+- In both Feed and table history, show a later change under an archived receipt
+  at the change's own time, omit the receipt, and label the change separately
+  with the archived receipt's month (not in the code yet — HIL-2391).
+- Use a standard Hilos table for the batches (not in the code yet — HIL-2401).
+  Place it on the section's Archive tab and show an empty archive only when
+  there are no batches, including when retention is forever (not in the code yet — HIL-2402).
+- In the batches table, put the database weight first and the archive file size
+  beside it (not in the code yet — HIL-2401).
+  Use the same two numbers in the Overview's “In archive” tile (not in the code yet — HIL-2403).
+- Give the Overview an “In archive” tile and the retention rule (not in the code yet — HIL-2403).
+  In the retention modal, use the nightly transfer's own rule to count the
+  batches leaving tonight (not in the code yet — HIL-2404).
+- Follow [What A New Admin Section Owes](admin-view-mode.md#what-a-new-admin-section-owes)
+  for viewers in admin view mode. Refuse a viewer's retention change (not in the code yet — HIL-2404).
+  Refuse a viewer's request to return a batch (not in the code yet — HIL-2405).
+  Refuse a viewer's request to send a batch back (not in the code yet — HIL-2406).
+- Give React the same behavior as Vue (not in the code yet — HIL-2407).
+  Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
+
+### In A Backup
+
+- In a `FULL` copy, carry the archive files and each batch's state as the copy's
+  SQL sees it, with each in-transit batch whole on one side of the move (not in the code yet — HIL-2393).
+- If a batch is broken or missing, publish the `FULL` copy without that batch,
+  mark its month as not taken in the copy's batch list, and name the month in a
+  warning in the copy's metadata and alongside the copy in the Backups section (not in the code yet — HIL-2393).
+  The archive keeps batches indefinitely. Requiring every batch would let one
+  broken batch block every later full copy of the database.
+- Restore exactly the batches of the copy with their saved states (not in the code yet — HIL-2394).
+  Check each file the copy marks as taken before the first import, and refuse
+  restore before touching the database if any required file is missing or
+  broken (not in the code yet — HIL-2394).
+  Treat a batch marked as not taken as optional and name its month in the restore
+  result (not in the code yet — HIL-2394).
+- Keep later archive files outside the active set (not in the code yet — HIL-2394).
+  Keep each returned batch in the database exactly once and preserve its
+  protection (not in the code yet — HIL-2394).
+  If restore fails after import starts, keep the cluster closed until the result
+  is consistent ([protected mode](protected-mode.md)) (not in the code yet — HIL-2394).
+- Restore an empty archive from any `SCHEMA_ONLY` or `SCHEMA_SEED` copy and
+  from a `FULL` copy made before the archive (not in the code yet — HIL-2394).
+- In an anonymized restore, activate batches processed by the same rules and
+  parameters as the database journal rows, so a batch returned later is already
+  processed (not in the code yet — HIL-2395).
+
+By the owner's decision of 2026-11-22, a `FULL` copy grows with the retained
+history, as do copy time, restore time, and temporary space.
+
+### One Archive Per Cluster
+
+- Use a cluster scenario to prove that each month moves once into one batch file
+  in the shared directory, every node can read the archive, and a batch returned
+  through one master is visible through every master (not in the code yet — HIL-2410).
+
+### In Tests
+
+- Age the journal by test command so an e2e can move a month without waiting for
+  the night or shortening a timer (not in the code yet — HIL-2396).
+  On request, age a receipt into one month and its changes into the next (not in the code yet — HIL-2396).
+- Fire the nightly rule with the existing [`test:cron:fire`](../cli/commands.md#daemon-node-report-and-cron-firing-commands).
+  Follow [Time — a command brings the moment to now](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
+- For the reset that empties the archive, see [Where The Journal Lives](#where-the-journal-lives).
+- Provide a command that prints every batch's state for integration and cluster
+  checks (not in the code yet — HIL-2398).
+- Use an e2e fixture that leaves one month in the archive with an operation that
+  crosses its end, and cleans up after itself (not in the code yet — HIL-2399).
+
+### An Installation From Before The Archive
+
+- On update, keep retention at forever and leave every month in the database (not in the code yet — HIL-2413).
+  Once a term is chosen, let the nightly rule move old months by their receipts
+  so operations already split across months leave whole (not in the code yet — HIL-2413).
+  For a copy made before the archive, see [In A Backup](#in-a-backup).
+
+### What The Archive Leaves Out
+
+- Keep the archive indefinitely.
+- Backups of other `$fs` directories and recovery of an intact batch from an
+  earlier copy are separate work.
+- Custom project triggers belong to HIL-2388.
 
 ## Reading The Journal
 
@@ -900,7 +1089,7 @@ trigger fails the migration and startup normally; do not disable the journal to
 let it through. A migration with journaled DML carries a receipt naming that file.
 
 Custom project triggers, their header declaration and their five safeguards
-belong to phase 2, HIL-1413.
+belong to phase 2, HIL-2388.
 
 ## Backup And Restore
 
@@ -911,6 +1100,10 @@ it would describe rows that are no longer there. An installation with the
 journal refuses an archive without connection 1 before the first import:
 `connection 1: the archive carries no change-log database; the journal cannot
 roll back with the data`.
+
+A full copy also carries the journal's archive (not in the code yet — HIL-2393).
+A restore brings back the archive of its copy (not in the code yet — HIL-2394).
+See [In A Backup](#in-a-backup) for both rules.
 
 Restore order is **import → migrations → anonymization → pending deliveries →
 installing-triggers → rehydrating → verification window → unfreeze**.
@@ -1035,10 +1228,13 @@ file-gallery-manager: its primary and then its replica are lost and returned, an
 the same oracle holds both servers to one journal.
 These proofs do not promise exactly-once business operations when a reply is lost.
 
+The archive is one per cluster (not in the code yet — HIL-2410). See
+[One Archive Per Cluster](#one-archive-per-cluster) for what a cluster proves.
+
 ## What Phase 1 Leaves Out
 
-- Archive, retention, the Archive screen, custom triggers, their column mode and
-  a test trigger in chat — HIL-1413.
+- Archive, retention, and the Archive screen — phase 2, [The Archive](#the-archive).
+- Custom triggers, their column mode, and a test trigger in chat — phase 2, HIL-2388.
 - The MCP channel — HIL-356, when the MCP server exists.
 - A field's history in the edit modal and “what this person changed” on the
   account card — later, separate work.
@@ -1076,6 +1272,23 @@ These proofs do not promise exactly-once business operations when a reply is los
 - Naming here what a leaf introduces — Entity constants, journal tables and
   columns, the agent or the command — preempts its interview. This page states
   the rule; the leaf states the name.
+- Group each receipt and all its changes in the
+  [batch for the receipt's month](#a-batch-is-the-month-of-its-receipts).
+  Cutting by each row's own month leaves a tail that Feed and history cannot
+  show as part of the whole operation.
+- Never delete an archived batch. Deletion through retention or a button
+  loses history the journal promises to keep.
+- Register the archive as a [cluster directory](#the-owner-and-its-directory).
+  A node directory hides it from the next leader.
+- Move months through the [archive's own agent](#the-owner-and-its-directory)
+  in a monopolistic worker. Moving months from the section agent leaves its
+  pages unanswered for minutes.
+- Show an empty archive only when it has no batches, as specified in
+  [What The Screens See](#what-the-screens-see). Treating forever as the empty
+  condition hides batches moved earlier.
+- Follow [In Tests](#in-tests) to age the journal by command and fire the rule
+  with `test:cron:fire`. Waiting for the night or shortening the cron timer
+  ties the test to the clock.
 
 ## Related
 
@@ -1091,3 +1304,7 @@ These proofs do not promise exactly-once business operations when a reply is los
 - [access-log.md](access-log.md) — the account access log.
 - [../rule-authoring.md](../rule-authoring.md) — clearing markers when code lands.
 - [../testing/full-run.md](../testing/full-run.md) — the database per integration piece.
+- [filesystem.md](filesystem.md) — the archive's cluster directory.
+- [../agent-system/monopolistic-agent.md](../agent-system/monopolistic-agent.md) — the archive owner's worker.
+- [admin-view-mode.md](admin-view-mode.md) — what a viewer is refused.
+- [time-zones.md](time-zones.md) — the moment and the month boundary.

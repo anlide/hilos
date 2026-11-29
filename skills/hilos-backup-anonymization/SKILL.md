@@ -25,9 +25,9 @@ writing a verdict.
   `demo/chat/tests/Integration/PiiRegistryCoverageTest.php`
 - What the same verdict shows a non-admin viewer of the admin view mode:
   `docs/agents/architecture/admin-view-mode.md`
-- What the same verdict decides for the change log — a personal column is
-  journaled only as the fact of its change — and why a restore puts the journal
-  triggers back last: `docs/agents/architecture/change-log.md`
+- See `docs/agents/architecture/change-log.md` for why the same verdict limits
+  the journal to the fact that a personal column changed, why a restore puts
+  the journal triggers back last, and how anonymization treats archived months.
 - Strategy semantics and the SQL each one becomes: the PHPDoc of
   `framework/backend/Backup/Anonymization/AnonymizationStrategy.php` and
   `framework/backend/Backup/Anonymization/AnonymizationSqlBuilder.php`
