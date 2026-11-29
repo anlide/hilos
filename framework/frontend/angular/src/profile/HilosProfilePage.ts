@@ -16,8 +16,10 @@ import {
   HILOS_PROFILE_ROOT_COPY,
   hilosImpersonation,
   hilosSignedIn,
+  openLanguageWindow,
   subscribeSignal,
   type HilosProfileBinding,
+  type HilosProfileLanguageLine,
   type HilosProfilePageContext,
 } from '@hilos/core/base'
 import { HilosProfileHead } from './HilosProfileHead.js'
@@ -31,7 +33,8 @@ import { HilosProfileTimeZone } from './HilosProfileTimeZone.js'
 
 /**
  * The profile root (HIL-1169): the person's own line, the Account rows (Name,
- * Email, Time zone, Theme), the shared profile head and the danger zone.
+ * Email, Language, Time zone, Theme), the shared profile head and the danger
+ * zone. Change in the Language row opens the shell's language window.
  */
 @Component({
   selector: 'hilos-profile-page',
@@ -100,6 +103,39 @@ import { HilosProfileTimeZone } from './HilosProfileTimeZone.js'
                   [loading]="emailOpening()"
                   data-id="profile-email-change"
                   (click)="email().open(address)"
+                >
+                  {{ copy.change }}
+                </button>
+              </div>
+            }
+            @if (language(); as line) {
+              <div
+                class="d-flex align-items-center gap-3 py-3 border-bottom"
+                data-id="profile-language-row"
+              >
+                <i
+                  class="bi bi-translate fs-5 text-body-secondary"
+                  aria-hidden="true"
+                ></i>
+                <div class="flex-grow-1 text-break">
+                  <div class="fw-semibold small">{{ copy.language }}</div>
+                  <div
+                    class="small text-body-secondary"
+                    data-id="profile-language"
+                  >
+                    <span [attr.lang]="line.languageCode">{{ line.name }}</span>
+                    @if (line.detail) {
+                      {{ ' · ' + line.detail }}
+                    }
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary btn-sm"
+                  [disabled]="impersonation() !== null"
+                  [attr.aria-describedby]="impersonation() ? stripTextId : null"
+                  data-id="profile-language-change"
+                  (click)="openLanguage()"
                 >
                   {{ copy.change }}
                 </button>
@@ -217,6 +253,7 @@ export class HilosProfilePage {
   protected readonly name = signal('')
   protected readonly verifiedEmail = signal<string | null>(null)
   protected readonly theme = signal<string | null>(null)
+  protected readonly language = signal<HilosProfileLanguageLine | null>(null)
   protected readonly timeZone = signal('')
   protected readonly impersonation = hilosSignal(hilosImpersonation)
   protected readonly stripTextId = HILOS_IMPERSONATION_STRIP_TEXT_ID
@@ -239,6 +276,7 @@ export class HilosProfilePage {
       this.signedIn.set(root.signedIn.get())
       this.verifiedEmail.set(root.verifiedEmail.get())
       this.theme.set(root.theme.get())
+      this.language.set(root.language.get())
       this.timeZone.set(root.timeZone.get())
       const off = [
         subscribeSignal(root.signedIn, (value) => this.signedIn.set(value)),
@@ -246,6 +284,7 @@ export class HilosProfilePage {
           this.verifiedEmail.set(value),
         ),
         subscribeSignal(root.theme, (value) => this.theme.set(value)),
+        subscribeSignal(root.language, (value) => this.language.set(value)),
         subscribeSignal(root.timeZone, (value) => this.timeZone.set(value)),
       ]
       const stopRenameOpening =
@@ -291,6 +330,12 @@ export class HilosProfilePage {
         flow.dispose()
       })
     })
+  }
+
+  protected openLanguage(): void {
+    if (hilosSignedIn.get() && hilosImpersonation.get() === null) {
+      openLanguageWindow()
+    }
   }
 
   protected openTimeZone(): void {

@@ -7,6 +7,7 @@ import {
   type LayoutChromeView,
   type MountLayoutChrome,
 } from './layoutChromeFixtures.js'
+import { DEFAULT_TAB_LANGUAGE } from './languageMenuFixtures.js'
 
 type LayoutControlOrderRunner = Pick<
   typeof Vitest,
@@ -22,23 +23,6 @@ type BindLayoutControlOrderSession = (
   router: HilosRouter,
 ) => LayoutControlOrderSession
 
-const TAB_LANGUAGE = {
-  languageId: 1,
-  languageCode: 'en',
-  rtl: false,
-  localeId: 1,
-  localeCode: 'en_GB',
-  formats: {
-    date: 'DD/MM/YYYY',
-    time: 'HH:mm',
-    number: '1,234.56',
-    phone: '+44 20 7946 0991',
-    address: 'Street, City',
-    measurement: 'metric' as const,
-    collation: 'und',
-  },
-}
-
 const CONTROL_ORDER_CASES = [
   [
     'guest',
@@ -46,7 +30,7 @@ const CONTROL_ORDER_CASES = [
       data: {
         adminViewMode: false,
         accountStanding: null,
-        tabLanguage: TAB_LANGUAGE,
+        tabLanguage: DEFAULT_TAB_LANGUAGE,
       },
       entities: { currentUser: null, impersonatedBy: null },
     },
@@ -69,7 +53,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
-        tabLanguage: TAB_LANGUAGE,
+        tabLanguage: DEFAULT_TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob' },
@@ -95,7 +79,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
-        tabLanguage: TAB_LANGUAGE,
+        tabLanguage: DEFAULT_TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob', admin: true },
@@ -112,7 +96,7 @@ const CONTROL_ORDER_CASES = [
       data: {
         adminViewMode: true,
         accountStanding: null,
-        tabLanguage: TAB_LANGUAGE,
+        tabLanguage: DEFAULT_TAB_LANGUAGE,
       },
       entities: { currentUser: null, impersonatedBy: null },
     },
@@ -135,7 +119,7 @@ const CONTROL_ORDER_CASES = [
           mergedInto: null,
           mergedIntoName: null,
         },
-        tabLanguage: TAB_LANGUAGE,
+        tabLanguage: DEFAULT_TAB_LANGUAGE,
       },
       entities: {
         currentUser: { id: 2, name: 'Bob' },
@@ -210,6 +194,7 @@ export function registerLayoutControlOrderCases(
 
           for (const id of [
             'project-action',
+            'nav-language',
             'nav-theme',
             'user-bell',
             'user-avatar',

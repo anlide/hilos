@@ -36,11 +36,13 @@ import {
   bindAdminAccess,
   bindAccountStanding,
   bindImpersonation,
+  bindLanguageChoiceState,
   bindLegalReconsent,
   createSignal,
   HilosPages,
   bindSessionScope,
   bindSignOut,
+  bindTabLanguageState,
   hilosToasts,
   IMPERSONATION_ACTION_STOP,
   PROTECTED_MODE_INACTIVE,
@@ -82,6 +84,7 @@ import { registerLayoutReconsentFrozenCases } from '../../test-support/layoutRec
 import { registerLayoutReconsentLoadingCases } from '../../test-support/layoutReconsentLoadingCases.js'
 import { registerLayoutReconsentAcceptanceCases } from '../../test-support/layoutReconsentAcceptanceCases.js'
 import { registerLayoutImpersonationCases } from '../../test-support/layoutImpersonationCases.js'
+import { registerLayoutLanguageWindowCases } from '../../test-support/layoutLanguageWindowCases.js'
 import { registerLayoutSignOutCases } from '../../test-support/layoutSignOutCases.js'
 import {
   registerLayoutThemeCases,
@@ -282,6 +285,8 @@ function bindSession(router?: HilosRouter) {
   const unbindReconsent = bindLegalReconsent(scopes, actions)
   const unbindAdminAccess = bindAdminAccess(scopes)
   const unbindAccessLoss = router ? bindAccessLoss(scopes, router) : () => {}
+  const unbindTabLanguage = bindTabLanguageState(handshakes)
+  const unbindLanguageChoice = bindLanguageChoiceState(handshakes, actions)
 
   return {
     source,
@@ -293,6 +298,8 @@ function bindSession(router?: HilosRouter) {
       unbindReconsent()
       unbindAdminAccess()
       unbindAccessLoss()
+      unbindTabLanguage()
+      unbindLanguageChoice()
     },
     handshake(payload: Record<string, unknown>): void {
       const signal = {
@@ -1005,9 +1012,9 @@ function observeNativeThemeHost(
   switch (checkpoint) {
     case 'T01-mounted':
       expect(
-        root.querySelector('[data-id="user-slot"]')?.parentElement
-          ?.firstElementChild?.tagName,
-      ).toBe('HILOS-THEME-MENU')
+        root.querySelector('[data-id="nav-theme"]')?.closest('hilos-theme-menu')
+          ?.parentElement,
+      ).toBe(root.querySelector('[data-id="user-slot"]')?.parentElement)
       break
     case 'T02-maintenance':
       expect(root.querySelector('hilos-theme-menu')).toBeNull()
@@ -1025,6 +1032,12 @@ registerLayoutThemeCases(
   { describe, it, expect },
   mountLayoutChrome,
   observeNativeThemeHost,
+)
+
+registerLayoutLanguageWindowCases(
+  'Angular',
+  { describe, it, expect },
+  mountLayoutChrome,
 )
 
 registerLayoutViewModeCases(

@@ -34,6 +34,7 @@ import {
   HilosHiddenMark,
   HilosHideable,
   HilosSwitch,
+  HilosLanguageMenu,
   HilosThemeMenu,
   HilosView,
   HilosViewportTable,
@@ -100,6 +101,7 @@ it('exports the @hilos/angular public surface', () => {
   expect(HilosLayout).toBeTypeOf('function')
   expect(HilosPageTemplate).toBeTypeOf('function')
   expect(HilosPageTemplate).toBe(base.HilosPageTemplate)
+  expect(HilosLanguageMenu).toBeTypeOf('function')
   expect(HilosThemeMenu).toBeTypeOf('function')
   expect(HilosProfileHead).toBeTypeOf('function')
   expect(HilosProfileTheme).toBeTypeOf('function')

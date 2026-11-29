@@ -6,13 +6,19 @@
 import type { ComponentFixture } from '@angular/core/testing'
 import { TestBed } from '@angular/core/testing'
 import {
+  ActionLifecycle,
+  bindAvailableLanguagesScope,
   bindImpersonation,
+  bindLanguageChoiceState,
   bindSessionScope,
   bindSignOut,
+  bindTabLanguageState,
   bindThemeState,
   bindTimeZoneState,
+  closeLanguageWindow,
   ingest,
   createSignal,
+  hilosAvailableLanguages,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PROFILE_IDENTITIES_LIST,
   HilosPages,
@@ -20,8 +26,11 @@ import {
   readProfileRenameMemory,
   resolveHilosProfileSignInMethods,
   ScopeManager,
+  sessionUserId,
   setHilosThemePick,
-  type ActionLifecycle,
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_LANGUAGES_STATE,
+  type ActionLifecycleSource,
   type HilosConnection,
   type HilosProfileBinding,
   type HilosProfilePageContext,
@@ -33,6 +42,11 @@ import {
 } from '@hilos/core/base'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { By } from '@angular/platform-browser'
+import { registerProfileLanguageCases } from '../../test-support/profileLanguageCases.js'
+import {
+  recordingStorage,
+  type WithProfileLanguage,
+} from '../../test-support/profileLanguageFixtures.js'
 import { HilosProfilePage } from '../src/profile/HilosProfilePage.js'
 import { HilosProfileTimeZone } from '../src/profile/HilosProfileTimeZone.js'
 import { bindTestTimeZone } from './timeZoneTestHarness.js'
@@ -574,6 +588,80 @@ function accountThemePage() {
 
   return { connection, context, scopes, signIn, themeCalls, dispatch }
 }
+
+/** Mount the Account page with the live language bindings. */
+const withProfileLanguage: WithProfileLanguage = async (steps) => {
+  const { connection, scopes } = accountThemePage()
+  const sendAction = vi.fn<
+    (action: string, data: unknown, requestId?: string) => boolean
+  >(() => true)
+  Object.assign(connection, { sendAction })
+  const heard = connection as unknown as HilosConnection
+  const actions = new ActionLifecycle(heard as unknown as ActionLifecycleSource)
+  const stopChoice = bindLanguageChoiceState(heard, actions)
+  const stopTabLanguage = bindTabLanguageState(heard)
+  hilosAvailableLanguages.clear()
+  bindAvailableLanguagesScope(
+    heard,
+    hilosAvailableLanguages,
+    sessionUserId(scopes),
+  )
+
+  const root = mounted!.nativeElement as HTMLElement
+  const storageWrites: string[] = []
+  vi.stubGlobal('localStorage', recordingStorage(storageWrites))
+  vi.stubGlobal('sessionStorage', recordingStorage(storageWrites))
+  const unmount = async (): Promise<void> => {
+    mounted?.destroy()
+    mounted = undefined
+    root.remove()
+  }
+  try {
+    await steps({
+      root,
+      server: {
+        sendAction,
+        storageWrites,
+        handshake(choice, tabLanguage) {
+          connection.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+            entities: { currentUser: { id: 1, name: 'Ann Lee' } },
+            data: { languageChoice: choice, tabLanguage },
+          })
+        },
+        languages(list) {
+          connection.emit(SIGNAL_LANGUAGES_STATE, { languages: list })
+        },
+        impersonate() {
+          scopes.session.data.set('impersonatedBy', { type: 'user', id: 9 })
+        },
+      },
+      async update(change) {
+        change()
+        update()
+      },
+      unmount,
+    })
+  } finally {
+    try {
+      await unmount()
+    } finally {
+      stopChoice()
+      stopTabLanguage()
+      // Rebinding clears the last handshake values for unrelated profile cases.
+      bindLanguageChoiceState(heard, actions)()
+      bindTabLanguageState(heard)()
+      hilosAvailableLanguages.clear()
+      closeLanguageWindow()
+      vi.unstubAllGlobals()
+    }
+  }
+}
+
+registerProfileLanguageCases(
+  'Angular',
+  { describe, it, expect },
+  withProfileLanguage,
+)
 
 function element(id: string): HTMLButtonElement {
   const found = document.querySelector<HTMLButtonElement>(`[data-id="${id}"]`)

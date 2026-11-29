@@ -5,11 +5,10 @@
 // the brand and nav, the project's own header icons first in the right-hand
 // group (a projected [actions] node: drawn with no wrapper of its own, outside
 // the collapsible nav panel so it stays in the row on a narrow screen, and not
-// drawn under maintenance), the shell's theme icon after them
-// (it disappears when
-// switching is off and under maintenance), the framework admin entry (the gear
-// linking to the Hilos dashboard, drawn for an admin and, in the admin view
-// mode, for a viewer), the live connection indicator the SDK owns
+// drawn under maintenance), the shell's language icon (drawn while the tab
+// knows its language) and theme icon after them, the framework admin entry (the
+// gear linking to the Hilos dashboard, drawn for an admin and, in the admin
+// view mode, for a viewer), the live connection indicator the SDK owns
 // (core-and-connection.md), after its tracked sign-out control while a
 // person stands behind the session;
 // a full-width banner region below the nav carrying, in this order, the
@@ -39,8 +38,9 @@
 // a reload into a frozen node never flashes the ordinary layout. While the
 // session holds a blocked account the routed content gives way to the "Access
 // closed" card (HilosAccountBlocked, HIL-289) — the header and footer stay,
-// maintenance still comes first. The "the terms have changed" screen is the
-// shell's too (HIL-500): a yellow document icon right after the user region
+// maintenance still comes first. The language and OAuth wait windows belong
+// to the shell and can open over the current page. The "the terms have changed"
+// screen is the shell's too (HIL-500): a yellow document icon right after the user region
 // while a document waits for a decision, the window it opens (raised by itself
 // on a sign-in in this tab), and, once the deadline has passed and the account
 // is frozen, the same screen in the content's place on every page the freeze
@@ -86,6 +86,7 @@ import {
   bindInteractionBlock,
   createConnectionInteractionState,
   HILOS_CONNECTION_STATUS_TEXT_ID,
+  closeLanguageWindow,
   closeLegalReconsent,
   createSignal,
   computedSignal,
@@ -136,6 +137,8 @@ import { LoadingButton } from './LoadingButton.js'
 import { HilosToastHost } from './HilosToastHost.js'
 import type { HilosToastCorner } from './hilosToastCorner.js'
 import { HilosOAuthWaitModal } from './auth/HilosOAuthWaitModal.js'
+import { HilosLanguageMenu } from './HilosLanguageMenu.js'
+import { HilosLanguageWindow } from './HilosLanguageWindow.js'
 import { HilosModal } from './HilosModal.js'
 import { HilosLegalReconsent } from './legal/HilosLegalReconsent.js'
 import { HILOS_ROUTER } from './hilosRouterToken.js'
@@ -185,6 +188,8 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
   ],
   imports: [
     HilosAccountBlocked,
+    HilosLanguageMenu,
+    HilosLanguageWindow,
     HilosLegalReconsent,
     HilosLink,
     HilosMaintenance,
@@ -266,6 +271,7 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
             >
               @if (!underMaintenance()) {
                 <ng-content select="[actions]" />
+                <hilos-language-menu />
                 <hilos-theme-menu />
                 @if (adminAccess() !== 'none') {
                   <a
@@ -586,6 +592,11 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
         the wait belongs to the shell too: the page underneath stays subscribed and
         alive, and no project mounts anything (HIL-633). -->
         <hilos-oauth-wait-modal />
+        <!-- The shell's language window opens over any page from "All languages…"
+        or from Change in the profile. The project mounts neither window. -->
+        @if (!underMaintenance()) {
+          <hilos-language-window />
+        }
         <!-- The "the terms have changed" window (HIL-500): over the page, never
         over work in progress — the core raises it on a sign-in in this tab
         only; after that the icon in the header is the way back to it. Focus
@@ -946,6 +957,11 @@ export class HilosLayout {
       this.currentRoute()
       this.underMaintenance()
       this.navOpen.set(false)
+    })
+    effect(() => {
+      if (this.underMaintenance()) {
+        untracked(closeLanguageWindow)
+      }
     })
     // DOM work starts after rendering, including projected content that can
     // disappear without a new input. The observer and resize listener die here.

@@ -10,6 +10,7 @@ import {
   type LayoutChromeView,
   type MountLayoutChrome,
 } from './layoutChromeFixtures.js'
+import { shown } from './languageMenuFixtures.js'
 import { layoutThemeSession } from './layoutThemeFixtures.js'
 import { withThemeMenuState } from './themeMenuFixtures.js'
 
@@ -71,16 +72,21 @@ export function registerLayoutThemeCases(
       ['T01a', 'guest', null],
       ['T01b', 'signed-in person', { id: 7, name: 'Ada' }],
     ] as const)(
-      '%s draws the theme icon first in the user group for a %s',
+      '%s draws the theme icon after any language icon and before the user region for a %s',
       async (_id, _label, user) => {
         await withThemedLayout({ entities: { currentUser: user } }, (view) => {
           const content = part(view.root, 'user-slot')
           const theme = part(view.root, 'nav-theme')
+          const language = part(view.root, 'nav-language')
           expect(content).not.toBeNull()
           expect(theme).not.toBeNull()
-          expect(
-            content!.parentElement?.firstElementChild?.contains(theme),
-          ).toBe(true)
+          const visibleChildren = Array.from(
+            content!.parentElement!.children,
+          ).filter((child) => child instanceof HTMLElement && shown(child))
+          const leadingControls = language ? [language, theme] : [theme]
+          for (const [index, control] of leadingControls.entries()) {
+            expect(visibleChildren[index]?.contains(control)).toBe(true)
+          }
           expect(
             theme!.compareDocumentPosition(content!) &
               Node.DOCUMENT_POSITION_FOLLOWING,

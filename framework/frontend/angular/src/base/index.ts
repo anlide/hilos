@@ -53,6 +53,7 @@ export {
   injectConnectionInteraction,
   type ConnectionInteraction,
 } from '../hilosConnectionInteraction.js'
+export { HilosLanguageMenu } from '../HilosLanguageMenu.js'
 export { HilosThemeMenu } from '../HilosThemeMenu.js'
 export { HilosStaticPage } from '../HilosStaticPage.js'
 export { HilosAboutPage } from '../public/HilosAboutPage.js'
