@@ -52,6 +52,7 @@ import { bindAdminAccess } from '../session/adminAccess.js'
 import { bindImpersonation } from '../session/impersonation.js'
 import { bindSignOut } from '../session/signOut.js'
 import { bindBrowserLanguages } from '../language/browserLanguages.js'
+import { bindLanguageAddressesState } from '../language/languageAddresses.js'
 import { bindLanguageChoiceState } from '../language/languageChoiceState.js'
 import { bindTabLanguageState } from '../language/tabLanguageState.js'
 import { bindThemeState } from '../theme/themeState.js'
@@ -163,6 +164,10 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // The choice that language was built from, which the language window marks,
   // and the door a guest's choice leaves by. No option either.
   bindLanguageChoiceState(config.connection, config.actions)
+  // The addresses of the languages, which only a tab whose language its address
+  // names is told: there the door goes to another language's address instead of
+  // keeping a choice. No option: a tab on the main address is told null.
+  bindLanguageAddressesState(config.connection)
   // Languages requested by the browser, used for menu and modal suggestions.
   // Read immediately and updated on 'languagechange'; no option, like tab language.
   bindBrowserLanguages()

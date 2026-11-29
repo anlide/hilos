@@ -30,6 +30,26 @@ const test = base.extend<{ i18n: I18nFixtureScope }>({ i18n: i18nFixtures })
 // country on, before anybody chose it.
 test.use({ timezoneId: 'America/North_Dakota/Beulah', locale: 'en' })
 
+/**
+ * One of the stand's hosts: its compose names a language's host by putting the
+ * language's code before the main host, with the scheme and port kept.
+ *
+ * @param baseURL The stand's main address.
+ * @param code The language whose host to name, null for the main one.
+ * @returns The host's origin, without a trailing slash.
+ */
+function standOrigin(baseURL: string | undefined, code: string | null): string {
+  if (baseURL === undefined) {
+    throw new Error('the stand names no base address')
+  }
+  const url = new URL(baseURL)
+  if (code !== null) {
+    url.hostname = `${code}.${url.hostname}`
+  }
+
+  return url.origin
+}
+
 test('the header language menu reflects browser languages and updates live on country changes', async ({
   context,
   page,
@@ -310,4 +330,54 @@ test("a signed-in person's choice reaches their other session and not a stranger
   } finally {
     await Promise.all(contexts.map((opened) => opened.close()))
   }
+})
+
+test('on a language address another language is a move: with its own address nothing is remembered, without one the account keeps it first', async ({
+  baseURL,
+  page,
+  i18n,
+}) => {
+  await i18n.exampleInstallation()
+  const main = standOrigin(baseURL, null)
+  const german = standOrigin(baseURL, 'de')
+  const russian = standOrigin(baseURL, 'ru')
+  // Every host keeps a session of its own: the person signs in on both.
+  const person = await createTestUser(expect, page)
+  await bindTestUser(expect, page, person, { origin: german })
+  const html = page.locator('html')
+  const navLanguage = page.getByTestId('nav-language')
+
+  await test.step('a language address sets its language for a signed-in person', async () => {
+    await gotoPublicStatus(expect, page, `${german}/status`)
+    await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')
+    await expect(html).toHaveAttribute('lang', 'de')
+  })
+
+  await test.step('choosing a language with its own address goes there and leaves the account alone', async () => {
+    await navLanguage.click()
+    await page.getByTestId('nav-language-all').click()
+    await expectLanguageWindowReady(expect, page)
+    await page.getByTestId('language-window-language-ru').click()
+    await page.waitForURL(`${russian}/status`)
+    await expect(html).toHaveAttribute('lang', 'ru')
+
+    await gotoPublicStatus(expect, page, `${main}/status`)
+    // The menu draws only once the server named the tab's language.
+    await expect(navLanguage).toHaveAccessibleName('Language: English')
+    await expect(html).toHaveAttribute('lang', 'en')
+  })
+
+  await test.step('choosing a language without an address goes to the main address and the account keeps it', async () => {
+    await gotoPublicStatus(expect, page, `${german}/status`)
+    await navLanguage.click()
+    await page.getByTestId('nav-language-all').click()
+    await expectLanguageWindowReady(expect, page)
+    await page.getByTestId('language-window-language-pt').click()
+    await page.waitForURL(`${main}/status`)
+    await expect(html).toHaveAttribute('lang', 'pt')
+    await expect(navLanguage).toHaveAccessibleName('Language: Português')
+
+    await gotoPublicStatus(expect, page, `${german}/status`)
+    await expect(html).toHaveAttribute('lang', 'de')
+  })
 })

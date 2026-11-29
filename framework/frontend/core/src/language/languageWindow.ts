@@ -4,6 +4,7 @@ import {
 } from './availableLanguages.js'
 import { hilosBrowserLanguages } from './browserLanguages.js'
 import { countryFlag } from './countryFlag.js'
+import { hilosLanguageAddresses } from './languageAddresses.js'
 import {
   hilosLanguageChoice,
   type HilosLanguageChoice,
@@ -260,18 +261,21 @@ export function resolveLanguageWindow(
 
 /**
  * The language window's content for the current tab, or null before the list
- * of languages arrives.
+ * of languages arrives. On a tab whose language its address names, a choice of
+ * another language does not take effect and is not marked: the address's
+ * language is marked, with no region, as when nothing was chosen.
  */
 export const hilosLanguageWindowContent: ReadonlySignal<HilosLanguageWindowContent | null> =
   computedSignal(() => {
     const languages = hilosAvailableLanguages.languages.get()
+    const tab = hilosTabLanguage.get()
+    const choice = hilosLanguageChoice.get()
+    const overruled =
+      hilosLanguageAddresses.get() !== null &&
+      choice?.languageId !== tab?.languageId
 
     return resolveLanguageWindow(
-      languageWindowMark(
-        hilosLanguageChoice.get(),
-        hilosTabLanguage.get(),
-        languages,
-      ),
+      languageWindowMark(overruled ? null : choice, tab, languages),
       languages,
       hilosBrowserLanguages.get(),
     )

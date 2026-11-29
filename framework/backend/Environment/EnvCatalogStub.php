@@ -256,6 +256,8 @@ final class EnvCatalogStub implements CatalogProviderInterface
             EnvConstants::HILOS_IP_COUNTRY_DIR->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', perNode: true),
             // One value per cluster: a host names the same language whichever node answers it.
             EnvConstants::HILOS_LANGUAGE_HOSTS->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
+            // One value per cluster too: a language without an address leads to the same main host from every node.
+            EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
             // Absent falls through to UTC. An explicit empty string stays empty: startup refuses it.
             EnvConstants::HILOS_PROJECT_TIME_ZONE->name => self::entry(
                 EnvCatalogConstants::TYPE_STRING,

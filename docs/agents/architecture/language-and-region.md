@@ -191,6 +191,8 @@ and publishes it as `hilosLanguageChoice` from `@hilos/core`, one for a guest
 and a signed-in person alike: it is what the window marks. A choice whose
 language is not available, or none, marks the tab's language without a region;
 a chosen region that is not available leaves the chosen language marked alone.
+On a language address the mark follows the address, see
+[On A Language Address](#on-a-language-address).
 A response without the node or with a malformed one keeps the last answer.
 A press in the header menu or the language window sends the choice with
 `sendHilosLanguageChoice()`: a signed-in tab sends `hilos_language_choice`, a
@@ -239,9 +241,26 @@ language, not the outcome — and every later frame takes it from there. A
 language of the address that is not available skips the rung, and the ladder
 goes on.
 
-Choosing another language there moves the browser to the address of the chosen
-language, or to the main address when that language has none; nothing is
-remembered (not in the code yet — HIL-2314).
+Choosing another language there is a move. A language with an address of its
+own sends the browser to that address — the same path on the other host — and
+nothing is remembered. A language without one is the ordinary choice — a
+guest's on the browser's session, a signed-in person's on the account — and
+after its success the browser goes to the main address,
+`HILOS_LANGUAGE_MAIN_HOST` (owner's word, 2026-11-27): a bare host, required
+once `HILOS_LANGUAGE_HOSTS` declares any, never one of the language hosts, and
+the same on every node of a cluster. A refusal stays where it is. The address's
+own language and its variants are the ordinary choice. A tab receives
+`handshake_response.data.languageAddresses` — the `hosts` of every language
+keyed by code, and the `mainHost` — only while its address names its language;
+everywhere else the node is null. The door is `sendHilosLanguageChoice` in
+`@hilos/core/base`, the one every view framework presses; without a
+connection a move is refused as the ordinary choice is, with nothing sent.
+Every host keeps a session of its own, its cookie set with no domain, so a
+signed-in person arrives on another address as a guest; one session across
+the addresses is P-1375. In the language window on an address a person's choice
+counts only when it is of the tab's own language: a choice of another language
+(Russian in the account on a German address) does not take effect and is not
+marked — the address's language is marked without a region.
 
 On the main address both ladders and a person's choice work as
 [Core Rule](#core-rule) and [A Person's Choice](#a-persons-choice) say.
@@ -261,6 +280,10 @@ Editions on language addresses and `hreflang` — HIL-130.
   brings it. In the browser the core reads the node off every response of the
   current socket and publishes it as `hilosTabLanguage` from `@hilos/core`; a
   response without the node or with a malformed one keeps the last answer.
+- A tab whose language its address names also learns the addresses of the
+  other languages, `handshake_response.data.languageAddresses` (null on every
+  other tab), which the core keeps for the language door and the window's mark;
+  see [On A Language Address](#on-a-language-address).
 - The server remembers the language and the region of every tab: the tab's
   connection row carries `languageId` and `localeId`
   ([`HilosSessionConnection`](../../../framework/backend/Runtime/State/Item/HilosSessionConnection.php)),

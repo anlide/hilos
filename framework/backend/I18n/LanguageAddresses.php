@@ -10,6 +10,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
+use Hilos\I18n\DTO\TabLanguageAddresses;
 
 /**
  * Says what the project's declaration of language addresses means and which language the
@@ -23,6 +24,13 @@ use Hilos\I18n\Catalog\BuiltInI18nCatalog;
  * language is ({@see DefaultLanguage}); changing it takes a restart. Whether the language of an
  * address is available is not this class's question: the language ladder decides it
  * ({@see TabLanguageLadder}).
+ *
+ * The main host (HIL-2314) is where a language without an address of its own leads from a language
+ * address: a tab on `de.example.org` that chooses a language no host is declared for goes to the main
+ * host, with the same path. It is required once any language address is declared, and it is never the
+ * host of a language. Whether the tab goes there is decided by the tab itself, in the browser core,
+ * from the addresses its handshake response hands over ({@see forTab()}); the server does not refuse
+ * a choice made on a language address.
  */
 final class LanguageAddresses
 {
@@ -65,21 +73,18 @@ final class LanguageAddresses
             }
             $pair = explode(self::CODE_HOST_SEPARATOR, $element);
             if (count($pair) !== 2) {
-                throw self::invalid('a malformed code=host pair', $element);
+                throw self::invalid(EnvConstants::HILOS_LANGUAGE_HOSTS, 'a malformed code=host pair', $element);
             }
             $code = trim($pair[0]);
-            $host = strtolower(trim($pair[1]));
             if (BuiltInI18nCatalog::language($code) === null) {
-                throw self::invalid('an unknown language code', $element);
+                throw self::invalid(EnvConstants::HILOS_LANGUAGE_HOSTS, 'an unknown language code', $element);
             }
-            if (strlen($host) > self::MAX_HOST_CHARS || preg_match(self::HOST_PATTERN, $host) !== 1) {
-                throw self::invalid('a host that is not a bare host name', $element);
-            }
+            $host = self::assertBareHost(EnvConstants::HILOS_LANGUAGE_HOSTS, strtolower(trim($pair[1])), $element);
             if (isset($hosts[$code])) {
-                throw self::invalid('a second host for one language', $element);
+                throw self::invalid(EnvConstants::HILOS_LANGUAGE_HOSTS, 'a second host for one language', $element);
             }
             if (in_array($host, $hosts, true)) {
-                throw self::invalid('a second language for one host', $element);
+                throw self::invalid(EnvConstants::HILOS_LANGUAGE_HOSTS, 'a second language for one host', $element);
             }
             $hosts[$code] = $host;
         }
@@ -88,21 +93,86 @@ final class LanguageAddresses
     }
 
     /**
-     * Refuses a facade that switches i18n on with a malformed declaration of language addresses.
+     * The main host of the installation: where a language without an address of its own leads from a
+     * language address (HIL-2314).
+     *
+     * @return ?string Bare main host name in lower case; null when it is not declared and neither is any
+     *     language address
+     * @throws EnvException When a key is absent from the environment catalog
+     * @throws EnvInvalidValueException When language addresses are declared and the main host is not, the
+     *     main host is not a bare host name or it is the host of a language, or the declaration of language
+     *     addresses is malformed
+     */
+    public static function mainHost(): ?string
+    {
+        $mainHost = trim(Hilos::$env[EnvConstants::HILOS_LANGUAGE_MAIN_HOST]->string());
+        $hosts = self::hosts();
+        if ($mainHost === '') {
+            if ($hosts === []) {
+                return null;
+            }
+            throw new EnvInvalidValueException(
+                "Environment variable '" . EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . "' must name the main host when "
+                . EnvConstants::HILOS_LANGUAGE_HOSTS->name . ' declares language addresses',
+            );
+        }
+        $host = self::assertBareHost(EnvConstants::HILOS_LANGUAGE_MAIN_HOST, strtolower($mainHost), $mainHost);
+        $code = array_search($host, $hosts, true);
+        if ($code !== false) {
+            throw self::invalid(EnvConstants::HILOS_LANGUAGE_MAIN_HOST, "the host of language '{$code}'", $mainHost);
+        }
+
+        return $host;
+    }
+
+    /**
+     * Refuses a facade that switches i18n on with a malformed declaration of language addresses or of
+     * the main host.
      *
      * The daemon preflight asks this of the facade it is starting, right after the default
      * language, so the refusal comes before any tab is given a language; a facade without I18N is
-     * not asked for the variable at all.
+     * not asked for either variable at all.
      *
      * @param class-string<Hilos> $hilosClass Facade class whose feature declaration decides
-     * @throws EnvException When the key is absent from the environment catalog
-     * @throws EnvInvalidValueException When the facade declares I18N and the declaration is malformed
+     * @throws EnvException When a key is absent from the environment catalog
+     * @throws EnvInvalidValueException When the facade declares I18N and the declaration of language addresses
+     *     is malformed, or the main host is missing or malformed
      */
     public static function assertConfiguredFor(string $hilosClass): void
     {
         if (in_array(HilosFeature::I18N, Hilos::featuresOf($hilosClass), true)) {
             self::hosts();
+            self::mainHost();
         }
+    }
+
+    /**
+     * The language addresses a tab is handed in its handshake response (HIL-2314).
+     *
+     * Only a tab whose language is set by the address of its page gets them: the language of its address
+     * is the language the ladder gave it. The equality of the codes means the address step took the
+     * tab - an address language that is not available is taken by no step, so the ladder gives the
+     * tab another language and the tab gets nothing.
+     *
+     * @param ?string $addressLanguage Code of the language declared for the tab's address; null when the tab
+     *     is on the main address
+     * @param ?string $tabLanguageCode Code of the language the ladder gave the tab; null when it gave none
+     * @return ?TabLanguageAddresses Every declared language host and the main host; null when the tab's
+     *     language is not set by its address, or when no language address is declared to hand over
+     * @throws EnvException When a key is absent from the environment catalog
+     * @throws EnvInvalidValueException When a declaration is malformed, which the daemon start has refused already
+     */
+    public static function forTab(?string $addressLanguage, ?string $tabLanguageCode): ?TabLanguageAddresses
+    {
+        if ($addressLanguage === null || $addressLanguage !== $tabLanguageCode) {
+            return null;
+        }
+        $mainHost = self::mainHost();
+        if ($mainHost === null) {
+            return null;
+        }
+
+        return new TabLanguageAddresses(self::hosts(), $mainHost);
     }
 
     /**
@@ -130,14 +200,31 @@ final class LanguageAddresses
     }
 
     /**
+     * One rule of a bare host name for both variables that name hosts.
+     *
+     * @param EnvConstants $variable Variable the host is declared in, as the refusal names it
+     * @param string $host Host name, already in lower case
+     * @param string $element The element of the declaration the host comes from, as the refusal quotes it
+     * @return string The same host name
+     * @throws EnvInvalidValueException When the host is not a bare host name
+     */
+    private static function assertBareHost(EnvConstants $variable, string $host, string $element): string
+    {
+        if (strlen($host) > self::MAX_HOST_CHARS || preg_match(self::HOST_PATTERN, $host) !== 1) {
+            throw self::invalid($variable, 'a host that is not a bare host name', $element);
+        }
+
+        return $host;
+    }
+
+    /**
+     * @param EnvConstants $variable Variable whose declaration is wrong
      * @param string $problem What is wrong with the element, as the refusal names it
      * @param string $element The element of the declaration that is wrong
      * @return EnvInvalidValueException Refusal that names the variable and the element
      */
-    private static function invalid(string $problem, string $element): EnvInvalidValueException
+    private static function invalid(EnvConstants $variable, string $problem, string $element): EnvInvalidValueException
     {
-        return new EnvInvalidValueException(
-            "Environment variable '" . EnvConstants::HILOS_LANGUAGE_HOSTS->name . "' has {$problem} in '{$element}'",
-        );
+        return new EnvInvalidValueException("Environment variable '{$variable->name}' has {$problem} in '{$element}'");
     }
 }

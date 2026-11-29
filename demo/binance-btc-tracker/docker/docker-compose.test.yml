@@ -153,6 +153,11 @@ services:
       - MAIL_SMTP_SECURITY=none
       - MAIL_FROM_ADDRESS=notifications@binance-btc-tracker.test
       - MAIL_FROM_NAME=BTC Tracker
+      # The stand's language hosts, for the e2e of a choice made on a language
+      # address (HIL-2314): the names are aliases of this stand's nginx, and the
+      # main address is its service name, which every other spec opens.
+      - HILOS_LANGUAGE_HOSTS=de=de.binance-btc-tracker-nginx-test,ru=ru.binance-btc-tracker-nginx-test
+      - HILOS_LANGUAGE_MAIN_HOST=binance-btc-tracker-nginx-test
     command: ["php", "backend/Bootstrap/docker.php"]
     depends_on:
       binance-btc-tracker-mysql-test:
@@ -235,6 +240,11 @@ services:
     networks:
       hilos-binance-btc-tracker-test-network:
         ipv4_address: ${DOCKER_TEST_NGINX_IP:-10.${HILOS_STAND_NET_BINANCE_BTC_TRACKER:-211}.0.12}
+        # The stand's language hosts, for the e2e of a choice made on a language
+        # address (HIL-2314). Its one server answers every name.
+        aliases:
+          - de.binance-btc-tracker-nginx-test
+          - ru.binance-btc-tracker-nginx-test
 
   binance-btc-tracker-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}

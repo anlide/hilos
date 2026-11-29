@@ -23,13 +23,23 @@ export function isRotateCookie(name: string): boolean {
 
 /**
  * Read the session cookie of a browser context, excluding its rotation cookie.
+ * Every host keeps a session cookie of its own, under the same name and with no
+ * domain: a context that opened the app on more than one host names the address
+ * whose session it wants. Playwright hands an address the cookies of its parent
+ * hosts too, so the session is the cookie set by exactly that host.
  *
  * @param page Playwright page whose context has already opened the app.
+ * @param url The address whose session to read; every cookie of the context when omitted.
  * @returns The session token this browser presents on its handshake.
  */
-export async function sessionToken(page: Page): Promise<string> {
-  const cookies = await page.context().cookies()
-  const token = cookies.find((cookie) => isSessionCookie(cookie.name))?.value
+export async function sessionToken(page: Page, url?: string): Promise<string> {
+  const host = url === undefined ? undefined : new URL(url).hostname
+  const cookies = await page.context().cookies(url)
+  const token = cookies.find(
+    (cookie) =>
+      isSessionCookie(cookie.name) &&
+      (host === undefined || cookie.domain === host),
+  )?.value
   if (token === undefined) {
     throw new Error(`no ${SESSION_COOKIE_PREFIX}* cookie on this context`)
   }

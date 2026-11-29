@@ -9,6 +9,7 @@ import {
   type HilosAvailableLanguage,
 } from '../../src/language/availableLanguages.js'
 import { bindBrowserLanguages } from '../../src/language/browserLanguages.js'
+import { bindLanguageAddressesState } from '../../src/language/languageAddresses.js'
 import {
   bindLanguageChoiceState,
   type HilosLanguageChoice,
@@ -559,6 +560,7 @@ describe('languageWindow', () => {
     )
     let unbindTab: (() => void) | null = null
     let unbindChoice: (() => void) | null = null
+    let unbindAddresses: (() => void) | null = null
 
     function fakeConnection() {
       const listeners = new Set<(signal: ProjectSignal) => void>()
@@ -595,6 +597,8 @@ describe('languageWindow', () => {
       unbindTab = null
       unbindChoice?.()
       unbindChoice = null
+      unbindAddresses?.()
+      unbindAddresses = null
       hilosAvailableLanguages.clear()
       if (originalNavigator !== undefined) {
         Object.defineProperty(globalThis, 'navigator', originalNavigator)
@@ -684,6 +688,101 @@ describe('languageWindow', () => {
         false,
       ])
       expect(unchosen?.languages[0]?.markedWithoutRegion).toBe(true)
+    })
+
+    describe('on a language address', () => {
+      const tabRussian: HilosTabLanguage = {
+        ...tabEnglish,
+        languageId: 2,
+        languageCode: 'ru',
+      }
+      const addresses = {
+        hosts: { ru: 'ru.example.org' },
+        mainHost: 'example.org',
+      }
+
+      /**
+       * Bind the tab's language, the choice and the addresses, as bootHilos does.
+       *
+       * @returns The connection to answer the handshake on.
+       */
+      function bindOnAddress() {
+        const conn = fakeConnection()
+        unbindTab = bindTabLanguageState(conn as unknown as HilosConnection)
+        unbindChoice = bindLanguageChoiceState(
+          conn as unknown as HilosConnection,
+          new ActionLifecycle(conn as unknown as ActionLifecycleSource),
+        )
+        unbindAddresses = bindLanguageAddressesState(
+          conn as unknown as HilosConnection,
+          { navigate: () => undefined },
+        )
+        hilosAvailableLanguages.ingest(languages)
+
+        return conn
+      }
+
+      it("marks the address's language with no region, not a choice of another language", () => {
+        const conn = bindOnAddress()
+        const choice: HilosLanguageChoice = { languageId: 1, localeId: 11 }
+
+        conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+          data: {
+            tabLanguage: tabRussian,
+            languageChoice: choice,
+            languageAddresses: addresses,
+          },
+        })
+
+        const onAddress = hilosLanguageWindowContent.get()
+        expect(onAddress?.languages.map((row) => row.marked)).toEqual([
+          false,
+          true,
+          false,
+          false,
+        ])
+        expect(onAddress?.languages[1]?.markedWithoutRegion).toBe(true)
+
+        conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+          data: {
+            tabLanguage: tabRussian,
+            languageChoice: choice,
+            languageAddresses: null,
+          },
+        })
+
+        const onMainAddress = hilosLanguageWindowContent.get()
+        expect(onMainAddress?.languages.map((row) => row.marked)).toEqual([
+          true,
+          false,
+          false,
+          false,
+        ])
+        expect(onMainAddress?.languages[0]?.markedCountryName).toBe(
+          'United States',
+        )
+      })
+
+      it("marks a chosen variant of the address's language", () => {
+        const conn = bindOnAddress()
+
+        conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+          data: {
+            tabLanguage: tabRussian,
+            languageChoice: { languageId: 2, localeId: 21 },
+            languageAddresses: addresses,
+          },
+        })
+
+        const content = hilosLanguageWindowContent.get()
+        expect(content?.languages.map((row) => row.marked)).toEqual([
+          false,
+          true,
+          false,
+          false,
+        ])
+        expect(content?.languages[1]?.markedCountryName).toBe('Ukraine')
+      })
     })
   })
 })

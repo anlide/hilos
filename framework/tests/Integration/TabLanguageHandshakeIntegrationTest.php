@@ -51,6 +51,7 @@ use Hilos\I18n\Country\IpCountryFile;
 use Hilos\I18n\DTO\LocaleFormats;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\TabLanguageAddresses;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Weekday;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
@@ -91,7 +92,9 @@ use ReflectionProperty;
  * directory before the library's first handshake; its source data place 2001:218:: in Japan.
  *
  * The address of a page (HIL-2313) is the Origin the browser sends with the handshake; the case declares
- * one language address, de=de.example.org, in HILOS_LANGUAGE_HOSTS, and gives the earlier value back after.
+ * two language addresses, de=de.example.org and ru=ru.example.org, in HILOS_LANGUAGE_HOSTS and the main
+ * host example.org in HILOS_LANGUAGE_MAIN_HOST (HIL-2314), and gives the earlier values back after. A tab
+ * whose language is set by its address is handed both hosts and the main host; every other tab, null.
  */
 final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationTestCase
 {
@@ -105,12 +108,18 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     private const string TAB_PERSON_SECOND = 'tab-language-person-second';
     private const string ADDRESS_JP = '2001:218::1';
     private const string ADDRESS_GB = '81.2.69.160';
-    private const string LANGUAGE_HOSTS = 'de=de.example.org';
+    private const string LANGUAGE_HOSTS = 'de=de.example.org,ru=ru.example.org';
+    private const string MAIN_HOST = 'example.org';
     private const string ORIGIN_DE = 'https://de.example.org';
     private const string ORIGIN_MAIN = 'https://example.org';
     private const string HOST_DE = 'de.example.org';
+    private const array LANGUAGE_ADDRESSES = [
+        TabLanguageAddresses::hosts => ['de' => self::HOST_DE, 'ru' => 'ru.example.org'],
+        TabLanguageAddresses::mainHost => self::MAIN_HOST,
+    ];
     private const string LOG_LINE = 'The tab language could not be decided';
     private const string WRITE_LOG_LINE = 'The tab language could not be written on its connection row';
+    private const string ADDRESSES_LOG_LINE = 'The language addresses of the tab could not be read';
 
     private TabLanguageHandshakeTestSessionsLibrary $sessions;
     private TabLanguageHandshakeTestHost $host;
@@ -119,6 +128,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     private string $previousAppClass;
     private string|false $previousDefaultLanguage;
     private string|false $previousLanguageHosts;
+    private string|false $previousLanguageMainHost;
     private ?FsContext $previousFs = null;
 
     /** Temporary ip_country directory of the case. */
@@ -456,6 +466,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $tabLanguage = self::tabLanguageOf($handshakes[0]);
         self::assertSame($german->id, $tabLanguage[TabLanguage::languageId]);
         self::assertSame($germanLocale->id, $tabLanguage[TabLanguage::localeId]);
+        self::assertSame(self::LANGUAGE_ADDRESSES, self::languageAddressesOf($handshakes[0]));
         $row = Hilos::$rt->tabLanguageConnections[self::TAB_PERSON];
         self::assertSame('de', $row->addressLanguage);
         self::assertSame('ru-UA,ru', $row->browserLanguages);
@@ -482,6 +493,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $handshakes = $this->handshakeFrames($frames);
         self::assertCount(1, $handshakes);
         self::assertSame($russian->id, self::tabLanguageOf($handshakes[0])[TabLanguage::languageId]);
+        self::assertNull(self::languageAddressesOf($handshakes[0]), 'The language of the address did not set the tab\'s');
         self::assertSame('de', Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->addressLanguage);
         self::assertSame($russian->id, Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->languageId);
     }
@@ -504,6 +516,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $handshakes = $this->handshakeFrames($frames);
         self::assertCount(1, $handshakes);
         self::assertSame($russian->id, self::tabLanguageOf($handshakes[0])[TabLanguage::languageId]);
+        self::assertNull(self::languageAddressesOf($handshakes[0]), 'A page on the main address is handed no addresses');
         self::assertNull(Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->addressLanguage);
         self::assertSame($russian->id, Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->languageId);
     }
@@ -511,8 +524,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     /**
      * The handshake of a second tab, whose page is on the main address, reaches every tab of the
      * session carrying that Origin, and a restatement names them all without one: the first tab keeps
-     * the language of its own address and the second runs its own ladder; only the tab that connected
-     * is written, and the restatement writes nothing.
+     * the language of its own address and the language addresses with it, and the second runs its own
+     * ladder and is handed none; only the tab that connected is written, and the restatement writes nothing.
      *
      * @throws HilosException When the reference, a handshake or a delivery hop fails
      */
@@ -524,8 +537,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $this->handshake(self::TAB_PERSON, self::TOKEN_PERSON, 'ru', origin: self::ORIGIN_DE);
         $this->carryFrames();
         $expected = [
-            self::TAB_PERSON => [$german->id, 'de'],
-            self::TAB_PERSON_SECOND => [$russian->id, null],
+            self::TAB_PERSON => [$german->id, 'de', self::LANGUAGE_ADDRESSES],
+            self::TAB_PERSON_SECOND => [$russian->id, null, null],
         ];
 
         $this->handshake(self::TAB_PERSON_SECOND, self::TOKEN_PERSON, 'ru', origin: self::ORIGIN_MAIN);
@@ -568,6 +581,35 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         $this->assertToldNull($frames, [self::TAB_GUEST]);
         self::assertStringContainsString(self::LOG_LINE, $journal);
         self::assertStringContainsString(EnvConstants::HILOS_DEFAULT_LANGUAGE->name, $journal);
+    }
+
+    /**
+     * The main host is spoiled after the start check, which this case never runs. The ladder does not
+     * read it, so the tab is still told the language of its address and its row keeps it; the language
+     * addresses cannot be read, the tab is handed none, and the log says why.
+     *
+     * @throws HilosException When the reference, a handshake or a delivery hop fails
+     */
+    public function testALanguageAddressReadFailureIsLoggedAndTheResponseStillGoesOut(): void
+    {
+        $this->seedLanguage('es', 'Español', false);
+        [$german] = $this->seedLanguage('de', 'Deutsch', false);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=https://example.org');
+
+        [$frames, $journal] = $this->journalOf(function (): array {
+            $this->handshake(self::TAB_GUEST, self::TOKEN_GUEST, origin: self::ORIGIN_DE);
+
+            return $this->carryFrames();
+        });
+
+        $handshakes = $this->handshakeFrames($frames);
+        self::assertCount(1, $handshakes);
+        self::assertSame($german->id, self::tabLanguageOf($handshakes[0])[TabLanguage::languageId]);
+        self::assertNull(self::languageAddressesOf($handshakes[0]), 'Addresses that cannot be read are not handed out');
+        self::assertSame($german->id, Hilos::$rt->tabLanguageConnections[self::TAB_GUEST]->languageId);
+        self::assertStringContainsString(self::ADDRESSES_LOG_LINE, $journal);
+        self::assertStringContainsString(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name, $journal);
+        self::assertStringNotContainsString(self::LOG_LINE, $journal, 'The ladder decided; only the addresses were not read');
     }
 
     /**
@@ -618,6 +660,8 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=es');
         $this->previousLanguageHosts = getenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
         putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::LANGUAGE_HOSTS);
+        $this->previousLanguageMainHost = getenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . self::MAIN_HOST);
         $this->previousAppClass = Hilos::appClass();
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, TabLanguageHandshakeTestHilos::class);
         $this->previousFs = Hilos::$fs;
@@ -681,6 +725,11 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         } else {
             putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . $this->previousLanguageHosts);
         }
+        if ($this->previousLanguageMainHost === false) {
+            putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        } else {
+            putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $this->previousLanguageMainHost);
+        }
         self::runStubs(down: true);
         Schema::reset();
 
@@ -700,6 +749,18 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
     }
 
     /**
+     * @param WebSocketSignalData $frame Delivered handshake reply
+     * @return ?array<string, mixed> Its language addresses node, as the wire carries it
+     */
+    private static function languageAddressesOf(WebSocketSignalData $frame): ?array
+    {
+        $section = $frame->data->toArray()[HandshakeResponseSignalData::data];
+        self::assertArrayHasKey(HandshakeResponseSignalData::languageAddresses, $section, 'The key is written on every response');
+
+        return $section[HandshakeResponseSignalData::languageAddresses];
+    }
+
+    /**
      * @param list<SignalDTO> $frames Observed queue
      * @param list<string> $acceptKeys Tabs that must each be told null, in delivery order
      * @param array<string, array{?int, ?int}> $rows Language and locale ids each row keeps; an empty row when not named
@@ -713,6 +774,7 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
         ));
         foreach ($handshakes as $frame) {
             self::assertNull(self::tabLanguageOf($frame));
+            self::assertNull(self::languageAddressesOf($frame), 'A tab told no language is handed no addresses');
         }
         foreach ($acceptKeys as $acceptKey) {
             [$languageId, $localeId] = $rows[$acceptKey] ?? [null, null];
@@ -763,18 +825,25 @@ final class TabLanguageHandshakeIntegrationTest extends HilosSessionIntegrationT
 
     /**
      * @param list<SignalDTO> $frames Observed queue
-     * @param array<string, array{int, ?string}> $tabs Language id each tab is told and the address language its row keeps
+     * @param array<string, array{int, ?string, ?array<string, mixed>}> $tabs Language id each tab is told, the address
+     *     language its row keeps and the language addresses it is handed
      */
     private function assertTabsKeepTheirAddressLanguage(array $frames, array $tabs): void
     {
         $told = [];
+        $handed = [];
         foreach ($this->handshakeFrames($frames) as $frame) {
             $told[(string)$frame->targetAcceptKey] = self::tabLanguageOf($frame)[TabLanguage::languageId];
+            $handed[(string)$frame->targetAcceptKey] = self::languageAddressesOf($frame);
         }
         ksort($told);
+        ksort($handed);
         $expected = array_map(static fn (array $tab): int => $tab[0], $tabs);
         ksort($expected);
         self::assertSame($expected, $told);
+        $expectedHanded = array_map(static fn (array $tab): ?array => $tab[2], $tabs);
+        ksort($expectedHanded);
+        self::assertSame($expectedHanded, $handed);
         foreach ($tabs as $acceptKey => [$languageId, $addressLanguage]) {
             self::assertSame($languageId, Hilos::$rt->tabLanguageConnections[$acceptKey]->languageId);
             self::assertSame($addressLanguage, Hilos::$rt->tabLanguageConnections[$acceptKey]->addressLanguage);

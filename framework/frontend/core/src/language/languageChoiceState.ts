@@ -8,6 +8,7 @@
 // docs/agents/architecture/language-and-region.md).
 import { z } from 'zod'
 import {
+  ActionError,
   type ActionHandle,
   type ActionLifecycle,
 } from '../connection/actionLifecycle.js'
@@ -18,6 +19,13 @@ import {
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../protocol/constants.js'
 import { hilosSignedIn } from '../session/signOut.js'
 import { createSignal, type ReadonlySignal } from '../state/signal.js'
+import { hilosAvailableLanguages } from './availableLanguages.js'
+import {
+  hilosLanguageAddresses,
+  languageChoiceMove,
+  navigateToLanguageAddress,
+} from './languageAddresses.js'
+import { hilosTabLanguage } from './tabLanguageState.js'
 
 const LANGUAGE_CHOICE_ACTION = 'hilos_language_choice'
 const GUEST_LANGUAGE_CHOICE_ACTION = 'hilos_guest_language_choice'
@@ -50,6 +58,7 @@ export const hilosLanguageChoice: ReadonlySignal<HilosLanguageChoice | null> =
   languageChoiceSignal
 
 interface LanguageChoiceBinding {
+  connected(): boolean
   release(): void
   sendAccountChoice(choice: HilosLanguageChoice): ActionHandle
   sendGuestChoice(choice: HilosLanguageChoice): ActionHandle
@@ -103,8 +112,16 @@ export function sendHilosGuestLanguageChoice(
  * marks, `lang` and the formats move only by the server's next handshake
  * response.
  *
+ * On a tab whose language its address names, another language is a move
+ * rather than a choice: a language with an address of its own sends nothing
+ * and goes to that address, answering at once with a success that carries no
+ * message; a language without one is the ordinary choice, and after its
+ * success the tab goes to the main address, while a refusal stays where it is.
+ * The address's own language and its variants are the ordinary choice. Without
+ * a connection a move is refused as the ordinary choice's sending is.
+ *
  * @param choice The language, and the region when a variant was chosen.
- * @returns The tracked handle of the write.
+ * @returns The tracked handle of the write, or an answered one for a move alone.
  * @throws Error When no language-choice binding exists — a programming error.
  */
 export function sendHilosLanguageChoice(
@@ -115,10 +132,65 @@ export function sendHilosLanguageChoice(
       'sendHilosLanguageChoice() before bindLanguageChoiceState(): bootHilos binds the language choice.',
     )
   }
+  const move = languageChoiceMove(
+    choice,
+    hilosTabLanguage.get(),
+    hilosLanguageAddresses.get(),
+    hilosAvailableLanguages.languages.get(),
+    location.href,
+  )
+  if (move.kind === 'go') {
+    if (!activeBinding.connected()) {
+      return refusedAsDisconnected(
+        hilosSignedIn.get()
+          ? LANGUAGE_CHOICE_ACTION
+          : GUEST_LANGUAGE_CHOICE_ACTION,
+      )
+    }
+    navigateToLanguageAddress(move.url)
 
-  return hilosSignedIn.get()
+    return {
+      requestId: 'language-address',
+      sent: true,
+      loading: createSignal(false),
+      done: Promise.resolve({}),
+    }
+  }
+  const handle = hilosSignedIn.get()
     ? activeBinding.sendAccountChoice(choice)
     : activeBinding.sendGuestChoice(choice)
+  if (move.kind === 'choose') {
+    return handle
+  }
+
+  return {
+    ...handle,
+    done: handle.done.then((result) => {
+      navigateToLanguageAddress(move.url)
+
+      return result
+    }),
+  }
+}
+
+/**
+ * The answer a move gets without a connection: what the action lifecycle gives
+ * a choice it could not send — nothing sent, refused as disconnected under the
+ * name of the action the ordinary choice of this tab would have sent.
+ *
+ * @param action The action the ordinary choice of this tab sends.
+ * @returns A handle refused at once.
+ */
+function refusedAsDisconnected(action: string): ActionHandle {
+  return {
+    requestId: 'language-address',
+    sent: false,
+    loading: createSignal(false),
+    // TODO(i18n): Remove this client-side fallback when backend-provided local error copy is available.
+    done: Promise.reject(
+      new ActionError(action, 'disconnected', 'Not connected.'),
+    ),
+  }
 }
 
 /**
@@ -155,6 +227,7 @@ export function bindLanguageChoiceState(
 
   let bound = true
   const binding: LanguageChoiceBinding = {
+    connected: () => connection.state === 'connected',
     sendAccountChoice: ({ languageId, localeId }) =>
       actions.dispatch(LANGUAGE_CHOICE_ACTION, { languageId, localeId }),
     sendGuestChoice: ({ languageId, localeId }) =>

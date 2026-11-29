@@ -68,6 +68,7 @@
   "src/language/availableLanguages.ts",
   "src/language/browserLanguages.ts",
   "src/language/countryFlag.ts",
+  "src/language/languageAddresses.ts",
   "src/language/languageChoiceState.ts",
   "src/language/languageMenu.ts",
   "src/language/languageWindow.ts",

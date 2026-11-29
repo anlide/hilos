@@ -350,6 +350,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'themeSettings' => null,
                     'tabLanguage' => null,
                     'languageChoice' => null,
+                    'languageAddresses' => null,
                 ],
             ],
             $data->toArray(),
@@ -489,6 +490,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'themeSettings' => null,
                     'tabLanguage' => null,
                     'languageChoice' => null,
+                    'languageAddresses' => null,
                 ],
             ],
             $data->toArray(),
@@ -548,6 +550,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                     'themeSettings' => null,
                     'tabLanguage' => null,
                     'languageChoice' => null,
+                    'languageAddresses' => null,
                 ],
             ],
             $data->toArray(),
@@ -593,6 +596,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                 'themeSettings' => null,
                 'tabLanguage' => null,
                 'languageChoice' => null,
+                'languageAddresses' => null,
             ],
             $data->toArray()['data'],
         );
@@ -669,6 +673,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
                 'themeSettings' => null,
                 'tabLanguage' => null,
                 'languageChoice' => null,
+                'languageAddresses' => null,
             ],
             $data->toArray()['data'],
         );
@@ -1166,6 +1171,79 @@ final class HandshakeResponseSignalDataTest extends TestCase
     {
         $payload = new HandshakeResponseSignalData()->toArray();
         $payload['data']['languageChoice'] = $choice;
+
+        $this->expectException(InvalidFormatException::class);
+
+        HandshakeResponseSignalData::fromArray($payload);
+    }
+
+    public function testLanguageAddressesKeyIsWrittenOnEveryResponseNullIncludedAndReadsBack(): void
+    {
+        $responses = [
+            new HandshakeResponseSignalData(),
+            new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria'),
+            new HandshakeResponseSignalData()->withLanguageAddresses(null),
+            new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')->withLanguageAddresses(null),
+        ];
+        foreach ($responses as $response) {
+            $this->assertArrayHasKey('languageAddresses', $response->toArray()['data']);
+            $this->assertNull($response->toArray()['data']['languageAddresses']);
+            $this->assertNull(HandshakeResponseSignalData::fromArray($response->toArray())->languageAddresses);
+        }
+
+        $addresses = ['hosts' => ['de' => 'de.example.org', 'ru' => 'ru.example.org'], 'mainHost' => 'example.org'];
+        $guest = new HandshakeResponseSignalData()->withLanguageAddresses($addresses);
+        $signedIn = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')->withLanguageAddresses($addresses);
+
+        $this->assertSame($addresses, $guest->toArray()['data']['languageAddresses']);
+        $this->assertSame($addresses, HandshakeResponseSignalData::fromArray($guest->toArray())->languageAddresses);
+        $this->assertSame($addresses, HandshakeResponseSignalData::fromArray($signedIn->toArray())->languageAddresses);
+        $this->assertNull($signedIn->withLanguageAddresses(null)->languageAddresses);
+    }
+
+    public function testLanguageAddressesSurviveEveryOtherStamp(): void
+    {
+        $addresses = ['hosts' => ['de' => 'de.example.org'], 'mainHost' => 'example.org'];
+        $data = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')
+            ->withLanguageAddresses($addresses)
+            ->withLanguageChoice(['languageId' => 3, 'localeId' => 11])
+            ->withTabLanguage(self::tabLanguage())
+            ->withSessionContext(self::SERVER_TIME_MS, null, self::CODE_DELIVERY, self::AUTH_METHODS, self::PASSKEY_ALLOWS_UNPROVEN)
+            ->withPendingAck(null)
+            ->withAccessLossReason(null)
+            ->withAccountBlocked(null)
+            ->withAccountStanding(self::STANDING)
+            ->withAdminViewMode(true)
+            ->withImpersonationPolicy([
+                'viewOnly' => false,
+                'carryAdmin' => true,
+                'allowed' => true,
+                'accountAccess' => false,
+                'blocked' => true,
+                'frozen' => true,
+                'equal' => true,
+            ])
+            ->withThemeSettings(['switchingEnabled' => false, 'defaultTheme' => 'light']);
+
+        $this->assertSame($addresses, $data->languageAddresses);
+        $this->assertSame($addresses, HandshakeResponseSignalData::fromArray($data->toArray())->languageAddresses);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> Language address nodes the parser refuses */
+    public static function malformedLanguageAddresses(): iterable
+    {
+        yield 'no mainHost' => [['hosts' => ['de' => 'de.example.org']]];
+        yield 'empty mainHost' => [['hosts' => ['de' => 'de.example.org'], 'mainHost' => '']];
+        yield 'no hosts' => [['mainHost' => 'example.org']];
+        yield 'host not a string' => [['hosts' => ['de' => 7], 'mainHost' => 'example.org']];
+    }
+
+    /** @param array<string, mixed> $addresses Malformed language address node */
+    #[DataProvider('malformedLanguageAddresses')]
+    public function testRoundtripRejectsAMalformedLanguageAddressesNode(array $addresses): void
+    {
+        $payload = new HandshakeResponseSignalData()->toArray();
+        $payload['data']['languageAddresses'] = $addresses;
 
         $this->expectException(InvalidFormatException::class);
 

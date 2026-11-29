@@ -10,23 +10,27 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
+use Hilos\I18n\DTO\TabLanguageAddresses;
 use Hilos\I18n\LanguageAddresses;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-/** The declaration of language addresses as the daemon preflight and the handshake read it. */
+/** The declaration of language addresses and of the main host as the daemon preflight and the handshake read them. */
 final class LanguageAddressesTest extends TestCase
 {
     private const string DECLARED = 'de=de.example.org,ru=ru.example.org';
 
     private ?EnvAccessor $previousEnv;
     private string|false $previousHosts;
+    private string|false $previousMainHost;
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->previousEnv = Hilos::$env;
         $this->previousHosts = getenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
+        $this->previousMainHost = getenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
     }
 
@@ -36,6 +40,11 @@ final class LanguageAddressesTest extends TestCase
             putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
         } else {
             putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . $this->previousHosts);
+        }
+        if ($this->previousMainHost === false) {
+            putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        } else {
+            putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $this->previousMainHost);
         }
         Hilos::$env = $this->previousEnv;
         parent::tearDown();
@@ -150,29 +159,149 @@ final class LanguageAddressesTest extends TestCase
     public function testAFacadeWithI18nAcceptsAWellFormedDeclaration(): void
     {
         putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
 
         $this->expectNotToPerformAssertions();
         LanguageAddresses::assertConfiguredFor(LanguageAddressesI18nHilos::class);
     }
 
-    public function testAFacadeWithoutI18nIsNotAskedForTheVariable(): void
+    public function testAFacadeWithI18nIsRefusedDeclaredAddressesWithoutAMainHost(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+
+        $this->expectException(EnvInvalidValueException::class);
+        $this->expectExceptionMessage("'HILOS_LANGUAGE_MAIN_HOST' must name the main host");
+        LanguageAddresses::assertConfiguredFor(LanguageAddressesI18nHilos::class);
+    }
+
+    public function testAFacadeWithoutI18nIsNotAskedForEitherVariable(): void
     {
         putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=de');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=https://example.org');
 
         $this->expectNotToPerformAssertions();
         LanguageAddresses::assertConfiguredFor(LanguageAddressesWithoutI18nHilos::class);
     }
 
+    public function testNoMainHostIsDeclaredWhileNoAddressIs(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=  ');
+
+        $this->assertNull(LanguageAddresses::mainHost());
+    }
+
+    public function testMalformedMainHostIsRefusedWhileNoAddressIsDeclared(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=https://example.org');
+
+        $this->assertRefused(
+            static fn (): ?string => LanguageAddresses::mainHost(),
+            'https://example.org',
+            "'HILOS_LANGUAGE_MAIN_HOST' has a host that is not a bare host name",
+        );
+    }
+
+    public function testMainHostIsReadInLowerCase(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=Example.org');
+
+        $this->assertSame('example.org', LanguageAddresses::mainHost());
+    }
+
+    public function testDeclaredAddressesRequireAMainHost(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=');
+
+        $this->expectException(EnvInvalidValueException::class);
+        $this->expectExceptionMessage(
+            "Environment variable 'HILOS_LANGUAGE_MAIN_HOST' must name the main host when HILOS_LANGUAGE_HOSTS declares language addresses",
+        );
+        LanguageAddresses::mainHost();
+    }
+
+    public function testMainHostThatIsTheHostOfALanguageIsRefused(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=RU.example.org');
+
+        $this->assertRefused(
+            static fn (): ?string => LanguageAddresses::mainHost(),
+            'RU.example.org',
+            "'HILOS_LANGUAGE_MAIN_HOST' has the host of language 'ru'",
+        );
+    }
+
+    /** @return iterable<string, array{string}> Main host that is not a bare host name */
+    public static function malformedMainHosts(): iterable
+    {
+        yield 'scheme' => ['https://example.org'];
+        yield 'port' => ['example.org:8080'];
+        yield 'path' => ['example.org/x'];
+        yield 'space' => ['exa mple.org'];
+    }
+
+    #[DataProvider('malformedMainHosts')]
+    public function testMalformedMainHostNamesTheVariableAndTheValue(string $mainHost): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $mainHost);
+
+        $this->assertRefused(
+            static fn (): ?string => LanguageAddresses::mainHost(),
+            $mainHost,
+            "'HILOS_LANGUAGE_MAIN_HOST' has a host that is not a bare host name",
+        );
+    }
+
+    public function testATabWhoseLanguageIsSetByItsAddressIsHandedEveryHostAndTheMainHost(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+
+        $addresses = LanguageAddresses::forTab('de', 'de');
+
+        $this->assertInstanceOf(TabLanguageAddresses::class, $addresses);
+        $this->assertSame(
+            ['hosts' => ['de' => 'de.example.org', 'ru' => 'ru.example.org'], 'mainHost' => 'example.org'],
+            $addresses->toArray(),
+        );
+    }
+
+    /** @return iterable<string, array{?string, ?string}> Language of the tab's address and the language the ladder gave it */
+    public static function tabsNotSetByTheirAddress(): iterable
+    {
+        yield 'address language not taken' => ['de', 'en'];
+        yield 'main address' => [null, 'en'];
+        yield 'no language told' => ['de', null];
+    }
+
+    #[DataProvider('tabsNotSetByTheirAddress')]
+    public function testATabWhoseLanguageIsNotSetByItsAddressIsHandedNothing(?string $addressLanguage, ?string $tabLanguage): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+
+        $this->assertNull(LanguageAddresses::forTab($addressLanguage, $tabLanguage));
+    }
+
     /**
      * @param callable(): mixed $read Read that must refuse the declaration
      * @param string $element Element the refusal must name
+     * @param string $variableAndProblem The variable and the problem the refusal must name
      */
-    private function assertRefused(callable $read, string $element): void
-    {
+    private function assertRefused(
+        callable $read,
+        string $element,
+        string $variableAndProblem = "'HILOS_LANGUAGE_HOSTS'",
+    ): void {
         try {
             $read();
         } catch (EnvInvalidValueException $exception) {
-            $this->assertStringContainsString("'HILOS_LANGUAGE_HOSTS'", $exception->getMessage());
+            $this->assertStringContainsString($variableAndProblem, $exception->getMessage());
             $this->assertStringContainsString("in '{$element}'", $exception->getMessage());
 
             return;

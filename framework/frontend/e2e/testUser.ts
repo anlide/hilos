@@ -60,22 +60,28 @@ export async function createTestUser(
  * Bind this browser's live session to an account that already exists, by the
  * same fixture path as `createTestUser`. A second browser of one person is
  * signed in this way: the person is seeded once, and every browser binds to it.
+ * Every host keeps a session of its own, so one person on several hosts of one
+ * browser is bound once per host, each with its `origin`.
  *
  * @param expect The calling spec's Playwright expect.
  * @param page Browser page to open on the main page; its session is the one bound.
  * @param user The account to bind, as seeded or signed in elsewhere.
- * @param options An optional cluster command host.
+ * @param options An optional cluster command host, and the origin whose session
+ *   to bind instead of the main page's (`https://host`, without a trailing slash).
  */
 export async function bindTestUser(
   expect: Expect,
   page: Page,
   user: SignedInUser,
-  { commandHost }: Pick<TestUserOptions, 'commandHost'> = {},
+  {
+    commandHost,
+    origin,
+  }: Pick<TestUserOptions, 'commandHost'> & { origin?: string } = {},
 ): Promise<void> {
-  await gotoPage(expect, page, '/')
+  await gotoPage(expect, page, origin === undefined ? '/' : `${origin}/`)
   await expect(page.getByTestId('conn-state')).toHaveText('connected')
   await bindTestSession(
-    { sessionToken: await sessionToken(page), userId: user.userId },
+    { sessionToken: await sessionToken(page, origin), userId: user.userId },
     commandHost,
   )
   await expect(page.getByTestId('self-user')).toHaveText(user.name)

@@ -316,6 +316,12 @@ enum EnvConstants
     case HILOS_LANGUAGE_HOSTS;
 
     /**
+     * @var string Main host of an installation with language addresses: a language without an address of its own leads
+     * here from a language address; required once HILOS_LANGUAGE_HOSTS declares any (HIL-2314)
+     */
+    case HILOS_LANGUAGE_MAIN_HOST;
+
+    /**
      * IANA time zone of the project clock.
      *
      * Absent means UTC. An explicit empty value is not a default: startup refuses
