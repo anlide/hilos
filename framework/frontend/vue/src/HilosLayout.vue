@@ -22,8 +22,9 @@ admin route, HIL-1260), and the app-wide status strip a project fills (e.g. a
 trial notice) through the #banner slot — one live region for all, empty and
 zero-height while none is up — the routed page content in the default slot (inside
 HilosTakeoverScope, so in a takeover that only looks the page's controls stand
-disabled and the shell's do not), and a footer of the public framework pages
-(HILOS_FOOTER_LINKS). The shell is a fixed-height viewport column (vh-100): the
+disabled and the shell's do not), and a footer with the public framework pages
+and a Site map window (HILOS_SITE_MAP). The shell is a fixed-height viewport
+column (vh-100): the
 nav, banner, and footer never scroll (flex-shrink-0) and the main region grows and
 scrolls its own overflow (overflow-auto), so a page either scrolls
 inside main or — like the chat page — fills it and scrolls an inner region rather
@@ -62,7 +63,7 @@ import {
   closeLanguageWindow,
   closeLegalReconsent,
   formatHilosLegalReconsentBadge,
-  HILOS_FOOTER_LINKS,
+  HILOS_FOOTER_PAGES,
   HILOS_FROZEN_OPEN_PAGES,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PAGE_ROUTES,
@@ -82,12 +83,16 @@ import {
   hilosAdminAccess,
   hilosDeletionStrip,
   hilosImpersonation,
+  hilosBuildBadge,
+  hilosRoutedPages,
+  hilosSiteMapView,
   hilosSignedIn,
   hilosReaderDisplay,
   IMPERSONATION_STRIP_COPY,
   keepMyAccount,
   isDisplayed,
   protectedModeBannerCopy,
+  registerFocusReturnFallback,
   RECONNECT_DRAGGING_COPY,
   rtStalenessLabel,
   rtStalenessCompactLabel,
@@ -146,6 +151,9 @@ const props = defineProps<{
 
 const router = inject(hilosRouterKey, undefined)
 const currentRoute = router ? useSignal(router.currentRoute) : undefined
+const siteMapOpen = ref(false)
+const routedPages = useSignal(hilosRoutedPages)
+const siteMap = computed(() => hilosSiteMapView(routedPages.value))
 // Only this file reader has local content before welcome and under a freeze.
 const publicStatus = computed(
   () => currentRoute?.value.page === HilosPages.PUBLIC_STATUS,
@@ -165,6 +173,14 @@ const pageInteraction = createConnectionInteractionState(
 )
 provide(hilosConnectionInteractionKey, connectionInteraction)
 const unavailable = useSignal(connectionInteraction.unavailable)
+const siteMapBlocked = useSignal(connectionInteraction.blocked)
+watch(
+  siteMapBlocked,
+  (blocked) => {
+    if (blocked) siteMapOpen.value = false
+  },
+  { flush: 'sync' },
+)
 watch(() => props.connection, connectionInteraction.setConnection, {
   flush: 'sync',
 })
@@ -235,6 +251,10 @@ watch(
   },
   { immediate: true },
 )
+const buildBadge = computed(() => {
+  void readerDisplay.value
+  return hilosBuildBadge(build.value)
+})
 
 // While the backend holds the node in protected mode the shell shows the
 // maintenance surface instead of the routed page, and drops everything that leads
@@ -248,6 +268,34 @@ const firstFrameHeld = useFirstFrameHold(() => props.connection)
 const underMaintenance = computed(
   () => protectedMode.value.active || firstFrameHeld.value,
 )
+const siteMapModalOpen = computed({
+  get: () =>
+    siteMapOpen.value && !underMaintenance.value && !siteMapBlocked.value,
+  set: (open: boolean) => {
+    siteMapOpen.value = open
+  },
+})
+const footer = ref<HTMLElement>()
+watch(
+  footer,
+  (root, _previous, onCleanup) => {
+    if (!root) return
+    onCleanup(
+      registerFocusReturnFallback(root, () => root.querySelector('a[href]')),
+    )
+  },
+  { flush: 'post' },
+)
+function openSiteMap(event: MouseEvent): void {
+  const trigger = event.currentTarget
+  if (
+    !(trigger instanceof HTMLButtonElement) ||
+    connectionInteraction.blocked.get()
+  )
+    return
+  trigger.focus()
+  siteMapOpen.value = true
+}
 
 // The opposite side of the same state: whoever the mode does NOT hold, while it
 // still holds the node, is inside a system that is closed to everybody else and
@@ -462,11 +510,15 @@ watch(
   () => currentRoute?.value,
   () => {
     navOpen.value = false
+    siteMapOpen.value = false
   },
 )
 watch(underMaintenance, (held) => {
   navOpen.value = false
-  if (held) closeLanguageWindow()
+  if (held) {
+    siteMapOpen.value = false
+    closeLanguageWindow()
+  }
 })
 const toggleNav = async (): Promise<void> => {
   navOpen.value = !navOpen.value
@@ -613,12 +665,6 @@ const connLabel = computed(() => {
 // The gear targets the framework's own dashboard page; its URL is owned by the
 // framework page catalog, not restated here as a literal (routing/hilosPages).
 const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
-
-// The footer's public framework pages and their hrefs are owned by the
-// framework (routing/hilosPages), so every project's footer offers the same
-// links and a project supplies only each page's content component.
-const footerLinks = HILOS_FOOTER_LINKS
-const footerHref = (page: string): string => HILOS_PAGE_ROUTES[page] ?? '/'
 </script>
 
 <template>
@@ -947,34 +993,42 @@ const footerHref = (page: string): string => HILOS_PAGE_ROUTES[page] ?? '/'
     </main>
     <footer
       v-if="!underMaintenance"
+      ref="footer"
       class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
       data-id="app-footer"
     >
-      <div class="container d-md-flex align-items-center gap-3 small">
-        <div
-          class="row row-cols-2 g-2 text-center d-md-flex flex-md-nowrap gap-md-3"
+      <div class="container d-flex align-items-center gap-3 small text-nowrap">
+        <HilosLink
+          v-for="link in HILOS_FOOTER_PAGES"
+          :key="link.page"
+          class="link-body-emphasis text-decoration-none"
+          :to="HILOS_PAGE_ROUTES[link.page]"
+          :data-id="`footer-link-${link.page}`"
         >
-          <div
-            v-for="link in footerLinks"
-            :key="link.page"
-            class="col col-md-auto"
-          >
-            <HilosLink
-              class="link-secondary text-decoration-none"
-              :to="footerHref(link.page)"
-              :data-id="`footer-link-${link.page}`"
-            >
-              {{ link.label }}
-            </HilosLink>
-          </div>
-        </div>
-        <div
-          class="text-center text-body-secondary mt-2 mt-md-0 ms-md-auto text-nowrap"
-          :class="{ invisible: !build }"
+          {{ link.label }}
+        </HilosLink>
+        <button
+          type="button"
+          class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+          aria-haspopup="dialog"
+          :disabled="siteMapBlocked"
+          :aria-describedby="
+            siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+          "
+          data-id="footer-site-map"
+          @click="openSiteMap"
+        >
+          {{ HILOS_LAYOUT_COPY.siteMap }}
+        </button>
+        <span
+          class="badge border text-body-secondary fw-normal ms-auto"
+          :class="{ invisible: buildBadge === null }"
           data-id="footer-build"
+          :title="buildBadge?.title"
         >
-          {{ HILOS_LAYOUT_COPY.build }} {{ build }}
-        </div>
+          <span class="visually-hidden">{{ HILOS_LAYOUT_COPY.build }} </span>
+          {{ buildBadge?.text }}
+        </span>
       </div>
     </footer>
     <!-- Transient notices float over the shell, so every page inside it can report
@@ -988,6 +1042,36 @@ const footerHref = (page: string): string => HILOS_PAGE_ROUTES[page] ?? '/'
     to the shell too: the header menu's "All languages…" opens it, no project
     mounts it, and maintenance takes it away with the rest of the shell (HIL-114). -->
     <HilosLanguageWindow v-if="!underMaintenance" />
+    <HilosModal
+      v-model="siteMapModalOpen"
+      :title="HILOS_LAYOUT_COPY.siteMap"
+      initial-focus="dialog"
+    >
+      <div data-id="site-map-window">
+        <section v-for="group in siteMap" :key="group.label">
+          <h2 class="h6">{{ group.label }}</h2>
+          <ul class="list-unstyled">
+            <li v-for="{ main, second } in group.rows" :key="main.page">
+              <HilosLink
+                :to="main.href"
+                :data-id="`site-map-link-${main.page}`"
+              >
+                {{ main.label }}
+              </HilosLink>
+              <HilosLink
+                v-if="second !== null"
+                :to="second.href"
+                class="link-body-emphasis ms-2"
+                :aria-label="second.title"
+                :data-id="`site-map-link-${second.page}`"
+              >
+                {{ second.label }}
+              </HilosLink>
+            </li>
+          </ul>
+        </section>
+      </div>
+    </HilosModal>
     <!-- The "the terms have changed" window (HIL-500): over the page, never over
     work in progress — the core raises it on a sign-in in this tab only; after
     that the icon in the header is the way back to it. Focus lands on the dialog,

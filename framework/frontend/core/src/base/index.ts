@@ -1237,10 +1237,22 @@ export {
   HilosPages,
   HILOS_ROUTE_DECLARATIONS,
   HILOS_PAGE_ROUTES,
-  HILOS_FOOTER_LINKS,
-  type HilosFooterLink,
+  HILOS_SITE_MAP,
+  HILOS_FOOTER_PAGES,
+  HILOS_PRERENDER_PAGES,
   type HilosPageKey,
+  type HilosPublicPageLink,
+  type HilosSiteMapEntry,
+  type HilosSiteMapGroup,
 } from '../routing/hilosPages.js'
+export { hilosRoutedPages } from '../routing/routedPages.js'
+export {
+  hilosSiteMapView,
+  hilosPublicPageTitle,
+  type HilosSiteMapLinkView,
+  type HilosSiteMapRowView,
+  type HilosSiteMapGroupView,
+} from '../routing/siteMap.js'
 export {
   HILOS_UNBUILT_PAGES,
   hilosUnbuiltPages,
@@ -1309,7 +1321,11 @@ export {
   type RtStalenessBlock,
   type RtStalenessStatus,
 } from '../protocol/rtStaleness.js'
-export { HILOS_LAYOUT_COPY } from '../layout.js'
+export {
+  HILOS_LAYOUT_COPY,
+  hilosBuildBadge,
+  type HilosBuildBadge,
+} from '../layout.js'
 export {
   entityFragmentSchema,
   listItemSchema,

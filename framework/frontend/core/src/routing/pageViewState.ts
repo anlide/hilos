@@ -12,6 +12,7 @@ import {
 import { type HilosRouter } from './HilosRouter.js'
 import { PAGE_LOAD_FAILED_ERROR, type PageError } from './pageError.js'
 import { type LazyPageView, type PageView } from './pageView.js'
+import { clearRoutedPages, publishRoutedPages } from './routedPages.js'
 
 /** HTTP status of a resource the server no longer finds. */
 const RESOURCE_NOT_FOUND_STATUS = 404
@@ -99,6 +100,7 @@ export function createPageViewState<T>(router: HilosRouter): PageViewState<T> {
   })
   const cache = new Map<LazyPageView<T>, LoadedView<T> | PendingView<T>>()
   let pages: Readonly<Record<string, PageView<T>>> = {}
+  let publishedPages: ReadonlySet<string> | undefined
   let selected: PageView<T> | undefined
   let generation = 0
   let disposed = false
@@ -258,6 +260,8 @@ export function createPageViewState<T>(router: HilosRouter): PageViewState<T> {
     setPages: (next) => {
       if (!disposed) {
         pages = next
+        publishedPages = new Set(Object.keys(next))
+        publishRoutedPages(publishedPages)
         select(false)
       }
     },
@@ -287,6 +291,10 @@ export function createPageViewState<T>(router: HilosRouter): PageViewState<T> {
       offError()
       offLoading()
       cache.clear()
+      if (publishedPages !== undefined) {
+        clearRoutedPages(publishedPages)
+        publishedPages = undefined
+      }
     },
   }
 }

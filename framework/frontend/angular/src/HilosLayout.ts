@@ -20,9 +20,9 @@
 // same way, HIL-945), its view-mode strip (a viewer of the admin view mode on an
 // admin route, HIL-1260), and the app-wide status strip a project fills (e.g. a
 // trial notice) through a projected [banner] node — one live region for all,
-// empty and zero-height while none is up — the content, and a footer of the
-// public framework pages
-// (HILOS_FOOTER_LINKS). The shell is a fixed-height viewport column (vh-100):
+// empty and zero-height while none is up — the content, and a footer with
+// Privacy, the Site map window for mounted public pages, and the build badge.
+// The shell is a fixed-height viewport column (vh-100):
 // the nav, banner, and footer never scroll (flex-shrink-0) and the main region
 // grows and scrolls its own overflow (overflow-auto), so a page
 // either scrolls inside main or — like the chat page — fills it and scrolls an
@@ -92,7 +92,8 @@ import {
   computedSignal,
   formatHilosDeletionStrip,
   formatHilosLegalReconsentBadge,
-  HILOS_FOOTER_LINKS,
+  hilosBuildBadge,
+  HILOS_FOOTER_PAGES,
   HILOS_FROZEN_OPEN_PAGES,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PAGE_ROUTES,
@@ -112,6 +113,8 @@ import {
   hilosLegalReconsentDue,
   hilosLegalReconsentOpen,
   hilosLegalReconsentPerson,
+  hilosRoutedPages,
+  hilosSiteMapView,
   LEGAL_RECONSENT_COPY,
   openLegalReconsent,
   hilosImpersonation,
@@ -121,12 +124,14 @@ import {
   keepMyAccount,
   isDisplayed,
   protectedModeBannerCopy,
+  registerFocusReturnFallback,
   RECONNECT_DRAGGING_COPY,
   rtStalenessLabel,
   rtStalenessCompactLabel,
   signOut,
   SIGN_OUT_COPY,
   stopImpersonation,
+  subscribeSignal,
 } from '@hilos/core/base'
 
 import { HilosLink } from './HilosLink.js'
@@ -557,33 +562,84 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
         </main>
         @if (!underMaintenance()) {
           <footer
+            #footer
             class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
             data-id="app-footer"
           >
-            <div class="container d-md-flex align-items-center gap-3 small">
-              <div
-                class="row row-cols-2 g-2 text-center d-md-flex flex-md-nowrap gap-md-3"
+            <div
+              class="container d-flex align-items-center gap-3 small text-nowrap"
+            >
+              @for (link of footerPages; track link.page) {
+                <a
+                  [hilosLink]="pageRoutes[link.page]"
+                  class="link-body-emphasis text-decoration-none"
+                  [attr.data-id]="'footer-link-' + link.page"
+                  >{{ link.label }}</a
+                >
+              }
+              <button
+                #siteMapTrigger
+                type="button"
+                class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                aria-haspopup="dialog"
+                [disabled]="siteMapBlocked()"
+                [attr.aria-describedby]="
+                  siteMapBlocked() ? connectionStatusTextId : null
+                "
+                data-id="footer-site-map"
+                (click)="openSiteMap(siteMapTrigger)"
               >
-                @for (link of footerLinks; track link.page) {
-                  <div class="col col-md-auto">
-                    <a
-                      [hilosLink]="link.href"
-                      class="link-secondary text-decoration-none"
-                      [attr.data-id]="'footer-link-' + link.page"
-                      >{{ link.label }}</a
-                    >
-                  </div>
-                }
-              </div>
-              <div
-                class="text-center text-body-secondary mt-2 mt-md-0 ms-md-auto text-nowrap"
-                [class.invisible]="!build()"
+                {{ layoutCopy.siteMap }}
+              </button>
+              @let badge = buildBadge();
+              <span
+                class="badge border text-body-secondary fw-normal ms-auto"
+                [class.invisible]="badge === null"
+                [attr.title]="badge?.title"
                 data-id="footer-build"
               >
-                {{ layoutCopy.build }} {{ build() }}
-              </div>
+                <span class="visually-hidden">{{ layoutCopy.build + ' ' }}</span
+                >{{ badge?.text }}
+              </span>
             </div>
           </footer>
+          <!-- Apply the trigger's disabled binding before the modal releases focus. -->
+          <hilos-modal
+            [open]="siteMapOpen() && !siteMapBlocked()"
+            [title]="layoutCopy.siteMap"
+            initialFocus="dialog"
+            (openChange)="siteMapOpen.set($event)"
+          >
+            <ng-template #modalBody>
+              <div data-id="site-map-window">
+                @for (group of siteMap(); track group.label) {
+                  <section>
+                    <h2 class="h6">{{ group.label }}</h2>
+                    <ul class="list-unstyled">
+                      @for (row of group.rows; track row.main.page) {
+                        <li>
+                          <a
+                            [hilosLink]="row.main.href"
+                            [attr.data-id]="'site-map-link-' + row.main.page"
+                            >{{ row.main.label }}</a
+                          >
+                          @if (row.second; as second) {
+                            <a
+                              [hilosLink]="second.href"
+                              class="link-body-emphasis ms-2"
+                              [attr.aria-label]="second.title"
+                              [attr.data-id]="'site-map-link-' + second.page"
+                              >{{ second.label }}</a
+                            >
+                          }
+                        </li>
+                      }
+                    </ul>
+                  </section>
+                }
+              </div>
+            </ng-template>
+          </hilos-modal>
         }
         <!-- Transient notices float over the shell, so every page inside it can
         report an outcome without owning a notification surface of its own. -->
@@ -669,8 +725,17 @@ export class HilosLayout {
   readonly toastCorner = input<HilosToastCorner>('bottom-end')
 
   protected readonly layoutCopy = HILOS_LAYOUT_COPY
-  protected readonly build = signal<string | undefined>(undefined)
+  private readonly build = signal<string | undefined>(undefined)
+  protected readonly footerPages = HILOS_FOOTER_PAGES
+  protected readonly pageRoutes = HILOS_PAGE_ROUTES
+  private readonly routedPages = hilosSignal(hilosRoutedPages)
+  protected readonly siteMap = computed(() =>
+    hilosSiteMapView(this.routedPages()),
+  )
   // Disclosure state belongs only to this mounted view, beside its DOM handles.
+  protected readonly siteMapOpen = signal(false)
+  protected readonly siteMapBlocked = hilosSignal(this.interaction.blocked)
+  private readonly footer = viewChild<ElementRef<HTMLElement>>('footer')
   protected readonly navOpen = signal(false)
   protected readonly hasNav = signal(false)
   private readonly navPanel = viewChild<ElementRef<HTMLElement>>('navPanel')
@@ -690,14 +755,6 @@ export class HilosLayout {
       ? `Hilos dashboard — ${this.viewModeCopy.mark}`
       : 'Hilos dashboard',
   )
-  // The footer's public framework pages, their labels, and their hrefs are owned
-  // by the framework (routing/hilosPages), so every project's footer offers the
-  // same links and a project supplies only each page's content component.
-  protected readonly footerLinks = HILOS_FOOTER_LINKS.map((link) => ({
-    page: link.page,
-    label: link.label,
-    href: HILOS_PAGE_ROUTES[link.page] ?? '/',
-  }))
   protected readonly connState = signal<ConnectionState>('connecting')
   // While the backend holds the node in protected mode the shell shows the
   // maintenance surface instead of the routed content, and drops everything
@@ -747,6 +804,10 @@ export class HilosLayout {
   // minute while it stands (the constructor's tick).
   protected readonly deletionStrip = hilosSignal(hilosDeletionStrip)
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected readonly buildBadge = computed(() => {
+    this.readerDisplay()
+    return hilosBuildBadge(this.build())
+  })
   private readonly deletionStanding = computed(
     () => this.deletionStrip() !== null,
   )
@@ -918,9 +979,15 @@ export class HilosLayout {
   )
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => {
+    const destroy = inject(DestroyRef)
+    destroy.onDestroy(() => {
       this.connectionInteraction.get()?.dispose()
     })
+    destroy.onDestroy(
+      subscribeSignal(this.interaction.blocked, (blocked) => {
+        if (blocked) this.siteMapOpen.set(false)
+      }),
+    )
     effect(() => {
       const connection = this.connection()
       const allow = this.allowDisconnectedInteraction()
@@ -946,6 +1013,13 @@ export class HilosLayout {
         }),
       )
     })
+    afterRenderEffect((onCleanup) => {
+      const root = this.footer()?.nativeElement
+      if (!root) return
+      onCleanup(
+        registerFocusReturnFallback(root, () => root.querySelector('a[href]')),
+      )
+    })
     effect((onCleanup) => {
       const connection = this.connection()
       this.build.set(connection.build)
@@ -957,6 +1031,7 @@ export class HilosLayout {
       this.currentRoute()
       this.underMaintenance()
       this.navOpen.set(false)
+      this.siteMapOpen.set(false)
     })
     effect(() => {
       if (this.underMaintenance()) {
@@ -1125,6 +1200,13 @@ export class HilosLayout {
   protected onSkipToContent(event: MouseEvent, main: HTMLElement): void {
     event.preventDefault()
     main.focus()
+  }
+
+  /** Open the Site map with its button recorded as the modal's focus target. */
+  protected openSiteMap(trigger: HTMLButtonElement): void {
+    if (this.interaction.blocked.get()) return
+    trigger.focus()
+    this.siteMapOpen.set(true)
   }
 
   /** First available project link; the CSS answers which entries are displayed. */

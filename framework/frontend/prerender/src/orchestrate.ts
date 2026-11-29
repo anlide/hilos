@@ -1,5 +1,5 @@
 // The framework-owned, build-time orchestration of the SSG prerender: read the
-// client template, resolve the public footer pages, render each through the view
+// client template, resolve the prerender pages, render each through the view
 // layer's renderRoute, and atomically write `<route>.html`. Build fail-fast — the
 // first render failure rejects and nothing partial is written past it (HIL-211
 // Flow Q1). Returns the written routes for the SEO step (HIL-214).
@@ -17,12 +17,12 @@ import { writeFileAtomic } from './writeFileAtomic.js'
 const CLIENT_TEMPLATE = 'index.html'
 
 /**
- * Prerender every public footer page to a static `<route>.html` under
+ * Render every declared prerender page to a static `<route>.html` under
  * `config.distDir`.
  *
  * @param config The components, render primitive, dist directory, and titles.
- * @returns The routes written, in footer order, for robots.txt / sitemap.xml.
- * @throws Error if a footer link is unresolved ({@link discoverPublicRoutes}) or
+ * @returns The routes written, in prerender order, for robots.txt / sitemap.xml.
+ * @throws Error if a route is unresolved ({@link discoverPublicRoutes}) or
  *   a page fails to render — the build fails before writing anything further.
  */
 export async function prerenderPublicRoutes<TComponent>(
@@ -33,9 +33,8 @@ export async function prerenderPublicRoutes<TComponent>(
 
   const written: string[] = []
   for (const { page, route, component } of pages) {
-    // No catalog label and nothing to wait for: prerendering runs at build time
-    // with no socket, and the pages it renders are the public footer ones, whose
-    // labels the frontend owns outright.
+    // Prerendering runs at build time without a socket and uses the frontend's
+    // public page titles.
     const title = resolvePageTitle(
       page,
       config.pageTitles,

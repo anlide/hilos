@@ -307,7 +307,7 @@ code-style guard ([automated-checks.md](../code-style/automated-checks.md)).
 
 The label is part of the declaration because the confirmation modal has to name
 what goes, and a raw key name says nothing to a person; it is written in English,
-following `HILOS_FOOTER_LINKS`. A key the deployment names rather than the
+following `HILOS_SITE_MAP`. A key the deployment names rather than the
 framework — the rotation ticket's cookie, whose name derives from the session
 cookie name the welcome announces — is declared as a function of the context
 instead of a string, and is skipped while nothing has named it.

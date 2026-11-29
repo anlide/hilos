@@ -1,6 +1,6 @@
 // The prerender server bootstrap: Angular's native prerenderer (angular.json
-// production `outputMode: static` + this `server` entry) renders each public
-// footer page to static HTML through it (docs/agents/frontend/build-and-docker.md).
+// production `outputMode: static` + this `server` entry) renders the declared
+// prerender pages to static HTML (docs/agents/frontend/build-and-docker.md).
 // The client app (src/app/bootstrap/main.ts) routes through the framework's
 // HilosRouter and never loads @angular/router; but the native prerenderer
 // discovers routes through @angular/router, so this server-only bootstrap
@@ -15,8 +15,8 @@ import {
 import { provideRouter, RouterOutlet, type Routes } from '@angular/router'
 import { provideServerRendering, withRoutes } from '@angular/ssr'
 import {
-  HILOS_FOOTER_LINKS,
   HILOS_PAGE_ROUTES,
+  HILOS_PRERENDER_PAGES,
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
@@ -28,9 +28,8 @@ import { Privacy } from '../app/views/privacy/privacy'
 import { Terms } from '../app/views/terms/terms'
 import { serverRoutes } from './app.routes.server'
 
-// The content component for each public page key. The framework owns the page
-// identity and routes (HILOS_FOOTER_LINKS / HILOS_PAGE_ROUTES); the demo owns the
-// content, so supplying the components is the demo's concern.
+// The framework declares the pages and paths for prerendering through
+// HILOS_PRERENDER_PAGES and HILOS_PAGE_ROUTES. The demo supplies their content.
 const publicPages: Record<string, Type<unknown>> = {
   [HilosPages.ABOUT]: About,
   [HilosPages.TERMS]: Terms,
@@ -43,7 +42,7 @@ const publicPages: Record<string, Type<unknown>> = {
 // framework catalog through resolvePageTitle (Angular's default TitleStrategy
 // writes it into the prerendered <title>). Paths are relative, matching
 // app.routes.server.ts.
-const routes: Routes = HILOS_FOOTER_LINKS.flatMap(({ page }) => {
+const routes: Routes = HILOS_PRERENDER_PAGES.flatMap((page) => {
   const route = HILOS_PAGE_ROUTES[page]
   const component = publicPages[page]
   if (route === undefined || component === undefined) {
@@ -53,9 +52,8 @@ const routes: Routes = HILOS_FOOTER_LINKS.flatMap(({ page }) => {
     {
       path: route.replace(/^\//, ''),
       component,
-      // No catalog label and nothing to wait for: prerendering runs at build
-      // time with no socket, and the pages it renders are the public footer
-      // ones, whose labels the frontend owns outright.
+      // Prerendering runs at build time without a socket and uses the
+      // frontend's public page titles.
       title: resolvePageTitle(page, pageTitles, appName, undefined, true),
     },
   ]

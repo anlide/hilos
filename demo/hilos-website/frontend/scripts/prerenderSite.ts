@@ -1,6 +1,6 @@
 import {
-  HILOS_FOOTER_LINKS,
   HILOS_PAGE_ROUTES,
+  HILOS_PRERENDER_PAGES,
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
@@ -24,7 +24,7 @@ const publicPages: Record<string, Component> = {
   [HilosPages.LICENSE]: License,
 }
 
-/** The site's own static pages, prerendered like the footer pages. */
+/** The site's own static pages, prerendered alongside the framework pages. */
 const projectPages: Record<string, Component> = {
   [PAGE_HISTORY]: History,
 }
@@ -70,7 +70,7 @@ export async function renderSite(
   const files: Record<string, string> = {}
   const prerenderedRoutes: string[] = []
 
-  for (const { page } of HILOS_FOOTER_LINKS) {
+  for (const page of HILOS_PRERENDER_PAGES) {
     const route = HILOS_PAGE_ROUTES[page]
     const component = publicPages[page]
     if (route === undefined || component === undefined) {

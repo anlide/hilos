@@ -11,8 +11,12 @@ import {
   HilosPages,
   HILOS_ROUTE_DECLARATIONS,
   HILOS_PAGE_ROUTES,
-  HILOS_FOOTER_LINKS,
+  HILOS_FOOTER_PAGES,
+  HILOS_PRERENDER_PAGES,
+  HILOS_SITE_MAP,
 } from '../../src/routing/hilosPages.js'
+
+const siteMapEntries = HILOS_SITE_MAP.flatMap(({ entries }) => entries)
 
 describe('HILOS_ROUTE_DECLARATIONS', () => {
   it.each([
@@ -641,7 +645,11 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     })
     expect(resolveHilosPath(HilosPages.PUBLIC_STATUS)).toBe('/status')
     expect(router.match('/status/7').page).toBeNull()
-    expect(HILOS_FOOTER_LINKS.map((link) => link.page)).not.toContain(
+    expect(HILOS_FOOTER_PAGES.map((link) => link.page)).not.toContain(
+      HilosPages.PUBLIC_STATUS,
+    )
+    expect(HILOS_PRERENDER_PAGES).not.toContain(HilosPages.PUBLIC_STATUS)
+    expect(siteMapEntries.map(({ page }) => page)).toContain(
       HilosPages.PUBLIC_STATUS,
     )
   })
@@ -1108,21 +1116,25 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
       params: {},
       admin: false,
     })
-    expect(HILOS_FOOTER_LINKS.map((link) => link.page)).not.toContain(page)
+    expect(HILOS_FOOTER_PAGES.map((link) => link.page)).not.toContain(page)
+    expect(HILOS_PRERENDER_PAGES).not.toContain(page)
+    expect(siteMapEntries.map(({ second }) => second?.page)).toContain(page)
   })
 
   it.each([
     [HilosPages.TERMS_HISTORY, 'hilos_terms_history', '/terms/history'],
     [HilosPages.PRIVACY_HISTORY, 'hilos_privacy_history', '/privacy/history'],
   ])(
-    'serves public history %s with no params or footer entry',
+    'serves public history %s as a second page with no route params',
     (page, key, path) => {
       const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
       expect(page).toBe(key)
       expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({ path, admin: false })
       expect(router.path(page, {})).toBe(path)
       expect(router.match(path)).toEqual({ page, params: {}, admin: false })
-      expect(HILOS_FOOTER_LINKS.map((link) => link.page)).not.toContain(page)
+      expect(HILOS_FOOTER_PAGES.map((link) => link.page)).not.toContain(page)
+      expect(HILOS_PRERENDER_PAGES).not.toContain(page)
+      expect(siteMapEntries.map(({ second }) => second?.page)).toContain(page)
       for (const layer of ['vue', 'react', 'angular'] as const)
         expect(hilosUnbuiltPages(layer).has(page)).toBe(false)
     },
@@ -1288,7 +1300,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
   })
 
   it('mounts admin paths under /hilos and personal/public pages at the root', () => {
-    // Root-routed framework pages: the public footer pages plus the personal
+    // Root-routed framework pages include the Site map and the personal
     // profile pages. Every other Hilos page is admin and lives under /hilos.
     const rootPages = new Set<string>([
       HilosPages.PROFILE,
@@ -1300,11 +1312,9 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
       HilosPages.PROFILE_DATA,
       HilosPages.PROFILE_AGREEMENTS,
       HilosPages.PROFILE_AGREEMENTS_HISTORY,
-      HilosPages.PUBLIC_STATUS,
-      HilosPages.TERMS_HISTORY,
-      HilosPages.PRIVACY_HISTORY,
-      HilosPages.LICENSE_DEPENDENCIES,
-      ...HILOS_FOOTER_LINKS.map((l) => l.page),
+      ...siteMapEntries.flatMap(({ page, second }) =>
+        second === undefined ? [page] : [page, second.page],
+      ),
     ])
     for (const [page, declaration] of Object.entries(
       HILOS_ROUTE_DECLARATIONS,
@@ -1328,17 +1338,21 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     )
   })
 
-  it('exposes the public framework pages as footer links with root routes', () => {
-    expect(HILOS_FOOTER_LINKS.map((link) => link.page)).toEqual([
-      HilosPages.ABOUT,
+  it('uses the public root routes for the footer and static build', () => {
+    expect(HILOS_FOOTER_PAGES.map(({ page }) => page)).toEqual([
+      HilosPages.PRIVACY,
+    ])
+    expect(HILOS_FOOTER_PAGES[0].label).toBe('Privacy')
+    expect(HILOS_PRERENDER_PAGES).toEqual([
       HilosPages.TERMS,
       HilosPages.PRIVACY,
       HilosPages.LICENSE,
+      HilosPages.ABOUT,
     ])
-    for (const link of HILOS_FOOTER_LINKS) {
-      expect(link.label).toBeTypeOf('string')
-      expect(HILOS_PAGE_ROUTES[link.page]).toBeTypeOf('string')
-      expect(HILOS_PAGE_ROUTES[link.page].startsWith('/hilos')).toBe(false)
+    for (const page of HILOS_PRERENDER_PAGES) {
+      expect(HILOS_PAGE_ROUTES[page]).toMatch(/^\/[^/]+$/)
+      expect(HILOS_PAGE_ROUTES[page].startsWith('/hilos')).toBe(false)
+      expect(HILOS_ROUTE_DECLARATIONS[page].admin).toBe(false)
     }
   })
 

@@ -1,40 +1,17 @@
 // Resolving a page to the document title shown in the browser tab and announced
 // on no-refresh navigation (WCAG 2.4.2 Page Titled). The sources are merged
 // in this order: a project's own titles (bootHilos `pageTitles`), the label of a
-// public footer page, the shared owner's label and the subscribing page's
-// catalog heading. This module is the read-only merge over them, kept
-// DOM-free so the view layer only reads the resolved string from the navigator's
-// currentTitle signal.
+// public framework page (HILOS_SITE_MAP), the shared owner's label and the
+// subscribing page's catalog heading. The merge stays DOM-free so the view
+// layer reads the resolved string from the navigator's currentTitle signal.
 
-import { HilosPages, HILOS_FOOTER_LINKS } from './hilosPages.js'
 import { ROUTE_NOT_FOUND_ERROR } from './pageError.js'
-
-/**
- * The framework-owned label for a footer page or the public nginx Status reader.
- * These labels stay on the frontend: no admin catalog sends them on the wire.
- *
- * @param pageKey The page key to label.
- */
-function frameworkPageLabel(pageKey: string): string | undefined {
-  if (pageKey === HilosPages.PUBLIC_STATUS) {
-    return 'Status'
-  }
-  if (pageKey === HilosPages.TERMS_HISTORY) {
-    return 'Terms · Revision history'
-  }
-  if (pageKey === HilosPages.PRIVACY_HISTORY) {
-    return 'Privacy · Revision history'
-  }
-  if (pageKey === HilosPages.LICENSE_DEPENDENCIES) {
-    return 'License · Dependencies'
-  }
-  return HILOS_FOOTER_LINKS.find((link) => link.page === pageKey)?.label
-}
+import { hilosPublicPageTitle } from './siteMap.js'
 
 /**
  * Resolve a page to its document title. A project title (`pageTitles`) wins over
- * a footer label, which wins over the owner label and then the catalog heading;
- * whichever is found composes with the application name as `"<page> · <app>"`,
+ * a public framework title, then the owner label and the catalog heading.
+ * Whichever is found composes with the application name as `"<page> · <app>"`,
  * and an empty application name yields the bare label.
  *
  * While the page has not answered, a page with no project title resolves to the
@@ -73,7 +50,7 @@ export function resolvePageTitle(
   }
   const label =
     pageTitles[pageKey] ??
-    frameworkPageLabel(pageKey) ??
+    hilosPublicPageTitle(pageKey) ??
     ownerLabel ??
     catalogLabel
   if (label === undefined) {

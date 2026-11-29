@@ -87,7 +87,8 @@ test('cold public footer, home and history stay eager', async ({ page }) => {
   )
   const document = await watchClientDocument(page)
   try {
-    await page.getByTestId('footer-link-hilos_about').click()
+    await page.getByTestId('footer-site-map').click()
+    await page.getByTestId('site-map-link-hilos_about').click()
     await expectPageReady(expect, page)
     await page.getByTestId('nav-brand').click()
     await expectPageReady(expect, page)
@@ -97,12 +98,17 @@ test('cold public footer, home and history stay eager', async ({ page }) => {
     await page.goForward()
     await expectPageReady(expect, page)
     await expect(page).toHaveURL(/\/$/)
-    for (const footer of ['hilos_terms', 'hilos_privacy', 'hilos_license']) {
-      await page.getByTestId(`footer-link-${footer}`).click()
+    for (const pageKey of ['hilos_terms', 'hilos_license']) {
+      await page.getByTestId('footer-site-map').click()
+      await page.getByTestId(`site-map-link-${pageKey}`).click()
       await expectPageReady(expect, page)
       await page.getByTestId('nav-brand').click()
       await expectPageReady(expect, page)
     }
+    await page.getByTestId('footer-link-hilos_privacy').click()
+    await expectPageReady(expect, page)
+    await page.getByTestId('nav-brand').click()
+    await expectPageReady(expect, page)
     await expectThemeMode(expect, page, 'light')
     // The menu remains keyboard accessible after the footer and history trip.
     await chooseHeaderTheme(expect, page, 'light')

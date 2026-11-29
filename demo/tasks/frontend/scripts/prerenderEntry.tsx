@@ -1,4 +1,4 @@
-// Prerender the public footer pages (About / Terms / Privacy / License) to
+// Prerender the public framework pages (Terms / Privacy / License / About) to
 // static HTML — the SSG half of the hybrid build (docs/agents/frontend/build-and-docker.md).
 // Each is a framework-declared static page whose content needs no socket, so it
 // renders through React's static server renderer with no live connection. This
@@ -13,8 +13,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  HILOS_FOOTER_LINKS,
   HILOS_PAGE_ROUTES,
+  HILOS_PRERENDER_PAGES,
   HilosPages,
   resolvePageTitle,
 } from '@hilos/core/base'
@@ -27,9 +27,8 @@ import License from '../src/views/License/License'
 import Privacy from '../src/views/Privacy/Privacy'
 import Terms from '../src/views/Terms/Terms'
 
-// The content component for each public page key. The framework owns the page
-// identity and routes (HILOS_FOOTER_LINKS / HILOS_PAGE_ROUTES); the demo owns
-// the content, so supplying the components is the demo's concern.
+// The framework declares the pages and paths for prerendering through
+// HILOS_PRERENDER_PAGES and HILOS_PAGE_ROUTES. The demo supplies their content.
 const publicPages: Record<string, ComponentType> = {
   [HilosPages.ABOUT]: About,
   [HilosPages.TERMS]: Terms,
@@ -46,7 +45,7 @@ const template = readFileSync(join(distDir, 'index.html'), 'utf8')
 
 const prerenderedRoutes: string[] = []
 
-for (const { page } of HILOS_FOOTER_LINKS) {
+for (const page of HILOS_PRERENDER_PAGES) {
   const route = HILOS_PAGE_ROUTES[page]
   const Component = publicPages[page]
   if (route === undefined || Component === undefined) {
@@ -54,9 +53,8 @@ for (const { page } of HILOS_FOOTER_LINKS) {
   }
 
   const body = renderToStaticMarkup(<Component />)
-  // No catalog label and nothing to wait for: prerendering runs at build time
-  // with no socket, and the pages it renders are the public footer ones, whose
-  // labels the frontend owns outright.
+  // Prerendering runs at build time without a socket and uses the frontend's
+  // public page titles.
   const title = resolvePageTitle(page, pageTitles, appName, undefined, true)
   const html = template
     .replace('<div id="app"></div>', `<div id="app">${body}</div>`)

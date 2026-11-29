@@ -540,11 +540,12 @@ Several tier-1 components are part of the contract, so pages never reinvent them
   React through the `banner` prop, Angular through a projected `[banner]` node.
   The shell is a fixed-height viewport column whose main region owns the scroll,
   so a page either scrolls inside it or fills it and scrolls an inner region;
-  the footer links come from the framework (`HILOS_FOOTER_LINKS`), so every
-  project shows the same About / Terms / Privacy / License set and supplies the
-  page's project content: prose for About, Terms and Privacy, optional browser
-  values for Privacy's erase, and the generated inventory used by both License
-  pages; the footer License page reads only its project text;
+  the framework defines the footer and Site map (`HILOS_FOOTER_PAGES` and
+  `HILOS_SITE_MAP`): Privacy is a direct footer link, and the Site map dialog
+  lists mounted framework pages. Every project supplies each page's content:
+  prose for About, Terms and Privacy, optional browser values for Privacy's
+  erase, and the generated inventory used by both License pages; the License
+  page reads only its project text;
 - **`HilosStaticPage`** — the reusable frame for a static page, used by projects,
   the four footer pages, both legal history pages and the License Dependencies
   page (tier 2, above). It
@@ -578,9 +579,10 @@ Several tier-1 components are part of the contract, so pages never reinvent them
   `legalAgreements`. Each history page carries its matching legal document,
   the signed-in `legalAgreements` projection when that document is available,
   and the first native table window. The history routes are separate from the
-  four footer links and their prerender entries. The Dependencies route is also
-  separate from that footer and prerender set. The legal pages receive the
-  connection, scopes and tracked actions through `HilosLegalContext`, and the
+  four framework public pages and their `HILOS_PRERENDER_PAGES` entries. The
+  Dependencies route is also separate from that footer and prerender set. The
+  legal pages receive the connection, scopes and tracked actions through
+  `HilosLegalContext`, and the
   project gives the Terms and Privacy pages an introduction only;
 - a **`HilosErrorBoundary`** wrapping each page or major block, so one
   component's runtime error degrades locally instead of blanking the long-lived

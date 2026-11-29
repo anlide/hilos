@@ -2,7 +2,7 @@
 // primitive a view layer supplies, the result it returns, a resolved public
 // page, and the orchestration config. The build-time orchestration
 // (orchestrate.ts) and the per-framework renderers (HIL-212/213) share these
-// types so the loop over HILOS_FOOTER_LINKS lives once in the framework and each
+// types so the loop over HILOS_PRERENDER_PAGES lives once in the framework and each
 // view layer contributes only a renderRoute. Design lives in
 // docs/agents/frontend/build-and-docker.md.
 
@@ -34,9 +34,9 @@ export type RenderRoute<TComponent> = (input: {
   title: string
 }) => Promise<RenderResult>
 
-/** A public footer page resolved to its route and content component. */
+/** A prerender page resolved to its route and content component. */
 export interface ResolvedPublicPage<TComponent> {
-  /** The page key, a `HilosPages` value from `HILOS_FOOTER_LINKS`. */
+  /** The page key, a `HilosPages` value from `HILOS_PRERENDER_PAGES`. */
   page: string
   /** The route path from `HILOS_PAGE_ROUTES`, e.g. `/about`. */
   route: string
@@ -53,7 +53,7 @@ export interface ResolvedPublicPage<TComponent> {
  * @typeParam TComponent The view layer's component type.
  */
 export interface PrerenderConfig<TComponent> {
-  /** Page key → content component, for the public footer pages. */
+  /** Page key → content component, for the prerender pages. */
   components: Record<string, TComponent>
   /** The view layer's render primitive. */
   renderRoute: RenderRoute<TComponent>

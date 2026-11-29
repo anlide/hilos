@@ -25,8 +25,8 @@
 // (e.g. a trial notice) through the banner prop — one live region for all,
 // empty and zero-height while none is up — the content (inside
 // HilosTakeoverViewOnlyContext, so in a takeover that only looks the page's
-// controls stand disabled and the shell's do not), and a footer of the public
-// framework pages (HILOS_FOOTER_LINKS). The
+// controls stand disabled and the shell's do not), and a footer with Privacy,
+// the Site map window for mounted public pages, and the build badge. The
 // shell is a fixed-height viewport column (vh-100): the nav, banner, and footer
 // never scroll (flex-shrink-0) and the main region grows and scrolls its own
 // overflow (overflow-auto), so a page either scrolls inside main or —
@@ -73,7 +73,8 @@ import {
   closeLegalReconsent,
   formatHilosDeletionStrip,
   formatHilosLegalReconsentBadge,
-  HILOS_FOOTER_LINKS,
+  hilosBuildBadge,
+  HILOS_FOOTER_PAGES,
   HILOS_FROZEN_OPEN_PAGES,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PAGE_ROUTES,
@@ -91,6 +92,8 @@ import {
   hilosLegalReconsentOpen,
   hilosLegalReconsentPerson,
   hilosReaderDisplay,
+  hilosRoutedPages,
+  hilosSiteMapView,
   LEGAL_RECONSENT_COPY,
   openLegalReconsent,
   hilosDeletionStrip,
@@ -101,18 +104,21 @@ import {
   keepMyAccount,
   isDisplayed,
   protectedModeBannerCopy,
+  registerFocusReturnFallback,
   RECONNECT_DRAGGING_COPY,
   rtStalenessLabel,
   rtStalenessCompactLabel,
   signOut,
   SIGN_OUT_COPY,
   stopImpersonation,
+  subscribeSignal,
 } from '@hilos/core/base'
 import {
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -205,7 +211,7 @@ const ADMIN_HREF = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
 // A stable empty fallback so useSignal always has a real signal without a router
 // (tests, the hard-link fallback); the page title then stays empty.
 const NO_TITLE = createSignal('')
-const NO_UNAVAILABILITY: ReadonlySignal<boolean> = Object.freeze({
+const NO_INTERACTION_RESTRICTIONS: ReadonlySignal<boolean> = Object.freeze({
   get: () => false,
 })
 
@@ -292,7 +298,11 @@ export function HilosLayout({
     allowDisconnectedInteraction,
   )
   const interaction = useSignal(interactionHolder)
-  const unavailable = useSignal(interaction?.unavailable ?? NO_UNAVAILABILITY)
+  const unavailable = useSignal(
+    interaction?.unavailable ?? NO_INTERACTION_RESTRICTIONS,
+  )
+  const siteMapBlock = interaction?.blocked ?? NO_INTERACTION_RESTRICTIONS
+  const siteMapBlocked = useSignal(siteMapBlock)
   // The automatic file-reader exception belongs to the page DOM only. Shell
   // dialogs retain the caller's policy and cannot gain offline action controls.
   const pageInteractionHolder = useShellInteractionState(
@@ -303,7 +313,7 @@ export function HilosLayout({
 
   const pageRoot = useRef<HTMLElement>(null)
   const pageFieldset = useRef<HTMLFieldSetElement>(null)
-  useSignal(hilosReaderDisplay)
+  const readerDisplay = useSignal(hilosReaderDisplay)
   const connectionState = useConnectionState(connection)
   const visual = CONN_VISUAL[connectionState]
   const subscribeBuild = useCallback(
@@ -312,6 +322,26 @@ export function HilosLayout({
   )
   const readBuild = useCallback(() => connection.build, [connection])
   const build = useSyncExternalStore(subscribeBuild, readBuild, readBuild)
+  const buildBadge = useMemo(
+    () => hilosBuildBadge(build),
+    [build, readerDisplay],
+  )
+  const [siteMapOpen, setSiteMapOpen] = useState(false)
+  const routedPages = useSignal(hilosRoutedPages)
+  const siteMap = useMemo(() => hilosSiteMapView(routedPages), [routedPages])
+  useLayoutEffect(
+    () =>
+      subscribeSignal(siteMapBlock, (blocked) => {
+        if (blocked) setSiteMapOpen(false)
+      }),
+    [siteMapBlock],
+  )
+  const bindFooter = useCallback((root: HTMLElement | null) => {
+    if (!root) return
+    return registerFocusReturnFallback(root, () =>
+      root.querySelector('a[href]'),
+    )
+  }, [])
 
   // While the backend holds the node in protected mode the shell shows the
   // maintenance surface instead of the routed page, and drops everything that
@@ -324,10 +354,12 @@ export function HilosLayout({
   const firstFrameHeld = useFirstFrameHold(connection)
   const underMaintenance = protectedMode.active || firstFrameHeld
 
-  // The language window lives in core, so taking it out of the tree is not
-  // enough: maintenance closes it, the same way it drops the rest of the shell.
+  // Close the shell windows on entry to maintenance so they stay closed on exit.
   useEffect(() => {
-    if (underMaintenance) closeLanguageWindow()
+    if (underMaintenance) {
+      closeLanguageWindow()
+      setSiteMapOpen(false)
+    }
   }, [underMaintenance])
 
   // The opposite side of the same state: whoever the mode does NOT hold, while
@@ -513,6 +545,7 @@ export function HilosLayout({
   }, [nav, underMaintenance, firstFrameHeld])
   useEffect(() => {
     setNavOpen(false)
+    setSiteMapOpen(false)
   }, [currentRoute])
   useEffect(() => {
     if (navOpen) firstNavLink()?.focus()
@@ -984,32 +1017,87 @@ export function HilosLayout({
           </main>
           {!underMaintenance && (
             <footer
+              ref={bindFooter}
               className="footer flex-shrink-0 border-top bg-body-tertiary py-2"
               data-id="app-footer"
             >
-              <div className="container d-md-flex align-items-center gap-3 small">
-                <div className="row row-cols-2 g-2 text-center d-md-flex flex-md-nowrap gap-md-3">
-                  {HILOS_FOOTER_LINKS.map((link) => (
-                    <div className="col col-md-auto" key={link.page}>
-                      <HilosLink
-                        className="link-secondary text-decoration-none"
-                        to={HILOS_PAGE_ROUTES[link.page] ?? '/'}
-                        data-id={`footer-link-${link.page}`}
-                      >
-                        {link.label}
-                      </HilosLink>
-                    </div>
-                  ))}
-                </div>
-                <div
-                  className={`text-center text-body-secondary mt-2 mt-md-0 ms-md-auto text-nowrap${build ? '' : ' invisible'}`}
-                  data-id="footer-build"
+              <div className="container d-flex align-items-center gap-3 small text-nowrap">
+                {HILOS_FOOTER_PAGES.map((link) => (
+                  <HilosLink
+                    key={link.page}
+                    className="link-body-emphasis text-decoration-none"
+                    to={HILOS_PAGE_ROUTES[link.page]}
+                    data-id={`footer-link-${link.page}`}
+                  >
+                    {link.label}
+                  </HilosLink>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                  aria-haspopup="dialog"
+                  disabled={siteMapBlocked}
+                  aria-describedby={
+                    siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+                  }
+                  data-id="footer-site-map"
+                  onClick={(event) => {
+                    if (siteMapBlock.get()) return
+                    event.currentTarget.focus()
+                    setSiteMapOpen(true)
+                  }}
                 >
-                  {HILOS_LAYOUT_COPY.build} {build}
-                </div>
+                  {HILOS_LAYOUT_COPY.siteMap}
+                </button>
+                <span
+                  className={`badge border text-body-secondary fw-normal ms-auto${buildBadge === null ? ' invisible' : ''}`}
+                  data-id="footer-build"
+                  title={buildBadge?.title}
+                >
+                  <span className="visually-hidden">
+                    {HILOS_LAYOUT_COPY.build}{' '}
+                  </span>
+                  {buildBadge?.text}
+                </span>
               </div>
             </footer>
           )}
+          <HilosModal
+            open={siteMapOpen && !underMaintenance && !siteMapBlocked}
+            title={HILOS_LAYOUT_COPY.siteMap}
+            initialFocus="dialog"
+            onClose={() => setSiteMapOpen(false)}
+          >
+            <div data-id="site-map-window">
+              {siteMap.map(({ label, rows }) => (
+                <section key={label}>
+                  <h2 className="h6">{label}</h2>
+                  <ul className="list-unstyled">
+                    {rows.map(({ main, second }) => (
+                      <li key={main.page}>
+                        <HilosLink
+                          to={main.href}
+                          data-id={`site-map-link-${main.page}`}
+                        >
+                          {main.label}
+                        </HilosLink>
+                        {second !== null && (
+                          <HilosLink
+                            to={second.href}
+                            className="link-body-emphasis ms-2"
+                            aria-label={second.title}
+                            data-id={`site-map-link-${second.page}`}
+                          >
+                            {second.label}
+                          </HilosLink>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          </HilosModal>
           {/* Transient notices float over the shell, so every page inside it
           can report an outcome without owning a notification surface of its
           own. */}

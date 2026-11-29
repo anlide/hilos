@@ -7,7 +7,7 @@ import type { Expect, Page } from '@playwright/test'
  * @param expect The spec's Playwright assertions.
  * @param page The settled page showing the shell.
  * @param profileId The project's profile link data-id.
- * @returns The announced build text, for comparison after SPA navigation.
+ * @returns The complete build title, for comparison after SPA navigation.
  */
 export async function expectDesktopShell(
   expect: Expect,
@@ -46,6 +46,11 @@ export async function expectDesktopShell(
 
   const build = page.getByTestId('footer-build')
   await expect(build).toBeVisible()
-  await expect(build).toHaveText(/^\s*build\s+\S+\s*$/)
-  return (await build.innerText()).trim()
+  await expect(build).toHaveText(/^\s*build\s+\S/)
+  await expect(build).toHaveAttribute('title', /^build \S+$/)
+  const buildTitle = await build.getAttribute('title')
+  if (buildTitle === null) {
+    throw new Error('Expected the build badge to have a title.')
+  }
+  return buildTitle
 }

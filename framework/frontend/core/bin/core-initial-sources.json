@@ -157,6 +157,8 @@
   "src/routing/pageTitle.ts",
   "src/routing/pageView.ts",
   "src/routing/pageViewState.ts",
+  "src/routing/routedPages.ts",
+  "src/routing/siteMap.ts",
   "src/session/accessLoss.ts",
   "src/session/accountBlocked.ts",
   "src/session/accountStanding.ts",

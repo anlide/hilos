@@ -13,6 +13,7 @@ import { hilosUnbuiltPages } from '../../src/routing/hilosUnbuiltPages.js'
 import { createPageRouter } from '../../src/routing/PageRouter.js'
 import { lazyPage } from '../../src/routing/pageView.js'
 import { createPageViewState } from '../../src/routing/pageViewState.js'
+import { hilosRoutedPages } from '../../src/routing/routedPages.js'
 import { createSignal, subscribeSignal } from '../../src/state/signal.js'
 
 type Component = () => string
@@ -338,6 +339,22 @@ describe('createPageViewState', () => {
     expect(loader).toHaveBeenCalledTimes(2)
     first.state.dispose()
     second.dispose()
+  })
+
+  it('clears only the latest outlet publication on disposal', () => {
+    const { router, state: first } = harness()
+    const second = createPageViewState<Component>(router)
+    first.setPages({ a: componentA })
+    expect(hilosRoutedPages.get()).toEqual(new Set(['a']))
+    second.setPages({ b: componentB })
+
+    first.dispose()
+    expect(hilosRoutedPages.get()).toEqual(new Set(['b']))
+    first.dispose()
+    expect(hilosRoutedPages.get()).toEqual(new Set(['b']))
+
+    second.dispose()
+    expect(hilosRoutedPages.get()).toEqual(new Set())
   })
 
   it('reports a safe rejection once and retries only on a revisit', async () => {

@@ -205,7 +205,7 @@ backend, where every page is its own class file.
 The line is **catalog of identity** versus **page module**:
 
 - A **catalog of page identity** — a flat key→identity map such as the route
-  table (`HILOS_PAGE_ROUTES`), the footer set (`HILOS_FOOTER_LINKS`), or the
+  table (`HILOS_PAGE_ROUTES`), the Site map (`HILOS_SITE_MAP`), or the
   backend admin catalog (`PageCatalogProviderInterface` / `PageCatalogResolver`)
   — is a registry. Admin identity reaches the page through its `page_response`;
   do not mirror the catalog in the frontend. A catalog carries identity only,

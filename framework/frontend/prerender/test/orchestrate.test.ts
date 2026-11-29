@@ -1,5 +1,5 @@
 // prerenderPublicRoutes end to end against a real tmp distDir and a fake
-// renderRoute: a successful render writes one <route>.html per footer page and
+// renderRoute: a successful render writes one <route>.html per prerender page and
 // returns the routes; a render failure fails the build fast, writing nothing.
 import {
   mkdtempSync,
@@ -11,8 +11,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  HILOS_FOOTER_LINKS,
   HILOS_PAGE_ROUTES,
+  HILOS_PRERENDER_PAGES,
   resolvePageTitle,
 } from '@hilos/core/base'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -24,10 +24,10 @@ const TEMPLATE =
   '<!doctype html><html><head><title>App</title></head>' +
   '<body><div id="app"></div></body></html>'
 
-/** A component per public footer page — opaque to the orchestration. */
+/** A component for each prerender page key. */
 function allComponents(): Record<string, string> {
   return Object.fromEntries(
-    HILOS_FOOTER_LINKS.map(({ page }) => [page, `component:${page}`]),
+    HILOS_PRERENDER_PAGES.map((page) => [page, `component:${page}`]),
   )
 }
 
@@ -47,7 +47,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-it('writes one <route>.html per footer page and returns the routes', async () => {
+it('writes one <route>.html per prerender page and returns the routes', async () => {
   const renderRoute = vi.fn(
     async ({ route }: { route: string }): Promise<RenderResult> => ({
       ok: true,
@@ -63,8 +63,8 @@ it('writes one <route>.html per footer page and returns the routes', async () =>
     appName: 'Demo',
   })
 
-  const expectedRoutes = HILOS_FOOTER_LINKS.map(
-    ({ page }) => HILOS_PAGE_ROUTES[page],
+  const expectedRoutes = HILOS_PRERENDER_PAGES.map(
+    (page) => HILOS_PAGE_ROUTES[page],
   )
   expect(written).toEqual(expectedRoutes)
   for (const route of expectedRoutes) {
@@ -89,13 +89,13 @@ it('passes the template and resolved title to renderRoute', async () => {
     appName: 'Demo',
   })
 
-  const first = HILOS_FOOTER_LINKS[0]
+  const first = HILOS_PRERENDER_PAGES[0]
   expect(renderRoute).toHaveBeenCalledWith(
     expect.objectContaining({
-      route: HILOS_PAGE_ROUTES[first.page],
-      component: `component:${first.page}`,
+      route: HILOS_PAGE_ROUTES[first],
+      component: `component:${first}`,
       template: TEMPLATE,
-      title: resolvePageTitle(first.page, {}, 'Demo', undefined, true),
+      title: resolvePageTitle(first, {}, 'Demo', undefined, true),
     }),
   )
 })

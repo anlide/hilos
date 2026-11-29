@@ -1,9 +1,8 @@
 // The framework's own page map: the keys and cold-load route declarations of the
 // Hilos admin section (dashboard, i18n, daemon, logs, users, MCP/skills, SIL,
-// communications, security, billing, change log) plus the public content pages
-// (about, terms, privacy, license) the application shell links in its footer
-// (HILOS_FOOTER_LINKS). These pages are framework functionality, so the framework
-// owns their URL layout — a project mounts them by merging
+// communications, security, billing, change log) and the public framework pages
+// listed in HILOS_SITE_MAP for the footer, Site map, and prerender build. The
+// framework owns their URL layout. A project mounts them by merging
 // HILOS_ROUTE_DECLARATIONS into its own route map rather than restating them, and
 // supplies the content component mapped to each key. Keys mirror PHP
 // `HilosPageConstants` and the paths mirror the framework rows of the page
@@ -14,9 +13,8 @@
 // Every declaration also states whether its page is an administrative surface,
 // which is what keeps a framework page out of the public half of the app.
 //
-// What a page is CALLED is not here and cannot be: a heading is text in the
-// visitor's language, and only the backend knows the language. The label, the
-// lead and the place in the admin tree live in the PHP catalog
+// Admin page headings are text in the visitor's language. The label, the lead,
+// and the place in the admin tree live in the PHP catalog
 // (Database/Pages/HilosPageCatalog) and reach the page in its own page_response;
 // the frontend reads them through routing/hilosPageIdentity. Icons are frontend
 // metadata on the declarations below, resolved by page key in HilosRouter.
@@ -608,10 +606,10 @@ export const HILOS_ROUTE_DECLARATIONS: Record<
 }
 
 /**
- * Hilos admin page key → cold-load URL template, derived from
- * `HILOS_ROUTE_DECLARATIONS`. Its readers — the shell's admin gear and footer
- * hrefs, breadcrumb path resolution, the demos' user-detail links, the
- * prerender entries — resolve a page to its URL and ask nothing about the
+ * Hilos page key → cold-load URL template, derived from
+ * `HILOS_ROUTE_DECLARATIONS`. Its readers — the shell's admin gear, footer and
+ * Site map links, breadcrumbs, user-detail links, and prerender entries —
+ * resolve a page to its URL and ask nothing about the
  * surface type, so the paths stay a map of their own rather than making every
  * one of those call sites read a field it does not use.
  */
@@ -622,24 +620,78 @@ export const HILOS_PAGE_ROUTES: Record<string, string> = Object.fromEntries(
   ]),
 )
 
-/** A public framework page surfaced in the application footer. */
-export interface HilosFooterLink {
-  /** The page key, a `HilosPages` value resolved through `HILOS_PAGE_ROUTES`. */
-  page: string
-  /** The visible link text. */
-  label: string
+/** A public framework page that the shell can link to. */
+export interface HilosPublicPageLink {
+  /** The page key resolved through `HILOS_PAGE_ROUTES`. */
+  readonly page: HilosPageKey
+  /** The visible link label and the page's contribution to the tab title. */
+  readonly label: string
 }
 
-/**
- * The public framework pages shown in the application footer, in order. The
- * framework owns this set so every project's footer offers the same legal and
- * informational links; a project supplies only each page's content component
- * (mapped under the matching `HilosPages` key). Each page is static and routes
- * to its `HILOS_PAGE_ROUTES` template with no params.
- */
-export const HILOS_FOOTER_LINKS: readonly HilosFooterLink[] = [
-  { page: HilosPages.ABOUT, label: 'About' },
-  { page: HilosPages.TERMS, label: 'Terms' },
-  { page: HilosPages.PRIVACY, label: 'Privacy' },
-  { page: HilosPages.LICENSE, label: 'License' },
+/** A main link in the Site map and its placement in the shell and build. */
+export interface HilosSiteMapEntry extends HilosPublicPageLink {
+  /** An optional companion link on the same Site map row. */
+  readonly second?: HilosPublicPageLink
+  /** Surface the main link directly in the footer. */
+  readonly footer?: true
+  /** Emit a static HTML page at build time. */
+  readonly prerender?: true
+}
+
+/** A named section of the Site map, in display order. */
+export interface HilosSiteMapGroup {
+  /** The section's visible heading. */
+  readonly label: string
+  /** The main page links in the section. */
+  readonly entries: readonly HilosSiteMapEntry[]
+}
+
+/** Public framework pages for the Site map, footer, and prerender build. */
+export const HILOS_SITE_MAP: readonly HilosSiteMapGroup[] = [
+  {
+    label: 'Legal',
+    entries: [
+      {
+        page: HilosPages.TERMS,
+        label: 'Terms',
+        prerender: true,
+        second: { page: HilosPages.TERMS_HISTORY, label: 'Revision history' },
+      },
+      {
+        page: HilosPages.PRIVACY,
+        label: 'Privacy',
+        footer: true,
+        prerender: true,
+        second: { page: HilosPages.PRIVACY_HISTORY, label: 'Revision history' },
+      },
+      {
+        page: HilosPages.LICENSE,
+        label: 'License',
+        prerender: true,
+        second: {
+          page: HilosPages.LICENSE_DEPENDENCIES,
+          label: 'Dependencies',
+        },
+      },
+    ],
+  },
+  {
+    label: 'About',
+    entries: [
+      { page: HilosPages.ABOUT, label: 'About', prerender: true },
+      { page: HilosPages.PUBLIC_STATUS, label: 'Status' },
+    ],
+  },
 ]
+
+/** Main pages linked directly in the footer, in Site map order. */
+export const HILOS_FOOTER_PAGES: readonly HilosPublicPageLink[] =
+  HILOS_SITE_MAP.flatMap(({ entries }) =>
+    entries.filter(({ footer }) => footer),
+  )
+
+/** Main page keys emitted as static HTML, in Site map order. */
+export const HILOS_PRERENDER_PAGES: readonly HilosPageKey[] =
+  HILOS_SITE_MAP.flatMap(({ entries }) =>
+    entries.filter(({ prerender }) => prerender).map(({ page }) => page),
+  )

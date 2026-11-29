@@ -302,8 +302,8 @@ hashes prove provenance and freshness, not permission for a new path.
 
 The build is **hybrid**. The authenticated, real-time area is a pure SPA shell
 (skeletons fill it as data streams — there is nothing for SSG to prerender behind
-auth). The public, SEO-relevant surface — the framework's footer pages (About,
-Terms, Privacy, License; `HILOS_FOOTER_LINKS`) — is **statically prerendered**,
+auth). The public, SEO-relevant surface — the framework's public pages (About,
+Terms, Privacy, License; `HILOS_PRERENDER_PAGES`) — is **statically prerendered**,
 all four pages, through the view framework's own server renderer. A public page
 is no longer prose alone — all four pages carry a framework-owned presentation,
 while Terms and Privacy also carry catalog text and a line that differs per
@@ -395,10 +395,10 @@ only for the app's own deep links, so the authed area is never forced through th
 prerender path ([core-and-connection.md](core-and-connection.md)). SSG is low
 priority but part of v1; a project adds a public route by mapping a content
 component to its page key — the prerender step picks it up from
-`HILOS_FOOTER_LINKS`. For the framework's four that component is usually thin:
-the project's prose inside the framework page. Failure stays where it is: a
-footer link with no route or no component fails the build in the prerender
-package's discovery, and a failed render fails the build before anything is
+`HILOS_PRERENDER_PAGES`. For the framework's four public pages that component
+is usually thin: the project's prose inside the framework page. Failure stays
+where it is: a public page with no route or no component fails the build in the
+prerender package's discovery, and a failed render fails the build before anything is
 written — a page that now renders more can fail in more ways, and it fails in
 the same place.
 

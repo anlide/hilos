@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Framework-agnostic SSG prerender pipeline: discover the public footer routes, drive a per-framework render primitive, and write static <route>.html.",
+  "description": "Framework-agnostic SSG prerender pipeline: discover the prerender routes, drive a per-framework render primitive, and write static <route>.html.",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
