@@ -275,7 +275,8 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
                   {{ current.nativeName }}
                 </dd>
                 <dd class="col-md-6 small text-body-secondary mb-0">
-                  How the language calls itself.
+                  How the language calls itself — this is how people see it in
+                  the language switcher.
                 </dd>
               </div>
               <div class="row align-items-baseline g-2 py-2">
@@ -315,15 +316,27 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
               <div
                 class="d-flex flex-wrap align-items-center gap-3 py-3 border-bottom"
               >
-                <div
-                  class="flex-grow-1 small fw-semibold"
-                  data-id="language-card-enabled"
-                >
-                  {{
-                    current.enabled
-                      ? 'Language switched on'
-                      : 'Language switched off'
-                  }}
+                <div class="flex-grow-1">
+                  <div
+                    class="small fw-semibold"
+                    data-id="language-card-enabled"
+                  >
+                    {{
+                      current.enabled
+                        ? 'Language switched on'
+                        : 'Language switched off'
+                    }}
+                  </div>
+                  <div
+                    class="small text-body-secondary"
+                    data-id="language-card-availability-hint"
+                  >
+                    {{
+                      current.enabled
+                        ? 'In the language switcher: people can choose it.'
+                        : 'Not in the language switcher: people do not see it.'
+                    }}
+                  </div>
                 </div>
                 <div>
                   <hilos-i18n-language-switch-off

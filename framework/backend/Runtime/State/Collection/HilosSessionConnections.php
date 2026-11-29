@@ -38,4 +38,20 @@ abstract class HilosSessionConnections extends HilosConnections
             static fn(HilosSessionConnection $connection): bool => $connection->sessionToken === $sessionToken,
         );
     }
+
+    /**
+     * Tabs showing this language, indexed by accept key.
+     *
+     * A tab with no language is left out: an empty language is not equal to an id.
+     *
+     * @param int $languageId Language the tab shows
+     * @return array<string, T> Accept key => connection map of tabs showing this language
+     */
+    public function findAllOnLanguage(int $languageId): array
+    {
+        return array_filter(
+            $this->states,
+            static fn(HilosSessionConnection $connection): bool => $connection->languageId === $languageId,
+        );
+    }
 }

@@ -198,6 +198,9 @@ describe('HilosI18nLanguagePage', () => {
     expect(h.el('language-card-enabled')?.textContent?.trim()).toBe(
       'Language switched off',
     )
+    expect(h.el('language-card-availability-hint')?.textContent?.trim()).toBe(
+      'Not in the language switcher: people do not see it.',
+    )
     const edit = h.el('language-card-edit')!
     expect(edit.getAttribute('aria-label')).toBe(
       HILOS_I18N_LANGUAGE_WINDOW_COPY.open.edit,
@@ -233,6 +236,9 @@ describe('HilosI18nLanguagePage', () => {
     ).toBe('true')
     expect(h.el('language-card-enabled')?.textContent?.trim()).toBe(
       'Language switched on',
+    )
+    expect(h.el('language-card-availability-hint')?.textContent?.trim()).toBe(
+      'In the language switcher: people can choose it.',
     )
     const view = h.el('language-card-view')!
     expect(view.getAttribute('aria-label')).toBe(

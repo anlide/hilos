@@ -68,6 +68,9 @@ test("a language switched off and on moves a person's open tab away and back wit
     await expect(
       page.getByTestId('language-card-switch-off-confirm'),
     ).toHaveCount(0)
+    await expect(page.getByTestId('hilos-toast-success')).toContainText(
+      'Language Русский (ru) switched off. Tabs moved to English: 1',
+    )
 
     await expect(personDocument).toHaveAttribute('lang', 'en')
     await expectDocumentUnchanged(expect, personPage)

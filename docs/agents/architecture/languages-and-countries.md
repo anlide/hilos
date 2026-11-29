@@ -226,7 +226,11 @@ one line; no extra column protects that gap (owner's decision, 2026-09-12).
 
 - The language item action refuses switching off the default language.
   The section's language card switches off another language through a confirmation
-  window and reports success without a tab count; its locales and names stay in place.
+  window and reports success with the number of open tabs that leave the language —
+  `Language <native name> (<code>) switched off. Tabs moved to <the default language's native name>: <n>`:
+  every tab showing the language at that moment, zero included; a tab its browser
+  chose for leaves by its ladder, not always for the default language; its locales
+  and names stay in place.
   Tests create and enable a known language with `test:i18n:language:on <code>`.
   A test removes its language fixture in teardown with `test:i18n:language:delete <code>`:
   the library calls the existing item delete action, answers after commit, and accepts

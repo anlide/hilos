@@ -261,6 +261,9 @@ describe('HilosI18nLanguagePage', () => {
       'Language enabled — frozen',
     )
     expect(
+      h.view.find('[data-id="language-card-availability-hint"]').text(),
+    ).toBe('In the language switcher: people can choose it.')
+    expect(
       h.view.find('[data-id="language-card-delete-verdict"]').text(),
     ).toContain('default language')
     expect(h.view.find('[data-id="hilos-page-tabs"]').exists()).toBe(false)
@@ -341,6 +344,9 @@ describe('HilosI18nLanguagePage', () => {
     expect(h.view.get('[data-id="language-card-editable"]').text()).toBe(
       'Language switched off — edit freely',
     )
+    expect(
+      h.view.get('[data-id="language-card-availability-hint"]').text(),
+    ).toBe('Not in the language switcher: people do not see it.')
     expect(h.view.find('[data-id="language-card-frozen"]').exists()).toBe(false)
     expect(h.view.find('[data-id="language-head-own"]').text()).toBe(
       'Custom language',

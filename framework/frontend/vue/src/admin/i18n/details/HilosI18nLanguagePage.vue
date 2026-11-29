@@ -323,7 +323,8 @@ const deleted = (): void => {
           <dd class="col-sm-8">
             <span data-id="language-card-name">{{ card.nativeName }}</span>
             <span class="d-block small text-body-secondary"
-              >How the language calls itself.</span
+              >How the language calls itself — this is how people see it in the
+              language switcher.</span
             >
           </dd>
           <dt class="col-sm-4">
@@ -362,6 +363,15 @@ const deleted = (): void => {
                     : 'Language switched off'
                 }}
               </span>
+              <span
+                class="d-block small text-body-secondary"
+                data-id="language-card-availability-hint"
+                >{{
+                  card.enabled
+                    ? 'In the language switcher: people can choose it.'
+                    : 'Not in the language switcher: people do not see it.'
+                }}</span
+              >
               <div class="mt-2">
                 <HilosI18nLanguageSwitchOff
                   :key="`off:${currentId}`"

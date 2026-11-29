@@ -10,9 +10,11 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageRouteParams;
@@ -116,6 +118,77 @@ final class I18nLanguageSwitchOffTest extends IntegrationTestCase
                 new HilosI18nLanguageSwitchOffActionDTO(Hilos::$db->languages['fr']->id));
         });
         self::assertFalse(Hilos::$db->languages['fr']->enabled);
+    }
+
+    public function testSwitchOffSaysHowManyTabsLeaveTheLanguage(): void
+    {
+        $this->underAgent($this->agent, static function (): void {
+            Hilos::$db->languages->actions->create('en', 'English', false);
+            Hilos::$db->languages->actions->create('fr', 'Français', false)->actions->switchOn();
+            Hilos::$db->languages->actions->create('de', 'Deutsch', false)->actions->switchOn();
+        });
+
+        $admin = Hilos::$db->users->actions->createWithName('Switch-off toast admin');
+        $firstSession = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', __METHOD__ . '-a'), 0, 32));
+        $secondSession = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', __METHOD__ . '-b'), 0, 32));
+        $firstSession->actions->bindUser((int)$admin->id);
+        $secondSession->actions->bindUser((int)$admin->id);
+        Hilos::$rt->connections->actions->register(
+            'switch-off-tab-a', (int)$admin->id, $firstSession->token, (int)$firstSession->id,
+        );
+        Hilos::$rt->connections->actions->register(
+            'switch-off-tab-b', (int)$admin->id, $firstSession->token, (int)$firstSession->id,
+        );
+        Hilos::$rt->connections->actions->register(
+            'switch-off-tab-c', (int)$admin->id, $secondSession->token, (int)$secondSession->id,
+        );
+
+        $frenchId = Hilos::$db->languages['fr']->id;
+        $englishId = Hilos::$db->languages['en']->id;
+        $this->underAgent($this->agent, static function () use ($frenchId, $englishId): void {
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-a', null, null, null, $frenchId, null);
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-b', null, null, null, $frenchId, null);
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-c', null, null, null, $englishId, null);
+        });
+
+        $page = new LanguageDetailPage($this->agent);
+        $this->underAgent($this->agent, static function () use ($page): void {
+            self::assertNull($page->onAction(
+                'language-ak',
+                HilosSignalConstants::HILOS_I18N_LANGUAGE_SWITCH_OFF,
+                new HilosI18nLanguageSwitchOffActionDTO(Hilos::$db->languages['fr']->id),
+            ));
+        });
+        $page->sendActionSuccess('language-ak', HilosSignalConstants::HILOS_I18N_LANGUAGE_SWITCH_OFF, 'switch-off-fr');
+        do {
+            $success = Hilos::$sr->getNextQueuedSignal();
+        } while ($success !== null && $success->signalName->getName() !== SignalConstants::ACTION_SUCCESS);
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $success?->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $success->data);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $success->data->data);
+        self::assertSame(
+            'Language Français (fr) switched off. Tabs moved to English: 2',
+            $success->data->data->message,
+        );
+
+        $this->underAgent($this->agent, static function () use ($page): void {
+            self::assertNull($page->onAction(
+                'language-ak',
+                HilosSignalConstants::HILOS_I18N_LANGUAGE_SWITCH_OFF,
+                new HilosI18nLanguageSwitchOffActionDTO(Hilos::$db->languages['de']->id),
+            ));
+        });
+        $page->sendActionSuccess('language-ak', HilosSignalConstants::HILOS_I18N_LANGUAGE_SWITCH_OFF, 'switch-off-de');
+        do {
+            $success = Hilos::$sr->getNextQueuedSignal();
+        } while ($success !== null && $success->signalName->getName() !== SignalConstants::ACTION_SUCCESS);
+        self::assertSame(SignalConstants::ACTION_SUCCESS, $success?->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $success->data);
+        self::assertInstanceOf(PageActionSuccessSignalData::class, $success->data->data);
+        self::assertSame(
+            'Language Deutsch (de) switched off. Tabs moved to English: 0',
+            $success->data->data->message,
+        );
     }
 
     public function testDefaultAndUnknownLanguageAreRefused(): void
@@ -320,11 +393,11 @@ final class I18nLanguageSwitchOffTest extends IntegrationTestCase
 
     private function clearFixtures(): void
     {
-        Database::sqlRun("DELETE FROM hilos_country_name WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr'))");
-        Database::sqlRun("DELETE FROM hilos_language_name WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr'))"
-            . " OR in_language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr'))");
-        Database::sqlRun("DELETE FROM hilos_locale WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr'))");
-        Database::sqlRun("DELETE FROM hilos_language WHERE code IN ('en', 'fr')");
+        Database::sqlRun("DELETE FROM hilos_country_name WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr', 'de'))");
+        Database::sqlRun("DELETE FROM hilos_language_name WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr', 'de'))"
+            . " OR in_language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr', 'de'))");
+        Database::sqlRun("DELETE FROM hilos_locale WHERE language_id IN (SELECT id FROM hilos_language WHERE code IN ('en', 'fr', 'de'))");
+        Database::sqlRun("DELETE FROM hilos_language WHERE code IN ('en', 'fr', 'de')");
         foreach ([Hilos::$db->countryNames, Hilos::$db->languageNames, Hilos::$db->locales, Hilos::$db->languages] as $collection) {
             $collection->getObjectCollection()?->reHydrate();
             $collection->clearCache();

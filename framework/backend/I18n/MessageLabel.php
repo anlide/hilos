@@ -26,6 +26,23 @@ final class MessageLabel
     }
 
     /**
+     * @return string Native name of the default language, as the switcher labels it
+     * @throws DatabaseException When the language lookup fails
+     * @throws LogicException When collection classes are not configured
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
+     */
+    public static function defaultLanguage(): string
+    {
+        $language = Hilos::$db->languages[DefaultLanguage::code()] ?? null;
+
+        return $language === null
+            ? DefaultLanguage::definition()->nativeName
+            : $language->nativeName;
+    }
+
+    /**
      * @param Country $country Country item
      * @return string Base name in the default language with code, or the code alone
      * @throws DatabaseException When the language or country name lookup fails

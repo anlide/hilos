@@ -8,6 +8,8 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
@@ -15,6 +17,9 @@ use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Exception\DefaultLanguageProtectedException;
@@ -71,6 +76,11 @@ abstract class AbstractHilosI18nLanguagePage extends AbstractHilosI18nLanguageCo
      * @throws DefaultLanguageProtectedException When the language is the configured default
      * @throws I18nRowFrozenException When the edited language is switched on
      * @throws ValidationException When the native name is invalid or dependencies prevent removal
+     * @throws DatabaseException When the default language lookup fails
+     * @throws LogicException When collection classes are not configured
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
      * @throws HilosException When the lookup or write fails
      */
     public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
@@ -83,8 +93,12 @@ abstract class AbstractHilosI18nLanguagePage extends AbstractHilosI18nLanguageCo
 
                 $language = Hilos::$db->languages[$dto->languageId]
                     ?? throw new TableActionException('Unknown language: ' . $dto->languageId);
+                $moved = count(Hilos::$rt?->sessionConnectionsSource()?->findAllOnLanguage($dto->languageId) ?? []);
                 $language->actions->switchOff();
-                $this->setActionSuccessMessage('Language ' . MessageLabel::language($language) . ' switched off.');
+                $this->setActionSuccessMessage(
+                    'Language ' . MessageLabel::language($language)
+                    . ' switched off. Tabs moved to ' . MessageLabel::defaultLanguage() . ': ' . $moved,
+                );
 
                 return null;
 

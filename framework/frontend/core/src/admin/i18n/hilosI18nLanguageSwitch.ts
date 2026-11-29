@@ -16,7 +16,7 @@ export const HILOS_I18N_LANGUAGE_SWITCH_ON_ACTION =
 export const HILOS_I18N_LANGUAGE_SWITCH_OFF_COPY = {
   open: 'Switch off',
   title: (nativeName: string) => `Switch off language · ${nativeName}`,
-  body: 'Switching a language off is the first step of editing it: while it is off, nothing keeps its fields frozen.',
+  body: 'The language leaves the language switcher. People who chose it are not left stranded: their tabs are reassessed and move to the default language — the one set in env. Nobody has to press anything.',
   note: 'Translations, locales and names stay in place and come back with the language.',
   cancel: 'Cancel',
   confirm: 'Switch off',

@@ -130,7 +130,7 @@ describe('HilosI18nLanguageSwitchOff', () => {
       'Switch off language · Français',
     )
     expect(document.body.textContent).toContain(
-      'nothing keeps its fields frozen',
+      'The language leaves the language switcher. People who chose it are not left stranded: their tabs are reassessed and move to the default language — the one set in env. Nobody has to press anything.',
     )
     expect(document.body.textContent).toContain(
       'Translations, locales and names stay in place',

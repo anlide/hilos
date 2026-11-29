@@ -527,6 +527,26 @@ final class HilosConnectionStateTest extends TestCase
         $this->assertSame([], $connections->findAllBySessionToken(''));
         $this->assertSame(['ak-a', 'ak-b'], array_keys($connections->findByUser(1)));
     }
+
+    public function testSessionCollectionLooksUpByLanguage(): void
+    {
+        $connections = SessionConnectionFixtures::init();
+        $onSevenA = SessionConnectionFixture::create('ak-a', 1, 'tok-x');
+        $onSevenB = SessionConnectionFixture::create('ak-b', 1, 'tok-x');
+        $onEight = SessionConnectionFixture::create('ak-c', 2, 'tok-y');
+        $withoutLanguage = SessionConnectionFixture::create('ak-d', null);
+        $onSevenA->applyDiff([HilosSessionConnection::languageId => 7]);
+        $onSevenB->applyDiff([HilosSessionConnection::languageId => 7]);
+        $onEight->applyDiff([HilosSessionConnection::languageId => 8]);
+        $connections->add($onSevenA);
+        $connections->add($onSevenB);
+        $connections->add($onEight);
+        $connections->add($withoutLanguage);
+
+        $this->assertSame(['ak-a', 'ak-b'], array_keys($connections->findAllOnLanguage(7)));
+        $this->assertSame(['ak-c'], array_keys($connections->findAllOnLanguage(8)));
+        $this->assertSame([], $connections->findAllOnLanguage(9));
+    }
 }
 
 /**

@@ -92,6 +92,26 @@ final class HilosConnectionsViewTest extends TestCase
         $this->assertCount(2, $connections->forUser(1));
     }
 
+    public function testSessionStageCountsTheTabsOnALanguage(): void
+    {
+        $state = SessionViewStates::init();
+        $onSevenA = SessionViewConnection::create('view-ak-1', 1, 'tok-x', 10);
+        $onSevenB = SessionViewConnection::create('view-ak-2', 1, 'tok-x', 10);
+        $onEight = SessionViewConnection::create('view-ak-3', 2, 'tok-y', 20);
+        $onSevenA->applyDiff([StateHilosSessionConnection::languageId => 7]);
+        $onSevenB->applyDiff([StateHilosSessionConnection::languageId => 7]);
+        $onEight->applyDiff([StateHilosSessionConnection::languageId => 8]);
+        $state->add($onSevenA);
+        $state->add($onSevenB);
+        $state->add($onEight);
+        $connections = SessionViewConnections::init();
+        $connections->setStateCollection($state);
+
+        $this->assertSame(2, $connections->countOnLanguage(7));
+        $this->assertSame(1, $connections->countOnLanguage(8));
+        $this->assertSame(0, $connections->countOnLanguage(9));
+    }
+
     public function testThreeTabsOfOneSessionCountOnceAcrossTokenRotation(): void
     {
         $state = SessionViewStates::init();

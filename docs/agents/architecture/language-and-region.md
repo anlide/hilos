@@ -425,8 +425,12 @@ decides how to write it down.
   language, and a tab the ladder gave it moves wherever the ladder leads now.
   The choice is not erased and waits: when the language is switched on again,
   every tab it left returns.
-  The reply to that switch-off says how many tabs moved
-  (not in the code yet — HIL-2316).
+  The reply to that switch-off names how many tabs leave —
+  `Language <native name> (<code>) switched off. Tabs moved to <the default language's native name>: <n>`:
+  every tab showing the language at that moment, zero included; a tab its browser
+  chose for leaves by its ladder, not always for the default language. The number
+  is the tab rows carrying that language at the moment of the switch-off, read
+  before the write.
 - **A chosen variant.** The language stays, and the region ladder picks the
   region again at once; when the variant is switched on again, the tab
   returns to it.

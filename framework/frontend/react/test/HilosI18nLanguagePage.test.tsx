@@ -59,6 +59,9 @@ describe('React language card', () => {
     expect(el('language-card-enabled').textContent).toBe(
       'Language switched off',
     )
+    expect(el('language-card-availability-hint').textContent).toBe(
+      'Not in the language switcher: people do not see it.',
+    )
     expect(
       el('hilos-page-tab-hilos_i18n_language_names').getAttribute('href'),
     ).toBe('/hilos/i18n/language/19/names')
@@ -98,6 +101,9 @@ describe('React language card', () => {
     expect(el('language-card-editable')).toBeNull()
     expect(el('language-card-edit')).toBeNull()
     expect(el('language-card-enabled').textContent).toBe('Language switched on')
+    expect(el('language-card-availability-hint').textContent).toBe(
+      'In the language switcher: people can choose it.',
+    )
     act(() => h.card({ ...languageCard, nativeName: '' }))
     expectLanguagePageHead(HilosPages.I18N_LANGUAGE, '')
     act(() => h.card([]))
