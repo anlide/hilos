@@ -31,6 +31,13 @@ const GERMAN: HilosTabLanguage = {
   },
 }
 
+const RIGHT_TO_LEFT: HilosTabLanguage = {
+  ...GERMAN,
+  languageCode: 'ar',
+  rtl: true,
+  localeCode: 'ar-EG',
+}
+
 const ENGLISH_US: HilosTabLanguage = {
   languageId: 1,
   languageCode: 'en',
@@ -158,16 +165,13 @@ describe('a handshake response with a language', () => {
     expect(attributes.get('lang')).toBe('de')
   })
 
-  it('names the language, not the region, and leaves dir alone', () => {
+  it('sets the language code and direction for a right-to-left language', () => {
     const connection = start()
 
-    connection.emit(
-      SIGNAL_HANDSHAKE_RESPONSE,
-      response({ ...GERMAN, rtl: true, localeCode: 'de-AT' }),
-    )
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(RIGHT_TO_LEFT))
 
-    expect(attributes.get('lang')).toBe('de')
-    expect(attributes.has('dir')).toBe(false)
+    expect(attributes.get('lang')).toBe('ar')
+    expect(attributes.get('dir')).toBe('rtl')
   })
 
   it('reads a language with no stored region', () => {
@@ -180,14 +184,15 @@ describe('a handshake response with a language', () => {
     expect(attributes.get('lang')).toBe('de')
   })
 
-  it('rewrites lang at once when a later response names another language', () => {
+  it('rewrites lang and dir at once when a later response names a left-to-right language', () => {
     const connection = start()
-    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(GERMAN))
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(RIGHT_TO_LEFT))
 
     connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(ENGLISH_US))
 
     expect(hilosTabLanguage.get()).toEqual(ENGLISH_US)
     expect(attributes.get('lang')).toBe('en')
+    expect(attributes.get('dir')).toBe('ltr')
   })
 
   it('wakes nobody when a response restates the same answer', () => {
@@ -258,16 +263,18 @@ describe('a handshake response without a language', () => {
 
     expect(hilosTabLanguage.get()).toBeNull()
     expect(attributes.get('lang')).toBe('en')
+    expect(attributes.has('dir')).toBe(false)
   })
 
-  it('publishes null after a language and keeps that language on the document', () => {
+  it('publishes null after a right-to-left language and keeps the document attributes', () => {
     const connection = start()
-    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(GERMAN))
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(RIGHT_TO_LEFT))
 
     connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(null))
 
     expect(hilosTabLanguage.get()).toBeNull()
-    expect(attributes.get('lang')).toBe('de')
+    expect(attributes.get('lang')).toBe('ar')
+    expect(attributes.get('dir')).toBe('rtl')
   })
 })
 

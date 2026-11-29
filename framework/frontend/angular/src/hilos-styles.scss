@@ -4,7 +4,7 @@
 //
 // The Angular SDK cannot import it the way the Vue and React ones do:
 // ng-packagr ships no transitive CSS, so an application lists this very file in
-// its angular.json styles, the same channel that already brings it Bootstrap —
+// its angular.json styles, alongside the package's Bootstrap stylesheet —
 // and after Bootstrap, so these win on equal specificity (styling-rules.md).
 
 // WHY: Bootstrap has no text-only wrapping rule for preserved whitespace or
@@ -192,6 +192,12 @@
 .hilos-toast-life {
   transform-origin: left center;
   animation: hilos-toast-life-burn 20000ms linear forwards;
+}
+
+// WHY: transform-origin has physical values and keeps its anchor when dir changes.
+// WHAT: in RTL the toast life bar shrinks toward the right edge, the start of the line.
+:root[dir='rtl'] .hilos-toast-life {
+  transform-origin: right center;
 }
 
 @keyframes hilos-toast-life-burn {

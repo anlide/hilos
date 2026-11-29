@@ -486,6 +486,22 @@ assert.ok(
     '.hilos-',
   ),
 )
+const bootstrapCss = await readFile(
+  join(dist, 'src/bootstrap.bidi.min.css'),
+  'utf8',
+)
+assert.ok(
+  /:where\(:root:not\(\[dir\s*=\s*["']?rtl["']?\]\)\)\s+\.ms-1\s*\{\s*margin-left\s*:/.test(
+    bootstrapCss,
+  ),
+  'Bootstrap LTR margin utilities must be shipped',
+)
+assert.ok(
+  /:where\(:root\[dir\s*=\s*["']?rtl["']?\]\)\s+\.ms-1\s*\{\s*margin-right\s*:/.test(
+    bootstrapCss,
+  ),
+  'Bootstrap RTL margin utilities must be shipped',
+)
 console.log(
   'Angular dist: 23 APF entries, admin/public Status exports and compiled closures, moderation pages, base ownership, internal table image, acyclic graph, 29 lazy defaults and singleton injection verified',
 )

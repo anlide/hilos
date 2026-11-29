@@ -106,8 +106,8 @@ function sameTabLanguage(
 }
 
 /**
- * Publish one response's answer. A language names the document's `lang`; null
- * leaves `lang` as it stands, the value the page was served with included.
+ * Publish one response's answer. A language sets the document's `lang` and
+ * `dir`. A null answer preserves the current attributes.
  *
  * @param next The answer the response carried.
  */
@@ -117,7 +117,7 @@ function publish(next: HilosTabLanguage | null): void {
   }
   tabLanguageSignal.set(next)
   if (next !== null) {
-    applyDocumentLanguage(next.languageCode)
+    applyDocumentLanguage(next.languageCode, next.rtl)
   }
 }
 

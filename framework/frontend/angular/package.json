@@ -6,6 +6,7 @@
   "description": "Angular view layer over @hilos/core — adapts the core stores to Angular via signals.",
   "files": [
     "dist",
+    "src/bootstrap.bidi.min.css",
     "src/hilos-styles.scss",
     "base/package.json",
     "admin-views/package.json",

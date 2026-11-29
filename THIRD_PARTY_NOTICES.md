@@ -73,6 +73,39 @@ or the
 [MIT License](https://github.com/maxmind/MaxMind-DB/blob/5c972a8a85df5557c122f79d6e172c7a5cfe93c5/LICENSE-MIT),
 at your option.
 
+## Bootstrap
+
+The following SDK stylesheets are derived from the official `bootstrap.min.css`
+and `bootstrap.rtl.min.css` builds of [Bootstrap](https://getbootstrap.com/), at
+the version locked in `framework/frontend/package-lock.json`. The generator
+`framework/frontend/scripts/bootstrap-bidi.mjs` merges both builds into each copy.
+
+- `framework/frontend/angular/src/bootstrap.bidi.min.css`
+- `framework/frontend/react/src/bootstrap.bidi.min.css`
+- `framework/frontend/vue/src/bootstrap.bidi.min.css`
+
+The MIT License (MIT)
+
+Copyright (c) 2011-2025 The Bootstrap Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
 ## Bootstrap Icons
 
 The 36 pictures in `demo/ecommerce-shop/backend/Database/Migration/Seed/001_hilos_flowers/` — six category

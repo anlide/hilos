@@ -226,7 +226,7 @@ it.each([
   expect(sdkDistStale(join(dir, 'pkg')).stale).toBe(true)
 })
 
-/** A finalized APF with all declared secondary entries and copied Sass. */
+/** A finalized APF with all declared secondary entries and style assets. */
 function completedAngular(): void {
   writeAt('pkg/src/apf-primary.ts', OLD)
   writeAt('pkg/package.json', OLD)
@@ -277,6 +277,7 @@ function completedAngular(): void {
     writeAt(`pkg/dist/fesm2022/${name}.mjs`, NEW)
   }
   writeAt('pkg/dist/src/hilos-styles.scss', NEW)
+  writeAt('pkg/dist/src/bootstrap.bidi.min.css', NEW)
   writeAt('pkg/dist/package.json', NEW)
   writeFileSync(join(dir, 'pkg/dist/package.json'), JSON.stringify({ exports }))
 }
@@ -291,6 +292,7 @@ it.each([
   'types/base.d.ts',
   'fesm2022/admin/status.mjs',
   'src/hilos-styles.scss',
+  'src/bootstrap.bidi.min.css',
 ])('rebuilds fresh Angular APF missing %s', (name) => {
   completedAngular()
   rmSync(join(dir, 'pkg/dist', name))

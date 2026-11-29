@@ -133,17 +133,18 @@ Angular uses real ng-packagr/APF secondary entries. Its required primary input,
 entry. After ng-packagr generates the APF, `bin/finalize-apf.mjs` removes `.`
 and root `main`/`module`/`types`/`typings` metadata from `dist/package.json`.
 It validates the source-declared 23 runtime subpaths plus `./package.json`,
-their `types`/`default` targets and the shipped Sass asset. FESM2022 modules and
-implementation compiler maps remain. The thin `src/base.ts` forwards to
-`src/base/index.ts` so the APF compilation has one source root and one owner of
-each class/token. Do not add a second implementation to make a secondary entry
-work. Dev uses explicit consumer `paths`, production uses finalized APF/AOT;
-both expose the same public symbols. The source Sass asset remains available
-at `@hilos/angular/src/hilos-styles.scss`.
+their `types`/`default` targets and both shipped style assets in `dist/src`.
+FESM2022 modules and implementation compiler maps remain. The thin `src/base.ts`
+forwards to `src/base/index.ts` so the APF compilation has one source root and one
+owner of each class/token. Do not add a second implementation to make a secondary
+entry work. Dev uses explicit consumer `paths`, production uses finalized APF/AOT;
+both expose the same public symbols. The styles are available at
+`@hilos/angular/src/bootstrap.bidi.min.css` and
+`@hilos/angular/src/hilos-styles.scss`.
 
 Built consumers need no SDK source checkout: core carries `dist` and `bin`,
 Vue/React carry dist and provenance, and Angular carries its APF outputs, maps,
-forwarders and Sass asset. Source snapshots and receipts support build proof
+forwarders and style assets. Source snapshots and receipts support build proof
 without turning source into a runtime dependency. See
 [build-and-docker.md](build-and-docker.md#initial-client-graph-and-budget) for
 the output graph and the separate permission inventory.

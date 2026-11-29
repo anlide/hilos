@@ -254,6 +254,12 @@
   animation: hilos-toast-life-burn 20000ms linear forwards;
 }
 
+// WHY: transform-origin has physical values and keeps its anchor when dir changes.
+// WHAT: in RTL the toast life bar shrinks toward the right edge, the start of the line.
+:root[dir='rtl'] .hilos-toast-life {
+  transform-origin: right center;
+}
+
 @keyframes hilos-toast-life-burn {
   from {
     transform: scaleX(1);

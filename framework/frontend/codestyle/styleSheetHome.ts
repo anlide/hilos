@@ -28,6 +28,16 @@ export const SANCTIONED_STYLE_SHEETS = [
   'framework/frontend/vue/src/hilos-styles.scss',
 ]
 
+/**
+ * Package-local derivatives of Bootstrap's official LTR and RTL stylesheets.
+ * The generator supplies these files without hand-authored declarations.
+ */
+export const GENERATED_STYLE_SHEETS = [
+  'framework/frontend/angular/src/bootstrap.bidi.min.css',
+  'framework/frontend/react/src/bootstrap.bidi.min.css',
+  'framework/frontend/vue/src/bootstrap.bidi.min.css',
+]
+
 /** The document that owns the rule; every report line ends with it. */
 const DOC = 'docs/agents/frontend/styling-rules.md'
 
@@ -110,21 +120,24 @@ export function checkRepository(repositoryRoot: string): string[] {
     filesUnder(join(repositoryRoot, root), repositoryRoot, EXCLUDED_PATHS),
   )
 
-  return judge(repositoryRoot, files, SANCTIONED_STYLE_SHEETS)
+  return judge(repositoryRoot, files, [
+    ...SANCTIONED_STYLE_SHEETS,
+    ...GENERATED_STYLE_SHEETS,
+  ])
 }
 
 /**
  * @param base Absolute path the file list is addressed from
  * @param files Files to judge, addressed from that base
- * @param sanctioned Stylesheets that are the sanctioned home, addressed the same way
+ * @param allowed Stylesheets allowed by path, addressed the same way
  * @returns One finished report line per offending file or declaration, in path order
  */
-function judge(base: string, files: string[], sanctioned: string[]): string[] {
+function judge(base: string, files: string[], allowed: string[]): string[] {
   const lines: string[] = []
 
   for (const file of [...files].sort()) {
     if (STYLE_SHEET_EXTENSIONS.some((extension) => file.endsWith(extension))) {
-      if (!sanctioned.includes(file)) {
+      if (!allowed.includes(file)) {
         lines.push(
           report(file, 1, 'a stylesheet outside the Bootstrap Sass layer'),
         )

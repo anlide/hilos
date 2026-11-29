@@ -179,6 +179,47 @@ test("a guest's menu and language window are built from the tab's language, the 
   })
 })
 
+test('a right-to-left language turns the document right to left and back', async ({
+  page,
+  i18n,
+}) => {
+  await i18n.language({
+    code: 'ar',
+    nativeName: 'العربية',
+    rtl: true,
+    enabled: true,
+  })
+  await gotoPage(expect, page, '/', PAGE_READY)
+  await markDocument(page)
+
+  const navLanguage = page.getByTestId('nav-language')
+  const allLanguages = page.getByTestId('nav-language-all')
+  const dialog = page.getByRole('dialog')
+  const html = page.locator('html')
+
+  await test.step('Choosing Arabic sets the document to right-to-left', async () => {
+    await navLanguage.click()
+    await allLanguages.click()
+    await expectLanguageWindowReady(expect, page)
+    await page.getByTestId('language-window-language-ar').click()
+    await expect(dialog).toHaveCount(0)
+    await expect(html).toHaveAttribute('lang', 'ar')
+    await expect(html).toHaveAttribute('dir', 'rtl')
+    await expectDocumentUnchanged(expect, page)
+  })
+
+  await test.step('Choosing English sets the document back to left-to-right', async () => {
+    await navLanguage.click()
+    await allLanguages.click()
+    await expectLanguageWindowReady(expect, page)
+    await page.getByTestId('language-window-language-en').click()
+    await expect(dialog).toHaveCount(0)
+    await expect(html).toHaveAttribute('lang', 'en')
+    await expect(html).toHaveAttribute('dir', 'ltr')
+    await expectDocumentUnchanged(expect, page)
+  })
+})
+
 test("a signed-in person's profile shows the account's language and region, and Change opens the language window", async ({
   page,
   i18n,

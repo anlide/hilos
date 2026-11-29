@@ -20,6 +20,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "build": "npm run build --workspaces --if-present",
+    "bootstrap:bidi": "node scripts/bootstrap-bidi.mjs",
     "build:vue": "npm run build -w @hilos/core -w @hilos/vue",
     "build:react": "npm run build -w @hilos/core -w @hilos/react",
     "build:angular": "npm run build -w @hilos/core -w @hilos/angular",

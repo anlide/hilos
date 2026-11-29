@@ -218,19 +218,17 @@ the second.
 
 ## Where Bootstrap lives — the SDK ships it
 
-Bootstrap is **not** a per-project dependency. The framework **view layers**
-(`@hilos/vue`, and later `@hilos/react` / `@hilos/angular`) depend on Bootstrap
-and pull in its stylesheet, so every consumer is styled **transitively** and
-**never declares or imports Bootstrap itself**. "Bootstrap everywhere" means
-every *view* layer — not the agnostic core: `@hilos/core` stays pure TypeScript
-with no styling, both because it never renders and because keeping it CSS-free
-preserves the option to publish it as a standalone pure-JS package
-([sdk-packaging.md](sdk-packaging.md)).
+Each view package ships `bootstrap.bidi.min.css`. The Vue and React base entries
+import their package's copy, and the library build carries it into the bundle.
+Consumers get Bootstrap transitively in both development and built artifacts.
+`@hilos/core` stays CSS-free so it can ship as a standalone TypeScript package.
+See [sdk-packaging.md](sdk-packaging.md).
 
-A view layer's entry imports Bootstrap for its side effect, and the library
-build inlines the stylesheet into the shipped bundle, so importing `@hilos/vue`
-is styled with no extra step in both dev (the consumer resolves the SDK to
-source) and the built artifact (the consumer resolves it to `dist`).
+The generator combines Bootstrap's official LTR and RTL builds into that one
+stylesheet. After upgrading Bootstrap, regenerate all three copies only with
+`npm run bootstrap:bidi` from `framework/frontend`. The
+`bootstrap-bidi.test.ts` suite checks that the copies match the generator and
+preserve each official cascade.
 
 **Bootstrap Icons** ship the same way: a view layer depends on `bootstrap-icons`
 and its entry side-effect-imports `bootstrap-icons/font/bootstrap-icons.css`, so
@@ -270,34 +268,28 @@ keep their own contracts: for example, `HilosPushDeviceToggle`'s standalone
 icon prop, public static-page presentation, tables, toasts, the journal and
 sign-in surfaces.
 
-**Angular is the exception** to "the consumer never declares Bootstrap": the
-Angular CLI delivers global CSS through `angular.json` `styles`, with no
-transitive-stylesheet mechanism a library can drive (and an ng-packagr FESM
-cannot side-effect-import global CSS the way a Vite-built bundle does). So
-`@hilos/angular` declares `bootstrap` and `bootstrap-icons` as **peer**
-dependencies — the requirement — and the Angular app fulfills them: it lists
-both packages and references their stylesheets in `angular.json` `styles`
-(`node_modules/bootstrap/dist/css/bootstrap.min.css` and
-`bootstrap-icons/font/bootstrap-icons.css`). The components are identical to the
-Vue/React shells; only the CSS-delivery channel differs.
+**Angular delivers global CSS through `angular.json` `styles`.** The app
+fulfills `@hilos/angular`'s `bootstrap` and `bootstrap-icons` peer dependencies.
+List `node_modules/@hilos/angular/src/bootstrap.bidi.min.css`, then
+`node_modules/bootstrap-icons/font/bootstrap-icons.css`, then
+`node_modules/@hilos/angular/src/hilos-styles.scss`.
 
 The accepted trade: build-time Sass customization (variable maps, custom
 utilities — the Sass layer above) becomes a **framework** concern, not a
 per-project one. A project does not recolor the themes: the two modes are
 Bootstrap's stock ones, only the framework sets `data-bs-theme` (see Theming
-below), and a palette is later work, not a Sass-layer exception. The view layer
-imports Bootstrap's **compiled** stylesheet directly and loads a thin Sass layer
+below), and a palette is later work, not a Sass-layer exception. Each view layer
+loads the generated Bootstrap stylesheet and a thin Sass layer
 (`hilos-styles.scss`) **after** it for the few documented declarations stock
 utilities cannot express. The layer is one file per view package —
 `framework/frontend/vue/src/hilos-styles.scss`,
 `framework/frontend/react/src/hilos-styles.scss`,
 `framework/frontend/angular/src/hilos-styles.scss` — and where it is allowed to
 live is guarded by `STYLE-SHEET-HOME`, whose `SANCTIONED_STYLE_SHEETS` in
-`framework/frontend/codestyle/styleSheetHome.ts` is that list; the guard judges
-the files of the layer, not the declarations inside them. What it holds is read
-in the files themselves: each declaration states WHY no stock utility reaches it
-and WHAT it is for, and that comment — not a list kept somewhere else — is where
-a reader learns what lives there. A full Sass re-compile of Bootstrap
+`framework/frontend/codestyle/styleSheetHome.ts` is that list. The guard skips
+the generated Bootstrap copies listed in `GENERATED_STYLE_SHEETS`. Keep custom
+declarations in the Sass layer. Each declaration's comment states WHY no stock
+utility reaches it and WHAT it is for. A full Sass re-compile of Bootstrap
 (overriding its variable and map defaults) stays deferred until the framework
 has a palette of its own — the dark mode does not need it, the compiled
 stylesheet carries it already; the thin layer covers the exceptions without it.
@@ -307,12 +299,9 @@ declarations a consumer would supply.
 **Angular delivers the layer consumer-side.** Because `@hilos/angular` cannot
 ship transitive CSS (ng-packagr emits no side-effect stylesheet), the Vue and
 React view layers side-effect-import `hilos-styles.scss` from their entry, while
-an Angular app lists **the SDK's own file** in its `angular.json` `styles`
-(`node_modules/@hilos/angular/src/hilos-styles.scss`) alongside Bootstrap — the
-documented Angular exception to "the consumer never wires styling", mirroring
-how Angular already delivers Bootstrap itself. The app carries no copy of the
-rules: the layer belongs to the framework in all three view packages, and only
-the channel that loads it differs.
+an Angular app lists the SDK's Sass file in its `angular.json` `styles` alongside
+the SDK's Bootstrap stylesheet. The Sass layer belongs to the framework in all
+three view packages.
 
 ## Theming
 
@@ -378,6 +367,17 @@ the other mode wears.
 The Vue, React and Angular SDKs and the demos carry no pinned classes.
 
 Checked automatically: `STYLE-THEME-PINNED`.
+
+## Direction
+
+The page takes its direction from `dir` on `<html>`. Only the frontend core sets
+it, using the tab's language. Both Bootstrap directions are already loaded, so
+changing `dir` applies the new direction immediately.
+
+Use Bootstrap's logical `start` and `end` utilities for sides in components.
+When a CSS property in the Sass layer needs a physical side, scope its RTL
+override under `:root[dir='rtl']`. The toast life bar uses that override to
+anchor its animation at the start of the line.
 
 ## Responsive and mobile
 

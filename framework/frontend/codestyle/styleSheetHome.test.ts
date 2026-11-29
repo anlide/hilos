@@ -6,14 +6,14 @@
 // The fixtures are trees rather than files because this rule judges a file list:
 // a stylesheet is legal by its path and by nothing else, so the case has to have
 // a sanctioned home of its own to be a case at all.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { expect, it } from 'vitest'
 
-import { checkTree } from './styleSheetHome.js'
+import { checkRepository, checkTree } from './styleSheetHome.js'
 
 /** framework/frontend/codestyle → framework/frontend → framework → the repository. */
 const REPOSITORY_ROOT = join(
@@ -60,6 +60,22 @@ it('reports exactly the homes the bad fixture tree seeds', () => {
 
 it('stays silent on the look-alikes the good fixture tree seeds', () => {
   expect(reportFixture('good')).toEqual([])
+})
+
+it('allows the generated Bootstrap stylesheet and reports a stylesheet beside it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hilos-style-sheet-'))
+  try {
+    const source = 'framework/frontend/vue/src'
+    mkdirSync(join(root, source), { recursive: true })
+    writeFileSync(join(root, source, 'bootstrap.bidi.min.css'), '')
+    writeFileSync(join(root, source, 'other.css'), '')
+
+    expect(checkRepository(root)).toEqual([
+      `STYLE-SHEET-HOME ${source}/other.css:1 — a stylesheet outside the Bootstrap Sass layer;${CURE}`,
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 it('reports escaped component and style property names', () => {

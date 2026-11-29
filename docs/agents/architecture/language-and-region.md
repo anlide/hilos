@@ -290,18 +290,18 @@ Editions on language addresses and `hreflang` — HIL-130.
   connection row carries `languageId` and `localeId`
   ([`HilosSessionConnection`](../../../framework/backend/Runtime/State/Item/HilosSessionConnection.php)),
   written before the response leaves and only when they change.
-- The document carries `lang`: the code of the active language, never of its
-  region. A null node leaves it as the page was served, and a response naming
-  another language rewrites it at once, with no reload.
+- The core sets the document's `lang` to the tab's language code and its `dir`
+  to `rtl` or `ltr` from that language's `rtl` flag. Both attributes update
+  at once, with no reload. A null node preserves their current values.
 - A tab also learns the first day of the week of its region:
   `handshake_response.data.tabLanguage.formats.firstWeekday`, 0 = Sunday …
   6 = Saturday. In the browser `hilosTabPickerFactors()` from
   `@hilos/core/base` hands it to a date picker as its `firstWeekday` factor;
   a tab whose node is null reads the built-in formats, whose week starts on
   Monday.
-- A language with `rtl` sets `dir` and the RTL build of Bootstrap on the shell
-  and the framework's windows in all three view frameworks; a demo's own pages
-  come later, separately (not in the code yet — HIL-2317).
+- Bootstrap carries [both directions](../frontend/styling-rules.md#direction)
+  for the shell and framework windows in all three view frameworks. A demo's
+  own pages follow separately.
 - With i18n enabled, guest and signed-in tabs receive a live list of available
   languages with their variants, native names and country names. The
   `hilos_languages` group supplies the list, and `@hilos/core/base` exposes it

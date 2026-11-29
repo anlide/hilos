@@ -378,6 +378,18 @@ assert.ok(styles.length > 0, 'Base must deliver its own stylesheet')
 for (const css of styles) {
   const text = await readFile(join(packageDir, 'dist', css), 'utf8')
   assert.ok(text.includes('--bs-body-bg'), 'Bootstrap must be shipped')
+  assert.ok(
+    /:where\(:root:not\(\[dir\s*=\s*["']?rtl["']?\]\)\)\s+\.ms-1\s*\{\s*margin-left\s*:/.test(
+      text,
+    ),
+    'Bootstrap LTR margin utilities must be shipped',
+  )
+  assert.ok(
+    /:where\(:root\[dir\s*=\s*["']?rtl["']?\]\)\s+\.ms-1\s*\{\s*margin-right\s*:/.test(
+      text,
+    ),
+    'Bootstrap RTL margin utilities must be shipped',
+  )
   assert.ok(text.includes('data-bs-theme=dark'), 'Both themes must be shipped')
   assert.ok(text.includes(':focus-visible'), 'Bootstrap focus must be shipped')
   assert.ok(text.includes('.bi-'), 'Bootstrap icons must be shipped')

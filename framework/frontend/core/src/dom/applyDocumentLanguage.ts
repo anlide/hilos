@@ -1,13 +1,16 @@
 /**
- * Name the language the page is shown in on its root element, when a DOM
- * exists. The value is the code of the active language, never of a region.
+ * Set the document language and its direction on the root element when a DOM
+ * exists. Both directions of Bootstrap read the root's `dir` attribute.
  *
  * @param code The code of the tab's active language.
+ * @param rtl Whether the tab's active language reads right to left.
  */
-export function applyDocumentLanguage(code: string): void {
+export function applyDocumentLanguage(code: string, rtl: boolean): void {
   if (typeof globalThis.document === 'undefined') {
     return
   }
 
-  globalThis.document.documentElement.setAttribute('lang', code)
+  const root = globalThis.document.documentElement
+  root.setAttribute('lang', code)
+  root.setAttribute('dir', rtl ? 'rtl' : 'ltr')
 }

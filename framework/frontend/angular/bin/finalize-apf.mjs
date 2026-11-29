@@ -84,6 +84,7 @@ export function validateApf(packageDir, manifest) {
     target(conditions.default, '.mjs')
   }
   target('./src/hilos-styles.scss', '.scss')
+  target('./src/bootstrap.bidi.min.css', '.css')
 }
 
 if (

@@ -6,5 +6,5 @@
   "lib": {
     "entryFile": "src/apf-primary.ts"
   },
-  "assets": ["src/hilos-styles.scss"]
+  "assets": ["src/bootstrap.bidi.min.css", "src/hilos-styles.scss"]
 }

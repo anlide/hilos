@@ -271,7 +271,7 @@ see [../agents/frontend/styling-rules.md](../agents/frontend/styling-rules.md)):
 
 ```json
 "styles": [
-  "node_modules/bootstrap/dist/css/bootstrap.min.css",
+  "node_modules/@hilos/angular/src/bootstrap.bidi.min.css",
   "node_modules/bootstrap-icons/font/bootstrap-icons.css",
   "node_modules/@hilos/angular/src/hilos-styles.scss"
 ]

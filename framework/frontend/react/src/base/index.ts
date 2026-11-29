@@ -8,11 +8,9 @@
 // connection-state hook, the core-signal bridge, the entity resolver, the
 // navigation components, and the application shell.
 
-// The SDK ships Bootstrap so every consumer is styled transitively and never
-// imports it itself (styling-rules.md). The library build inlines this
-// stylesheet into the bundle, so the import covers both the dev (source) and the
-// built (dist) resolution paths.
-import 'bootstrap/dist/css/bootstrap.min.css'
+// The SDK delivers both Bootstrap directions in one generated stylesheet.
+// The dir attribute on <html> selects the direction (styling-rules.md).
+import '../bootstrap.bidi.min.css'
 import 'bootstrap-icons/font/bootstrap-icons.css'
 // The Hilos custom style layer: the one home for declarations stock Bootstrap
 // utilities cannot express (styling-rules.md). Loaded after Bootstrap so its
