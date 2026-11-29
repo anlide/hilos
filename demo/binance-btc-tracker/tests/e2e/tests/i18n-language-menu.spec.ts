@@ -7,11 +7,18 @@ import {
   expectDocumentUnchanged,
   expectLanguageWindowReady,
   expectPageReady,
+  expectSessionRotation,
   gotoPage,
   gotoPublicStatus,
+  login,
+  logout,
   markDocument,
+  openSignIn,
   PAGE_READY,
+  PASSWORD,
+  signUp,
   timeZoneContextOptions,
+  uniqueEmail,
 } from '../../../../../framework/frontend/e2e/index.js'
 import {
   switchCountryOff,
@@ -22,6 +29,7 @@ import {
   i18nFixtures,
   type I18nFixtureScope,
 } from '../../../../../framework/frontend/scripts/i18nFixtures.mjs'
+import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
 
 const test = base.extend<{ i18n: I18nFixtureScope }>({ i18n: i18nFixtures })
 
@@ -380,4 +388,116 @@ test('on a language address another language is a move: with its own address not
     await gotoPublicStatus(expect, page, `${german}/status`)
     await expect(html).toHaveAttribute('lang', 'de')
   })
+})
+
+test("sign-in brings the account's language over the guest's choice, and sign-out keeps it", async ({
+  page,
+  i18n,
+}) => {
+  await i18n.exampleInstallation()
+  const person = await seedTestUser({
+    email: uniqueEmail(),
+    languageCode: 'de',
+  })
+  const navLanguage = page.getByTestId('nav-language')
+  const html = page.locator('html')
+
+  await test.step('a guest chooses Russian', async () => {
+    await gotoPage(expect, page, '/')
+    await navLanguage.click()
+    await page.getByTestId('nav-language-all').click()
+    await expectLanguageWindowReady(expect, page)
+    await page.getByTestId('language-window-language-ru').click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(html).toHaveAttribute('lang', 'ru')
+  })
+
+  await test.step("sign-in switches the screen to the account's language without a reload", async () => {
+    await markDocument(page)
+    await openSignIn(expect, page)
+    // Sign-in rotates the session token; sign out only once the new socket
+    // holds the new cookie.
+    await expectSessionRotation(expect, page, () =>
+      login(expect, page, person.email, PASSWORD),
+    )
+    await expect(html).toHaveAttribute('lang', 'de')
+    await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')
+    await expectDocumentUnchanged(expect, page)
+  })
+
+  await test.step('sign-out keeps the language, and the browser remembers it as its own', async () => {
+    // Sign-out rotates it too: a reload before the exchange would bring the old
+    // cookie and open a fresh anonymous session.
+    await expectSessionRotation(expect, page, () => logout(expect, page))
+    await expect(html).toHaveAttribute('lang', 'de')
+    await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')
+
+    await page.reload()
+    await expectPageReady(expect, page)
+    await expect(html).toHaveAttribute('lang', 'de')
+    await navLanguage.click()
+    await page.getByTestId('nav-language-all').click()
+    await expectLanguageWindowReady(expect, page)
+    await expect(
+      page.getByTestId('language-window-language-de'),
+    ).toHaveAttribute('aria-current', 'true')
+  })
+})
+
+test('registration records the language on screen with the region the guest chose', async ({
+  browser,
+  page,
+  i18n,
+}) => {
+  await i18n.exampleInstallation()
+  await switchCountryOn('at')
+  i18n.defer(() => switchCountryOff('at'))
+  const contexts: BrowserContext[] = []
+  try {
+    const person =
+      await test.step('a guest chooses German of Austria and registers', async () => {
+        await gotoPage(expect, page, '/')
+        await page.getByTestId('nav-language').click()
+        await page.getByTestId('nav-language-all').click()
+        await expectLanguageWindowReady(expect, page)
+        await page.getByTestId('language-window-full').click()
+        const deAt = page.getByTestId('language-window-variant-de-AT')
+        await deAt.click()
+        await expect(deAt).not.toHaveAttribute('aria-busy')
+        await expect(deAt).toHaveAttribute('aria-pressed', 'true')
+        await page.keyboard.press('Escape')
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+
+        const registered = await signUp(expect, page)
+        await expect(page.locator('html')).toHaveAttribute('lang', 'de')
+
+        return registered
+      })
+
+    await test.step('another browser signs in and finds the language and the region in the account', async () => {
+      const secondContext = await browser.newContext({
+        ...timeZoneContextOptions(
+          test.info().project.use,
+          'America/North_Dakota/Beulah',
+        ),
+        locale: 'en',
+      })
+      contexts.push(secondContext)
+      const second = await secondContext.newPage()
+      await gotoPage(expect, second, '/')
+      await openSignIn(expect, second)
+      await login(expect, second, person.email)
+      await expect(second.locator('html')).toHaveAttribute('lang', 'de')
+
+      await second.getByTestId('nav-language').click()
+      await second.getByTestId('nav-language-all').click()
+      await expectLanguageWindowReady(expect, second)
+      await second.getByTestId('language-window-full').click()
+      await expect(
+        second.getByTestId('language-window-variant-de-AT'),
+      ).toHaveAttribute('aria-pressed', 'true')
+    })
+  } finally {
+    await Promise.all(contexts.map((opened) => opened.close()))
+  }
 })

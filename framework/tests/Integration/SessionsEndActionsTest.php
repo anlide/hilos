@@ -56,6 +56,9 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
     private const int USER_ID = 41;
     private const int ADMIN_ID = 7;
 
+    /** A person who never chose a language for the account. */
+    private const int NO_LANGUAGE_USER_ID = 43;
+
     private const string CURRENT_TOKEN = '11111111111111111111111111111111';
     private const string OTHER_TOKEN = '22222222222222222222222222222222';
     private const string ADMIN_TOKEN = '33333333333333333333333333333333';
@@ -66,6 +69,14 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
     private const string ADMIN_ACCEPT_KEY = 'accept-admin';
     private const string OUTGOING_ACCEPT_KEY = 'accept-outgoing';
 
+    /** Language and region the person chose for the account; soft references, no reference table is read. */
+    private const int ACCOUNT_LANGUAGE_ID = 2;
+    private const int ACCOUNT_LOCALE_ID = 3;
+
+    /** Language and region a guest of a browser chose before signing in. */
+    private const int GUEST_LANGUAGE_ID = 5;
+    private const int GUEST_LOCALE_ID = 8;
+
     /**
      * @throws HilosException When the person or runtime fixture cannot be prepared
      */
@@ -73,8 +84,9 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
     {
         parent::setUp();
         Database::sqlRun(
-            "INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, 'Person'), (?, 'Administrator')",
-            [self::USER_ID, self::ADMIN_ID],
+            "INSERT INTO `hilos_user` (`id`, `name`, `language_id`, `locale_id`) VALUES (?, 'Person', ?, ?), (?, 'Administrator', NULL, NULL), "
+            . "(?, 'Person without a language', NULL, NULL)",
+            [self::USER_ID, self::ACCOUNT_LANGUAGE_ID, self::ACCOUNT_LOCALE_ID, self::ADMIN_ID, self::NO_LANGUAGE_USER_ID],
         );
 
         Hilos::$sr = new SignalRouter();
@@ -227,6 +239,52 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
         self::assertSame('logout-request', $holder->requestId);
         self::assertNull($current->userId);
         self::assertNull($this->nextSessionState());
+        self::assertSame(
+            [self::ACCOUNT_LANGUAGE_ID, self::ACCOUNT_LOCALE_ID],
+            $this->storedSessionLanguage((int)$current->id),
+            'The browser keeps the account language in the write that signs the person out (HIL-2305)',
+        );
+        self::assertSame(self::ACCOUNT_LANGUAGE_ID, $current->languageId);
+        self::assertSame(self::ACCOUNT_LOCALE_ID, $current->localeId);
+    }
+
+    /**
+     * The account's empty choice is copied too: a guest choice made before the sign-in does not come back (HIL-2305).
+     *
+     * @param bool $exhausted Whether the token mint is exhausted
+     */
+    #[DataProvider('logoutModes')]
+    public function testSigningOutOfAnAccountWithoutALanguageEmptiesTheGuestChoiceTheRowHadBefore(bool $exhausted): void
+    {
+        $current = $this->guestSession(self::CURRENT_TOKEN);
+        $current->actions->bindUser(self::NO_LANGUAGE_USER_ID);
+        Hilos::$rt?->addConnection(
+            SessionsEndActionsConnection::create(self::CURRENT_ACCEPT_KEY, self::NO_LANGUAGE_USER_ID, self::CURRENT_TOKEN, $current->id),
+        );
+        $agent = $exhausted ? new SessionsEndActionsExhaustedMintAgent() : new SessionsEndActionsAgent();
+        $agent->beginActionDispatch('logout-request');
+        try {
+            $agent->onAgentAction(self::CURRENT_ACCEPT_KEY, HilosSignalConstants::HILOS_LOGOUT, new LogoutActionDTO());
+        } finally {
+            $agent->endActionDispatch();
+        }
+
+        self::assertNull($current->userId);
+        self::assertSame([null, null], $this->storedSessionLanguage((int)$current->id));
+        self::assertNull($current->languageId);
+        self::assertNull($current->localeId);
+    }
+
+    /** A row nobody is signed in on keeps its own guest choice when it is made anonymous again (HIL-2305). */
+    public function testUnbindingARowWithoutAPersonKeepsItsGuestChoice(): void
+    {
+        $guest = $this->guestSession(self::CURRENT_TOKEN);
+
+        $guest->actions->unbindUser();
+
+        self::assertSame([self::GUEST_LANGUAGE_ID, self::GUEST_LOCALE_ID], $this->storedSessionLanguage((int)$guest->id));
+        self::assertSame(self::GUEST_LANGUAGE_ID, $guest->languageId);
+        self::assertSame(self::GUEST_LOCALE_ID, $guest->localeId);
     }
 
     public function testEndingAnotherSessionMakesItAnonymousAndPublishesItsSessionId(): void
@@ -256,6 +314,11 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
         self::assertSame('ended_from_another_browser', $frame->accessLossReason);
         self::assertSame([self::OTHER_ACCEPT_KEY], $frame->acceptKeys);
         self::assertSame("Session #{$other->id} ended", $this->nextSuccessMessage());
+        self::assertSame(
+            [self::ACCOUNT_LANGUAGE_ID, self::ACCOUNT_LOCALE_ID],
+            $this->storedSessionLanguage((int)$other->id),
+            'The ended browser keeps the account language it was showing (HIL-2305)',
+        );
     }
 
     public function testEndingAllOthersKeepsCurrentAndAdministratorSessions(): void
@@ -489,6 +552,47 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
         self::assertNotNull($row);
         self::assertSame(self::USER_ID, (int)$row['user_id']);
         self::assertSame(self::ADMIN_ID, (int)$row['impersonator_user_id']);
+    }
+
+    /**
+     * Seeds an anonymous row that carries a guest's language choice, then loads it.
+     *
+     * Written by SQL before the ORM reads it, because a guest choice is otherwise written only
+     * through a check of the reference tables these cases do not raise.
+     *
+     * @param string $token Session token of the row
+     * @return Session The loaded row
+     * @throws HilosException When the insert or the load fails
+     */
+    private function guestSession(string $token): Session
+    {
+        $now = TimeHelper::nowMs();
+        Database::sqlRun(
+            'INSERT INTO `hilos_session` (`token`, `created_at`, `last_seen_at`, `language_id`, `locale_id`) VALUES (?, ?, ?, ?, ?)',
+            [$token, $now, $now, self::GUEST_LANGUAGE_ID, self::GUEST_LOCALE_ID],
+        );
+        $session = Hilos::$db->sessions->findByToken($token);
+        self::assertNotNull($session);
+        self::assertSame(self::GUEST_LANGUAGE_ID, $session->languageId);
+
+        return $session;
+    }
+
+    /**
+     * @param int $sessionId Session row to read
+     * @return array{?int, ?int} Language and locale ids the row stores
+     * @throws HilosException When the read fails
+     */
+    private function storedSessionLanguage(int $sessionId): array
+    {
+        Database::sql('SELECT `language_id`, `locale_id` FROM `hilos_session` WHERE `id` = ?', [$sessionId]);
+        $row = Database::row();
+        self::assertNotNull($row);
+
+        return [
+            $row['language_id'] === null ? null : (int)$row['language_id'],
+            $row['locale_id'] === null ? null : (int)$row['locale_id'],
+        ];
     }
 
     /**

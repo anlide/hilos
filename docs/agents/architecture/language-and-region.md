@@ -205,14 +205,16 @@ name and the country of the chosen variant; with no choice in force it shows
 the tab's language marked as automatic; Change opens the shell's window
 (`openLanguageWindow`).
 
-Sign-in, sign-up and sign-out follow this table
-(not in the code yet — HIL-2305).
+Sign-in, sign-up and sign-out follow this table.
 
-| Event | The language and the region |
-|---|---|
-| sign-in | the screen takes the account's language; the guest's choice is not carried into the account and does not argue with it |
-| sign-up | the account records the language on screen, and the region only if it was chosen |
-| sign-out | the screen keeps its language |
+| Event | What is written | The language and the region |
+|---|---|---|
+| sign-in | nothing | the screen takes the account's language: the account's choice enters the ladder, and the guest's choice on the session row is not read for a signed-in person, so it neither argues with the account's nor is carried into it |
+| sign-up | the new account takes the tab's active language, `HilosSessionConnection.languageId`, and the guest's variant of that same language, `hilos_session.locale_id`, each only when it is [available](#what-is-available) by `LanguageChoiceAvailability::isChoosable()`; the language never refuses a sign-up ([`AbstractLibraryCommands::registrationLanguage()`](../../../framework/backend/Auth/Library/Command/AbstractLibraryCommands.php)) | the account records the language on screen, and the region only if it was chosen |
+| sign-out | `SessionActions::unbindUser()` and `rotateTokenAndUnbindUser()` copy `hilos_user.language_id` and `locale_id` onto `hilos_session` in the same write that removes the person, on every path of sign-out ([`SessionActions`](../../../framework/backend/Database/Actions/Item/SessionActions.php)) | the screen keeps its language, and the browser keeps it as its own guest choice |
+
+"Erase" on /privacy is none of these: it hands the browser a new session with
+no choice.
 
 Accounts made before this epic are owed no backfill and no conversion
 (owner's decision, 2026-11-26); see

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Closure;
 use Generator;
 use Hilos\Auth\Flow\AuthFlowIntent;
 use Hilos\Auth\Flow\AuthFlowOutcome;
@@ -21,8 +22,13 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -36,6 +42,9 @@ use Hilos\Database\Object\Collection\RegistrationReservations as ObjectRegistrat
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\MeasurementSystem;
+use Hilos\I18n\Weekday;
 use Hilos\Legal\LegalCatalogProviderInterface;
 use Hilos\Legal\LegalConsentProjector;
 use Hilos\Legal\LegalDocument;
@@ -49,6 +58,7 @@ use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * What an account gets at the landing: the password brought to it, or the method's own (HIL-608, HIL-825).
@@ -80,6 +90,10 @@ use Hilos\Utils\Helpers\TimeHelper;
  * in front of it, so the failure is raised AFTER the user row is inserted - and what is
  * measured is the rollback and the closing of the transaction, which nothing reachable
  * through a page exercises since the credential moved to the landing.
+ *
+ * The language cases (HIL-2305) pin what a new account is born with: the language the tab
+ * shows and the guest's variant of it, each only while it is switched on, through both
+ * landings - with a hold and without one.
  */
 final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestCase
 {
@@ -93,10 +107,25 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     /** @var list<string> Framework tables this case needs */
     private const array TABLES = [
         'hilos_user',
+        'hilos_session',
         'hilos_identity',
         'hilos_registration_reservation',
         'hilos_legal_acceptance',
+        'hilos_account_operation',
+        'hilos_account_operation_assignment',
+        'hilos_account_operation_result',
+        'hilos_language',
+        'hilos_country',
+        'hilos_locale',
+        'hilos_language_name',
+        'hilos_country_name',
     ];
+
+    /** Agent the language cases write the reference rows as. */
+    private const string REFERENCE_OWNER = 'fixture_reference_owner';
+
+    /** Name of the account the language cases create, the row their SQL reads back. */
+    private const string LANGUAGE_LANDING_NAME = 'Language landing';
 
     private const string SESSION_TOKEN = 'registration-landing-test-session-token';
 
@@ -116,8 +145,9 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     private const string PASSWORD = 'landing-secret-4343';
 
     /**
-     * Accept key of the socket the landing acts for. The landing itself looks up no connection
-     * behind it; the confirm cases below do, so the fixture runtime carries a row for it.
+     * Accept key of the socket the landing acts for. The landing reads the language its tab shows
+     * off the connection behind it (HIL-2305), and the confirm cases below resolve the browser by
+     * it, so the fixture runtime carries a row for it.
      */
     private const string ACCEPT_KEY = 'accept-key-of-the-landing-browser';
 
@@ -144,6 +174,11 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     /** @var ?RtContext Runtime context to restore after the test */
     private ?RtContext $previousRt = null;
 
+    private string|false $previousDefaultLanguage = false;
+
+    /** @var array<string, int> Reference row ids of the language cases, by language code or locale tag */
+    private array $referenceIds = [];
+
     /**
      * @throws HilosException When a stub statement fails or the context cannot be configured
      */
@@ -152,6 +187,8 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
         parent::setUp();
         $this->previousAppClass = Hilos::appClass();
         RegistrationLandingLegalHilos::initBrowser();
+        $this->previousDefaultLanguage = getenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name);
+        putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=en');
 
         self::runStubs(down: true);
         self::runStubs(down: false);
@@ -181,11 +218,17 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     protected function tearDown(): void
     {
         $this->previousAppClass::initBrowser();
+        TruthSourceRegistry::unregisterAgent(self::REFERENCE_OWNER);
         Hilos::$rt = $this->previousRt;
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$db = $this->previousDb;
 
         self::runStubs(down: true);
+        if ($this->previousDefaultLanguage === false) {
+            putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name);
+        } else {
+            putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=' . $this->previousDefaultLanguage);
+        }
 
         parent::tearDown();
     }
@@ -628,6 +671,210 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     }
 
     /**
+     * @return iterable<string, array{?string, ?string, string, ?string, bool, ?string, ?string}> Guest choice,
+     *     tab language, what is switched off before the landing, whether the project has I18N, and the pair expected
+     */
+    public static function registrationLanguages(): iterable
+    {
+        yield 'no choice, the tab shows en' => [null, null, 'en', null, true, 'en', null];
+        yield 'the guest chose ru' => ['ru', null, 'ru', null, true, 'ru', null];
+        yield 'the guest chose ru-UA' => ['ru', 'ru-UA', 'ru', null, true, 'ru', 'ru-UA'];
+        yield 'ru-UA chosen, the tab shows de by its address' => ['ru', 'ru-UA', 'de', null, true, 'de', null];
+        yield 'ru-UA switched off before the landing' => ['ru', 'ru-UA', 'ru', 'ru-UA', true, 'ru', null];
+        yield 'the tab language switched off before the landing' => [null, null, 'de', 'de', true, null, null];
+        yield 'a project without I18N' => ['ru', 'ru-UA', 'ru', null, false, null, null];
+    }
+
+    /**
+     * A landing with a hold gives the account the language on the screen and the guest's variant of it (HIL-2305).
+     *
+     * @param ?string $guestLanguage Code the guest chose on the session row, or null for no choice
+     * @param ?string $guestLocale Tag of the variant the guest chose, or null
+     * @param string $tabLanguage Code of the language the tab shows
+     * @param ?string $switchedOff Code or tag switched off before the landing, or null
+     * @param bool $i18n Whether the project declares I18N
+     * @param ?string $expectedLanguage Code the account is born with, or null for none
+     * @param ?string $expectedLocale Tag the account is born with, or null for none
+     * @throws HilosException When the fixture, the reference or the landing fails
+     */
+    #[DataProvider('registrationLanguages')]
+    public function testTheAccountIsBornWithTheLanguageOnTheScreenAndTheGuestsVariantOfIt(
+        ?string $guestLanguage,
+        ?string $guestLocale,
+        string $tabLanguage,
+        ?string $switchedOff,
+        bool $i18n,
+        ?string $expectedLanguage,
+        ?string $expectedLocale,
+    ): void {
+        $this->prepareLanguageLanding($guestLanguage, $guestLocale, $tabLanguage, $switchedOff, $i18n);
+        $email = $this->uniqueEmail();
+        $this->reservations()->createReservation(
+            IdentityType::PASSWORD, self::SESSION_TOKEN, $email, self::LIVE_FOR_SECONDS, LegalConsentProjector::acceptance(),
+        );
+        $this->createFixtureUserTable();
+        try {
+            $outcome = new RegistrationLandingTestCommands(new RegistrationLandingFixtureLibrary())
+                ->land($this->landingBrowser(), $email, self::LANGUAGE_LANDING_NAME, null, self::PASSWORD);
+
+            self::assertNull($outcome, 'The landing goes through whatever language the browser had');
+            self::assertSame($this->expectedPair($expectedLanguage, $expectedLocale), $this->storedAccountLanguage());
+        } finally {
+            $this->dropFixtureUserTable();
+        }
+    }
+
+    /**
+     * A landing without a hold gives the account the same pair, by the same rule (HIL-2305).
+     *
+     * @throws HilosException When the fixture, the reference or the landing fails
+     */
+    public function testALandingWithoutAHoldGivesTheAccountTheSamePair(): void
+    {
+        $this->prepareLanguageLanding('ru', 'ru-UA', 'ru', null, true);
+        $this->createFixtureUserTable();
+        try {
+            new RegistrationLandingTestCommands(new RegistrationLandingFixtureLibrary())->landWithoutHold(
+                $this->landingBrowser(),
+                'passkey-without-address',
+                self::LANGUAGE_LANDING_NAME,
+                null,
+                static function (int $userId): void {
+                },
+                LegalConsentProjector::acceptance(),
+            );
+
+            self::assertSame($this->expectedPair('ru', 'ru-UA'), $this->storedAccountLanguage());
+        } finally {
+            $this->dropFixtureUserTable();
+        }
+    }
+
+    /**
+     * Seeds the reference, the guest's choice on the session row and the language the tab shows.
+     *
+     * The reference: en by default; ru with its countryless locale and ru-UA; de, which only an
+     * address shows; the country ua switched on.
+     *
+     * @param ?string $guestLanguage Code the guest chose, or null for no choice
+     * @param ?string $guestLocale Tag of the variant the guest chose, or null
+     * @param string $tabLanguage Code of the language the tab shows
+     * @param ?string $switchedOff Code or tag switched off afterwards, or null
+     * @param bool $i18n Whether the project declares I18N for the landing
+     * @throws HilosException When a reference write, the session insert or the tab write fails
+     */
+    private function prepareLanguageLanding(
+        ?string $guestLanguage,
+        ?string $guestLocale,
+        string $tabLanguage,
+        ?string $switchedOff,
+        bool $i18n,
+    ): void {
+        RegistrationLandingI18nHilos::initBrowser();
+        foreach ([HilosDbContext::languages, HilosDbContext::countries, HilosDbContext::locales] as $collection) {
+            TruthSourceRegistry::register($collection, TruthSourceKeys::all(), self::REFERENCE_OWNER);
+        }
+        ExecutionContext::run(new ExecutionFrame(agentId: self::REFERENCE_OWNER), function () use ($switchedOff): void {
+            $this->seedI18nReference();
+            if ($switchedOff === 'ru-UA') {
+                Hilos::$db->locales[$this->referenceIds['ru-UA']]->actions->switchOff();
+            } elseif ($switchedOff !== null) {
+                Hilos::$db->languages[$this->referenceIds[$switchedOff]]->actions->switchOff();
+            }
+        });
+
+        $now = TimeHelper::nowMs();
+        Database::sqlRun(
+            'INSERT INTO `hilos_session` (`token`, `created_at`, `last_seen_at`, `language_id`, `locale_id`) VALUES (?, ?, ?, ?, ?)',
+            [
+                self::SESSION_TOKEN,
+                $now,
+                $now,
+                $guestLanguage === null ? null : $this->referenceIds[$guestLanguage],
+                $guestLocale === null ? null : $this->referenceIds[$guestLocale],
+            ],
+        );
+        Hilos::$rt?->sessionConnectionsSource()?->get(self::ACCEPT_KEY)?->applyDiff([
+            HilosSessionConnection::languageId => $this->referenceIds[$tabLanguage],
+            HilosSessionConnection::localeId => null,
+        ]);
+        if (!$i18n) {
+            RegistrationLandingLegalHilos::initBrowser();
+        }
+    }
+
+    /**
+     * Writes the reference rows of the language cases; runs as the reference owner.
+     *
+     * @throws HilosException When a reference write fails
+     */
+    private function seedI18nReference(): void
+    {
+        $formats = new LocaleFormats(
+            'YYYY-MM-DD', 'HH:mm:ss', '1,000.00', '+XX-XXXX-XXXX',
+            'Street, House, City, Index', MeasurementSystem::METRIC, 'und', Weekday::MONDAY,
+        );
+        $en = Hilos::$db->languages->actions->create('en', 'English', false);
+        $en->actions->switchOn();
+        $this->referenceIds['en'] = $en->id;
+
+        $ru = Hilos::$db->languages->actions->create('ru', 'Русский', false);
+        $ru->actions->switchOn();
+        $this->referenceIds['ru'] = $ru->id;
+        $ruLocale = Hilos::$db->locales->actions->create($ru, null, $formats);
+        $ruLocale->actions->switchOn();
+
+        $ua = Hilos::$db->countries->actions->create('ua', '₴', 'UAH');
+        $ua->actions->switchOn();
+        $ruUa = Hilos::$db->locales->actions->create($ru, $ua, $formats);
+        $ruUa->actions->switchOn();
+        $this->referenceIds['ru-UA'] = $ruUa->id;
+
+        $de = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+        $de->actions->switchOn();
+        $this->referenceIds['de'] = $de->id;
+    }
+
+    /**
+     * @return ActingSession The guest browser the language cases land on
+     */
+    private function landingBrowser(): ActingSession
+    {
+        return new ActingSession(self::ACCEPT_KEY, self::SESSION_TOKEN, null);
+    }
+
+    /**
+     * @param ?string $language Expected language code, or null
+     * @param ?string $locale Expected locale tag, or null
+     * @return array{?int, ?int} The pair as ids
+     */
+    private function expectedPair(?string $language, ?string $locale): array
+    {
+        return [
+            $language === null ? null : $this->referenceIds[$language],
+            $locale === null ? null : $this->referenceIds[$locale],
+        ];
+    }
+
+    /**
+     * @return array{?int, ?int} Language and locale ids the new account row stores
+     * @throws DatabaseException When the read fails
+     */
+    private function storedAccountLanguage(): array
+    {
+        $row = Database::sql(
+            'SELECT `language_id`, `locale_id` FROM `hilos_user` WHERE `name` = ?',
+            [self::LANGUAGE_LANDING_NAME],
+        )->row();
+        self::assertNotNull($row, 'The landing creates the account');
+
+        return [
+            $row['language_id'] === null ? null : (int)$row['language_id'],
+            $row['locale_id'] === null ? null : (int)$row['locale_id'],
+        ];
+    }
+
+    /**
      * Writes a live hold of one session on an identifier.
      *
      * @param string $type Reserving method the hold is made under (see IdentityType)
@@ -751,15 +998,6 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
     }
 
     /**
-     * Counts the fixture rows as a second connection sees them: committed ones, and only those.
-     *
-     * @return int Fixture rows visible from outside the case's own connection
-     * @throws DatabaseException When the count fails
-     * @throws DatabaseConnectionException When the second connection cannot be opened
-     * @throws CantConnectToMysqlServerException When connect retries are exhausted
-     * @throws EnvException When env variables are missing or invalid
-     */
-    /**
      * Drains the queue and names the DB-sync frames in it - the announcements to the other processes.
      *
      * @return list<string> Signal type of each DB-sourced frame, in queue order
@@ -776,6 +1014,15 @@ final class RegistrationLandingIntegrationTest extends FrameworkIntegrationTestC
         return $types;
     }
 
+    /**
+     * Counts the fixture rows as a second connection sees them: committed ones, and only those.
+     *
+     * @return int Fixture rows visible from outside the case's own connection
+     * @throws DatabaseException When the count fails
+     * @throws DatabaseConnectionException When the second connection cannot be opened
+     * @throws CantConnectToMysqlServerException When connect retries are exhausted
+     * @throws EnvException When env variables are missing or invalid
+     */
     private function rowsSeenByAnotherConnection(): int
     {
         Database::configure(
@@ -904,8 +1151,8 @@ final class RegistrationLandingFixtureLibrary extends AbstractUsersLibraryAgent
         );
         $userId = Database::lastInsertId();
         Database::sqlRun(
-            'INSERT INTO `hilos_user` (`id`, `name`, `theme_pick`) VALUES (?, ?, ?)',
-            [$userId, $displayName, $themePick],
+            'INSERT INTO `hilos_user` (`id`, `name`, `theme_pick`, `language_id`, `locale_id`) VALUES (?, ?, ?, ?, ?)',
+            [$userId, $displayName, $themePick, $languageId, $localeId],
         );
         $this->rowsSeenInsideTransaction = self::rowsVisible();
 
@@ -945,6 +1192,26 @@ final class RegistrationLandingTestCommands extends AbstractLibraryCommands
     ): ?AuthFlowOutcome
     {
         return $this->landRegistration($acting, $identifier, $displayName, $themePick, $plainPassword);
+    }
+
+    /**
+     * @param ActingSession $acting Browser that asked for the account
+     * @param string $identifier Sign-in method identifier
+     * @param string $displayName Name the new account is created with
+     * @param ?string $themePick Guest theme choice, or null when not chosen
+     * @param Closure(int): void $withAccount The way in the new account is written with
+     * @param array<string, string> $acceptedRevisions Accepted boundary map
+     * @throws HilosException When the account, project bookkeeping, reservation write or grant fails
+     */
+    public function landWithoutHold(
+        ActingSession $acting,
+        string $identifier,
+        string $displayName,
+        ?string $themePick,
+        Closure $withAccount,
+        array $acceptedRevisions,
+    ): void {
+        $this->landAccountWithoutHold($acting, $identifier, $displayName, $themePick, $withAccount, $acceptedRevisions);
     }
 }
 
@@ -1040,4 +1307,10 @@ final class RegistrationLandingLegalCatalog implements LegalCatalogProviderInter
 abstract class RegistrationLandingLegalHilos extends Hilos
 {
     protected const ?string LEGAL_CATALOG = RegistrationLandingLegalCatalog::class;
+}
+
+/** The same fixture project with languages and countries switched on (HIL-2305). */
+abstract class RegistrationLandingI18nHilos extends RegistrationLandingLegalHilos
+{
+    protected const array FEATURES = [HilosFeature::I18N];
 }

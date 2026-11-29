@@ -38,6 +38,8 @@ use Hilos\Database\Object\Collection\Identities;
 use Hilos\Database\Verification\VerificationType;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\LanguageChoice;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Runtime\State\Item\HilosCodeSendAttempt;
 use Hilos\Runtime\State\Item\HilosProfileFlow as StateHilosProfileFlow;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
@@ -478,6 +480,12 @@ abstract class AbstractLibraryCommands
      * earn. A caller whose hold does not name it says so itself: the way past the password
      * screen (HIL-1008) leaves a hold taken for a password and earns the mailed link.
      *
+     * WHICH language and region the account is born with is read off the browser, before the
+     * transaction opens (HIL-2305, {@see registrationLanguage()}): the language the tab shows and,
+     * when the guest chose a variant of that language, the variant - each only while it is
+     * switched on. Without one the account is born without a choice and keeps following the
+     * browser's ladder; the sign-up goes through either way.
+     *
      * An ending may owe the account more than its address, and then says so with
      * `$withAccount` (HIL-1104): the passkey ending writes the key the account signs in with.
      * It is called with the new user's id INSIDE the transaction, after the address landed
@@ -532,9 +540,10 @@ abstract class AbstractLibraryCommands
             );
         }
 
+        $language = $this->registrationLanguage($acting);
         Database::transactionStart();
         try {
-            $userId = $this->library->createUser($displayName, $themePick);
+            $userId = $this->library->createUser($displayName, $themePick, $language?->languageId, $language?->localeId);
             $this->library->legalAcceptanceCommands()->record($userId, $acceptance);
             $losers = new RegistrationReservationService()
                 ->confirmProvenAddress($acting->sessionToken, $identifier, $userId, $plainPassword, $landAs);
@@ -586,6 +595,9 @@ abstract class AbstractLibraryCommands
      * The sign-in is a grant rather than a landing: there is no address for the holder to settle
      * and no loser to tell. It carries the same registered mark and done outcome as the landing.
      *
+     * The account is born with the language and region the landing gives it - the paragraph
+     * "WHICH language" of {@see landRegistration()}.
+     *
      * A project that registers nobody (HIL-2185) is refused first, before anything is read or
      * written, as the landing refuses it. Here it is no backstop: a provider's first sign-in
      * holds nothing and passes no action the lock refuses, so this is the one place that closes
@@ -618,9 +630,10 @@ abstract class AbstractLibraryCommands
             throw new ValidationException(AuthMessages::REGISTRATION_CLOSED);
         }
 
+        $language = $this->registrationLanguage($acting);
         Database::transactionStart();
         try {
-            $userId = $this->library->createUser($displayName, $themePick);
+            $userId = $this->library->createUser($displayName, $themePick, $language?->languageId, $language?->localeId);
             $this->library->legalAcceptanceCommands()->record($userId, $acceptedRevisions);
             $withAccount($userId);
             Database::transactionCommit();
@@ -638,6 +651,44 @@ abstract class AbstractLibraryCommands
             SessionAck::REGISTERED,
             AuthFlowOutcome::moveTo(AuthFlowStep::DONE, AuthFlowIntent::REGISTER),
         );
+    }
+
+    /**
+     * Names the language and the region a new account is born with (HIL-2305).
+     *
+     * The language is the one on the screen: the active language of the tab the landing arrived
+     * on, whichever step of the ladder gave it - a choice, the browser, the country, the address,
+     * the default language. The region is only a variant the guest chose of that same language;
+     * one chosen for another language does not follow a language the screen no longer shows.
+     *
+     * What is not offered right now is not written: {@see AbstractUsersLibraryAgent::createUser()}
+     * refuses an unavailable pair inside the landing transaction (HIL-2300), and a registration is
+     * never turned away over its language. A switched-off region drops to the language alone; a
+     * switched-off language - or a project without I18N - gives the account no choice at all.
+     *
+     * @param ActingSession $acting Browser the landing arrived on
+     * @return ?LanguageChoice Pair the account is created with, or null when it is born without one
+     * @throws HilosException When the browser session or the reference collections cannot be read
+     */
+    private function registrationLanguage(ActingSession $acting): ?LanguageChoice
+    {
+        if (!Hilos::hasFeature(HilosFeature::I18N)) {
+            return null;
+        }
+        $languageId = Hilos::$rt?->sessionConnectionsSource()?->get($acting->acceptKey)?->languageId;
+        if ($languageId === null) {
+            return null;
+        }
+        $session = Hilos::$db->sessions->findByToken($acting->sessionToken);
+        $localeId = $session?->languageId === $languageId ? $session->localeId : null;
+        if ($localeId !== null && !LanguageChoiceAvailability::isChoosable($languageId, $localeId)) {
+            $localeId = null;
+        }
+        if (!LanguageChoiceAvailability::isChoosable($languageId, null)) {
+            return null;
+        }
+
+        return new LanguageChoice($languageId, $localeId);
     }
 
     /**

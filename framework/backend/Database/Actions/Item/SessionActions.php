@@ -20,6 +20,7 @@ use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\Object\Collection\Sessions as ObjectSessions;
 use Hilos\Database\Object\Item\Session as ObjectSession;
 use Hilos\Database\View\Item\Session;
+use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -117,6 +118,13 @@ class SessionActions extends DbActions
      * hand its next person the administrator behind it. Both this method and
      * {@see rotateTokenAndUnbindUser()} lower it in the same write as the person.
      *
+     * The account's language choice stays with the browser, in the same write that takes the
+     * person away, for the reason the mark and the marker leave in it: there are many ways out
+     * and one write (HIL-2305). The row's language and region become the account's - under an
+     * impersonation the account signed in as, whose language the screen was showing - and both
+     * empty when the account chose none or its row is gone. The copy is not checked against what
+     * is offered: a choice switched off since waits on the row until it is switched on again.
+     *
      * @throws ItemNotFoundForUpdateException When the session is not persisted (id is null)
      * @throws HilosException On database error
      */
@@ -128,6 +136,7 @@ class SessionActions extends DbActions
             throw new ItemNotFoundForUpdateException('Session not found for unbindUser (id is null)');
         }
 
+        $this->keepAccountLanguage();
         $this->object->userId = null;
         $this->object->pendingAck = null;
         $this->object->impersonatorUserId = null;
@@ -138,7 +147,8 @@ class SessionActions extends DbActions
     /**
      * Moves the session onto a fresh token and removes its person in one write (HIL-1126).
      * An anonymous row under the old token would leave the browser's former address alive.
-     * The pending ack and impersonator marker leave with the person, as in unbindUser().
+     * The pending ack and impersonator marker leave with the person, as in unbindUser(), and
+     * the account's language choice stays on the row, as there too (HIL-2305).
      *
      * @param string $newToken Freshly minted session token to move the row onto
      * @throws InvalidFormatException When the new token is not a 32-character lowercase hex string
@@ -161,6 +171,7 @@ class SessionActions extends DbActions
         }
 
         $this->object->token = $newToken;
+        $this->keepAccountLanguage();
         $this->object->userId = null;
         $this->object->pendingAck = null;
         $this->object->impersonatorUserId = null;
@@ -616,5 +627,25 @@ class SessionActions extends DbActions
 
         $this->object->expiresAt = TimeHelper::nowMs() - TimeConstants::MS_PER_SECOND;
         $this->object->sync();
+    }
+
+    /**
+     * Copies the signed-in account's language and region onto this row, before the person leaves it.
+     *
+     * A row without a person keeps the choice it has: nobody signed in here, so its pair is the
+     * guest's own. Written past {@see setLanguage()}, which is for a guest's new choice and
+     * refuses one that is not offered.
+     *
+     * @throws HilosException When the person row cannot be read
+     */
+    private function keepAccountLanguage(): void
+    {
+        $userId = $this->object->userId;
+        if ($userId === null) {
+            return;
+        }
+        $user = Hilos::$db->users->offsetExists($userId) ? Hilos::$db->users[$userId] : null;
+        $this->object->languageId = $user?->languageId;
+        $this->object->localeId = $user?->localeId;
     }
 }
