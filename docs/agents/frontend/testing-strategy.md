@@ -122,11 +122,12 @@ checks belong to those future leaves, not to this documentation change:
    isolated state and cleanup, no duplicate old test body, and failures that
    identify both SDK and case. The pilot determines the concrete files and
    wiring; complex settings-page suites are not the starting family.
-2. **Browser pilot:** share the text of one comparable screen scenario already
-   run on Vue, React and Angular. The candidate is `theme-guest.spec.ts` in
-   `demo/{roblox-game-server,solar-system-model,preferans}/tests/e2e/tests/`. Keep all useful
-   steps and expectations, local registration entries, fixtures and cleanup, and the same
-   number and distribution of runs. Verify local spec attribution in reports.
+2. **Browser pilot:** landed in HIL-2067 as
+   `framework/frontend/e2e/themeGuestScenarios.ts`, which shares the text of one
+   comparable screen scenario run on Vue, React and Angular. The pilot kept all
+   useful steps and expectations, local registration entries, fixtures and
+   cleanup, and the same number and distribution of runs; it verified local
+   spec attribution in reports.
    The theme feature may choose dark to prove the mode selection under the
    existing exception; other scenarios gain no palette matrix. The
    demo-specific `theme-smoke` specs in Binance, Ecommerce and Online do not
@@ -670,6 +671,7 @@ polls (Angular) → online-testing (Angular).
 | Legal | polls: legal-admin, legal-reconsent, legal-terms, legal-consent | polls | HIL-1325 |
 | Data and privacy | polls: data-export, privacy-erase, impersonation-settings | polls | HIL-1325 |
 | Languages and countries — each kit | the 25 i18n-* areas across binance-btc-tracker, file-gallery-manager, polls and preferans; Preferans and File Gallery Manager carry the six transferred lifecycle specs | binance-btc-tracker (Vue), file-gallery-manager (React), polls and preferans (Angular) | HIL-1504 |
+| Language choice — the guest's header menu and window on each kit; the profile row, the tab's language across tabs, sessions, sign-in, sign-up and a language address once | binance-btc-tracker: i18n-language-menu, i18n-language-choice, i18n-language-off, i18n-example-installation; file-gallery-manager: i18n-language-menu; preferans: i18n-language-menu; online-testing: i18n-connection-country | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular), online-testing (Angular) | HIL-2319 |
 
 tasks switched on Ways to sign in (`/profile/sign-in`) to carry them (HIL-1324);
 polls switched on Ways to sign in, Sessions and Agreements of the profile, and its
@@ -832,6 +834,16 @@ database and daemon within a run. Prepare each scenario's preconditions without
 depending on file order. Use the shared test-command operations in
 `framework/frontend/scripts/i18n.mjs` through the test-scoped
 `framework/frontend/scripts/i18nFixtures.mjs` fixture described below.
+
+The guest language-menu scenario is shared in
+`framework/frontend/e2e/languageMenuScenarios.ts` and registered by three
+identically named `i18n-language-menu.spec.ts` files. Server-side proof of
+language choice stays in one copy,
+`demo/binance-btc-tracker/tests/e2e/tests/i18n-language-choice.spec.ts`, because
+only that kit has the public Status page and language-address hosts
+(`HILOS_LANGUAGE_HOSTS`) in its test Compose setup. The refusal to delete the
+selected language remains a step in Vue's `language.life` scenario;
+connection-country coverage remains in online-testing.
 
 **What stays in chat after this phase:** its product (the specs marked `demo`),
 the stand's own specs (marked `stand`), the shell (`a11y`, `about`, `navigation`,
@@ -1071,9 +1083,13 @@ and product composition without copying the scenario's steps or assertions.
 Ordinary helpers retain the rules above; extracting a scenario is an explicit
 choice, not permission to hide changing scenario order inside a helper.
 
-This is a registration sketch, not an existing module or export. `LocalTest`
-and `LocalExpect` stand for the local runner's types; the pilot supplies the
-concrete typing and registration wiring without adding a dependency:
+Existing registrars include `themeGuestScenarios.ts` (browser pilot,
+HIL-2067), `dateTimePickerFieldScenarios.ts`,
+`dateTimePickerCalendarScenarios.ts` and `languageMenuScenarios.ts`. The code
+below remains a sketch of the registration shape, not an existing module or
+export. `LocalTest` and `LocalExpect` stand for the local runner's types; the
+pilot supplied concrete typing and registration wiring without adding a
+dependency:
 
 ```ts
 function registerGuestThemeCase(test: LocalTest, expect: LocalExpect) {
@@ -1095,9 +1111,8 @@ This excerpt illustrates one body, not the full pilot's coverage. The migration
 must retain the useful cases and cleanup of its existing specs. It inherits
 each carrier's settings, including its declared browser time zone, and adds no
 runtime randomness or cross-demo environment matrix. Keep the theme exception
-limited to proving the theme choice. Local reporting, fixtures and test-owned
-cleanup must survive registration; their verification is part of the
-[browser pilot](#rollout), not a claim that the harness already exists.
+limited to proving the theme choice. The [browser pilot](#rollout) verified
+that local reporting, fixtures and test-owned cleanup survive registration.
 
 ### Preconditions — test commands with owned cleanup
 

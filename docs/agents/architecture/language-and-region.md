@@ -175,7 +175,8 @@ Where a choice lives:
   choice of the account; a guest choice is not substituted for a signed-in person.
   All of that person's tabs, on every device and every node, switch at once
   and without a reload, by the same path the theme takes; see [theme.md](theme.md).
-  The check of that path on a cluster — HIL-2320.
+  The cluster theme test [cluster theme account choices and reset reach independent sessions on every master](../../../demo/roblox-game-server/tests/e2e/cluster/live/theme.spec.ts#L584)
+  checks the shared session-state fan-out path.
 
 Every handshake response carries `data.languageChoice`, `{languageId, localeId}`
 or null: the choice the tab's language was built from — a guest's from the
