@@ -29,6 +29,8 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use ReflectionClass;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Consensus\ConsensusInspection;
+use Hilos\Cluster\Leadership;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
@@ -3430,6 +3432,139 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
     }
 
     /**
+     * A fresh leader starts the term with its own ownership in the claim map, so a
+     * peer's first conflicting report loses even before any replica is written.
+     */
+    public function testAFreshLeaderHoldsItsOwnClaimAheadOfEveryReply(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $daemon->noteOwnAgent('rooms_agent', [$collection]);
+        $daemon->onBecameLeader(1);
+
+        ob_start();
+        try {
+            $daemon->applyRemoteRtClaims('node-b', [new PeerRtClaimEntry('twin', 'twin', null, [$collection])]);
+        } finally {
+            $logged = (string) ob_get_clean();
+        }
+
+        $this->assertSame(1, $daemon->inspectRtReplicas()[ClusterCommandConstants::FIELD_RT_CLAIM_CONFLICTS]);
+        $this->assertStringContainsString('claimed on two nodes', $logged);
+        $this->assertStringContainsString('and node-b agent twin', $logged);
+    }
+
+    /**
+     * A peer reply admitted during the leader's report assembly waits for that same effect
+     * to fold the local claims.
+     */
+    public function testAReplyAdmittedWhileTheLeaderStillBuildsItsReportLosesToIt(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        // Give the local report more row keys than the first dispatch portion can visit.
+        $daemon->noteOwnAgent('rooms_agent', [$collection], [], [$collection => array_map(strval(...), range(1, 256))]);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+
+        ob_start();
+        try {
+            $daemon->onBecameLeader(1);
+            $this->assertCount(1, SignalDispatcherFixture::owner($daemon)->retainedState()?->effects ?? []);
+            $daemon->applyRemoteRtClaims(self::REMOTE_NODE, [
+                new PeerRtClaimEntry('twin', 'twin', null, [$collection], [], [$collection => [self::ROW_ID]]),
+            ]);
+            $this->assertSame(0, $daemon->inspectRtReplicas()[ClusterCommandConstants::FIELD_RT_CLAIM_CONFLICTS]);
+
+            for ($portion = 0; $portion < 32; $portion++) {
+                $daemon->dispatch();
+            }
+        } finally {
+            $logged = (string) ob_get_clean();
+            new ReflectionMethod(DaemonManager::class, 'discardSignalDispatch')->invoke($daemon);
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+
+        $this->assertSame(1, $daemon->inspectRtReplicas()[ClusterCommandConstants::FIELD_RT_CLAIM_CONFLICTS]);
+        $this->assertStringContainsString('and node-b agent twin', $logged);
+    }
+
+    /**
+     * An unfinished election report expires with its own term, even when this node leads again.
+     *
+     * @param bool $reelected Whether a new local election precedes the old effect's completion
+     */
+    #[TestWith([false], 'follower')]
+    #[TestWith([true], 'reelected')]
+    public function testAnElectionReportFromALostTermLeavesTheClaimMapAndFrozenCopyAlone(bool $reelected): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $collection = $daemon->mountCollection();
+        $daemon->mesh->linked = [self::REMOTE_NODE];
+        $daemon->announceInterest();
+        $daemon->askForMissing();
+        $daemon->receive($daemon->rtSyncCreated('Grace'));
+        $daemon->mesh->linked = [];
+        $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
+        $daemon->workerLinkClosed(DaemonManagerRtSyncPeerTestWorkerClient::WORKER_INDEX);
+        $daemon->announceInterest();
+
+        $collectionKey = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $daemon->noteOwnAgent('fleet:7', [$collectionKey], [], [$collectionKey => array_map(strval(...), range(1, 256))]);
+        $leader = true;
+        $term = 1;
+        $leadership = $this->createMockForIntersectionOfInterfaces([Leadership::class, ConsensusInspection::class]);
+        $leadership->method('amLeader')->willReturnCallback(static function () use (&$leader): bool {
+            return $leader;
+        });
+        $leadership->method('term')->willReturnCallback(static function () use (&$term): int {
+            return $term;
+        });
+        $previousCluster = Hilos::$cluster;
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$cluster->registerLeadership($leadership);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $this->assertSame(self::FROZE_AT, RtStaleness::staleSince($collectionKey, self::ROW_ID));
+            $daemon->onBecameLeader($term);
+            $this->assertCount(1, SignalDispatcherFixture::owner($daemon)->retainedState()?->effects ?? []);
+
+            $daemon->noteOwnAgent('fleet:7', []);
+            $daemon->onLostLeadership($term);
+            $leader = false;
+            $term++;
+
+            $registry = new ReflectionProperty(DaemonManager::class, 'rtClaimRegistry')->getValue($daemon);
+            $holdings = null;
+            SignalDispatcherFixture::queue($daemon, static function () use ($registry, &$holdings): Generator {
+                $holdings = new ReflectionProperty($registry, 'byNode')->getValue($registry);
+                yield;
+            });
+            if ($reelected) {
+                $leader = true;
+                $daemon->onBecameLeader($term);
+            }
+
+            for ($portion = 0; $portion < 32; $portion++) {
+                $daemon->dispatch();
+            }
+
+            $this->assertSame([], $holdings, 'The old report finishes ahead of any report for the new term');
+            $this->assertTrue($collection->has(self::ROW_ID), 'The old local report cannot drop the frozen remote row');
+            $this->assertSame(self::FROZE_AT, RtStaleness::staleSince($collectionKey, self::ROW_ID));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'discardSignalDispatch')->invoke($daemon);
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+            Hilos::$cluster = $previousCluster;
+        }
+    }
+
+    /**
      * The window failover opens, and what it cost before this was closed (HIL-913): the node goes,
      * `onNodeLeft` forgets the rights its agents held, and a frame that left before it did arrives
      * after. Folded, it hands the departed node its claims back — and the survivor the leader has
@@ -5495,6 +5630,11 @@ final readonly class DaemonManagerRtSyncPeerTestAnnouncement
 final class DaemonManagerRtSyncPeerTestWorkerServer extends WorkerServer
 {
     public function __construct()
+    {
+    }
+
+    /** This worker pool only records frames and hosts no singleton agents. */
+    public function onLostSingletonHost(): void
     {
     }
 

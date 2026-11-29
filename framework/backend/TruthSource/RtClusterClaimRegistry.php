@@ -18,10 +18,9 @@ use Hilos\Hilos;
  * exists: a node can see that IT owns a collection, and cannot see that a second node owns it
  * too. Every node reports its claims to the leader, and only there do the two reports meet.
  *
- * Only an elected leader keeps this view. It is coordination state, never persisted, and is
- * rebuilt from scratch on a leadership change by asking the nodes what they own — the stance
- * {@see PlacementRegistry} takes for placement, and for the same reason: a persisted right
- * would outlive the configuration that produced it and would have to be cleared by hand.
+ * Only an elected leader keeps this view. A fresh leader publishes its own claims locally
+ * before any peer reply. Like the placement view in {@see PlacementRegistry}, the claim
+ * map is rebuilt each term so a right cannot outlive the configuration that produced it.
  *
  * Keyed by node id, and a report REPLACES what that node claimed before, because the report is
  * the node's whole ownership rather than a delta. So a right released on the node disappears
@@ -70,6 +69,30 @@ final class RtClusterClaimRegistry
     public function clear(): void
     {
         $this->byNode = [];
+    }
+
+    /**
+     * Installs the prepared local report after an election. An earlier outgoing effect
+     * may have reported for this same node already. Any other holding blocks publication
+     * because competing claims must go through the ordinary fold.
+     *
+     * @param string $nodeId Id of the local node
+     * @param list<PeerRtClaimEntry> $claims Complete local claims, each with at least one collection
+     * @return list<PeerRtClaimEntry> Displaced or unpublished entries for portioned retirement
+     */
+    public function publishLocalElectionReport(string $nodeId, array $claims): array
+    {
+        $previous = $this->byNode[$nodeId] ?? null;
+        if (count($this->byNode) !== ($previous === null ? 0 : 1)) {
+            return $claims;
+        }
+        if ($claims === []) {
+            $this->forget($nodeId);
+        } else {
+            $this->byNode[$nodeId] = $claims;
+        }
+
+        return $previous ?? [];
     }
 
     /**

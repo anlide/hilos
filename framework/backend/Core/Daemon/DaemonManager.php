@@ -771,9 +771,8 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @var RtClusterClaimRegistry Who in the mesh claims the right to write which RT state.
      *
-     * Built with the manager and kept empty off the leader's chair: it is soft state a fresh
-     * leader rebuilds from node reports, so there is nothing to carry across a term and nothing
-     * to construct lazily either - an empty map costs one array.
+     * Kept empty off the leader's chair. A fresh leader rebuilds it each term, folding its
+     * own claims locally ahead of the peer replies.
      */
     private RtClusterClaimRegistry $rtClaimRegistry;
 
@@ -8480,13 +8479,7 @@ abstract class DaemonManager extends BaseManager implements
         $mesh = WeakReference::create($mesh);
         $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
         $work = static function (SignalDispatch $dispatch) use ($mesh, $reports, $nodeId, $route): Generator {
-            $plan = $reports->plan();
-            yield from $plan->build();
-            $claims = [];
-            foreach ($plan->claimEntries() as $claim) {
-                $claims[] = $claim;
-                yield;
-            }
+            $claims = yield from self::buildRtClaims($reports);
             if (!$route()) {
                 return;
             }
@@ -8500,6 +8493,58 @@ abstract class DaemonManager extends BaseManager implements
             }
         };
         $this->dispatchSourceWork($work, $origin);
+    }
+
+    /**
+     * @param RtSourceReports $reports Immutable snapshot of the node's source reports
+     * @return Generator<int, void, mixed, list<PeerRtClaimEntry>> Portioned assembly of the node's complete claims
+     */
+    private static function buildRtClaims(RtSourceReports $reports): Generator
+    {
+        $plan = $reports->plan();
+        yield from $plan->build();
+        $claims = [];
+        foreach ($plan->claimEntries() as $claim) {
+            $claims[] = $claim;
+            yield;
+        }
+        return $claims;
+    }
+
+    /**
+     * Queues the local report for the current election term, ahead of peer replies.
+     *
+     * @throws EnvException When cluster configuration cannot be read
+     * @throws ClusterConfigurationException When the configured node identity is invalid
+     * @throws ClusterDisabledException When the cluster refuses its own identity
+     */
+    private function queueLocalElectionRtClaims(): void
+    {
+        if ($this->findPeerServer() === null) {
+            return;
+        }
+        $term = $this->rtClaimAuthorityTerm();
+        if ($term === null) {
+            return;
+        }
+        $nodeId = Hilos::$cluster?->localNodeId() ?? StateHilosClusterNode::STANDALONE_NODE_ID;
+        $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
+        $owner = WeakReference::create($this);
+        $this->dispatchSourceWork(static function () use ($owner, $reports, $nodeId, $term): Generator {
+            $claims = yield from self::buildRtClaims($reports);
+            $daemon = $owner->get();
+            if ($daemon !== null && $term === $daemon->rtClaimAuthorityTerm()) {
+                $claims = $daemon->rtClaimRegistry->publishLocalElectionReport($nodeId, $claims);
+            }
+            unset($daemon);
+
+            // Release displaced or unpublished entries in subsequent steps of this effect.
+            yield;
+            while ($claims !== []) {
+                array_pop($claims);
+                yield;
+            }
+        }, null);
     }
 
     /**
@@ -14638,11 +14683,9 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Hook called when this node wins cluster leadership for a term.
      *
-     * Fired by the consensus coordinator once a majority of the master set elected
-     * this node. The framework default rebuilds the leader-side placement view from the
-     * mesh (placement tracking is soft-state). A project may override to take up its own
-     * singleton duties, calling parent::onBecameLeader() first. Runs on the daemon master
-     * loop, so it must stay non-blocking.
+     * Rebuilds the leader-side placement and RT claim views, publishing this node's claims ahead
+     * of peer replies. Runs on the daemon master loop and must stay non-blocking.
+     * Project overrides call the parent first, then take up their singleton duties.
      *
      * @param int $term Election term in which leadership was won
      * @throws HilosException Whatever the project's own leadership duties raise
@@ -14659,11 +14702,10 @@ abstract class DaemonManager extends BaseManager implements
             $term,
         );
 
-        // So is the map of who owns which RT state, and on the same terms (HIL-696): the term
-        // that ended took its picture with it, and the nodes are asked to draw a new one. The
-        // clash a previous leader named is named again from the fresh reports, which is also how
-        // an admin who has not fixed the configuration is told so a second time.
+        // The RT claim map is also soft state (HIL-696). This node's report gets the first
+        // place in the queue, so even a reply received during its assembly meets the local claims.
         $this->rtClaimRegistry->clear();
+        $this->queueLocalElectionRtClaims();
         $this->findPeerServer()?->broadcastRtClaimsQuery();
 
         // The new leader takes up the protected-mode freeze orchestration.
