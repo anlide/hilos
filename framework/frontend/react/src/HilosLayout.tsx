@@ -5,7 +5,10 @@
 // nav, the project's own header icons first in the right-hand group (the actions
 // prop: drawn with no wrapper of its own, outside the collapsible nav panel so
 // it stays in the row on a narrow screen, and not drawn under maintenance), the
-// shell's theme icon after them (it disappears when switching is off and under
+// shell's language icon after them (while the tab knows its language; its
+// "All languages…" opens the tab's one language window, which the shell mounts
+// beside the OAuth waiting modal over any page), then the shell's theme icon
+// (it disappears when switching is off, and neither icon is drawn under
 // maintenance), the framework admin entry (the gear
 // linking to the Hilos dashboard, drawn for an admin and, in the admin view
 // mode, for a viewer), the live connection indicator the SDK owns
@@ -66,6 +69,7 @@ import {
   bindInteractionBlock,
   createConnectionInteractionState,
   HILOS_CONNECTION_STATUS_TEXT_ID,
+  closeLanguageWindow,
   closeLegalReconsent,
   formatHilosDeletionStrip,
   formatHilosLegalReconsentBadge,
@@ -122,11 +126,13 @@ import { LoadingButton } from './LoadingButton.js'
 import { HilosToastHost } from './HilosToastHost.js'
 import type { HilosToastCorner } from './hilosToastCorner.js'
 import { HilosOAuthWaitModal } from './auth/HilosOAuthWaitModal.js'
+import { HilosLanguageWindow } from './HilosLanguageWindow.js'
 import { HilosModal } from './HilosModal.js'
 import { HilosLegalReconsent } from './legal/HilosLegalReconsent.js'
 import { HilosRouterContext } from './hilosRouterContext.js'
 import { HilosTakeoverViewOnlyContext } from './hilosLookOnly.js'
 import { HilosConnectionInteractionContext } from './hilosConnectionInteraction.js'
+import { HilosLanguageMenu } from './HilosLanguageMenu.js'
 import { HilosThemeMenu } from './HilosThemeMenu.js'
 import { useConnectionState } from './useConnectionState.js'
 import { useFirstFrameHold } from './useFirstFrameHold.js'
@@ -317,6 +323,12 @@ export function HilosLayout({
   const protectedMode = useProtectedMode(connection)
   const firstFrameHeld = useFirstFrameHold(connection)
   const underMaintenance = protectedMode.active || firstFrameHeld
+
+  // The language window lives in core, so taking it out of the tree is not
+  // enough: maintenance closes it, the same way it drops the rest of the shell.
+  useEffect(() => {
+    if (underMaintenance) closeLanguageWindow()
+  }, [underMaintenance])
 
   // The opposite side of the same state: whoever the mode does NOT hold, while
   // it still holds the node, is inside a system that is closed to everybody else
@@ -689,6 +701,7 @@ export function HilosLayout({
                 {!underMaintenance && (
                   <>
                     {actions}
+                    <HilosLanguageMenu />
                     <HilosThemeMenu />
                     {adminAccess !== 'none' ? (
                       <HilosLink
@@ -1005,6 +1018,10 @@ export function HilosLayout({
           it, so the wait belongs to the shell too: the page underneath stays
           subscribed and alive, and no project mounts anything (HIL-633). */}
           <HilosOAuthWaitModal />
+          {/* The language window stands over any page, so it belongs to the
+          shell too: "All languages…" and the profile's Change open it, and no
+          project mounts it (HIL-114). */}
+          {!underMaintenance && <HilosLanguageWindow />}
           {/* The "the terms have changed" window (HIL-500): over the page,
           never over work in progress — the core raises it on a sign-in in this
           tab only; after that the icon in the header is the way back to it.

@@ -59,6 +59,7 @@ export {
   type HilosMaintenanceProps,
 } from '../HilosMaintenance.js'
 export { HilosLayout, type HilosLayoutProps } from '../HilosLayout.js'
+export { HilosLanguageMenu } from '../HilosLanguageMenu.js'
 export { HilosThemeMenu } from '../HilosThemeMenu.js'
 export {
   HilosStaticPage,

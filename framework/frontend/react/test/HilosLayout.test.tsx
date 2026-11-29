@@ -14,6 +14,7 @@ import {
   createSignal,
   bindSessionScope,
   bindSignOut,
+  bindTabLanguageState,
   hilosLegalReconsent,
   hilosLegalReconsentOpen,
   hilosToasts,
@@ -73,6 +74,7 @@ import { layoutChromeConnection } from '../../test-support/layoutChromeFixtures.
 import { registerLayoutImpersonationCases } from '../../test-support/layoutImpersonationCases.js'
 import { registerLayoutSignOutCases } from '../../test-support/layoutSignOutCases.js'
 import { registerLayoutThemeCases } from '../../test-support/layoutThemeCases.js'
+import { registerLayoutLanguageWindowCases } from '../../test-support/layoutLanguageWindowCases.js'
 import { registerLayoutViewModeCases } from '../../test-support/layoutViewModeCases.js'
 import { registerLayoutAdminGearCases } from '../../test-support/layoutAdminGearCases.js'
 import { registerLayoutFooterCases } from '../../test-support/layoutFooterCases.js'
@@ -210,6 +212,7 @@ function bindSession(router: HilosRouter = routerOn('main')) {
   const unbindAdminAccess = bindAdminAccess(scopes)
   const unbindReconsent = bindLegalReconsent(scopes, actions)
   const unbindAccessLoss = bindAccessLoss(scopes, router)
+  const unbindTabLanguage = bindTabLanguageState(handshakes)
   let released = false
 
   return {
@@ -228,6 +231,7 @@ function bindSession(router: HilosRouter = routerOn('main')) {
         unbindAdminAccess()
         unbindReconsent()
         unbindAccessLoss()
+        unbindTabLanguage()
       })
     },
     handshake(payload: Record<string, unknown>): void {
@@ -1025,6 +1029,12 @@ registerLayoutThemeCases(
       await act(release)
     },
   },
+  mountLayoutChrome,
+)
+
+registerLayoutLanguageWindowCases(
+  'React',
+  { describe, it, expect },
   mountLayoutChrome,
 )
 

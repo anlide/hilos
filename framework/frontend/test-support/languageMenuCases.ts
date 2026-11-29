@@ -205,8 +205,10 @@ export function registerLanguageMenuCases(
         const button = toggle(view)
         button.focus()
 
-        // Down arrow on toggle opens menu and focuses first item
+        // Down arrow on toggle opens menu and focuses first item.
+        // The focus lands on the next frame, so flush before reading it.
         await press(view, button, 'ArrowDown')
+        await view.keyboardFlush()
         expect(shown(menu(view))).toBe(true)
         expect(document.activeElement).toBe(row(view, 'en'))
 
@@ -215,8 +217,10 @@ export function registerLanguageMenuCases(
         expect(shown(menu(view))).toBe(false)
         expect(document.activeElement).toBe(button)
 
-        // Up arrow on toggle opens menu and focuses last item
+        // Up arrow on toggle opens menu and focuses last item.
+        // The focus lands on the next frame, so flush before reading it.
         await press(view, button, 'ArrowUp')
+        await view.keyboardFlush()
         expect(shown(menu(view))).toBe(true)
         expect(document.activeElement).toBe(row(view, 'all'))
 
@@ -369,10 +373,11 @@ export function registerLanguageMenuCases(
         expect(shown(menu(view))).toBe(false)
         expect(document.activeElement).toBe(button)
 
-        // Impersonation start closes menu; the icon turns off with it
-        const opened = menu(view)
+        // Impersonation start closes menu; the icon turns off with it.
+        // Read the menu while it is open: a closed menu may be absent.
         await click(view, button)
         expect(shown(menu(view))).toBe(true)
+        const opened = menu(view)
         await view.update(() => server.impersonate())
         expect(shown(menu(view))).toBe(false)
         expect(button.getAttribute('aria-expanded')).toBe('false')
@@ -435,10 +440,6 @@ export function registerLanguageMenuCases(
           view.root.querySelector('[data-id="nav-language-loading"]'),
         ).toBeNull()
 
-        await press(view, button, 'ArrowDown')
-        await view.keyboardFlush()
-        expect(shown(menu(view))).toBe(false)
-
         await view.advance(299)
         expect(
           view.root.querySelector('[data-id="nav-language-loading"]'),
@@ -449,6 +450,12 @@ export function registerLanguageMenuCases(
         expect(spinner.textContent?.trim()).toBe('Loading…')
         expect(button.contains(spinner)).toBe(true)
         expect(button.getAttribute('aria-label')).toBe('Language: English')
+
+        // A key while the choice is in flight does not open the menu. The
+        // frame flush is after the 300ms proof: a flush can spend a frame.
+        await press(view, button, 'ArrowDown')
+        await view.keyboardFlush()
+        expect(shown(menu(view))).toBe(false)
 
         focusElsewhere(view)
         await view.update(() => server.reply('success'))

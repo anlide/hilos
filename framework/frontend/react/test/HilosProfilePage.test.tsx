@@ -8,13 +8,19 @@ import { createRoot } from 'react-dom/client'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ActionLifecycle,
+  bindAvailableLanguagesScope,
   bindImpersonation,
+  bindLanguageChoiceState,
   bindSessionScope,
   bindSignOut,
+  bindTabLanguageState,
   bindThemeState,
   bindTimeZoneState,
   applyServerTime,
+  closeLanguageWindow,
   createSignal,
+  hilosAvailableLanguages,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PROFILE_IDENTITIES_LIST,
   HilosPages,
@@ -23,18 +29,28 @@ import {
   readProfileRenameMemory,
   resolveHilosProfileSignInMethods,
   ScopeManager,
+  sessionUserId,
   setHilosThemePick,
-  type ActionLifecycle,
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_LANGUAGES_STATE,
+  type ActionLifecycleSource,
   type HilosConnection,
+  type HilosLanguageChoice,
   type HilosProfileBinding,
   type HilosProfilePageContext,
   type HilosProfileRename,
   type HilosProfileSignInMethod,
   type HilosRouter,
+  type HilosTabLanguage,
   type ProjectSignal,
   type ThemePick,
   type ThemeSettings,
 } from '@hilos/core/base'
+import { registerProfileLanguageCases } from '../../test-support/profileLanguageCases.js'
+import {
+  recordingStorage,
+  type WithProfileLanguage,
+} from '../../test-support/profileLanguageFixtures.js'
 import { HilosProfilePage } from '../src/profile/HilosProfilePage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { profileNameStatus, profileRenameTab } from './profileRenameHarness.js'
@@ -556,6 +572,82 @@ function accountThemePage() {
     binding,
   }
 }
+
+/** The profile page around the shared Language row cases. */
+const withProfileLanguage: WithProfileLanguage = async (steps) => {
+  const { connection, scopes, view } = accountThemePage()
+  const sendAction = vi.fn<
+    (action: string, data: unknown, requestId?: string) => boolean
+  >(() => true)
+  Object.assign(connection, { sendAction })
+  const storageWrites: string[] = []
+  vi.stubGlobal('localStorage', recordingStorage(storageWrites))
+  vi.stubGlobal('sessionStorage', recordingStorage(storageWrites))
+  const heard = connection as unknown as HilosConnection
+  const actions = new ActionLifecycle(heard as unknown as ActionLifecycleSource)
+  bindLanguageChoiceState(heard, actions)
+  bindTabLanguageState(heard)
+  bindAvailableLanguagesScope(
+    heard,
+    hilosAvailableLanguages,
+    sessionUserId(scopes),
+  )
+  hilosAvailableLanguages.clear()
+
+  let destroyed = false
+  const unmount = async (): Promise<void> => {
+    if (destroyed) {
+      return
+    }
+    destroyed = true
+    view.unmount()
+  }
+
+  try {
+    await steps({
+      root: view.container,
+      server: {
+        sendAction,
+        storageWrites,
+        handshake(
+          choice: HilosLanguageChoice | null,
+          tabLanguage: HilosTabLanguage | null,
+        ): void {
+          connection.emit(SIGNAL_HANDSHAKE_RESPONSE, {
+            entities: { currentUser: { id: 1, name: 'Ann Lee' } },
+            data: { languageChoice: choice, tabLanguage },
+          })
+        },
+        languages(list): void {
+          connection.emit(SIGNAL_LANGUAGES_STATE, { languages: list })
+        },
+        impersonate(): void {
+          scopes.session.data.set('impersonatedBy', { type: 'user', id: 9 })
+        },
+      },
+      async update(change): Promise<void> {
+        act(change)
+      },
+      unmount,
+    })
+  } finally {
+    scopes.session.data.set('impersonatedBy', null)
+    // A repeat bind returns the tab and the choice to null. Release leaves
+    // the last answer, so the rows that do not bind a language stay as they are.
+    bindLanguageChoiceState(heard, actions)()
+    bindTabLanguageState(heard)()
+    hilosAvailableLanguages.clear()
+    closeLanguageWindow()
+    await unmount()
+    vi.unstubAllGlobals()
+  }
+}
+
+registerProfileLanguageCases(
+  'React',
+  { describe, it, expect },
+  withProfileLanguage,
+)
 
 function element(id: string): HTMLButtonElement {
   const found = document.querySelector<HTMLButtonElement>(`[data-id="${id}"]`)

@@ -58,7 +58,7 @@ function standOrigin(baseURL: string | undefined, code: string | null): string {
   return url.origin
 }
 
-test('the header language menu reflects browser languages and updates live on country changes', async ({
+test("a guest's menu and language window are built from the tab's language, the live list and the browser, and a choice in the window switches the tab", async ({
   context,
   page,
   i18n,
@@ -153,20 +153,29 @@ test('the header language menu reflects browser languages and updates live on co
     await expect(page.getByTestId('language-window-row-en')).toContainText(
       'selected, default region',
     )
+
+    const ruUa = page.getByTestId('language-window-variant-ru-UA')
+    await ruUa.click()
+    // The mark moves by the server's frame, and the window stays open.
+    await expect(ruUa).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ru')
   })
 
-  await test.step('Simpler goes back and closing forgets the view', async () => {
+  await test.step('A language chosen in the simple view switches the tab and closes the window', async () => {
     await page.getByTestId('language-window-simple').click()
     await expect(simpleWindow).toBeVisible()
 
-    await page.keyboard.press('Escape')
+    await page.getByTestId('language-window-language-de').click()
     await expect(anyWindow).toHaveCount(0)
-    await expect(navLanguage).toBeFocused()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'de')
+    await expect(navLanguage).toHaveAccessibleName('Language: Deutsch')
 
     await navLanguage.click()
     await allLanguages.click()
     await expectLanguageWindowReady(expect, page)
-    await expect(simpleWindow).toBeVisible()
+    await expect(
+      page.getByTestId('language-window-language-de'),
+    ).toHaveAttribute('aria-current', 'true')
   })
 })
 
@@ -198,6 +207,7 @@ test("a signed-in person's profile shows the account's language and region, and 
   await test.step('Change opens the language window in its simple view', async () => {
     await page.getByTestId('profile-language-change').click()
     await expect(simpleWindow).toBeVisible()
+    await expectLanguageWindowReady(expect, page)
     await expect(
       page.getByTestId('language-window-language-en'),
     ).toHaveAttribute('aria-current', 'true')

@@ -8,6 +8,8 @@ import {
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PROFILE_ROOT_COPY as COPY,
   hilosImpersonation,
+  hilosSignedIn,
+  openLanguageWindow,
   type HilosProfileBinding,
   type HilosProfilePageContext,
   type HilosTimeZonePicker,
@@ -34,7 +36,8 @@ export interface HilosProfilePageProps {
 
 /**
  * The profile root (HIL-1169): the person's own line, the Account rows (Name,
- * Email, Time zone, Theme), the shared profile head and the danger zone.
+ * Email, Language, Time zone, Theme), the shared profile head and the danger
+ * zone.
  */
 export function HilosProfilePage({ context, binding }: HilosProfilePageProps) {
   const root = useMemo(
@@ -76,6 +79,7 @@ export function HilosProfilePage({ context, binding }: HilosProfilePageProps) {
   const name = useSignal(binding.name)
   const emailOpening = useSignal(email.busy)
   const theme = useSignal(root.theme)
+  const language = useSignal(root.language)
   const timeZone = useSignal(root.timeZone)
   const impersonation = useSignal(hilosImpersonation)
   const [themeOpen, setThemeOpen] = useState(false)
@@ -162,6 +166,46 @@ export function HilosProfilePage({ context, binding }: HilosProfilePageProps) {
               >
                 {COPY.change}
               </LoadingButton>
+            </div>
+          ) : null}
+          {language !== null ? (
+            <div
+              className="d-flex align-items-center gap-3 py-3 border-bottom"
+              data-id="profile-language-row"
+            >
+              <i
+                className="bi bi-translate fs-5 text-body-secondary"
+                aria-hidden="true"
+              />
+              <div className="flex-grow-1 text-break">
+                <div className="fw-semibold small">{COPY.language}</div>
+                <div
+                  className="small text-body-secondary"
+                  data-id="profile-language"
+                >
+                  <span lang={language.languageCode}>{language.name}</span>
+                  {language.detail !== null ? ` · ${language.detail}` : null}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-outline-secondary btn-sm"
+                disabled={impersonation !== null}
+                aria-describedby={
+                  impersonation ? HILOS_IMPERSONATION_STRIP_TEXT_ID : undefined
+                }
+                data-id="profile-language-change"
+                onClick={() => {
+                  if (
+                    hilosSignedIn.get() &&
+                    hilosImpersonation.get() === null
+                  ) {
+                    openLanguageWindow()
+                  }
+                }}
+              >
+                {COPY.change}
+              </button>
             </div>
           ) : null}
           <div
