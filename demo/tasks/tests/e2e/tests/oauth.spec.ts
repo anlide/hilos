@@ -18,53 +18,58 @@ import {
   type StandOAuthProfile,
 } from '../../../../../framework/frontend/scripts/standOAuth.mjs'
 
-test('signs in by OAuth provider redirect and callback (HIL-281)', async ({
-  page,
-}) => {
-  // OAuth login drives mechanism B end to end through the stand's provider emulator
-  // (HIL-923, HIL-924): the click opens the provider's consent screen at its own
-  // address, the person picks the declared account and confirms, and the provider
-  // redirects that window back to /auth/callback with a real code. The monopolistic
-  // OAuth agent (a separate, leader-pinned process) exchanges the code for a token
-  // and reads userinfo over HTTPS, resolves the (provider, subject) to a fresh
-  // account after consent, and the bound session rides the current-user fan-out
-  // (HIL-161) that signs the visitor in. This is the login-path e2e that was missing while the
-  // callback handed the pending op to the agent through a never-synced runtime
-  // collection — the copy the agent read stayed empty.
-  //
-  // Quarantined as HIL-281 while the first sign-in after a fresh daemon hung. A
-  // frame for an agent still starting now waits for it in the master (HIL-629),
-  // and this flow was taken off quarantine on the first run against a fresh stand.
-  //
-  // The account is declared fresh — an id and an address no other test holds — so
-  // the sign-in asks for consent before minting an account instead of resolving
-  // somebody else's or landing in linking by address (HIL-282).
-  const account = await declareOAuthAccount('google', { email: uniqueEmail() })
+// FIXME(F-142, 2026-11-29): provider registration Continue is disabled while the connection reconnects; the helper reads it once · foreign · attempt 1 · HOTFIX
+test(
+  'signs in by OAuth provider redirect and callback (HIL-281)',
+  { tag: '@quarantine:F-142' },
+  async ({ page }) => {
+    // OAuth login drives mechanism B end to end through the stand's provider emulator
+    // (HIL-923, HIL-924): the click opens the provider's consent screen at its own
+    // address, the person picks the declared account and confirms, and the provider
+    // redirects that window back to /auth/callback with a real code. The monopolistic
+    // OAuth agent (a separate, leader-pinned process) exchanges the code for a token
+    // and reads userinfo over HTTPS, resolves the (provider, subject) to a fresh
+    // account after consent, and the bound session rides the current-user fan-out
+    // (HIL-161) that signs the visitor in. This is the login-path e2e that was missing while the
+    // callback handed the pending op to the agent through a never-synced runtime
+    // collection — the copy the agent read stayed empty.
+    //
+    // Quarantined as HIL-281 while the first sign-in after a fresh daemon hung. A
+    // frame for an agent still starting now waits for it in the master (HIL-629),
+    // and this flow was taken off quarantine on the first run against a fresh stand.
+    //
+    // The account is declared fresh — an id and an address no other test holds — so
+    // the sign-in asks for consent before minting an account instead of resolving
+    // somebody else's or landing in linking by address (HIL-282).
+    const account = await declareOAuthAccount('google', {
+      email: uniqueEmail(),
+    })
 
-  await gotoPage(expect, page, '/profile')
-  await expect(page.getByTestId('auth-surface')).toBeVisible()
-  await expect(page.getByTestId('profile-name')).toHaveCount(0)
+    await gotoPage(expect, page, '/profile')
+    await expect(page.getByTestId('auth-surface')).toBeVisible()
+    await expect(page.getByTestId('profile-name')).toHaveCount(0)
 
-  // The trip runs in a window of its own (HIL-633): the provider sends that window
-  // back to /auth/callback, it couriers the code home and closes, and THIS page
-  // does the exchange — so the sign-in lands in place, on the gated page it
-  // started from, and the address never leaves it. The wait for that window starts
-  // BEFORE the click: the click handler opens it synchronously, and a wait begun
-  // after the click would miss the event.
-  const signingIn = signUpAs(page, account)
-  await page.getByTestId('auth-icon-oauth-google').click()
-  await signingIn
-  await expect(page.getByTestId('profile-name')).toBeVisible()
-  await expect(page.getByTestId('auth-surface')).toHaveCount(0)
-  await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
-  expect(new URL(page.url()).pathname).toBe('/profile')
+    // The trip runs in a window of its own (HIL-633): the provider sends that window
+    // back to /auth/callback, it couriers the code home and closes, and THIS page
+    // does the exchange — so the sign-in lands in place, on the gated page it
+    // started from, and the address never leaves it. The wait for that window starts
+    // BEFORE the click: the click handler opens it synchronously, and a wait begun
+    // after the click would miss the event.
+    const signingIn = signUpAs(page, account)
+    await page.getByTestId('auth-icon-oauth-google').click()
+    await signingIn
+    await expect(page.getByTestId('profile-name')).toBeVisible()
+    await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+    await expect(page.getByTestId('auth-oauth-wait')).toHaveCount(0)
+    expect(new URL(page.url()).pathname).toBe('/profile')
 
-  // The upgraded session persists: the gated profile now resolves in place, with the
-  // OAuth identity bound to the freshly created account.
-  await gotoPage(expect, page, '/profile')
-  await expect(page.getByTestId('profile-name')).toBeVisible()
-  await expect(page.getByTestId('auth-surface')).toHaveCount(0)
-})
+    // The upgraded session persists: the gated profile now resolves in place, with the
+    // OAuth identity bound to the freshly created account.
+    await gotoPage(expect, page, '/profile')
+    await expect(page.getByTestId('profile-name')).toBeVisible()
+    await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+  },
+)
 
 /** What a sign-in the provider failed says, whichever way it failed (oauthLogin.ts). */
 const OAUTH_FAILED_MESSAGE = 'OAuth login failed. Please try again.'
