@@ -12,6 +12,7 @@ for the server's handshake when sent. Both close and return focus. The
 shell mounts it; a project passes nothing. Bootstrap classes only, no CSS of its own. -->
 <script setup lang="ts">
 import {
+  bindPopupPlacement,
   formatHilosThemeLabel,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -109,6 +110,7 @@ function openMenu(focus: 'first' | 'last' | 'none' = 'none'): void {
   }
   open.value = true
   if (focus !== 'none') {
+    // Wait for the post-flush placement before focus can scroll the menu.
     void nextTick(() => focusItem(focus))
   }
 }
@@ -221,8 +223,26 @@ watch(
   { flush: 'post' },
 )
 
+let releasePlacement: (() => void) | undefined
+watch(
+  open,
+  (isOpen) => {
+    releasePlacement?.()
+    const popup = menu.value
+    const anchor = toggleButton.value
+    releasePlacement =
+      isOpen && popup && anchor
+        ? bindPopupPlacement(popup, anchor, 'end')
+        : undefined
+  },
+  { flush: 'post' },
+)
+
 onMounted(() => document.addEventListener('click', onDocumentClick))
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+onBeforeUnmount(() => {
+  releasePlacement?.()
+  document.removeEventListener('click', onDocumentClick)
+})
 </script>
 
 <template>
@@ -263,7 +283,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       v-show="open"
       :id="menuId"
       ref="menu"
-      class="dropdown-menu dropdown-menu-end show"
+      class="dropdown-menu hilos-popup show"
       role="menu"
       :aria-label="THEME_COPY.menu"
       data-id="nav-theme-menu"

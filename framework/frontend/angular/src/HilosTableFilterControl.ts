@@ -13,15 +13,21 @@ import {
   Component,
   ElementRef,
   HostListener,
+  Injector,
+  afterNextRender,
   computed,
+  effect,
   inject,
   input,
   signal,
+  viewChild,
 } from '@angular/core'
-import type {
-  HilosTableFacetCount,
-  HilosTableFilterView,
-  TableViewportController,
+import {
+  bindNarrowScreen,
+  bindPopupPlacement,
+  type HilosTableFacetCount,
+  type HilosTableFilterView,
+  type TableViewportController,
 } from '@hilos/core/base'
 
 import { HilosDropdown } from './HilosDropdown.js'
@@ -95,7 +101,7 @@ const NO_CHOICE = -1
         </div>
       }
       @case ('date_range') {
-        <div class="dropdown">
+        <div #rangeRoot class="dropdown">
           <button
             type="button"
             class="btn btn-sm btn-outline-secondary"
@@ -107,7 +113,11 @@ const NO_CHOICE = -1
           >
             {{ rangeLabel() }}
           </button>
-          <div class="dropdown-menu show p-3" [class.d-none]="!rangeOpen()">
+          <div
+            #rangeMenu
+            class="dropdown-menu hilos-popup show p-3"
+            [class.d-none]="!rangeOpen()"
+          >
             <label [for]="fromId" class="form-label small mb-1">From</label>
             <input
               [id]="fromId"
@@ -291,6 +301,44 @@ export class HilosTableFilterControl<R> {
   // --- date range -----------------------------------------------------------
 
   protected readonly rangeOpen = signal(false)
+  private readonly rangeRoot = viewChild<ElementRef<HTMLElement>>('rangeRoot')
+  private readonly rangeMenu = viewChild<ElementRef<HTMLElement>>('rangeMenu')
+
+  constructor() {
+    const injector = inject(Injector)
+    effect((onCleanup) => {
+      if (!this.rangeOpen()) return
+      const anchor = this.rangeRoot()?.nativeElement
+      const menu = this.rangeMenu()?.nativeElement
+      if (!anchor || !menu) return
+
+      const placement = this.placement()
+      let releasePlacement: (() => void) | undefined
+      let releaseScreen: (() => void) | undefined
+      const render = afterNextRender(
+        () => {
+          if (!menu.isConnected) return
+          if (placement === 'modal') {
+            releasePlacement = bindPopupPlacement(menu, anchor, 'start')
+            return
+          }
+
+          releaseScreen = bindNarrowScreen((narrow) => {
+            releasePlacement?.()
+            releasePlacement = narrow
+              ? undefined
+              : bindPopupPlacement(menu, anchor, 'start')
+          })
+        },
+        { injector },
+      )
+      onCleanup(() => {
+        render.destroy()
+        releaseScreen?.()
+        releasePlacement?.()
+      })
+    })
+  }
 
   protected readonly bounds = computed(() => {
     const view = this.view()

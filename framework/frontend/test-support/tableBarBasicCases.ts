@@ -5,6 +5,7 @@ import type {
   TableBarRunner,
   TableBarView,
 } from './tableBarFixtures.js'
+import { withNarrowScreen } from './dateTimePickerNarrowCases.js'
 import { withTableBarResources } from './tableBarFixtures.js'
 
 const COLUMNS = [{ key: 'name', label: 'Name' }]
@@ -17,6 +18,14 @@ const FILTERED: HilosTableFrame = {
   ],
   columns: COLUMNS,
 }
+const DATE_RANGE_FRAME: HilosTableFrame = {
+  title: 'Deliveries',
+  filters: [
+    { kind: 'date_range', fromKey: 'from', toKey: 'to', label: 'Period' },
+  ],
+  columns: COLUMNS,
+}
+const POPUP_INSET = '--hilos-popup-start'
 
 function required<T extends HTMLElement = HTMLElement>(
   root: ParentNode,
@@ -422,6 +431,83 @@ export function registerTableBarBasicCases(
       expect(
         view.root.querySelector('[data-id="hilos-table-main-action"]'),
       ).toBeNull()
+    })
+
+    it('B18 releases the modal range on Escape from inside and reopens it fresh', async () => {
+      await withNarrowScreen(true, () =>
+        withTableBarResources(runner, mount, async (resources) => {
+          const initial = new Set(document.querySelectorAll('[role="dialog"]'))
+          const view = await resources.mount(
+            resources.create(DATE_RANGE_FRAME, { from: '2026-08-01' }),
+          )
+          const opener = byId(view.root, 'hilos-table-filters-open')
+          await view.change(() => {
+            opener.focus()
+            opener.click()
+          })
+          const modal = dialogs(view, initial)[0]!
+          await view.change(() =>
+            byId(modal, 'hilos-table-filter-from-modal').click(),
+          )
+          const clear = byId(modal, 'hilos-table-filter-from-modal-clear')
+          const popup = clear.parentElement!
+          expect(popup.style.getPropertyValue(POPUP_INSET)).not.toBe('')
+
+          await view.change(() => {
+            clear.focus()
+            expect(document.activeElement).toBe(clear)
+            clear.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            )
+          })
+          expect(dialogs(view, initial)).toEqual([])
+          expect(popup.isConnected).toBe(false)
+          expect(popup.style.getPropertyValue(POPUP_INSET)).toBe('')
+          expect(document.activeElement).toBe(opener)
+
+          await view.change(() => opener.click())
+          const reopened = dialogs(view, initial)[0]!
+          const toggle = byId(reopened, 'hilos-table-filter-from-modal')
+          expect(toggle.getAttribute('aria-expanded')).toBe('false')
+          await view.change(() => toggle.click())
+          const from = byId<HTMLInputElement>(
+            reopened,
+            'hilos-table-filter-from-modal-from',
+          )
+          expect(from.value).toBe('2026-08-01')
+          expect(
+            from.parentElement!.style.getPropertyValue(POPUP_INSET),
+          ).not.toBe('')
+        }),
+      )
+    })
+
+    it('B19 releases an open bar range below md and places it again on desktop', async () => {
+      await withNarrowScreen(false, async (screen) => {
+        await withTableBarResources(runner, mount, async (resources) => {
+          const view = await resources.mount(resources.create(DATE_RANGE_FRAME))
+          const toggle = byId(view.root, 'hilos-table-filter-from')
+          const popup = byId(
+            view.root,
+            'hilos-table-filter-from-from',
+          ).parentElement!
+          const listenersBeforeOpen = screen.listenerCount()
+          await view.change(() => toggle.click())
+          expect(popup.style.getPropertyValue(POPUP_INSET)).not.toBe('')
+
+          await view.change(() => screen.set(true))
+          expect(popup.style.getPropertyValue(POPUP_INSET)).toBe('')
+
+          await view.change(() => screen.set(false))
+          expect(toggle.getAttribute('aria-expanded')).toBe('true')
+          expect(popup.style.getPropertyValue(POPUP_INSET)).not.toBe('')
+          expect(screen.listenerCount()).toBe(listenersBeforeOpen + 1)
+          await view.change(() => toggle.click())
+          expect(popup.style.getPropertyValue(POPUP_INSET)).toBe('')
+          expect(screen.listenerCount()).toBe(listenersBeforeOpen)
+        })
+        expect(screen.listenerCount()).toBe(0)
+      })
     })
   })
 }

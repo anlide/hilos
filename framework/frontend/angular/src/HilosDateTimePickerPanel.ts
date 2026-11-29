@@ -13,11 +13,13 @@ import {
   Injector,
   afterNextRender,
   computed,
+  effect,
   inject,
   input,
   signal,
 } from '@angular/core'
 import {
+  bindPopupPlacement,
   revealNarrowPickerPanel,
   revealPickerPanel,
   type CalendarDate,
@@ -87,7 +89,7 @@ interface PanelFocus {
     class: 'border rounded-3 bg-body p-2',
     '[class.position-absolute]': '!narrow()',
     '[class.top-100]': '!narrow()',
-    '[class.start-0]': '!narrow()',
+    '[class.hilos-popup]': '!narrow()',
     '[class.z-3]': '!narrow()',
     '[class.mt-1]': '!narrow()',
     '[class.shadow]': '!narrow()',
@@ -423,6 +425,7 @@ export class HilosDateTimePickerPanel {
 
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef)
   private readonly injector = inject(Injector)
+  private revealed = false
 
   /**
    * The controller this panel was drawn for. A field whose controller is
@@ -466,20 +469,37 @@ export class HilosDateTimePickerPanel {
   })
 
   constructor() {
-    // Mounted on open: bring the panel into view and focus its active day or
-    // first time part, or the dialog itself when the panel is blocked. A
-    // narrow panel brings the field's label to the top and focuses the day,
-    // or the dialog when there is no grid.
-    afterNextRender(() => {
-      const element = this.host.nativeElement
-      if (!this.isCurrent(element)) return
-      if (this.narrow()) {
-        revealNarrowPickerPanel(
-          element,
-          element.ownerDocument.getElementById(`${this.fieldId()}-label`) ??
-            element,
-        )
-      } else revealPickerPanel(element)
+    // Position the wide panel before the opening reveal can scroll it. A
+    // width change replaces the placement binding without moving focus again.
+    effect((onCleanup) => {
+      const narrow = this.narrow()
+      let release: (() => void) | undefined
+      const render = afterNextRender(
+        () => {
+          const element = this.host.nativeElement
+          if (!this.isCurrent(element)) return
+          const anchor = element.parentElement
+          if (!narrow && anchor) {
+            release = bindPopupPlacement(element, anchor, 'start')
+          }
+          if (this.revealed) return
+          this.revealed = true
+          if (narrow) {
+            revealNarrowPickerPanel(
+              element,
+              element.ownerDocument.getElementById(`${this.fieldId()}-label`) ??
+                element,
+            )
+          } else {
+            revealPickerPanel(element)
+          }
+        },
+        { injector: this.injector },
+      )
+      onCleanup(() => {
+        render.destroy()
+        release?.()
+      })
     })
   }
 

@@ -320,9 +320,25 @@ export function registerLanguageMenuCases(
         await view.update(() => server.browserLanguages(['es', 'en-US']))
         expect(shown(menu(view))).toBe(true)
 
-        // 8d: Focused option disappears when language removed -> focus moves to first
-        row(view, 'en').focus()
-        expect(document.activeElement).toBe(row(view, 'en'))
+        // 8d: The wider replacement menu is placed before focus can scroll it.
+        const popup = menu(view)!
+        const english = row(view, 'en')
+        english.focus()
+        expect(document.activeElement).toBe(english)
+
+        let measuredWidth: number | undefined
+        popup.getBoundingClientRect = () => {
+          measuredWidth = popup.contains(english) ? 160 : 290
+          return new DOMRect(0, 0, measuredWidth, 60)
+        }
+        let widthAtFocus: number | undefined
+        row(view, 'de').addEventListener(
+          'focus',
+          () => {
+            widthAtFocus = measuredWidth
+          },
+          { once: true },
+        )
 
         // Remove English
         await view.update(() =>
@@ -332,6 +348,7 @@ export function registerLanguageMenuCases(
         )
         expect(shown(menu(view))).toBe(true)
         expect(document.activeElement).toBe(row(view, 'de'))
+        expect(widthAtFocus).toBe(290)
       })
     })
 

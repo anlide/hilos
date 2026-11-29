@@ -12,6 +12,7 @@
 // icon. Both close and return focus. The shell mounts it; a project passes
 // nothing. Bootstrap classes only, no CSS of its own.
 import {
+  bindPopupPlacement,
   formatHilosThemeLabel,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -24,7 +25,7 @@ import {
   THEME_POSITIONS,
   type ThemePick,
 } from '@hilos/core/base'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 
 import { useConnectionInteraction } from './hilosConnectionInteraction.js'
@@ -207,6 +208,14 @@ export function HilosThemeMenu() {
     }
   }
 
+  const menuVisible = open && choice !== null
+  useLayoutEffect(() => {
+    const popup = menu.current
+    const anchor = toggleButton.current
+    if (!menuVisible || popup === null || anchor === null) return
+    return bindPopupPlacement(popup, anchor, 'end')
+  }, [menuVisible])
+
   // Close on an outside click while open (the SDK ships Bootstrap CSS, not its
   // JS, so the dropdown owns its own dismissal like HilosNotificationBell).
   useEffect(() => {
@@ -295,11 +304,11 @@ export function HilosThemeMenu() {
           </span>
         )}
       </button>
-      {open && (
+      {menuVisible && (
         <div
           id={menuId}
           ref={menu}
-          className="dropdown-menu dropdown-menu-end show"
+          className="dropdown-menu hilos-popup show"
           role="menu"
           aria-label={THEME_COPY.menu}
           data-id="nav-theme-menu"

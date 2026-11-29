@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, shallowRef } from 'vue'
 import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  shallowRef,
+  watch,
+} from 'vue'
+import {
+  bindPopupPlacement,
   revealNarrowPickerPanel,
   revealPickerPanel,
   type DateTimePickerCalendarSnapshot,
@@ -197,17 +205,35 @@ function offsetText(index: number, text: string): string {
   return text
 }
 
+let releasePlacement: (() => void) | undefined
+
+function updatePlacement(): void {
+  releasePlacement?.()
+  const element = panel.value
+  const anchor = element?.parentElement
+  releasePlacement =
+    !props.narrow && element && anchor && isCurrent(element)
+      ? bindPopupPlacement(element, anchor, 'start')
+      : undefined
+}
+
+watch(() => props.narrow, updatePlacement, { flush: 'post' })
+
 onMounted(() => {
   const element = panel.value
   if (element !== null && isCurrent(element)) {
-    if (props.narrow)
+    if (props.narrow) {
       revealNarrowPickerPanel(
         element,
         element.ownerDocument.getElementById(`${props.id}-label`) ?? element,
       )
-    else revealPickerPanel(element)
+    } else {
+      updatePlacement()
+      revealPickerPanel(element)
+    }
   }
 })
+onBeforeUnmount(() => releasePlacement?.())
 </script>
 
 <template>
@@ -224,7 +250,7 @@ onMounted(() => {
     :class="
       narrow
         ? 'mt-2 border rounded-3 bg-body p-2'
-        : 'position-absolute top-100 start-0 z-3 mt-1 border rounded-3 shadow bg-body p-2'
+        : 'position-absolute top-100 hilos-popup z-3 mt-1 border rounded-3 shadow bg-body p-2'
     "
   >
     <template v-if="calendar.grid !== null">

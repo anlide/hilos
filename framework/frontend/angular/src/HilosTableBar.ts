@@ -530,16 +530,18 @@ import type { HilosDropdownOption } from './hilosDropdownOption.js'
           title="Filters"
           initialFocus="inner"
         >
-          <div class="d-flex flex-column gap-3">
-            @for (view of filters(); track filterKey(view)) {
-              <hilos-table-filter-control
-                [view]="view"
-                [disabled]="!controlsAvailable()"
-                [controller]="controller()"
-                placement="modal"
-              />
-            }
-          </div>
+          <ng-template #modalBody>
+            <div class="d-flex flex-column gap-3">
+              @for (view of filters(); track filterKey(view)) {
+                <hilos-table-filter-control
+                  [view]="view"
+                  [disabled]="!controlsAvailable()"
+                  [controller]="controller()"
+                  placement="modal"
+                />
+              }
+            </div>
+          </ng-template>
           <ng-template #modalActions let-requestClose="requestClose">
             <button
               type="button"

@@ -28,6 +28,7 @@ import {
   viewChild,
 } from '@angular/core'
 import {
+  bindPopupPlacement,
   formatHilosThemeLabel,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -109,7 +110,7 @@ function switchable(): boolean {
           <div
             #menu
             [id]="menuId"
-            class="dropdown-menu dropdown-menu-end show"
+            class="dropdown-menu hilos-popup show"
             role="menu"
             [attr.aria-label]="copy.menu"
             data-id="nav-theme-menu"
@@ -213,16 +214,18 @@ export class HilosThemeMenu {
     viewChild<ElementRef<HTMLButtonElement>>('themeToggle')
   private readonly menu = viewChild<ElementRef<HTMLElement>>('menu')
   private destroyed = false
+  private releasePlacement: (() => void) | undefined
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
       this.destroyed = true
+      this.releasePlacement?.()
     })
     // The control leaves the header when switching turns off; an open menu
     // leaves with it and must not still be open if the icon comes back.
     effect(() => {
       if (this.choice() === null) {
-        untracked(() => this.open.set(false))
+        untracked(() => this.close())
       }
     })
     // A sign-in, a sign-out or a takeover changes who the menu writes for.
@@ -241,7 +244,7 @@ export class HilosThemeMenu {
       this.open() &&
       !this.host.nativeElement.contains(event.target as Node)
     ) {
-      this.open.set(false)
+      this.close()
     }
   }
 
@@ -313,10 +316,18 @@ export class HilosThemeMenu {
       return
     }
     this.open.set(true)
-    if (focus !== 'none') {
-      // The menu renders on the next pass; focus once it exists.
-      afterNextRender(() => this.focusItem(focus), { injector: this.injector })
-    }
+    // Place the rendered menu before moving focus can scroll its ancestors.
+    afterNextRender(
+      () => {
+        const menu = this.menu()?.nativeElement
+        const anchor = this.toggleButton()?.nativeElement
+        if (!this.open() || !menu?.isConnected || !anchor) return
+
+        this.releasePlacement ??= bindPopupPlacement(menu, anchor, 'end')
+        if (focus !== 'none') this.focusItem(focus)
+      },
+      { injector: this.injector },
+    )
   }
 
   private close(returnFocus = false): void {
@@ -324,6 +335,8 @@ export class HilosThemeMenu {
       return
     }
     this.open.set(false)
+    this.releasePlacement?.()
+    this.releasePlacement = undefined
     if (returnFocus) {
       this.toggleButton()?.nativeElement.focus()
     }

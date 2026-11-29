@@ -16,7 +16,7 @@ import {
 } from './dateTimePickerCalendarCases.js'
 
 /** Supply one changing media query and restore the environment after cleanup. */
-async function withNarrowScreen(
+export async function withNarrowScreen(
   initial: boolean,
   steps: (screen: {
     set(value: boolean): void

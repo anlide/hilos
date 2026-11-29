@@ -332,6 +332,12 @@ export {
   revealPickerPanel,
   revealNarrowPickerPanel,
 } from '../dom/popupEffects.js'
+export {
+  bindPopupPlacement,
+  placePopup,
+  POPUP_EDGE_GAP_PX,
+  type PopupSide,
+} from '../dom/popupPlacement.js'
 export { bindNarrowScreen } from '../dom/narrowScreen.js'
 export { bindReducedMotion } from '../dom/reducedMotion.js'
 export {

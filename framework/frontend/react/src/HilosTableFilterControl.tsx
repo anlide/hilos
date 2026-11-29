@@ -8,11 +8,13 @@
 // React view layer on purpose: it is not exported from index.ts, for the reason
 // the bar is not. The React port of the Vue reference
 // (vue/src/HilosTableFilterControl.vue), under the same names and words.
-import { useEffect, useId, useRef, useState } from 'react'
-import type {
-  HilosTableFacetCount,
-  HilosTableFilterView,
-  TableViewportController,
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  bindNarrowScreen,
+  bindPopupPlacement,
+  type HilosTableFacetCount,
+  type HilosTableFilterView,
+  type TableViewportController,
 } from '@hilos/core/base'
 
 import { HilosDropdown } from './HilosDropdown.js'
@@ -56,9 +58,38 @@ export function HilosTableFilterControl<R>({
 
   const [rangeOpen, setRangeOpen] = useState(false)
   const rangeRoot = useRef<HTMLDivElement>(null)
+  const rangePopup = useRef<HTMLDivElement>(null)
   const fromId = useId()
   const toId = useId()
   const toggleId = useId()
+
+  useLayoutEffect(() => {
+    const popup = rangePopup.current
+    const anchor = rangeRoot.current
+    if (
+      !rangeOpen ||
+      filter.kind !== 'date_range' ||
+      popup === null ||
+      anchor === null
+    ) {
+      return
+    }
+    if (placement === 'modal') {
+      return bindPopupPlacement(popup, anchor, 'start')
+    }
+
+    let releasePlacement: (() => void) | undefined
+    const releaseScreen = bindNarrowScreen((narrow) => {
+      releasePlacement?.()
+      releasePlacement = narrow
+        ? undefined
+        : bindPopupPlacement(popup, anchor, 'start')
+    })
+    return () => {
+      releaseScreen()
+      releasePlacement?.()
+    }
+  }, [rangeOpen, filter.kind, placement])
 
   // The SDK ships Bootstrap's CSS and not its JS, so opening and closing the panel
   // is owned here, as it is in HilosDropdown.
@@ -252,7 +283,10 @@ export function HilosTableFilterControl<R>({
         >
           {rangeLabel}
         </button>
-        <div className={`dropdown-menu show p-3${rangeOpen ? '' : ' d-none'}`}>
+        <div
+          ref={rangePopup}
+          className={`dropdown-menu hilos-popup show p-3${rangeOpen ? '' : ' d-none'}`}
+        >
           <label htmlFor={fromId} className="form-label small mb-1">
             From
           </label>

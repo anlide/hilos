@@ -312,6 +312,14 @@
   max-width: calc(var(--bs-modal-width) - var(--hilos-modal-depth) * 3rem);
 }
 
+// WHY: an SDK popup placed by hand has no Popper, and Bootstrap's dropdown-menu-end
+// works only beside data-bs-popper. No utility expresses the inset measured at
+// open (styling-rules.md, "A computed value").
+// WHAT: the inline start of an SDK popup, handed over by bindPopupPlacement.
+.hilos-popup {
+  inset-inline-start: var(--hilos-popup-start, 0);
+}
+
 // WHY: Bootstrap's progress bar takes its width from an inline style, and a width
 // computed from the server's own two numbers has no class to be expressed as — the
 // custom property is the one legal channel (styling-rules.md, "A computed value").

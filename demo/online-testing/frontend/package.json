@@ -11,6 +11,7 @@
     "build": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/app/pages/routes.ts --compiled && NG_BUILD_OPTIMIZE_CHUNKS=0 ng build && node node_modules/@hilos/core/bin/theme-head.mjs dist && node node_modules/@hilos/core/bin/initial-bundle-budget.mjs angular dist --project-sources src/app/pages/routes.ts src/app/app.ts",
     "test:table-geometry:build": "ng run demo-online-testing:build-table-geometry",
     "test:date-time-picker:build": "ng run demo-online-testing:build-date-time-picker",
+    "test:popup-geometry:build": "ng run demo-online-testing:build-popup-geometry",
     "postbuild": "node -e \"require('fs').writeFileSync('dist/build-timestamp.txt', new Date().toISOString())\"",
     "precheck": "node ../../../framework/frontend/scripts/generate-license-inventory.mjs",
     "check": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/app/pages/routes.ts && npm run check:types && npm run check:templates",

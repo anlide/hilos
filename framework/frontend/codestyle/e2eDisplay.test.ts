@@ -79,7 +79,12 @@ const THEME_SPECS = [
  * The geometry stand specs, written out by hand rather than imported: the exact
  * list is what the rule promises.
  */
-const GEOMETRY_STANDS = ['demo/pmd/tests/e2e/tests/modal-geometry.spec.ts']
+const GEOMETRY_STANDS = [
+  'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
+  'demo/pmd/tests/e2e/tests/popup-geometry.spec.ts',
+  'demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts',
+  'demo/online-testing/tests/e2e/tests/popup-geometry.spec.ts',
+]
 
 /** A dark page on line 1 and a narrow one on line 2. */
 const DARK_THEN_NARROW =

@@ -11,7 +11,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { registerLanguageMenuCases } from '../../test-support/languageMenuCases.js'
 import {
   byId,
+  DEFAULT_AVAILABLE_LANGUAGES,
   DEFAULT_TAB_LANGUAGE,
+  GERMAN_TAB_LANGUAGE,
   key,
   shown,
   withLanguageMenuState,
@@ -120,6 +122,66 @@ describe('LanguageMenu Angular stable host', () => {
   })
 })
 
+const growingMenu = {
+  shell: true,
+  languages: DEFAULT_AVAILABLE_LANGUAGES.filter(
+    ({ code }) => code !== GERMAN_TAB_LANGUAGE.languageCode,
+  ),
+  beforeMount: () => vi.stubGlobal('ResizeObserver', undefined),
+}
+
+function menuWidthAtFocus(
+  menu: HTMLElement,
+  target: HTMLElement,
+): () => number | undefined {
+  let measuredWidth: number | undefined
+  vi.spyOn(menu, 'getBoundingClientRect').mockImplementation(() => {
+    measuredWidth = menu.querySelector('[data-id="nav-language-option-de"]')
+      ? 290
+      : 160
+    return new DOMRect(0, 0, measuredWidth, 60)
+  })
+  window.dispatchEvent(new Event('resize'))
+
+  let widthAtFocus: number | undefined
+  target.addEventListener(
+    'focus',
+    () => {
+      widthAtFocus = measuredWidth
+    },
+    { once: true },
+  )
+  return () => widthAtFocus
+}
+
+describe('LanguageMenu Angular placement before focus', () => {
+  it.each([
+    ['ArrowDown', 'nav-language-option-en'],
+    ['ArrowUp', 'nav-language-all'],
+  ])(
+    'places the updated menu before %s moves focus from the toggle',
+    async (arrow, id) => {
+      await withLanguageMenu(growingMenu, async (view) => {
+        const toggle = byId(view.root, 'nav-language')
+        toggle.focus()
+        await view.update(() => toggle.click())
+        expect(document.activeElement).toBe(toggle)
+
+        const menu = view.root.querySelector<HTMLElement>('[role="menu"]')!
+        const target = byId(menu, id)
+        const widthAtFocus = menuWidthAtFocus(menu, target)
+        await view.update(() => {
+          view.server.languages(DEFAULT_AVAILABLE_LANGUAGES)
+          key(toggle, arrow)
+        })
+
+        expect(document.activeElement).toBe(target)
+        expect(widthAtFocus()).toBe(290)
+      })
+    },
+  )
+})
+
 describe('LanguageMenu Angular connection focus', () => {
   it('moves focus from the open menu toggle to the menu on disconnect', async () => {
     await withLanguageMenu({ shell: true }, async (view) => {
@@ -181,6 +243,33 @@ describe('LanguageMenu Angular connection focus', () => {
       expect(view.server.sendAction).not.toHaveBeenCalled()
     })
   })
+
+  it.each(['nav-language', 'nav-language-option-en'])(
+    'places the updated menu before disconnect moves focus from %s',
+    async (id) => {
+      await withLanguageMenu(growingMenu, async (view) => {
+        const toggle = byId(view.root, 'nav-language')
+        await view.update(() => toggle.click())
+
+        const menu = view.root.querySelector<HTMLElement>('[role="menu"]')!
+        const source = byId(view.root, id)
+        source.focus()
+        const widthAtFocus = menuWidthAtFocus(menu, menu)
+        await view.update(() =>
+          view.server.languages(DEFAULT_AVAILABLE_LANGUAGES),
+        )
+        expect(shown(byId(menu, 'nav-language-option-de'))).toBe(true)
+        expect(document.activeElement).toBe(source)
+
+        await view.update(() => {
+          view.server.state('disconnected')
+          expect(document.activeElement).toBe(menu)
+          expect(widthAtFocus()).toBe(290)
+        })
+        expect(source.disabled).toBe(true)
+      })
+    },
+  )
 
   it.each(['click', 'ArrowDown'] as const)(
     'focuses the named menu when the connection drops before the %s opening renders',

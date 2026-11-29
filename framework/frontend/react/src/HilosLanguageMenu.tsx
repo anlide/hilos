@@ -13,6 +13,7 @@
 // is rendered only while open. The shell mounts it; a project passes nothing.
 // Bootstrap classes only, no CSS of its own.
 import {
+  bindPopupPlacement,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   hilosImpersonation,
@@ -272,6 +273,14 @@ export function HilosLanguageMenu() {
 
   useEffect(() => cancelFocusFrame, [])
 
+  const openMenuModel = open ? menuModel : null
+  useLayoutEffect(() => {
+    const popup = menu.current
+    const anchor = toggleButton.current
+    if (openMenuModel === null || popup === null || anchor === null) return
+    return bindPopupPlacement(popup, anchor, 'end')
+  }, [openMenuModel])
+
   // The focused row left on this commit (its language or variant was turned
   // off, or the browser replaced the list). Focus the first row while the
   // menu stays open; the write is not canceled and the menu is not closed.
@@ -330,7 +339,7 @@ export function HilosLanguageMenu() {
         <div
           id={menuId}
           ref={menu}
-          className="dropdown-menu dropdown-menu-end show"
+          className="dropdown-menu hilos-popup show"
           role="menu"
           aria-label={LANGUAGE_MENU_COPY.menu}
           data-id="nav-language-menu"

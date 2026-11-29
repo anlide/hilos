@@ -278,8 +278,8 @@ const mountedStyleLists = angularConfigs.flatMap((config) => {
     .filter(([, styles]) => styles.some(({ input }) => input === HILOS_STYLES))
 })
 
-it('checks all six Angular style lists that mount the Hilos layer', () => {
-  expect(mountedStyleLists).toHaveLength(6)
+it('checks all seven Angular style lists that mount the Hilos layer', () => {
+  expect(mountedStyleLists).toHaveLength(7)
 })
 
 it.each(mountedStyleLists)(

@@ -5,6 +5,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FocusEvent, KeyboardEvent, MouseEvent, ReactElement } from 'react'
 import {
+  bindPopupPlacement,
   revealNarrowPickerPanel,
   revealPickerPanel,
   type DateTimePickerCalendarSnapshot,
@@ -100,6 +101,14 @@ export function HilosDateTimePickerPanel({
     panelRef,
   )
   const hasGrid = calendar.grid !== null
+
+  // Position the wide panel before the reveal effect can scroll its ancestors.
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    const anchor = panel?.parentElement
+    if (narrow || !panel || !anchor) return
+    return bindPopupPlacement(panel, anchor, 'start')
+  }, [narrow])
 
   // The first commit reveals. A later commit reveals only when a grid key
   // changed the snapshot and this same panel element is still the open one.
@@ -265,7 +274,7 @@ export function HilosDateTimePickerPanel({
       className={
         narrow
           ? 'mt-2 border rounded-3 bg-body p-2'
-          : 'position-absolute top-100 start-0 z-3 mt-1 border rounded-3 shadow bg-body p-2'
+          : 'position-absolute top-100 hilos-popup z-3 mt-1 border rounded-3 shadow bg-body p-2'
       }
     >
       {grid !== null && (

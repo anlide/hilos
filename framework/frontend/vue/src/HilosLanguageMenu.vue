@@ -18,6 +18,7 @@ back to the icon when it closes. Open/close, outside-click, Escape and
 arrow-roving mirror HilosThemeMenu. Bootstrap classes only, no CSS of its own. -->
 <script setup lang="ts">
 import {
+  bindPopupPlacement,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   hilosImpersonation,
@@ -104,6 +105,7 @@ function openMenu(focus: 'first' | 'last' | 'none' = 'none'): void {
   }
   open.value = true
   if (focus !== 'none') {
+    // Wait for the post-flush placement before focus can scroll the menu.
     void nextTick(() => focusItem(focus))
   }
 }
@@ -241,8 +243,27 @@ watch(
   { flush: 'post' },
 )
 
+let releasePlacement: (() => void) | undefined
+const openMenuModel = computed(() => (open.value ? menuModel.value : null))
+watch(
+  openMenuModel,
+  (model) => {
+    releasePlacement?.()
+    const popup = menuRef.value
+    const anchor = toggleButton.value
+    releasePlacement =
+      model !== null && popup && anchor
+        ? bindPopupPlacement(popup, anchor, 'end')
+        : undefined
+  },
+  { flush: 'post' },
+)
+
 onMounted(() => document.addEventListener('click', onDocumentClick))
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+onBeforeUnmount(() => {
+  releasePlacement?.()
+  document.removeEventListener('click', onDocumentClick)
+})
 </script>
 
 <template>
@@ -282,7 +303,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       v-show="open"
       :id="menuId"
       ref="menuRef"
-      class="dropdown-menu dropdown-menu-end show"
+      class="dropdown-menu hilos-popup show"
       role="menu"
       :aria-label="LANGUAGE_MENU_COPY.menu"
       data-id="nav-language-menu"

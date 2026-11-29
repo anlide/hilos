@@ -908,13 +908,16 @@ returns focus to the opener. Within a parent modal, do not create a second
 independent modal focus trap. Shared DOM focus, scroll and dismissal effects
 live in browser-only core DOM helpers; the controller stays DOM-free and views
 use the shared helpers. The `@hilos/core/base` entry exports
-`bindPopupDismiss`, `revealPickerPanel`, `bindNarrowScreen` and
-`revealNarrowPickerPanel`. Keep the panel in the DOM
-inside the picker component so a parent modal's focus trap includes it. In a
-modal the wide panel stays inside the modal's scrolling body, so the whole
-panel is visible at once only when that body is at least as tall as the panel;
-a shorter form reaches the rest by scrolling the body. When the panel is open,
-Escape must not reach the parent modal.
+`bindPopupDismiss`, `bindPopupPlacement`, `revealPickerPanel`,
+`bindNarrowScreen` and `revealNarrowPickerPanel`. Keep the panel in the DOM
+inside the picker component so a parent modal's focus trap includes it. The
+wide panel opens at the inline start of the field. Before `revealPickerPanel`
+scrolls or moves focus, `bindPopupPlacement` tries the opposite alignment or
+shifts the panel inward when it meets the viewport or the modal body's edge.
+In a modal the wide panel stays inside the modal's scrolling body, so the
+whole panel is visible at once only when that body is at least as tall as the
+panel. A shorter form reaches the rest by scrolling the body. When the panel
+is open, Escape must not reach the parent modal.
 
 The narrow layout applies at `(max-width: 767.98px)`. `bindNarrowScreen()`
 synchronously reports the initial media-query result so the first render uses

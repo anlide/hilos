@@ -20,6 +20,7 @@ import {
   viewChild,
 } from '@angular/core'
 import {
+  bindPopupPlacement,
   HILOS_CONNECTION_STATUS_TEXT_ID,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   hilosImpersonation,
@@ -83,7 +84,7 @@ let languageMenuSeq = 0
           <div
             #menuElement
             [id]="menuId"
-            class="dropdown-menu dropdown-menu-end show"
+            class="dropdown-menu hilos-popup show"
             role="menu"
             tabindex="-1"
             [attr.aria-label]="copy.menu"
@@ -179,8 +180,10 @@ export class HilosLanguageMenu {
   private readonly menuElement =
     viewChild<ElementRef<HTMLElement>>('menuElement')
   private opening = 0
+  private releasePlacement: (() => void) | undefined
 
   constructor() {
+    this.destroyRef.onDestroy(() => this.releasePlacement?.())
     // Move focus before Angular disables the focused toggle or radio row.
     this.destroyRef.onDestroy(
       subscribeSignal(this.interaction.unavailable, (unavailable) => {
@@ -197,6 +200,7 @@ export class HilosLanguageMenu {
           active === this.toggleButton()?.nativeElement ||
           (active?.matches('[role="menuitemradio"]') && menu.contains(active))
         ) {
+          this.placeMenu()
           menu.focus()
         }
       }),
@@ -304,9 +308,32 @@ export class HilosLanguageMenu {
       return
     }
     this.open.set(true)
+    const opening = this.opening
+    // Register placement before the focus callback, including pointer opens.
+    afterNextRender(
+      () => {
+        if (
+          this.open() &&
+          this.opening === opening &&
+          this.releasePlacement === undefined
+        ) {
+          this.placeMenu()
+        }
+      },
+      { injector: this.injector },
+    )
     if (focus !== 'none') {
       this.focusAfterRender(focus)
     }
+  }
+
+  private placeMenu(): void {
+    const menu = this.menuElement()?.nativeElement
+    const anchor = this.toggleButton()?.nativeElement
+    if (!menu?.isConnected || !anchor) return
+
+    this.releasePlacement?.()
+    this.releasePlacement = bindPopupPlacement(menu, anchor, 'end')
   }
 
   private focusAfterRender(target: 'first' | 'last' | 'menu'): void {
@@ -315,6 +342,7 @@ export class HilosLanguageMenu {
       return
     }
     const opening = this.opening
+    const alreadyPlaced = this.releasePlacement !== undefined
     afterNextRender(
       () => {
         const menu = this.menuElement()?.nativeElement
@@ -329,15 +357,22 @@ export class HilosLanguageMenu {
 
         const { activeElement, body } = toggle.ownerDocument
         const unavailable = this.interaction.unavailable.get()
+        // Native disabled can drop the toggle's focus onto the body.
+        const canFocus =
+          target === 'menu'
+            ? unavailable &&
+              (activeElement === toggle || activeElement === body)
+            : !unavailable && activeElement === toggle
+        if (!canFocus) return
+
+        // Opening places the new menu before this callback. A later render
+        // can change the width of a menu that was already placed.
+        if (alreadyPlaced || this.releasePlacement === undefined) {
+          this.placeMenu()
+        }
         if (target === 'menu') {
-          // Native disabled can drop the toggle's focus onto the body.
-          if (
-            unavailable &&
-            (activeElement === toggle || activeElement === body)
-          ) {
-            menu.focus()
-          }
-        } else if (!unavailable && activeElement === toggle) {
+          menu.focus()
+        } else {
           this.focusItem(target)
         }
       },
@@ -351,6 +386,8 @@ export class HilosLanguageMenu {
     }
     this.opening += 1
     this.open.set(false)
+    this.releasePlacement?.()
+    this.releasePlacement = undefined
     if (returnFocus) {
       this.toggleButton()?.nativeElement.focus()
     }
@@ -378,9 +415,15 @@ export class HilosLanguageMenu {
     if (!this.open() || !menu?.contains(menu.ownerDocument.activeElement)) {
       return
     }
+    const opening = this.opening
     afterNextRender(
       () => {
-        if (this.open() && !menu.contains(menu.ownerDocument.activeElement)) {
+        if (
+          this.open() &&
+          this.opening === opening &&
+          !menu.contains(menu.ownerDocument.activeElement)
+        ) {
+          this.placeMenu()
           this.focusItem('first')
         }
       },

@@ -8,11 +8,13 @@ two calls would show a window filtered by a start with no end. Internal to the
 Vue view layer on purpose: it is not exported from index.ts, for the reason the
 bar is not. -->
 <script setup lang="ts" generic="R">
-import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
-import type {
-  HilosTableFacetCount,
-  HilosTableFilterView,
-  TableViewportController,
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import {
+  bindNarrowScreen,
+  bindPopupPlacement,
+  type HilosTableFacetCount,
+  type HilosTableFilterView,
+  type TableViewportController,
 } from '@hilos/core/base'
 
 import HilosDropdown from './HilosDropdown.vue'
@@ -144,8 +146,33 @@ function facetDataId(index: number): string {
 
 const rangeOpen = ref(false)
 const rangeRoot = ref<HTMLElement>()
+const rangePopup = ref<HTMLElement>()
 const fromId = useId()
 const toId = useId()
+
+watch(
+  [rangeOpen, rangeRoot, rangePopup, () => props.placement],
+  ([isOpen, anchor, popup, placement], _, onCleanup) => {
+    if (!isOpen || !anchor || !popup) return
+    if (placement === 'modal') {
+      onCleanup(bindPopupPlacement(popup, anchor, 'start'))
+      return
+    }
+
+    let releasePlacement: (() => void) | undefined
+    const releaseScreen = bindNarrowScreen((narrow) => {
+      releasePlacement?.()
+      releasePlacement = narrow
+        ? undefined
+        : bindPopupPlacement(popup, anchor, 'start')
+    })
+    onCleanup(() => {
+      releaseScreen()
+      releasePlacement?.()
+    })
+  },
+  { flush: 'post' },
+)
 
 const bounds = computed(() => {
   const value = props.view.value
@@ -290,7 +317,11 @@ function onToggle(event: Event): void {
     >
       {{ rangeLabel }}
     </button>
-    <div v-show="rangeOpen" class="dropdown-menu show p-3">
+    <div
+      v-show="rangeOpen"
+      ref="rangePopup"
+      class="dropdown-menu hilos-popup show p-3"
+    >
       <label :for="fromId" class="form-label small mb-1">From</label>
       <input
         :id="fromId"
