@@ -219,6 +219,7 @@ type CartFocus =
   | CartRowFocus
   | { readonly voucherRemove: HTMLButtonElement }
   | { readonly checkout: HTMLAnchorElement }
+  | { readonly applyVoucher: HTMLButtonElement }
 
 interface CartContentsProps {
   readonly cart: CartSnapshot
@@ -226,7 +227,7 @@ interface CartContentsProps {
   readonly onApplyVoucher: () => void
 }
 
-/** Render the accepted snapshot and return focus when it removes a focused row. */
+/** Render the accepted snapshot and restore focus when an update removes its target. */
 class CartContents extends Component<CartContentsProps> {
   private readonly list = createRef<HTMLUListElement>()
   private readonly empty = createRef<HTMLDivElement>()
@@ -252,6 +253,14 @@ class CartContents extends Component<CartContentsProps> {
       )
     if (checkout && checkout.ownerDocument.activeElement === checkout) {
       return { checkout }
+    }
+
+    const applyVoucher = this.applyVoucher.current
+    if (
+      applyVoucher &&
+      applyVoucher.ownerDocument.activeElement === applyVoucher
+    ) {
+      return { applyVoucher }
     }
 
     const list = this.list.current
@@ -304,7 +313,19 @@ class CartContents extends Component<CartContentsProps> {
       const { activeElement, body } = checkout.ownerDocument
       if (activeElement?.isConnected && activeElement !== body) return
 
-      fallback?.focus()
+      const target = this.applyVoucher.current ?? fallback
+      target?.focus()
+      return
+    }
+
+    if ('applyVoucher' in focus) {
+      const { applyVoucher } = focus
+      if (!fallback || applyVoucher.isConnected) return
+
+      const { activeElement, body } = applyVoucher.ownerDocument
+      if (activeElement?.isConnected && activeElement !== body) return
+
+      fallback.focus()
       return
     }
 
@@ -321,6 +342,9 @@ class CartContents extends Component<CartContentsProps> {
     const { cart, onEdit, onApplyVoucher } = this.props
     const ownerKind = cart.userId === null ? 'guest' : 'account'
     const owner = cartIdentity(cart)
+    const nothingToBuy = cart.lines.every(
+      (line) => line.availableQuantity === 0,
+    )
 
     return (
       <>
@@ -394,13 +418,22 @@ class CartContents extends Component<CartContentsProps> {
                     </div>
                   </dl>
                   <div ref={this.checkoutActions} className="d-grid gap-2">
-                    <HilosLink
-                      to="/checkout"
-                      className="btn btn-primary"
-                      data-id="shop-cart-checkout"
-                    >
-                      Checkout
-                    </HilosLink>
+                    {nothingToBuy ? (
+                      <p
+                        className="small text-body-secondary text-center mb-0"
+                        data-id="shop-cart-unavailable"
+                      >
+                        Nothing in your cart can be bought right now
+                      </p>
+                    ) : (
+                      <HilosLink
+                        to="/checkout"
+                        className="btn btn-primary"
+                        data-id="shop-cart-checkout"
+                      >
+                        Checkout
+                      </HilosLink>
+                    )}
                     <button
                       ref={this.applyVoucher}
                       key={owner}

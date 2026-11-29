@@ -48,6 +48,14 @@ const cart: CartSnapshot = {
   total: '751',
 }
 
+const unavailableCart: CartSnapshot = {
+  ...cart,
+  lines: [{ ...cart.lines[0]!, availableQuantity: 0, lineTotal: '0' }],
+  itemsTotal: '0',
+  voucher: { id: 25, code: 'SAVE25', active: true, discount: '0' },
+  total: '0',
+}
+
 let root: Root | undefined
 
 beforeEach(async () => {
@@ -118,14 +126,8 @@ it('drops the voucher line once the voucher is taken off', async () => {
   ])
 })
 
-it('shows the total it was sent even when nothing is left to pay', async () => {
-  await answer({
-    ...cart,
-    lines: [{ ...cart.lines[0]!, availableQuantity: 0, lineTotal: '0' }],
-    itemsTotal: '0',
-    voucher: { id: 25, code: 'SAVE25', active: true, discount: '0' },
-    total: '0',
-  })
+it('replaces Checkout with an availability message and keeps the voucher button', async () => {
+  await answer(unavailableCart)
 
   expect(summary()).toEqual([
     ['Items', '₴0'],
@@ -133,10 +135,61 @@ it('shows the total it was sent even when nothing is left to pay', async () => {
     ['Delivery', 'to a parcel locker, free'],
     ['Total', '₴0'],
   ])
+  expect(document.querySelector('[data-id="shop-cart-checkout"]')).toBeNull()
+  expect(
+    document.querySelector('[data-id="shop-cart-unavailable"]')?.textContent,
+  ).toBe('Nothing in your cart can be bought right now')
+  expect(
+    document.querySelector('[data-id="cart-voucher-apply-open"]')?.textContent,
+  ).toBe('Apply another voucher')
+})
+
+it('offers Checkout when the voucher covers the total for an available item', async () => {
+  await answer({
+    ...cart,
+    voucher: { id: 25, code: 'SAVE25', active: true, discount: '1002' },
+    total: '0',
+  })
+
   const checkout = document.querySelector('[data-id="shop-cart-checkout"]')
   expect(checkout?.getAttribute('href')).toBe('/checkout')
-  expect(checkout?.hasAttribute('disabled')).toBe(false)
-  expect(checkout?.getAttribute('aria-disabled')).toBeNull()
+  expect(document.querySelector('[data-id="shop-cart-unavailable"]')).toBeNull()
+})
+
+it('brings Checkout back when an item becomes available again', async () => {
+  await answer(unavailableCart)
+  expect(document.querySelector('[data-id="shop-cart-checkout"]')).toBeNull()
+
+  await answer(cart)
+
+  const checkout = document.querySelector('[data-id="shop-cart-checkout"]')
+  expect(checkout?.getAttribute('href')).toBe('/checkout')
+  expect(document.querySelector('[data-id="shop-cart-unavailable"]')).toBeNull()
+})
+
+it('moves focus from Checkout through the voucher button to Go shopping', async () => {
+  await answer(cart)
+  const checkout = document.querySelector<HTMLAnchorElement>(
+    '[data-id="shop-cart-checkout"]',
+  )
+  checkout?.focus()
+  expect(document.activeElement).toBe(checkout)
+
+  await answer(unavailableCart)
+
+  expect(document.activeElement).toBe(
+    document.querySelector('[data-id="cart-voucher-apply-open"]'),
+  )
+
+  await answer({
+    ...unavailableCart,
+    lines: [],
+    voucher: null,
+  })
+
+  expect(document.activeElement).toBe(
+    document.querySelector('[data-id="shop-cart-go-shopping"]'),
+  )
 })
 
 it('links Checkout to /checkout for a guest and for an account', async () => {

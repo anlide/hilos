@@ -306,7 +306,10 @@ What a buyer sees:
   name leading to the product, price each and the line's total — then
   "Items", "Delivery" — "to a parcel locker, free" — and "Total", and under
   them "Checkout", which opens [the checkout page](#checkout), for a guest
-  too. "−" and "+" change a quantity by one, without a window; the number
+  too. When none of the lines can be had, "Nothing in your cart can be bought
+  right now" — the checkout page's own words — stands in place of "Checkout",
+  and "Checkout" comes back by itself once a line is in stock again.
+  "−" and "+" change a quantity by one, without a window; the number
   opens a "Quantity" window for an exact one; "Remove" takes a line out,
   without a window; a unique piece shows "1 · one of a kind" instead of a
   quantity. An empty cart says "Your cart is empty" and "Add something from
@@ -374,7 +377,8 @@ What people see:
   opens a window with "Voucher code", "Codes are not case-sensitive." and "One
   voucher per order. A new one replaces the one already applied."; the window
   closes on the server's answer, and a refused code stays in the field with
-  the server's words above it.
+  the server's words above it. "Apply voucher" stays when nothing in the cart
+  can be bought: the voucher waits there until something is in stock again.
 - **Shop administration**: `/hilos/vouchers` — "Vouchers", entered from
   its card in the "Shop administration" section, "Discount codes buyers enter
   in the cart."; administrators only. A live table of "Code", "Discount" and
