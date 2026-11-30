@@ -72,6 +72,7 @@ use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Database\Schema\SetTree;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ServiceKeyCatalogValidator;
 use Hilos\Notification\Delivery\AbstractDeliveryChannel;
 use Hilos\Notification\Delivery\AbstractDeliveryChannelAgent;
 use Hilos\Notification\Delivery\DeliveryChannelRegistry;
@@ -239,6 +240,7 @@ final class TopologyValidator
             Hilos::catalogConstantOf($hilosClass, self::SECTION_PAGE_CATALOG),
             $errors,
         );
+        $errors = [...$errors, ...new ServiceKeyCatalogValidator()->errors($hilosClass)];
 
         if ($errors !== []) {
             throw InvalidTopologyException::forErrors($hilosClass, $errors);

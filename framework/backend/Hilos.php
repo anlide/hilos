@@ -90,6 +90,7 @@ use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Fs\Context\FsContext;
 use Hilos\I18n\AvailableLanguagesAudience;
 use Hilos\I18n\TabLanguageReassessment;
+use Hilos\Integrations\ServiceKey\ServiceKeyCatalogStub;
 use Hilos\Mail\HilosMailer;
 use Hilos\Moderation\ModerationKind;
 use Hilos\Moderation\ModerationKindDirectory;
@@ -151,6 +152,9 @@ abstract class Hilos implements TruthSourceOwner
 
     /** @var class-string<CatalogProviderInterface> LLM profile catalog provider class; the router folds it over the built-in profiles. */
     protected const string LLM_PROFILE_CATALOG = LlmProfileCatalogStub::class;
+
+    /** @var class-string<CatalogProviderInterface> Service key catalog provider class (HIL-2440). */
+    protected const string SERVICE_KEY_CATALOG = ServiceKeyCatalogStub::class;
 
     /**
      * Optional runtime override source of the project's own LLM profiles (e.g. admin settings).
@@ -664,6 +668,14 @@ abstract class Hilos implements TruthSourceOwner
     public static function oauthProviderDirectoryClass(): string
     {
         return static::appClass()::OAUTH_PROVIDER_DIRECTORY;
+    }
+
+    /**
+     * @return class-string<CatalogProviderInterface> Active project's service key catalog provider
+     */
+    public static function serviceKeyCatalogClass(): string
+    {
+        return static::appClass()::SERVICE_KEY_CATALOG;
     }
 
     /**

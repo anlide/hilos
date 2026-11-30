@@ -140,7 +140,7 @@ does not read its mirror or wait for `page_response`.
 
 Integrations is a Mode-1 section that the project activates
 (not in the code yet — HIL-2441). The framework owns the catalog to which
-the project contributes its service keys (not in the code yet — HIL-2440).
+the project contributes its service keys.
 It provides the Service keys table (not in the code yet — HIL-2442).
 It also owns the dialog and actions to set or replace a key (not in the code yet — HIL-2444).
 Reset has its own framework dialog and action (not in the code yet — HIL-2445).

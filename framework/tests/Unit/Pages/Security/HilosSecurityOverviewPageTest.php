@@ -102,6 +102,7 @@ final class HilosSecurityOverviewPageTest extends TestCase
             [HilosDbContext::oauthProviders, $providers],
             [HilosDbContext::settings, $settings],
         ]);
+        $this->storeProvider('oauth:custom', '', true);
     }
 
     protected function tearDown(): void
@@ -204,7 +205,7 @@ final class HilosSecurityOverviewPageTest extends TestCase
             $overview->oauthConfiguredCount,
         );
         $serialized = json_encode($overview->toArray(), JSON_THROW_ON_ERROR);
-        foreach (['env-client', 'env-secret', 'stored-client', 'recipe-client', 'recipe-secret', 'clientSecret', 'clientId'] as $secret) {
+        foreach (['env-client', 'env-secret', 'stored-client', 'recipe-client', 'clientSecret', 'clientId'] as $secret) {
             self::assertStringNotContainsString($secret, $serialized);
         }
     }
@@ -405,12 +406,12 @@ final class SecurityOverviewTestProviders extends OAuthProviderDirectory
     {
         return [
             'oauth:google' => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GOOGLE, 'Empty preset'),
-            'oauth:partial' => self::recipe('oauth:partial', 'Partial recipe', 'recipe-client', ''),
+            'oauth:partial' => self::recipe('oauth:partial', 'Partial recipe', 'recipe-client'),
             'oauth:github' => OAuthProviderDescriptor::fromPreset(
                 OAuthProviderPreset::GITHUB, 'Env provider', EnvConstants::MAIL_SMTP_USERNAME, EnvConstants::MAIL_SMTP_PASSWORD,
             ),
-            'oauth:stored' => self::recipe('oauth:stored', 'Stored provider', '', ''),
-            'oauth:custom' => self::recipe('oauth:custom', 'Custom recipe', 'recipe-client', 'recipe-secret'),
+            'oauth:stored' => self::recipe('oauth:stored', 'Stored provider', ''),
+            'oauth:custom' => self::recipe('oauth:custom', 'Custom recipe', 'recipe-client'),
         ];
     }
 
@@ -418,13 +419,12 @@ final class SecurityOverviewTestProviders extends OAuthProviderDirectory
      * @param string $key Provider key
      * @param string $label Provider label
      * @param string $clientId Recipe client id
-     * @param string $secret Recipe client secret
-     * @return OAuthProviderDescriptor Hand-built provider descriptor
+     * @return OAuthProviderDescriptor Hand-built provider descriptor with no recipe secret
      */
-    private static function recipe(string $key, string $label, string $clientId, string $secret): OAuthProviderDescriptor
+    private static function recipe(string $key, string $label, string $clientId): OAuthProviderDescriptor
     {
         return OAuthProviderDescriptor::fromRecipe(new OAuthProviderConfig(
-            key: $key, clientId: $clientId, clientSecret: $secret,
+            key: $key, clientId: $clientId, clientSecret: '',
             authorizeUrl: 'https://provider.example/authorize', tokenUrl: 'https://provider.example/token',
             userInfoUrl: 'https://provider.example/userinfo', scope: 'profile', redirectUri: '',
             subjectKey: 'sub', emailKey: 'email', nameKey: 'name',

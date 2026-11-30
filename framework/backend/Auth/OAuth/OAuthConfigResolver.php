@@ -27,6 +27,7 @@ use Hilos\Hilos;
  * The client secret is resolved to its source and its set/not-set state only
  * ({@see resolve()}); the one method that hands its value out builds the configuration
  * the exchange runs on ({@see providerConfig()}), which never travels to a browser.
+ * Its value comes only from the provider row or env, never from a recipe.
  *
  * Nothing here is cached. A registry is built from the rows as they are at the moment of
  * the build, so a changed credential is in force on the next sign-in, on every node. The
@@ -148,8 +149,8 @@ final class OAuthConfigResolver
         $recipe = $descriptor->recipeConfig();
 
         [, $clientId] = $this->pick($row?->clientId, $descriptor->envClientIdKey, $recipe->clientId);
-        $clientSecret = $row?->readClientSecret() ?? $this->envValue($descriptor->envClientSecretKey) ?? $recipe->clientSecret;
-        if ($clientId === '' || $clientSecret === '') {
+        $clientSecret = $row?->readClientSecret() ?? $this->envValue($descriptor->envClientSecretKey);
+        if ($clientId === '' || $clientSecret === null || $clientSecret === '') {
             return null;
         }
         [, $scope] = $this->pick($row?->scope, null, $recipe->scope);
@@ -207,6 +208,10 @@ final class OAuthConfigResolver
         OAuthConfigField $field,
         ?OAuthProvider $row,
     ): ResolvedOAuthConfig {
+        if ($field === OAuthConfigField::CLIENT_SECRET) {
+            return $this->secretState($descriptor, $row);
+        }
+
         $recipe = $descriptor->recipeConfig();
 
         return match ($field) {
@@ -217,7 +222,6 @@ final class OAuthConfigResolver
                 $recipe->clientId,
             ),
             OAuthConfigField::SCOPE => $this->layered($field->value, $row?->scope, null, $recipe->scope),
-            OAuthConfigField::CLIENT_SECRET => $this->secretState($descriptor, $row, $recipe),
         };
     }
 
@@ -295,7 +299,6 @@ final class OAuthConfigResolver
      *
      * @param OAuthProviderDescriptor $descriptor Provider the secret belongs to
      * @param ?OAuthProvider $row The provider's row, or null when it has none
-     * @param OAuthProviderConfig $recipe The provider's recipe
      * @return ResolvedOAuthConfig Source and set/not-set state, value always null
      * @throws DatabaseException When the secret lookup query fails
      * @throws EnvException When the env variable value is invalid for its type
@@ -303,7 +306,6 @@ final class OAuthConfigResolver
     private function secretState(
         OAuthProviderDescriptor $descriptor,
         ?OAuthProvider $row,
-        OAuthProviderConfig $recipe,
     ): ResolvedOAuthConfig {
         $field = OAuthConfigField::CLIENT_SECRET->value;
         if ($row?->hasClientSecret() === true) {
@@ -313,7 +315,7 @@ final class OAuthConfigResolver
             return new ResolvedOAuthConfig($field, OAuthConfigSource::ENV, null, true);
         }
 
-        return new ResolvedOAuthConfig($field, OAuthConfigSource::DEFAULT, null, $recipe->clientSecret !== '');
+        return new ResolvedOAuthConfig($field, OAuthConfigSource::DEFAULT, null, false);
     }
 
     /**

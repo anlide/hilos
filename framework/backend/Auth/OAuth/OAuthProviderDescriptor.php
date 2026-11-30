@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Auth\OAuth;
 
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Environment\Exception\EnvException;
 
@@ -63,14 +64,15 @@ final readonly class OAuthProviderDescriptor
     /**
      * Declares a provider by a recipe the project built itself.
      *
-     * The recipe's client id, secret and scope are its lowest layer: what the
-     * administrator enters, and then env, win over them.
+     * The recipe's client id and scope are its lowest layer. A client secret
+     * comes from env or Integrations.
      *
      * @param OAuthProviderConfig $recipe Hand-built recipe; its key is the provider key
      * @param string $label Human provider name shown on the admin screens
      * @param EnvConstants|string|null $envClientIdKey Env variable carrying the client id, or null for none
      * @param EnvConstants|string|null $envClientSecretKey Env variable carrying the client secret, or null for none
      * @return self Descriptor under the recipe's key
+     * @throws InvalidArgumentException When the recipe carries a client secret
      */
     public static function fromRecipe(
         OAuthProviderConfig $recipe,
@@ -78,6 +80,12 @@ final readonly class OAuthProviderDescriptor
         EnvConstants|string|null $envClientIdKey = null,
         EnvConstants|string|null $envClientSecretKey = null,
     ): self {
+        if ($recipe->clientSecret !== '') {
+            throw new InvalidArgumentException(
+                "OAuth provider '{$recipe->key}': a hand-built recipe carries no client secret; keep it in env or set it in Integrations",
+            );
+        }
+
         return new self($recipe->key, $label, null, $recipe, $envClientIdKey, $envClientSecretKey);
     }
 

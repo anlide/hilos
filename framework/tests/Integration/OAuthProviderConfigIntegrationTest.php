@@ -473,14 +473,14 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
             putenv(self::CLIENT_ID_ENV->name . '=');
             putenv(self::CLIENT_SECRET_ENV->name . '=');
         }
-        [$recipeClientId, $recipeSecret, $recipeScope] = $useRecipe
-            ? ['recipe-client', 'recipe-secret', 'profile']
-            : ['', '', ''];
+        [$recipeClientId, $recipeScope] = $useRecipe
+            ? ['recipe-client', 'profile']
+            : ['', ''];
         $descriptor = OAuthProviderDescriptor::fromRecipe(
             new OAuthProviderConfig(
                 key: OAuthProviderPreset::GITHUB->value,
                 clientId: $recipeClientId,
-                clientSecret: $recipeSecret,
+                clientSecret: '',
                 authorizeUrl: 'https://example.test/authorize',
                 tokenUrl: 'https://example.test/token',
                 userInfoUrl: 'https://example.test/userinfo',
@@ -524,7 +524,6 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
         foreach ($snapshot->rows as $snapshotRow) {
             self::assertNotContains('admin-secret', $snapshotRow->toArray());
             self::assertNotContains('env-secret', $snapshotRow->toArray());
-            self::assertNotContains('recipe-secret', $snapshotRow->toArray());
             if ($snapshotRow->field === $field->value) {
                 self::assertSame('db', $snapshotRow->source);
                 self::assertSame($value, $snapshotRow->defaultValue);
@@ -581,7 +580,7 @@ final class OAuthProviderConfigIntegrationTest extends FrameworkIntegrationTestC
             'scope recipe' => [OAuthConfigField::SCOPE, true, true, OAuthConfigSource::DEFAULT, 'profile', true],
             'scope empty' => [OAuthConfigField::SCOPE, true, false, OAuthConfigSource::DEFAULT, '', false],
             'secret env' => [OAuthConfigField::CLIENT_SECRET, true, true, OAuthConfigSource::ENV, null, true],
-            'secret recipe' => [OAuthConfigField::CLIENT_SECRET, false, true, OAuthConfigSource::DEFAULT, null, true],
+            'secret not set with recipe defaults' => [OAuthConfigField::CLIENT_SECRET, false, true, OAuthConfigSource::DEFAULT, null, false],
             'secret empty' => [OAuthConfigField::CLIENT_SECRET, false, false, OAuthConfigSource::DEFAULT, null, false],
         ];
     }

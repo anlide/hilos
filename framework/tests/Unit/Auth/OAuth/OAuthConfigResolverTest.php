@@ -203,8 +203,8 @@ final class OAuthConfigResolverTest extends TestCase
         self::assertTrue($secret->isSet);
     }
 
-    /** Empty credential env values let a populated recipe answer, including its secret state. */
-    public function testDefaultReaderSkipsEmptyEnvAndUsesRecipeForEveryField(): void
+    /** Empty env values leave recipe defaults in place, except that a recipe never supplies a secret. */
+    public function testDefaultReaderUsesRecipeOnlyForNonSecretFields(): void
     {
         putenv(self::CLIENT_ID_ENV->name . '=');
         putenv(self::CLIENT_SECRET_ENV->name . '=');
@@ -216,16 +216,16 @@ final class OAuthConfigResolverTest extends TestCase
         );
 
         foreach ([
-            [OAuthConfigField::CLIENT_ID, 'recipe-client'],
-            [OAuthConfigField::SCOPE, 'profile'],
-            [OAuthConfigField::CLIENT_SECRET, null],
-        ] as [$field, $value]) {
+            [OAuthConfigField::CLIENT_ID, 'recipe-client', true],
+            [OAuthConfigField::SCOPE, 'profile', true],
+            [OAuthConfigField::CLIENT_SECRET, null, false],
+        ] as [$field, $value, $isSet]) {
             $resolved = $this->resolver()->resolveDefault($descriptor, $field);
 
             self::assertSame($field->value, $resolved->field);
             self::assertSame(OAuthConfigSource::DEFAULT, $resolved->source);
             self::assertSame($value, $resolved->value);
-            self::assertTrue($resolved->isSet);
+            self::assertSame($isSet, $resolved->isSet);
         }
     }
 
@@ -293,7 +293,7 @@ final class OAuthConfigResolverTest extends TestCase
     }
 
     /**
-     * @return OAuthProviderDescriptor A provider Hilos ships no preset for, with its whole pair in its recipe
+     * @return OAuthProviderDescriptor A custom provider with client id and scope defaults, secret from env
      */
     public static function handBuilt(): OAuthProviderDescriptor
     {
@@ -301,7 +301,7 @@ final class OAuthConfigResolverTest extends TestCase
             new OAuthProviderConfig(
                 key: self::HAND_BUILT_KEY,
                 clientId: 'recipe-client',
-                clientSecret: 'recipe-secret',
+                clientSecret: '',
                 authorizeUrl: 'https://acme.example/authorize',
                 tokenUrl: 'https://acme.example/token',
                 userInfoUrl: 'https://acme.example/userinfo',
@@ -312,6 +312,7 @@ final class OAuthConfigResolverTest extends TestCase
                 nameKey: 'name',
             ),
             'Acme',
+            envClientSecretKey: self::CLIENT_SECRET_ENV,
         );
     }
 }

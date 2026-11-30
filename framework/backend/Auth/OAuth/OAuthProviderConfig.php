@@ -12,13 +12,14 @@ namespace Hilos\Auth\OAuth;
  * pair, the requested scope, the SPA callback the provider redirects to, and the
  * field map naming the subject/email/name keys in the userinfo payload.
  *
- * {@see OAuthConfigResolver} builds these from the project's directory: the client id,
- * the client secret and the scope come from what the administrator entered, then from
- * env, then from the recipe; the callback is the application's one return address
- * (HIL-286). The secret is write-only from the admin's side - it is stored, replaced and
- * erased there, never read back to a browser - and this object, which carries it to the
- * token exchange, is never synced to any client. A project that needs a provider Hilos
- * ships no preset for builds one of these by hand as its recipe.
+ * {@see OAuthConfigResolver} builds these from the project's directory. A stored client
+ * id takes precedence over env and the recipe. Scope comes from the stored override or
+ * the recipe. The client secret comes from the provider row or env. The callback is the
+ * application's shared return address (HIL-286).
+ *
+ * The admin can store, replace or erase the secret. This object carries the value to the
+ * token exchange and stays on the server. A project can build a recipe for a custom
+ * provider by leaving its client secret empty.
  */
 final readonly class OAuthProviderConfig
 {

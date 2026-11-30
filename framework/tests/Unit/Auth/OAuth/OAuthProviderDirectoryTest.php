@@ -9,6 +9,7 @@ use Hilos\Auth\OAuth\OAuthProviderConfig;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
+use Hilos\Core\Exception\InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -47,6 +48,28 @@ final class OAuthProviderDirectoryTest extends TestCase
     public function testAnUndeclaredProviderIsUnknown(): void
     {
         self::assertNull(ProjectTestOAuthProviderDirectory::get('oauth:gitlab'));
+    }
+
+    public function testAHandBuiltRecipeDoesNotCarryAClientSecret(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(
+            "OAuth provider 'oauth:custom': a hand-built recipe carries no client secret; keep it in env or set it in Integrations",
+        );
+
+        OAuthProviderDescriptor::fromRecipe(new OAuthProviderConfig(
+            key: 'oauth:custom',
+            clientId: 'test-client',
+            clientSecret: 'test-client-secret',
+            authorizeUrl: 'https://provider.example/authorize',
+            tokenUrl: 'https://provider.example/token',
+            userInfoUrl: 'https://provider.example/userinfo',
+            scope: 'profile',
+            redirectUri: '',
+            subjectKey: 'sub',
+            emailKey: 'email',
+            nameKey: 'name',
+        ), 'Custom provider');
     }
 
     public function testKnownPresetNamesResolveToTheirDescriptors(): void

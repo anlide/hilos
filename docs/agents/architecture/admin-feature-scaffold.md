@@ -875,8 +875,10 @@ contract, and the detailed behavior stays in [moderation.md](moderation.md).
 The project registers the framework's Integrations section and mounts its
 Overview page (not in the code yet — HIL-2441). The activation recipe specifies
 the registration order and whether the project needs a `Hilos::FEATURES` entry
-(not in the code yet — HIL-2441). Declare the project's own service keys in
-the shared catalog alongside the framework's keys (not in the code yet — HIL-2440).
+(not in the code yet — HIL-2441). To declare project service keys, define a
+catalog provider that extends the framework's entries with
+`array_replace(ServiceKeyCatalogStub::getCatalog(), [...])` and set
+`SERVICE_KEY_CATALOG` on the project's Hilos facade.
 For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)

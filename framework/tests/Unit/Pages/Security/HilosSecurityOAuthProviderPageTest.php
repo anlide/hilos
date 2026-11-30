@@ -107,6 +107,8 @@ final class HilosSecurityOAuthProviderPageTest extends TestCase
 
     public function testCustomRecipeUsesThePageDirectorySeamAndIgnoresTableStyleParams(): void
     {
+        putenv(EnvConstants::MAIL_SMTP_PASSWORD->name . '=env-secret');
+
         self::assertNull(Hilos::oauthProviderDirectoryClass()::get('oauth:custom'));
         $this->assertFirstHead(['providerId' => 'custom', 'search' => 'no-match', 'limit' => '1'], [
             'providerKey' => 'oauth:custom', 'label' => 'Project identity', 'configured' => true, 'missingFields' => 0,
@@ -162,6 +164,7 @@ final class HilosSecurityOAuthProviderPageTest extends TestCase
 
     public function testViewerReceivesTheSameNonpersonalHeadAndNullForAnUnknownProvider(): void
     {
+        putenv(EnvConstants::MAIL_SMTP_PASSWORD->name . '=env-secret');
         ProviderPageTestHilos::initBrowser(new ProviderPageTestBrowser(viewer: true));
         $this->assertFirstHead(['providerId' => 'custom'], [
             'providerKey' => 'oauth:custom', 'label' => 'Project identity', 'configured' => true, 'missingFields' => 0,
@@ -250,7 +253,7 @@ final class HilosSecurityOAuthProviderPageTest extends TestCase
         $wire = $frame->data->data->toArray();
         self::assertSame($wire, PageResponseSignalData::fromArray($wire)->toArray());
         $serialized = json_encode($wire, JSON_THROW_ON_ERROR);
-        foreach (['env-client', 'env-secret', 'stored-client', 'recipe-client', 'recipe-secret', 'clientId', 'clientSecret'] as $credential) {
+        foreach (['env-client', 'env-secret', 'stored-client', 'recipe-client', 'clientId', 'clientSecret'] as $credential) {
             self::assertStringNotContainsString($credential, $serialized);
         }
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -317,25 +320,29 @@ final class ProviderPageTestDirectory extends OAuthProviderDirectory
             OAuthProviderPreset::GOOGLE->value => OAuthProviderDescriptor::fromPreset(
                 OAuthProviderPreset::GOOGLE, 'Company sign-in', EnvConstants::MAIL_SMTP_USERNAME, EnvConstants::MAIL_SMTP_PASSWORD,
             ),
-            'oauth:custom' => self::recipe('oauth:custom', 'Project identity', 'recipe-secret'),
-            'oauth:partial' => self::recipe('oauth:partial', 'Partial recipe', ''),
+            'oauth:custom' => self::recipe('oauth:custom', 'Project identity', EnvConstants::MAIL_SMTP_PASSWORD),
+            'oauth:partial' => self::recipe('oauth:partial', 'Partial recipe'),
         ]);
     }
 
     /**
      * @param string $key Provider key
      * @param string $label Provider label
-     * @param string $secret Recipe secret, empty for an incomplete pair
+     * @param ?EnvConstants $envClientSecretKey Env variable carrying the secret, or null for none
      * @return OAuthProviderDescriptor Hand-built provider with a default client id
      */
-    private static function recipe(string $key, string $label, string $secret): OAuthProviderDescriptor
+    private static function recipe(
+        string $key,
+        string $label,
+        ?EnvConstants $envClientSecretKey = null,
+    ): OAuthProviderDescriptor
     {
         return OAuthProviderDescriptor::fromRecipe(new OAuthProviderConfig(
-            key: $key, clientId: 'recipe-client', clientSecret: $secret,
+            key: $key, clientId: 'recipe-client', clientSecret: '',
             authorizeUrl: 'https://provider.example/authorize', tokenUrl: 'https://provider.example/token',
             userInfoUrl: 'https://provider.example/userinfo', scope: 'profile', redirectUri: '',
             subjectKey: 'sub', emailKey: 'email', nameKey: 'name',
-        ), $label);
+        ), $label, envClientSecretKey: $envClientSecretKey);
     }
 }
 

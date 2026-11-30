@@ -12,8 +12,7 @@ outside service. Passwords, tokens, API keys, private keys and client secrets
 qualify. In a username/password pair, the username is a service key too. For
 example, the mail channel already treats the SMTP username as a secret field.
 
-These are the keys in use today. One catalog lists them
-(not in the code yet — HIL-2440).
+The shared catalog lists these keys when the project has their consumers.
 
 | Key | Outside service | Section that uses it |
 |---|---|---|
@@ -48,16 +47,27 @@ Scope. The browser uses `VAPID_PUBLIC` to subscribe to push notifications.
 
 ## Who Declares A Key
 
+The framework's `ServiceKeyCatalogStub` declares keys by environment variable
+name. Each entry has a `label` and a `service`. A framework entry uses `use`
+to name its framework consumer. A project entry can use `page` to name the
+page that uses the key. The section address carries the page key alone. At
+startup, validation checks that the project serves the page and gives it a
+label in the page catalog. It also rejects pages that only host actions. The
+project is responsible for opening the address from the page key. When the
+address needs a route parameter, the browser shows the label as plain text,
+as it does for dashboard cards. The page's view supplies the context it needs
+after navigation, just as when opened from the menu.
+
+An entry can declare at most one of `use` and `page`. A project adds its own
+entries with `array_replace(ServiceKeyCatalogStub::getCatalog(), [...])` in
+its catalog provider and sets `SERVICE_KEY_CATALOG` on its Hilos facade.
+
 The project's [OAuth provider directory](../../../framework/backend/Auth/OAuth/OAuthProviderDirectory.php)
-already defines which providers it offers. In the shared catalog, the framework
-declares its keys and the project declares its own (not in the code yet — HIL-2440).
-The directory contributes one `Client secret · <provider>` row per provider
-(not in the code yet — HIL-2440). The provider declaration's
+contributes one `Client secret · <provider>` row per provider. The provider declaration's
 `envClientSecretKey` supplies the row's env source as a project variable name
-or an env catalog constant, and `null` leaves the row without an env source
-(not in the code yet — HIL-2440). Treat `OAUTH_<P>_CLIENT_SECRET` as a demo
-naming example only. Count the credential once under its provider, without
-a second row for the variable (not in the code yet — HIL-2440).
+or an env catalog constant, and `null` leaves the row without an env source.
+`OAUTH_<P>_CLIENT_SECRET` is an example of a demo's naming convention. The
+catalog lists the credential once under its provider.
 
 Per-provider keys for the outside model belong to HIL-2332. The connector
 registry owns connector keys under HIL-203. Billing declares its payment
@@ -69,12 +79,18 @@ Never send the stored or resolved value to a browser, even in part. This applies
 to every screen, table row and socket reply. Integrations shows whether the
 key is set and where it comes from (not in the code yet — HIL-2442).
 
+Keep service key values in env or the key owner's storage.
 Declare the env variable a key rests on as `sensitive` in the environment
 catalog. Daemon may show “set · N chars” or “not set”. See
 [What Never Leaves A Node](daemon-section.md#what-never-leaves-a-node).
 The two SMTP usernames, `MAIL_SMTP_USERNAME` and
-`WATCHDOG_ALERT_SMTP_USERNAME`, still lack that declaration. Mark both
-`sensitive` (not in the code yet — HIL-2440).
+`WATCHDOG_ALERT_SMTP_USERNAME`, are marked `sensitive`.
+At startup, topology validation checks the project's final environment catalog,
+including overrides. Every env variable named by a service key or an OAuth
+client secret must be declared there with `sensitive` set to `true` and `type`
+set to `string`. Omit `default_value` or set it to `''`. When `default_value`
+is omitted, leave `throw_if_missing` unset or set it to `false`. Startup
+rejects `null` and nonempty default values.
 
 A key is never a settings row. The Settings table sends those rows to the
 browser, and the `Setting` entity opts its table into the change log.
@@ -105,10 +121,10 @@ source. See [OAuthConfigResolver.php](../../../framework/backend/Auth/OAuth/OAut
 
 A hand-built recipe supplies the provider's endpoints and defaults for Client
 ID and Scope below env, and the provider declaration rejects a non-empty
-recipe secret with a reason directing the project to env or Integrations
-(not in the code yet — HIL-2440). A secret in code lives in the repository,
-requires a deployment to rotate, and would return when an administrator
-resets the override.
+recipe secret with a reason directing the project to env or Integrations.
+Startup reports that refusal alongside the other topology errors.
+A secret in code lives in the repository, requires a deployment to rotate,
+and would return when an administrator resets the override.
 
 On one node, show simply “Set” or “Not set” alongside the source. When only
 some nodes supply an env key, show “Set on N of M nodes” and link to the

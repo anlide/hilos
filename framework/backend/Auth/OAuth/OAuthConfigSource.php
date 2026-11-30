@@ -11,7 +11,7 @@ namespace Hilos\Auth\OAuth;
  * ({@see DB} - the provider's row, or the settings row of the shared return address)
  * wins over the {@see ENV} value, and {@see DEFAULT} is the recipe's own value for a
  * field neither of them sets. For the client secret the value is never exposed;
- * {@see DEFAULT} then reads as "not set" unless the project's own recipe carries one.
+ * {@see DEFAULT} always reads as "not set".
  */
 enum OAuthConfigSource: string
 {
