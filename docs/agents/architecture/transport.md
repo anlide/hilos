@@ -151,8 +151,9 @@ somebody notices, the type is not of this class.
 **Reliable frame (`reliable`).** The sender needs the frame to arrive and has
 nothing to do with an answer.
 
-- The session numbers the frame, and the receiving master acknowledges it
-  (not in the code yet — HIL-2353).
+- `PeerSession` numbers outgoing payloads and records the last position accepted.
+  The peer link carries those numbers and receipts between the masters
+  (not in the code yet — HIL-2354).
 - A link that was cut and dialed again carries what was not acknowledged, so
   the frame arrives once and in order within the session
   (not in the code yet — HIL-2354).
@@ -220,14 +221,15 @@ than its peers noticed the silence arrives as a replaced link.
 
 **Numbers and acknowledgments.**
 
-- The session numbers every reliable control frame, the receiving master
-  acknowledges what it took, and the acknowledgment rides on the frames going
-  the other way
-  (not in the code yet — HIL-2353).
-- An acknowledgment means "the receiving master accepted the frame into the
-  session" and nothing else: it is not *delivered*, it changes no outcome, and
-  its only effect is to free the sender's resend buffer
-  (not in the code yet — HIL-2353).
+- `PeerSession` (`framework/backend/Cluster/Peer/Session/PeerSession.php`)
+  numbers each payload, drops duplicate positions and includes the last
+  accepted position in every outgoing numbered envelope. At the end of a read
+  pass it can send a standalone receipt for a position still owed.
+- A receipt records acceptance into the session and frees the acknowledged
+  prefix of the sender's resend buffer. The sender's delivery outcome is separate.
+- The peer link sends the numbered frames and receipts on the wire and
+  exchanges the last accepted positions when it reconnects
+  (not in the code yet — HIL-2354).
 
 **A cut link.**
 
@@ -249,10 +251,14 @@ other:
 |---|---|
 | nothing was heard from the node for 5 seconds on any link | (not in the code yet — HIL-2358) |
 | the node came back with a new start number | (not in the code yet — HIL-2351) |
-| the resend buffer overflowed: the node leaves and enters anew | (not in the code yet — HIL-2353) |
+| the resend buffer overflowed | `PeerSession` ends with `ResendBufferFull` |
 | the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
 | the node left by itself | (not in the code yet — HIL-2358) |
 
+- On overflow the session returns its unacknowledged payloads in order,
+  including the payload that exceeded the limit. Each records whether it was
+  ever handed to a connection's writer. The node leaves and enters anew on
+  the live link (not in the code yet — HIL-2354).
 - A cut link by itself starts nothing: a node is marked offline, an election
   starts and agents are moved only when the session ends
   (not in the code yet — HIL-2358).
@@ -291,8 +297,9 @@ of its own and answers every operation `applied`, `refused` or `gap`
 (`RtSyncStreamChannel`). Today it belongs to one link: its id is minted per
 channel instance, and a replaced link is a new epoch.
 
-- Reliable control frames are numbered by the session
-  (not in the code yet — HIL-2353).
+- `PeerSession` assigns numbers to the payloads its owner submits. The peer
+  link sends reliable control frames with those session numbers
+  (not in the code yet — HIL-2354).
 - Control frames travel in a lane of their own, so that a large RT write holds
   back no order, verdict or release
   (not in the code yet — HIL-2382).
@@ -468,19 +475,10 @@ again is in the second row.
   the start number is the same
   (not in the code yet — HIL-2359).
 
-One widening of `not_delivered` is left to the leaves that build the session.
-
-- The session may count as never handed over a frame of which no byte was
-  passed to the transport
-  (not in the code yet — HIL-2353).
-- Under live links that count is taken from what the link actually wrote
-  (not in the code yet — HIL-2354).
-- Either way it must keep this — `not_delivered` is given only where the
-  recipient certainly never saw the frame:
-  - when the count is taken from what was passed to the transport
-    (not in the code yet — HIL-2353);
-  - when it is taken from what the link actually wrote
-    (not in the code yet — HIL-2354).
+`PeerSession` records the handoff to the writer. A live link may widen
+`not_delivered` to a frame that was handed to it if its byte count proves it
+never passed any part of that frame to the transport
+(not in the code yet — HIL-2354).
 
 Whether the widening is worth building depends on real traffic: in five seconds
 of silence a small frame has usually left for the kernel's buffer already, and
