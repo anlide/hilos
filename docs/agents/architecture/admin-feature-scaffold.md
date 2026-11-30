@@ -1,7 +1,7 @@
 # Architecture: Admin Feature Scaffold
 
 Read this before generating the activation of a framework-owned admin feature —
-settings, hilos-users, Status, Analytics, Moderation and future ones like roles
+settings, hilos-users, Status, Analytics, Moderation, Integrations and future ones like roles
 — in a project. Moderation's recipe below marks the code still owned by future
 leaves. This is a generation recipe for an AI agent: given a framework admin
 feature, produce the project-side code that activates it. The normative
@@ -869,6 +869,15 @@ Apply the [admin view mode](admin-view-mode.md) with each surface: the viewer
 looks without mutation, with the framework controls and server refusal. Do not
 generate against unbuilt class names: each marked leaf supplies its concrete
 contract, and the detailed behavior stays in [moderation.md](moderation.md).
+
+### integrations — the Integrations section
+
+The project registers the framework's Integrations section and mounts its
+Overview page (not in the code yet — HIL-2441). The activation recipe specifies
+the registration order and whether the project needs a `Hilos::FEATURES` entry
+(not in the code yet — HIL-2441). Declare the project's own service keys in
+the shared catalog alongside the framework's keys (not in the code yet — HIL-2440).
+For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)
 

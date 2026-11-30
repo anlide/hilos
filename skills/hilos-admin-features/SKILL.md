@@ -1,6 +1,6 @@
 ---
 name: hilos-admin-features
-description: Graduate or build a Hilos admin feature — an admin page backed by a browser table and its actions (settings, hilos-users, roles, or a project's own admin table). Use when moving admin table/page/action code between framework and project, deciding the framework/project boundary, choosing framework-owned (activate/configure/use) vs project-owned-by-pattern, abstracting a presence source, or designing extension points for an admin entity, or when an action of the feature changes an entity the page does not own and you need to know what closes it. Use it too when an admin page, table, or action must hold up in the admin view mode — what a non-admin viewer is shown and may not do — or when redrawing a section or entity head and moving its owner to the shared head. Also use when working on Status components, the outage machine, or public file reading under freeze and disconnection beside its gated admin mutations.
+description: Graduate or build a Hilos admin feature — an admin page backed by a browser table and its actions (settings, hilos-users, roles, or a project's own admin table). Use when moving admin table/page/action code between framework and project, deciding the framework/project boundary, choosing framework-owned (activate/configure/use) vs project-owned-by-pattern, abstracting a presence source, or designing extension points for an admin entity, or when an action of the feature changes an entity the page does not own and you need to know what closes it. Use it too when an admin page, table, or action must hold up in the admin view mode — what a non-admin viewer is shown and may not do — or when redrawing a section or entity head and moving its owner to the shared head. Also use when working on Status components, the outage machine, or public file reading under freeze and disconnection beside its gated admin mutations. Use it too when declaring a key to an outside service, making one settable from Integrations, or pointing a section at a key kept there.
 ---
 
 # Hilos Admin Features
@@ -38,6 +38,8 @@ read the canonical spec before editing.
 - Who owns the verifier circle, and closing the system to visitors by hand from the Maintenance section: `docs/agents/architecture/protected-mode.md`
 - The admin view mode — what a non-admin viewer sees and may not do, and what
   every admin page owes it: `docs/agents/architecture/admin-view-mode.md`
+- A key to an outside service — what it is, who declares it, the settable key
+  and the Integrations section: `docs/agents/architecture/service-keys.md`
 - The Analytics section — what its screens read, whose browser session they
   name, and what they never show: `docs/agents/architecture/analytics.md`
   (section "The Admin Section")

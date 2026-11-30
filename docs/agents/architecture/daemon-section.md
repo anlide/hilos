@@ -437,6 +437,7 @@ A sensitive value never leaves the node's processes: neither for the collector,
 the page, the browser, a log line nor CLI output. Only “set · N chars” or
 “not set” may leave.
 The environment catalog declares `sensitive`; do not guess it from the key's name.
+An env variable a key to an outside service rests on is always `sensitive` ([service-keys.md](service-keys.md)).
 No orphan `.env` key exposes its value: nothing declares that it may be shown.
 
 The environment page of node X is served by node X's agent. It answers the

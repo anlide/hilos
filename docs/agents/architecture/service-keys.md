@@ -1,0 +1,216 @@
+# Architecture: Service Keys
+
+Read this when declaring a key to an outside service, making it settable,
+showing it in the section that uses it, or activating Integrations. These
+rules are written ahead of the code for epic HIL-2415. Each rule for upcoming
+behavior carries the marker of the leaf that implements it.
+
+## What A Service Key Is
+
+A service key is a credential the installation uses to identify itself to an
+outside service. Passwords, tokens, API keys, private keys and client secrets
+qualify. In a username/password pair, the username is a service key too. For
+example, the mail channel already treats the SMTP username as a secret field.
+
+These are the keys in use today. One catalog lists them
+(not in the code yet — HIL-2440).
+
+| Key | Outside service | Section that uses it |
+|---|---|---|
+| `MAIL_SMTP_USERNAME` | SMTP server | Communications · Email |
+| `MAIL_SMTP_PASSWORD` | SMTP server | Communications · Email |
+| `SMS_API_KEY` | SMS gateway | Communications · SMS |
+| `SMS_API_PASSWORD` | SMS gateway | Communications · SMS |
+| `VAPID_PRIVATE` | Web Push service | Communications · Push |
+| `TELEGRAM_GATEWAY_TOKEN` | Telegram Gateway | Verification codes |
+| `LLM_EXTERNAL_API_KEY` | Outside model provider | The outside model's profiles |
+| `BACKUP_SHIP_SSH_KEY` (path to the private key file) | Off-site backup destination | Backups |
+| `WATCHDOG_ALERT_SMTP_USERNAME` | Watchdog alert SMTP server | The node watchdog's alert mail |
+| `WATCHDOG_ALERT_SMTP_PASSWORD` | Watchdog alert SMTP server | The node watchdog's alert mail |
+| `oauth:<provider>` | The project's OAuth provider | Security · OAuth providers |
+
+For `BACKUP_SHIP_SSH_KEY`, “Set” means the sensitive path is configured,
+“Not set” leaves SSH to use its agent or a default key, and checking either
+state requires no read of the key file.
+
+Internal secrets are credentials the installation uses within its own systems.
+List them only in Daemon:
+
+- `DB_PASSWORD`
+- `DB_ROOT_PASSWORD`
+- `DB_SECONDARY_PASSWORD`
+- `HILOS_WEBAUTHN_CHALLENGE_SECRET`
+- `OAUTH_STATE_SECRET`
+
+Public identifiers that the browser needs stay in their section. The OAuth
+Client ID travels in the authorization URL and stays in Security along with
+Scope. The browser uses `VAPID_PUBLIC` to subscribe to push notifications.
+
+## Who Declares A Key
+
+The project's [OAuth provider directory](../../../framework/backend/Auth/OAuth/OAuthProviderDirectory.php)
+already defines which providers it offers. In the shared catalog, the framework
+declares its keys and the project declares its own (not in the code yet — HIL-2440).
+The directory contributes one `Client secret · <provider>` row per provider
+(not in the code yet — HIL-2440). The provider declaration's
+`envClientSecretKey` supplies the row's env source as a project variable name
+or an env catalog constant, and `null` leaves the row without an env source
+(not in the code yet — HIL-2440). Treat `OAUTH_<P>_CLIENT_SECRET` as a demo
+naming example only. Count the credential once under its provider, without
+a second row for the variable (not in the code yet — HIL-2440).
+
+Per-provider keys for the outside model belong to HIL-2332. The connector
+registry owns connector keys under HIL-203. Billing declares its payment
+keys when that section is built.
+
+## The Value Never Reaches A Browser
+
+Never send the stored or resolved value to a browser, even in part. This applies
+to every screen, table row and socket reply. Integrations shows whether the
+key is set and where it comes from (not in the code yet — HIL-2442).
+
+Declare the env variable a key rests on as `sensitive` in the environment
+catalog. Daemon may show “set · N chars” or “not set”. See
+[What Never Leaves A Node](daemon-section.md#what-never-leaves-a-node).
+The two SMTP usernames, `MAIL_SMTP_USERNAME` and
+`WATCHDOG_ALERT_SMTP_USERNAME`, still lack that declaration. Mark both
+`sensitive` (not in the code yet — HIL-2440).
+
+A key is never a settings row. The Settings table sends those rows to the
+browser, and the `Setting` entity opts its table into the change log.
+
+The OAuth provider's `client_secret` column shows the storage boundary.
+`@object-exclude` keeps it outside the object, view and cross-worker row
+sync. Only the provider's own primitives read and write it, and its `_pii`
+entry specifies `NULLIFY` for an anonymized restore. See
+[OAuthProvider.php](../../../framework/backend/Database/Entity/Item/OAuthProvider.php).
+Apply that boundary to every settable key. Declare its column Secret in
+`_journalSecrets` so the journal records neither its value nor the fact of
+its change, and use `NULLIFY` in `_pii` to clear the column in the restored
+database during an anonymized restore (not in the code yet — HIL-2444).
+See the [journal column modes](change-log.md#what-an-entity-declares) and
+[restore strategies](backup-anonymization.md#the-seven-strategies).
+The backup archive retains the value.
+See [Anonymization Belongs To The Restore, Not To The Archive](backup-anonymization.md#anonymization-belongs-to-the-restore-not-to-the-archive).
+
+## Where The Value Comes From
+
+Report one of three sources. **Set here** means the owner holds a value that
+overrides env on every node. **From env** means the node supplies the key from
+its environment. **Not set** means neither source supplies a key.
+
+An OAuth preset starts with empty client credentials. For a preset provider,
+`secretState()` checks the provider row before env and reports presence and
+source. See [OAuthConfigResolver.php](../../../framework/backend/Auth/OAuth/OAuthConfigResolver.php).
+
+A hand-built recipe supplies the provider's endpoints and defaults for Client
+ID and Scope below env, and the provider declaration rejects a non-empty
+recipe secret with a reason directing the project to env or Integrations
+(not in the code yet — HIL-2440). A secret in code lives in the repository,
+requires a deployment to rotate, and would return when an administrator
+resets the override.
+
+On one node, show simply “Set” or “Not set” alongside the source. When only
+some nodes supply an env key, show “Set on N of M nodes” and link to the
+environment differences in Daemon wherever that section is mounted
+(not in the code yet — HIL-2443). Keep that count live as the environment
+changes across the cluster (not in the code yet — HIL-2450).
+
+## A Settable Key
+
+The agent that holds the table containing the value owns the key. The first
+owner is the agent serving the OAuth provider page. Its `OWNS_DB` claim covers
+the provider table, and the page writes through `handleSet()` and
+`handleReset()`. See [the OAuth provider page](../../../framework/backend/Pages/Security/AbstractHilosSecurityOAuthProviderPage.php).
+
+The owner declares its row settable, stores the override and reports whether
+and when the key was set here (not in the code yet — HIL-2444). Reporting the
+time of the change does not require recording who made it. A client secret
+saved in Security before the upgrade counts as “Set here” in Integrations
+(not in the code yet — HIL-2444).
+
+The owner reads the effective key on each use without a private cache and
+makes a change take effect on the next use on every node without a restart.
+Today OAuth reads the stored secret with a fresh query. The provider lookup
+answers hits and misses from memory, and the provider object caches whether
+the secret is set until DB sync. On another node the change takes effect
+when the provider row sync arrives. Verify this behavior live across a
+cluster (not in the code yet — HIL-2450).
+
+When a write changes a consumer's readiness, the owner broadcasts its new
+state. For OAuth, the owner compares the offered sign-in methods before
+and after the write and sends the changed set to all connections.
+
+Administrators set or replace a key only in Integrations after Security
+retires the old write path (not in the code yet — HIL-2451). The shared
+write-only “Set” or “Replace” dialog in Integrations names the consumer and
+always opens with an empty input (not in the code yet — HIL-2444).
+When HIL-2444 adds that path, keep the existing Security client secret write
+available to frontends that still use it.
+
+Reset a local override only in Integrations after Security retires the old
+reset path (not in the code yet — HIL-2451). For “Set here”, ↺ opens a shared
+dialog in Integrations showing “Now” and “After reset”, each with its source
+(not in the code yet — HIL-2445). The server resolves the preview without the
+stored override. For an OAuth client secret, show “From env” if the declared
+env variable supplies a non-empty value. Otherwise, including when no env
+variable is declared, show “Not set” (not in the code yet — HIL-2445). Warn
+only if the consumer will stop working. For every other source, disable ↺
+and let “?” explain why. The owner supplies the warning and reason from the
+server (not in the code yet — HIL-2445). When HIL-2445 adds the Integrations reset,
+keep the existing Security client secret reset available to frontends that
+still use it.
+
+Each owner declares its row and supplies its text for the shared set or
+replace dialog (not in the code yet — HIL-2444). The owner also supplies the
+text for the shared reset dialog (not in the code yet — HIL-2445).
+In [admin view mode](admin-view-mode.md), the viewer sees the row with set and
+replace controls disabled, and the server refuses those writes
+(not in the code yet — HIL-2444). Apply the same gate to the reset control
+and action (not in the code yet — HIL-2445).
+
+## A Section That Uses A Key
+
+Once its frontend moves to Integrations, a section that uses a key shows
+its state, links directly to the key's row, and removes its set, replace and
+reset dialogs. For OAuth, the move is HIL-2446 in Vue, HIL-2448 in React and
+HIL-2449 in Angular. The Security server keeps accepting the old client
+secret writes and resets for frontends still using them. Close both paths
+after frontend parity (not in the code yet — HIL-2451).
+
+- In Security, the provider's Client secret row shows “Set / Not set · kept
+  in Integrations” with a link to the key. The provider list's Secret column
+  links to the same row in Vue (not in the code yet — HIL-2446).
+- In Communications, a secret channel field shows “Set in env / Not set ·
+  kept in Integrations” with a link to the key. The Fields tile reads
+  “N secret, kept in Integrations” in Vue (not in the code yet — HIL-2447).
+
+Apply both changes in React (not in the code yet — HIL-2448).
+Apply both in Angular (not in the code yet — HIL-2449).
+
+## The Integrations Section
+
+Activate Integrations as a framework-owned section with an Overview tab in
+every demo with an admin area except `hilos-website` (not in the code yet — HIL-2441).
+Follow [Mode 1](admin-features.md). The section's activation recipe specifies
+the project registration order, including whether to add a `Hilos::FEATURES`
+entry (not in the code yet — HIL-2441).
+
+The Service keys tab redraws its table when an administrator sets, replaces or
+resets a key on any node (not in the code yet — HIL-2442). The Connectors tab
+belongs to HIL-209. Daemon continues to show the whole environment of each
+node, including the masked entries for service keys.
+
+## Anti-Patterns
+
+- Do not store a key in Settings. Store an override through the owning agent.
+- Do not leave a key's env variable unmarked. Declare it `sensitive`.
+- Do not put a key editor in a section that uses the key once its frontend
+  has moved to Integrations. Link to the key's row. The Security server
+  refuses the old writes and resets after frontend parity
+  (not in the code yet — HIL-2451).
+- Do not put a client secret into a hand-built recipe. Declare its env
+  variable or let the administrator set it in Integrations.
+- Do not list an internal secret in Integrations. Keep its environment entry in Daemon.
+- Do not put a value, a fragment or a mask with a visible suffix in a row or reply frame. Send only its state and source.
+- Do not build set or reset dialogs for a new owner. Declare the row and its text for the shared dialogs.
