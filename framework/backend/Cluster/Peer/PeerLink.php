@@ -109,6 +109,7 @@ use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
+use Random\RandomException;
 use SplQueue;
 use Throwable;
 use WeakReference;
@@ -134,9 +135,8 @@ use WeakReference;
  * (HIL-1206): a peer that reads another database than this node is refused the same way, on both
  * ends of the link, by the rule {@see PeerMarkers::refusalFor()} states.
  *
- * A replacement link parses nothing it reads until the old link's inbound to the same node ends - its drain
- * marker read, or the old link closing - so the node handles the peer's frames in the order they were sent,
- * as on one connection ({@see self::holdIncomingBehind()}).
+ * A replacement link waits for the old link's inbound to end ({@see self::holdIncomingBehind()}),
+ * unless it names another start: then the node behind the old link has departed.
  */
 final class PeerLink extends AbstractClient
 {
@@ -179,6 +179,9 @@ final class PeerLink extends AbstractClient
 
     /** @var ?NodeIdentity Certified identity of a link awaiting the ready verdict */
     private ?NodeIdentity $candidateIdentity = null;
+
+    /** @var ?string Remote start learned from this link's handshake */
+    private ?string $remoteStart = null;
 
     /** @var bool Whether this dialer has sent ready and awaits its ack */
     private bool $readySent = false;
@@ -392,6 +395,7 @@ final class PeerLink extends AbstractClient
             $this->localIdentity->role,
             $this->localIdentity->capabilities,
             $this->server->localMarkers()->values,
+            $this->server->localStart(),
             $this->localIdentity->address,
         ));
     }
@@ -642,6 +646,12 @@ final class PeerLink extends AbstractClient
         return $this->candidateIdentity;
     }
 
+    /** @return ?string Start the remote node named in this link's handshake, or null until learned */
+    public function remoteStart(): ?string
+    {
+        return $this->remoteStart;
+    }
+
     /** @return ?string Name in the verified peer certificate, if TLS has completed */
     public function certifiedPeerName(): ?string
     {
@@ -831,6 +841,7 @@ final class PeerLink extends AbstractClient
      * @throws InvalidArgumentException When the re-hydrate signal cannot be named
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws RandomException When peer activation cannot obtain entropy
      * @throws HilosException Whatever the project's own leadership duties raise when this node wins a term
      */
     protected function processReadBuffer(): void
@@ -1062,6 +1073,7 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerDTO $frame Parsed peer frame
      * @throws PeerTransportException When the frame is out of sequence or of an unknown type
+     * @throws RandomException When peer activation cannot obtain entropy
      */
     private function handleFrame(PeerDTO $frame): void
     {
@@ -1164,6 +1176,7 @@ final class PeerLink extends AbstractClient
             $this->localIdentity->role,
             $this->localIdentity->capabilities,
             $this->server->localMarkers()->values,
+            $this->server->localStart(),
             $this->localIdentity->address,
         );
         try {
@@ -1176,6 +1189,7 @@ final class PeerLink extends AbstractClient
             return;
         }
         $this->candidateIdentity = $remote;
+        $this->remoteStart = $hello->start;
         $this->sendFrame($welcome);
     }
 
@@ -1203,6 +1217,7 @@ final class PeerLink extends AbstractClient
         $this->server->stampDialRemote($this, $remote->nodeId);
         $this->server->registerCandidate($this, $remote);
         $this->candidateIdentity = $remote;
+        $this->remoteStart = $welcome->start;
         $hasActiveLink = $this->server->hasActiveLinkToNode($remote->nodeId);
         if ($hasActiveLink) {
             $this->server->allowOldLinkDrain($remote->nodeId);
@@ -1214,6 +1229,7 @@ final class PeerLink extends AbstractClient
     /**
      * @param PeerReadyDTO $ready Dialer's old-route state
      * @throws PeerTransportException When ready arrives on the wrong link or out of sequence
+     * @throws RandomException When peer activation cannot obtain entropy
      * @throws HilosException When activation or liveness scheduling fails
      */
     private function onReady(PeerReadyDTO $ready): void
@@ -1237,6 +1253,7 @@ final class PeerLink extends AbstractClient
     /**
      * @param PeerReadyAckDTO $ack Acceptor's route verdict
      * @throws PeerTransportException When the ack arrives on the wrong link or out of sequence
+     * @throws RandomException When peer activation cannot obtain entropy
      * @throws HilosException When activation or liveness scheduling fails
      */
     private function onReadyAck(PeerReadyAckDTO $ack): void

@@ -269,6 +269,7 @@ final class PeerDbReHydrateBarrierTest extends TestCase
             $role,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
         )->toJson() . "\n");
         $link->read();
         socket_write($pair[1], (new PeerReadyAckDTO(true))->toJson() . "\n");

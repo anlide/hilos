@@ -39,6 +39,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Fixtures\MaintenanceNodesTestCase;
 use Hilos\Tests\Unit\Fixtures\MaintenanceNodesTestHilos;
@@ -322,8 +323,20 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
             $server->addClient($link);
             $server->attachClient($link);
         }, null, PeerServer::class)();
-        foreach ([new PeerHelloDTO(PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master, [], PeerTestMarkers::onWire(), null),
-            new PeerReadyDTO(false), new PeerProtectedModeNodeReportDTO('verifying', 7, ['node-a', 'node-b'], ['node-a'], 'node-a')] as $frame) {
+        foreach ([
+            new PeerHelloDTO(
+                PeerProtocol::VERSION,
+                'node-b',
+                'Node node-b',
+                NodeRole::Master,
+                [],
+                PeerTestMarkers::onWire(),
+                PeerTestStart::SAME,
+                null,
+            ),
+            new PeerReadyDTO(false),
+            new PeerProtectedModeNodeReportDTO('verifying', 7, ['node-a', 'node-b'], ['node-a'], 'node-a'),
+        ] as $frame) {
             socket_write($far, $frame->toJson() . "\n");
             $link->read();
         }

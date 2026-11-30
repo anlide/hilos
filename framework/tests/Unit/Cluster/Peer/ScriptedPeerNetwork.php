@@ -99,9 +99,12 @@ final class ScriptedPeerNetwork
         $pipe->afterCut(function () use ($number): void {
             $this->events[] = "p{$number} cut";
         });
+        $pipe->onVanish = function (string $nodeId) use ($number): void {
+            $this->events[] = "p{$number} vanished {$nodeId}";
+        };
         foreach ([$dialer, $acceptor] as $node) {
             $isDialer = $node === $dialer;
-            $end = $isDialer ? $pipe->dialerEnd() : $pipe->acceptorEnd();
+            $end = $pipe->endFor($node->id);
             $from = $end->verifiedPeerName();
             $end->onFrameRead = function (string $line) use ($number, $from, $node): void {
                 $frameType = ScriptedPeerTransport::frameType($line);
@@ -119,13 +122,16 @@ final class ScriptedPeerNetwork
         return $pipe;
     }
 
-    /** @param string $nodeId Node whose process-local state and connections to discard */
-    public function restart(string $nodeId): void
+    /**
+     * @param string $nodeId Node whose process-local state and connections to discard
+     * @param bool $silently Whether neighbors keep their old links open
+     */
+    public function restart(string $nodeId, bool $silently = false): void
     {
         $old = $this->node($nodeId);
         $replacement = new ScriptedPeerNode($nodeId, $old->role, $old->capabilities, null, null);
         try {
-            $old->within($old->disconnect(...));
+            $old->within($silently ? $old->vanish(...) : $old->disconnect(...));
         } finally {
             $this->nodes[$nodeId] = $replacement;
             $this->events[] = "{$nodeId} restarted";

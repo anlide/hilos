@@ -12,6 +12,9 @@ final class ScriptedPeerPipe
 {
     public const int DEFAULT_CAPACITY_BYTES = 65536;
 
+    /** @var ?Closure(string): void Network journal observing the loss of a local end */
+    public ?Closure $onVanish = null;
+
     private readonly ScriptedPeerTransport $dialer;
     private readonly ScriptedPeerTransport $acceptor;
     private bool $cut = false;
@@ -80,6 +83,18 @@ final class ScriptedPeerPipe
         $this->receiverFor($fromNodeId)->cutOnFrameType($frameType);
     }
 
+    /** @param string $nodeId End that disappears while its peer can still drain readable bytes */
+    public function vanish(string $nodeId): void
+    {
+        $end = $this->endFor($nodeId);
+        if ($end->vanished) {
+            return;
+        }
+        $end->vanish();
+        $this->receiverFor($nodeId)->discardHeld();
+        $this->onVanish?->__invoke($nodeId);
+    }
+
     /** Both readers may drain the bytes that reached them before the cut. */
     public function cut(): void
     {
@@ -127,6 +142,15 @@ final class ScriptedPeerPipe
     public function movedBytes(): int
     {
         return $this->dialer->movedBytes + $this->acceptor->movedBytes;
+    }
+
+    /**
+     * @param string $nodeId Owner of the local handle
+     * @return ScriptedPeerTransport End attached to that node
+     */
+    public function endFor(string $nodeId): ScriptedPeerTransport
+    {
+        return $this->receiverFor($nodeId) === $this->acceptor ? $this->dialer : $this->acceptor;
     }
 
     /**

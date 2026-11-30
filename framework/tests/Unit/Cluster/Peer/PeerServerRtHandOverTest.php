@@ -783,6 +783,7 @@ final class PeerServerRtHandOverTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
             null,
         );
         socket_write($far, $hello->toJson() . "\n");

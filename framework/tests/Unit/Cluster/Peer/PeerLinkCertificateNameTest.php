@@ -205,7 +205,15 @@ final class PeerLinkCertificateNameTest extends TestCase
             [$near, $far] = $this->makeSocketPair();
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
             $type = $dialer ? PeerWelcomeDTO::class : PeerHelloDTO::class;
-            $this->deliver($far, new $type(30, self::REMOTE_NODE, 'Remote node', NodeRole::Master, [], PeerTestMarkers::onWire()));
+            $this->deliver($far, new $type(
+                31,
+                self::REMOTE_NODE,
+                'Remote node',
+                NodeRole::Master,
+                [],
+                PeerTestMarkers::onWire(),
+                PeerTestStart::SAME,
+            ));
             $link->read();
 
             $this->assertTrue($link->shouldClose());
@@ -213,7 +221,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNull($link->remoteIdentity());
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         }
-        $this->assertSame(2, substr_count($this->log(), 'Incompatible peer protocol version 30, expected 31'));
+        $this->assertSame(2, substr_count($this->log(), 'Incompatible peer protocol version 31, expected 32'));
     }
 
     public function testAHelloNamingTheCertifiedNodeCompletesTheHandshake(): void
@@ -261,7 +269,15 @@ final class PeerLinkCertificateNameTest extends TestCase
         [$near, $far] = $this->makeSocketPair();
         $link = $this->link($near, dialer: true, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
 
-        $this->deliver($far, new PeerWelcomeDTO(PeerProtocol::VERSION, 'node-m', 'Node node-m', NodeRole::Master, [], PeerTestMarkers::onWire()));
+        $this->deliver($far, new PeerWelcomeDTO(
+            PeerProtocol::VERSION,
+            'node-m',
+            'Node node-m',
+            NodeRole::Master,
+            [],
+            PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
+        ));
         $link->read();
 
         $this->assertTrue($link->shouldClose(), 'a welcome naming another node than its certificate must drop the link');
@@ -302,6 +318,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
         ));
         $welcomed->read();
         $this->deliver($welcomedFar, new PeerReadyAckDTO(true));
@@ -487,7 +504,16 @@ final class PeerLinkCertificateNameTest extends TestCase
      */
     private function hello(string $nodeId): PeerHelloDTO
     {
-        return new PeerHelloDTO(PeerProtocol::VERSION, $nodeId, 'Node ' . $nodeId, NodeRole::Master, [], PeerTestMarkers::onWire(), null);
+        return new PeerHelloDTO(
+            PeerProtocol::VERSION,
+            $nodeId,
+            'Node ' . $nodeId,
+            NodeRole::Master,
+            [],
+            PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
+            null,
+        );
     }
 
     /**

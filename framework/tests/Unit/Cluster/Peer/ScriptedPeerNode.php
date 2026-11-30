@@ -103,7 +103,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      */
     public function attach(ScriptedPeerPipe $pipe, bool $dialer, Closure $onDrop): void
     {
-        $end = $dialer ? $pipe->dialerEnd() : $pipe->acceptorEnd();
+        $end = $pipe->endFor($this->id);
         $link = new PeerLink($end, $this->server, $this->identity, $dialer, $end);
         $attach = Closure::bind(
             static function (PeerServer $server, PeerLink $link): void {
@@ -125,11 +125,24 @@ final class ScriptedPeerNode implements ClientSocketDetacher
     {
         $id = spl_object_id($client);
         if (isset($this->connections[$id])) {
-            // When the server initiates the cut, transport close follows this detach in the same drop.
             [$pipe, $onDrop] = $this->connections[$id];
-            $pipe->afterCut($onDrop);
             unset($this->connections[$id]);
+            if ($pipe->endFor($this->id)->vanished) {
+                $onDrop();
+            } else {
+                // When the server initiates the cut, transport close follows this detach in the same drop.
+                $pipe->afterCut($onDrop);
+            }
         }
+    }
+
+    /** Let every peer keep its link while this incarnation drops its local ends. */
+    public function vanish(): void
+    {
+        foreach ($this->connections as [$pipe]) {
+            $pipe->vanish($this->id);
+        }
+        $this->dropClients();
     }
 
     /** Cut every connection before dropping the local ends of this incarnation. */
@@ -138,6 +151,12 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         foreach ($this->connections as [$pipe]) {
             $pipe->cut();
         }
+        $this->dropClients();
+    }
+
+    /** Drop every local link before propagating the first departure failure. */
+    private function dropClients(): void
+    {
         $failure = null;
         foreach ($this->server->getClients() as $link) {
             try {

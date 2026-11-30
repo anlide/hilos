@@ -16,6 +16,7 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     /** @var list<string> Complete lines consumed by this reader */
     public private(set) array $deliveredFrames = [];
     public private(set) int $movedBytes = 0;
+    public private(set) bool $vanished = false;
     /** @var ?Closure(string): void Network journal observing complete lines while this end has a peer link */
     public ?Closure $onFrameRead = null;
 
@@ -90,17 +91,30 @@ final class ScriptedPeerTransport implements SocketTransportInterface
 
     /**
      * @param string $data Bytes offered to the far end
-     * @return int Bytes accepted, including any suffix swallowed by a cut
+     * @return int Bytes accepted, including bytes lost to a connection fault
      */
     public function write(string $data): int
     {
+        if ($this->vanished) {
+            return strlen($data);
+        }
         return $this->pipe->receiverFor($this->nodeId)->receive($data);
     }
 
-    /** Closing either handle cuts the shared connection. */
+    /** @internal Discard the incoming stream when this handle's owner disappears. */
+    public function vanish(): void
+    {
+        $this->vanished = true;
+        $this->readable = '';
+        $this->discardHeld();
+    }
+
+    /** Only a live handle signals its closure to the peer. */
     public function close(): void
     {
-        $this->pipe->cut();
+        if (!$this->vanished) {
+            $this->pipe->cut();
+        }
     }
 
     /** @return bool Whether this reader has drained a cut connection */
@@ -171,11 +185,11 @@ final class ScriptedPeerTransport implements SocketTransportInterface
 
     /**
      * @param string $data Far end's offered write
-     * @return int Bounded prefix accepted, or the full length if the cut consumed the suffix
+     * @return int Bounded prefix accepted, or the full length if a connection fault consumed the rest
      */
     private function receive(string $data): int
     {
-        if ($this->pipe->isCut()) {
+        if ($this->vanished || $this->pipe->isCut()) {
             return strlen($data);
         }
         $available = $this->capacityBytes - strlen($this->readable);

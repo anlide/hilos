@@ -162,6 +162,7 @@ final class PeerLinkMarkerTest extends TestCase
             NodeRole::Master,
             [],
             [PeerMarkers::DATABASE => self::FOREIGN_MARKER],
+            PeerTestStart::SAME,
         ));
         $link->read();
 
@@ -290,6 +291,7 @@ final class PeerLinkMarkerTest extends TestCase
             NodeRole::Master,
             [],
             $local->values,
+            PeerTestStart::SAME,
         ));
         $link->read();
         $this->deliver($far, new PeerReadyAckDTO(true));
@@ -345,6 +347,7 @@ final class PeerLinkMarkerTest extends TestCase
             NodeRole::Master,
             [],
             $remoteMarkers,
+            PeerTestStart::SAME,
         ));
         $link->read();
 
@@ -397,6 +400,7 @@ final class PeerLinkMarkerTest extends TestCase
             NodeRole::Master,
             [],
             $local->values,
+            PeerTestStart::SAME,
         ));
         $link->read();
         $this->deliver($far, new PeerReadyAckDTO(true));
@@ -448,6 +452,7 @@ final class PeerLinkMarkerTest extends TestCase
             NodeRole::Master,
             [],
             $remoteMarkers,
+            PeerTestStart::SAME,
         ));
         $link->read();
 
@@ -549,7 +554,16 @@ final class PeerLinkMarkerTest extends TestCase
      */
     private function hello(array $markers): PeerHelloDTO
     {
-        return new PeerHelloDTO(PeerProtocol::VERSION, self::REMOTE_NODE, 'Node ' . self::REMOTE_NODE, NodeRole::Master, [], $markers, null);
+        return new PeerHelloDTO(
+            PeerProtocol::VERSION,
+            self::REMOTE_NODE,
+            'Node ' . self::REMOTE_NODE,
+            NodeRole::Master,
+            [],
+            $markers,
+            PeerTestStart::SAME,
+            null,
+        );
     }
 
     /**

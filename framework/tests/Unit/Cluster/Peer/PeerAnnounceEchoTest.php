@@ -176,6 +176,7 @@ final class PeerAnnounceEchoTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
         )->toJson() . "\n");
         $link->read();
         socket_write($far, (new PeerReadyAckDTO(true))->toJson() . "\n");

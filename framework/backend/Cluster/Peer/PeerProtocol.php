@@ -40,11 +40,12 @@ namespace Hilos\Cluster\Peer;
  *      hosted reports can answer a correlated query, and stops and placement requests have exact
  *      receipts. RT claim refusals carry the deciding term, and peer_client_signal correlates
  *      terminal page recovery with its original delivery (HIL-2273).
+ * 32 — hello/welcome carry the sender's start and a new start ends the node's old link as a departure (HIL-2351).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 31;
+    public const int VERSION = 32;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

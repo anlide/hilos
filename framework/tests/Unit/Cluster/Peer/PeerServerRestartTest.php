@@ -1,0 +1,535 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Hilos\Cluster\MembershipObserver;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
+use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\RtSyncSink;
+use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\Core\Daemon\ContainedFailureSink;
+use Hilos\Core\Daemon\Master\MasterFailureUnit;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Hilos;
+use Hilos\Utils\ClientReadFailureLog;
+use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+use Random\RandomException;
+use RuntimeException;
+
+/** Meets the new master's hello or welcome while its previous process still has a working route here. */
+final class PeerServerRestartTest extends TestCase
+{
+    private ScriptedPeerNetwork $network;
+
+    /** @var list<array> Ordered recovery and interest calls received by a */
+    private array $calls = [];
+
+    /** @var list<ContainedFailure> Failures reported by a's connection guards */
+    private array $reports = [];
+
+    /** Give a the placement leader and the RT observer that follow b across its restart. */
+    protected function setUp(): void
+    {
+        $this->network = new ScriptedPeerNetwork();
+        $this->network->addNode('a');
+        $this->network->addNode('b');
+        $this->network->within('a', function (): void {
+            $server = $this->network->server('a');
+            $reports = $this->createStub(ContainedFailureSink::class);
+            $reports->method('reportContainedFailure')->willReturnCallback(function (ContainedFailure $report): void {
+                $this->reports[] = $report;
+            });
+            $server->setContainedFailureSink($reports);
+            $placement = new ClusterPlacement('a', $server, $this->createStub(PlacementExecutor::class));
+            Closure::bind(static function () use ($server, $placement): void {
+                $server->placement = $placement;
+            }, null, PeerServer::class)();
+            $placement->onBecameLeader(1000.0, term: 8);
+
+            $sink = $this->createStub(RtSyncSink::class);
+            foreach (['noteNodeUnreachable', 'noteNodeReachable', 'handOverRtSnapshots', 'askRtSnapshotsFromNode'] as $method) {
+                $sink->method($method)->willReturnCallback(function (string $nodeId) use ($method): void {
+                    $this->calls[] = [$method, $nodeId];
+                });
+            }
+            $sink->method('answerSourceInterest')->willReturnCallback(function (string $nodeId, array $keys, int $number): void {
+                $this->calls[] = ['answerSourceInterest', $nodeId, $keys, $number];
+            });
+            Hilos::$cluster->registerRtSyncSink($sink);
+        });
+    }
+
+    /** Close all scripted links and restore the process environment. */
+    protected function tearDown(): void
+    {
+        $this->network->close();
+    }
+
+    /** @return array<string, array{string, string}> Both directions of the old link before b calls back */
+    public static function oldDialers(): array
+    {
+        return ['old b to a' => ['b', 'a'], 'old a to b' => ['a', 'b']];
+    }
+
+    /**
+     * @param string $dialer Opener of the old route
+     * @param string $acceptor Acceptor of the old route
+     */
+    #[DataProvider('oldDialers')]
+    public function testNewStartDepartsBeforeClosingTheOldLinkAndJoining(string $dialer, string $acceptor): void
+    {
+        $old = $this->network->link($dialer, $acceptor);
+        $this->network->run();
+        $this->network->restart('b', silently: true);
+        self::assertSame([], $this->network->membership('a')->left);
+        self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
+        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $atClose = [];
+        $membership = $this->network->membership('a');
+        $old->afterCut(static function () use ($membership, &$atClose): void {
+            $atClose = [$membership->left, $membership->joined];
+        });
+        $this->calls = [];
+        $log = tempnam(sys_get_temp_dir(), 'hilos-peer-restart');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $this->network->link('b', 'a');
+            $this->network->run();
+            $messages = file_get_contents($log);
+        } finally {
+            Logger::resetLogFile();
+            unlink($log);
+        }
+
+        self::assertSame(['b'], $membership->left);
+        self::assertSame(['b', 'b'], $membership->joined);
+        self::assertSame([['b'], ['b']], $atClose);
+        self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
+        self::assertContains('a closed p1', $this->network->journal());
+        self::assertContains('p2 a>b peer_roster', $this->network->journal());
+        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        self::assertSame([
+            ['noteNodeUnreachable', 'b'], ['noteNodeReachable', 'b'], ['handOverRtSnapshots', 'b'], ['askRtSnapshotsFromNode', 'b'],
+            ['answerSourceInterest', 'b', ['orders'], 7],
+        ], $this->calls);
+        self::assertIsString($messages);
+        preg_match_all('/Peer (?:restarted: b|left: b|joined: b role=master)\b/', $messages, $matches);
+        self::assertSame(['Peer restarted: b', 'Peer left: b', 'Peer joined: b role=master'], $matches[0]);
+    }
+
+    /** A losing dial and a winning replacement both keep a's existing membership and placement. */
+    public function testSameStartKeepsMembershipAndSkipsBootstrapForBothDuplicateVerdicts(): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertContains('p1 a>b peer_placement_query', $this->network->journal());
+        $this->calls = [];
+
+        $loser = $this->network->link('b', 'a');
+        $this->network->run();
+        self::assertTrue($loser->isCut());
+        self::assertFalse($first->isCut());
+        self::assertSame([], $this->calls);
+        $winner = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertTrue($first->isCut());
+        self::assertFalse($winner->isCut());
+        self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
+        self::assertSame(['a'], $this->network->server('b')->linkedNodeIds());
+        self::assertSame([], $this->network->membership('a')->left);
+        self::assertSame(['b'], $this->network->membership('a')->joined);
+        self::assertSame([['answerSourceInterest', 'b', [], 0]], $this->calls);
+        foreach (['p2', 'p3'] as $pipe) {
+            self::assertNotContains("{$pipe} a>b peer_roster", $this->network->journal());
+            self::assertNotContains("{$pipe} a>b peer_placement_query", $this->network->journal());
+        }
+    }
+
+    /**
+     * A real announcement by the new b reaches a without a read, write or drain on the old pipe.
+     *
+     * @param string $dialer Node opening the new pipe
+     * @param string $acceptor Node accepting the new pipe
+     */
+    #[TestWith(['a', 'b'])]
+    #[TestWith(['b', 'a'])]
+    public function testNewInterestIsReadWithoutServicingTheOldLink(string $dialer, string $acceptor): void
+    {
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $this->network->restart('b', silently: true);
+        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $pipe = $this->network->link($dialer, $acceptor);
+        $this->relay($pipe, $dialer, $acceptor); // hello
+        $this->relay($pipe, $acceptor, $dialer); // welcome
+        if ($dialer === 'b') {
+            // Exercise the parser boundary on Ready too, before b receives its ack and sends its real bootstrap.
+            $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->sendFrame(new PeerSourceInterestDTO('b', ['prior'], [], 6)));
+        }
+        $this->relay($pipe, $dialer, $acceptor); // ready
+        if ($dialer === 'b') {
+            self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
+        }
+        $this->relay($pipe, $acceptor, $dialer); // ack and the acceptor's bootstrap in one read
+        if ($dialer === 'b') {
+            $this->relay($pipe, 'b', 'a'); // the dialer's bootstrap follows its ack
+        }
+        self::assertContains(['answerSourceInterest', 'b', ['orders'], 7], $this->calls);
+    }
+
+    /**
+     * A pending socket write, an unsent RT change and its dependent frame belong to the first b.
+     * Departure and close observers can both raise while a reads the new b's acknowledgment.
+     *
+     * @param bool $departRaises Whether the membership observer raises before close
+     * @param bool $closeRaises Whether the old answer wait raises during close
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testOldWorkEndsAtCloseBeforeTheNewLinkTakesOver(bool $departRaises, bool $closeRaises): void
+    {
+        $first = $this->network->link('a', 'b', capacityBytes: 4096);
+        $this->network->run();
+        $old = $this->endpoint($first, 'a');
+        $a = $this->network->server('a');
+        $ended = 0;
+        $closeFailure = new RuntimeException('old answer wait');
+        $departureFailure = new RuntimeException('old membership observer');
+        $this->network->within('a', static function () use ($a, $old, &$ended, &$closeRaises, $closeFailure): void {
+            $a->setRtSyncStreamWake(static function (): void {
+            });
+            $old->sendFrame(new PeerPingDTO(str_repeat('x', 8192)));
+            $old->write();
+            self::assertTrue($old->hasPendingWrite());
+            $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
+            $old->sendFrame(PeerAgentStatusDTO::stopped('old-agent', null));
+            $old->afterRtWritesAnswered(static function () use (&$ended, &$closeRaises, $closeFailure): void {
+                ++$ended;
+                if ($closeRaises) {
+                    throw $closeFailure;
+                }
+            });
+        });
+        self::assertSame(0, $ended);
+        $pendingAtClose = null;
+        $first->afterCut(static function () use ($old, &$pendingAtClose): void {
+            $pendingAtClose = $old->hasPendingWrite();
+        });
+        $this->network->restart('b', silently: true);
+        $pipe = $this->network->link('a', 'b');
+        $this->relay($pipe, 'a', 'b');
+        $this->relay($pipe, 'b', 'a');
+        $this->relay($pipe, 'a', 'b');
+        if ($departRaises) {
+            $observer = $this->createStub(MembershipObserver::class);
+            $observer->method('onNodeLeft')->willThrowException($departureFailure);
+            $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
+        }
+        $expectedFailure = $departRaises ? $departureFailure : ($closeRaises ? $closeFailure : null);
+        try {
+            $this->relay($pipe, 'b', 'a');
+        } finally {
+            $closeRaises = false;
+            $this->network->within('a', fn () => Hilos::$cluster->registerMembershipObserver($this->network->membership('a')));
+        }
+
+        self::assertSame($expectedFailure === null ? [] : [$expectedFailure], array_column($this->reports, 'failure'));
+        self::assertSame(1, $ended);
+        self::assertTrue($pendingAtClose, 'The old socket closed with its unflushed bytes');
+        self::assertFalse($old->hasPendingWrite());
+        self::assertNull($old->getSocket());
+        $new = $this->endpoint($pipe, 'a');
+        self::assertSame([$new], array_values($a->getClients()));
+        self::assertTrue($new->rtSyncStream()->isIdle());
+        $this->network->run();
+        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        self::assertNotContains('p2 a>b peer_rt_sync_stream', $this->network->journal());
+        self::assertNotContains('p2 a>b peer_agent_status', $this->network->journal());
+    }
+
+    /**
+     * @param string $dialer Node opening the new pipe
+     * @param string $acceptor Node accepting the new pipe
+     * @param bool $departRaises Whether the departure observer fails before the answer wait does
+     */
+    #[TestWith(['a', 'b', false])]
+    #[TestWith(['b', 'a', true])]
+    public function testOldCleanupFailureLeavesReadyAndBootstrapWritable(string $dialer, string $acceptor, bool $departRaises): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $old = $this->endpoint($first, 'a');
+        $closeFailure = new RuntimeException('old answer wait');
+        $departureFailure = new RuntimeException('old membership observer');
+        $ended = 0;
+        $this->network->within('a', static function () use ($old, &$ended, $closeFailure): void {
+            $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
+            $old->afterRtWritesAnswered(static function () use (&$ended, $closeFailure): void {
+                ++$ended;
+                throw $closeFailure;
+            });
+        });
+        self::assertSame(0, $ended);
+        $this->network->restart('b', silently: true);
+        $membership = $this->network->membership('a');
+        if ($departRaises) {
+            $observer = $this->createStub(MembershipObserver::class);
+            $observer->method('onNodeJoined')->willReturnCallback($membership->onNodeJoined(...));
+            $observer->method('onNodeLeft')->willReturnCallback(static function ($node) use ($membership, $departureFailure): void {
+                $membership->onNodeLeft($node);
+                throw $departureFailure;
+            });
+            $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
+        }
+        try {
+            $pipe = $this->network->link($dialer, $acceptor);
+            $this->network->run();
+        } finally {
+            $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($membership));
+        }
+
+        self::assertSame(1, $ended);
+        self::assertNull($old->getSocket());
+        self::assertFalse($pipe->isCut(), 'The read guard must still write the new route');
+        self::assertSame(['b'], $membership->left);
+        self::assertSame(['b', 'b'], $membership->joined);
+        self::assertContains("p2 {$acceptor}>{$dialer} peer_ready_ack", $this->network->journal());
+        self::assertContains('p2 a>b peer_roster', $this->network->journal());
+        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        self::assertCount(1, $this->reports);
+        self::assertSame($departRaises ? $departureFailure : $closeFailure, $this->reports[0]->failure);
+        self::assertSame(MasterFailureUnit::CONNECTION, $this->reports[0]->unit);
+        self::assertSame('Peer Server', $this->reports[0]->address);
+    }
+
+    /**
+     * @param string $dialer Node opening the new pipe
+     * @param string $acceptor Node accepting the new pipe
+     * @param bool $fatalDeparture Whether the departure already encountered an entropy refusal
+     */
+    #[TestWith(['b', 'a', false])]
+    #[TestWith(['a', 'b', false])]
+    #[TestWith(['b', 'a', true])]
+    public function testSummaryWakeFailurePreservesTheRestartOutcome(string $dialer, string $acceptor, bool $fatalDeparture): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $old = $this->endpoint($first, 'a');
+        $closeFailure = new InvalidFormatException('old answer wait');
+        $this->network->within('a', static function () use ($old, $closeFailure): void {
+            $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
+            $old->afterRtWritesAnswered(static fn () => throw $closeFailure);
+        });
+        $this->network->restart('b', silently: true);
+        $pipe = $this->network->link($dialer, $acceptor);
+        $membership = $this->network->membership('a');
+        $fatal = $fatalDeparture ? new RandomException('old departure entropy refusal') : null;
+        if ($fatal !== null) {
+            $observer = $this->createStub(MembershipObserver::class);
+            $observer->method('onNodeLeft')->willThrowException($fatal);
+            $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
+        }
+
+        $wakeCalls = 0;
+        $wake = static function () use (&$wakeCalls): void {
+            ++$wakeCalls;
+            throw new EventLoopException('summary timer could not be armed');
+        };
+        $log = tempnam(sys_get_temp_dir(), 'hilos-peer-restart');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        ClientReadFailureLog::reset();
+        ClientReadFailureLog::setSummaryWake($wake);
+        $caught = null;
+        try {
+            $this->network->run();
+        } catch (RandomException $raised) {
+            $caught = $raised;
+        } finally {
+            ClientReadFailureLog::removeSummaryWake($wake);
+            ClientReadFailureLog::reset();
+            $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($membership));
+            Logger::resetLogFile();
+            $messages = file_get_contents($log);
+            unlink($log);
+        }
+
+        self::assertSame($fatal, $caught);
+        self::assertSame([$closeFailure], array_column($this->reports, 'failure'));
+        self::assertSame(1, $wakeCalls);
+        self::assertIsString($messages);
+        self::assertStringContainsString('summary timer could not be armed', $messages);
+        self::assertTrue($first->isCut());
+        if ($fatal === null) {
+            self::assertFalse($pipe->isCut());
+            self::assertSame(['b'], $membership->left);
+            self::assertSame(['b', 'b'], $membership->joined);
+            self::assertContains("p2 {$acceptor}>{$dialer} peer_ready_ack", $this->network->journal());
+            self::assertContains('p2 a>b peer_roster', $this->network->journal());
+            self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        }
+    }
+
+    /** An RT recovery refusal still takes the unchanged peer identity offline before its new join. */
+    public function testFailedRtDepartureStillPublishesTheMembershipTransition(): void
+    {
+        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $a = $this->network->server('a');
+        $pingReaders = static fn () => $a->broadcastToNodesHolding(new PeerPingDTO(), SourceChange::KIND_RT, 'orders');
+        $this->network->within('a', $pingReaders);
+        $this->network->run();
+        self::assertContains('p1 a>b peer_ping', $this->network->journal());
+        $membership = $this->network->membership('a');
+        $atClose = [];
+        $first->afterCut(static function () use ($membership, &$atClose): void {
+            $atClose = [Hilos::$cluster->registry()->isOnline('b'), $membership->left, $membership->joined];
+        });
+        $unreachable = 0;
+        $failure = new InvalidFormatException('old RT recovery address');
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('noteNodeUnreachable')->willReturnCallback(static function () use (&$unreachable, $failure): void {
+            if (++$unreachable === 1) {
+                throw $failure;
+            }
+        });
+        $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
+        $this->network->restart('b', silently: true);
+        $this->network->link('b', 'a');
+        $this->network->run();
+
+        self::assertSame([false, ['b'], ['b']], $atClose);
+        self::assertSame(1, $unreachable);
+        self::assertSame([$failure], array_column($this->reports, 'failure'));
+        self::assertSame(['b'], $membership->left);
+        self::assertSame(['b', 'b'], $membership->joined);
+        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        $this->network->within('a', $pingReaders);
+        $this->network->run();
+        self::assertNotContains('p2 a>b peer_ping', $this->network->journal());
+    }
+
+    /** A failure on the departed route cannot replace the node-wide refusal from the new handshake. */
+    public function testNewBootstrapEntropyFailureReachesTheServerOwnerAfterAnOldRecoveryFailure(): void
+    {
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $fatal = new RandomException('new bootstrap entropy refusal');
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('noteNodeReachable')->willThrowException($fatal);
+        $raised = false;
+        $sink->method('noteNodeUnreachable')->willReturnCallback(static function () use (&$raised): void {
+            if (!$raised) {
+                $raised = true;
+                throw new InvalidFormatException('old RT recovery address');
+            }
+        });
+        $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
+        $this->network->restart('b', silently: true);
+        $this->network->link('a', 'b');
+
+        $this->expectExceptionObject($fatal);
+        $this->network->run();
+    }
+
+    /**
+     * Bytes already readable on a draining donor belong to the process that sent them.
+     *
+     * @param bool $workingClosed Whether the working route already reported its departure
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testRestartRetiresTheDrainingLinkBeforeItsAnnouncementCanBeRead(bool $workingClosed): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $this->network->within('b', function () use ($first): void {
+            $sender = $this->endpoint($first, 'b');
+            $sender->sendFrame(new PeerAnnounceDTO(new PeerNodeEntry('b', 'Previous name', NodeRole::Master, [], null)));
+            $sender->write();
+        });
+        $second = $this->network->link('a', 'b');
+        $this->relay($second, 'a', 'b');
+        $this->relay($second, 'b', 'a');
+        $this->relay($second, 'a', 'b');
+        $this->relay($second, 'b', 'a');
+        self::assertTrue($this->endpoint($first, 'a')->isDraining());
+        self::assertSame($this->endpoint($second, 'a'), $this->network->server('a')->uploadLinkToNode('b'));
+
+        $this->network->restart('b', silently: true);
+        $membership = $this->network->membership('a');
+        if ($workingClosed) {
+            $this->network->within('a', fn () => $this->network->server('a')->dropClient($this->endpoint($second, 'a')));
+            self::assertSame(['b'], $membership->left);
+            self::assertTrue($second->isCut());
+            self::assertFalse($first->isCut());
+            self::assertNull($this->network->server('a')->uploadLinkToNode('b'));
+        }
+        $atDonorClose = [];
+        $first->afterCut(static function () use ($membership, &$atDonorClose): void {
+            $atDonorClose = [$membership->left, $membership->joined];
+        });
+        $third = $this->network->link('b', 'a');
+        $this->relay($third, 'b', 'a');
+        $this->relay($third, 'a', 'b');
+        $this->relay($third, 'b', 'a');
+        self::assertTrue($first->isCut());
+        self::assertTrue($second->isCut());
+        self::assertSame([['b'], ['b']], $atDonorClose);
+        $this->network->run();
+
+        $names = $this->network->within('a', static fn () => array_column(Hilos::$cluster->registry()->snapshot(), 'name', 'nodeId'));
+        self::assertSame('Node b', $names['b']);
+        self::assertSame(['b'], $this->network->membership('a')->left);
+        self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
+        self::assertContains('p3 a>b peer_placement_query', $this->network->journal());
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection to inspect
+     * @param string $node Local node
+     * @return PeerLink Local peer client attached to the given pipe
+     */
+    private function endpoint(ScriptedPeerPipe $pipe, string $node): PeerLink
+    {
+        foreach ($this->network->server($node)->getClients() as $client) {
+            if ($client->getSocket() === $pipe->endFor($node)) {
+                return $client;
+            }
+        }
+        self::fail("No link on the scripted pipe at {$node}");
+    }
+
+    /**
+     * Move one direction of this pipe only, under each endpoint's own cluster context.
+     *
+     * @param ScriptedPeerPipe $pipe Connection to drive
+     * @param string $from Writing node
+     * @param string $to Reading node
+     */
+    private function relay(ScriptedPeerPipe $pipe, string $from, string $to): void
+    {
+        $this->network->within($from, fn () => $this->endpoint($pipe, $from)->write());
+        $this->network->within($to, fn () => $this->endpoint($pipe, $to)->read());
+    }
+}

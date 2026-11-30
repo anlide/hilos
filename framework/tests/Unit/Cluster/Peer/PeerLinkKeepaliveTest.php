@@ -138,7 +138,15 @@ final class PeerLinkKeepaliveTest extends TestCase
             transport: new NamedPeerTestTransport($near, 'node-b'),
         );
 
-        $welcome = new PeerWelcomeDTO(PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master, [], PeerTestMarkers::onWire());
+        $welcome = new PeerWelcomeDTO(
+            PeerProtocol::VERSION,
+            'node-b',
+            'Node node-b',
+            NodeRole::Master,
+            [],
+            PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
+        );
         socket_write($far, $welcome->toJson() . "\n");
         $link->read();
         socket_write($far, (new PeerReadyAckDTO(true))->toJson() . "\n");

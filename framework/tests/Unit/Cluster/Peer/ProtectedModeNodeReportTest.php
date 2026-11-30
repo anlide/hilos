@@ -377,7 +377,16 @@ final class ProtectedModeNodeReportTest extends TestCase
             $server->addClient($link);
             $server->attachClient($link);
         }, null, PeerServer::class)();
-        $this->feed($link, $far, new PeerHelloDTO(PeerProtocol::VERSION, $nodeId, 'Node ' . $nodeId, $role, [], PeerTestMarkers::onWire(), null));
+        $this->feed($link, $far, new PeerHelloDTO(
+            PeerProtocol::VERSION,
+            $nodeId,
+            'Node ' . $nodeId,
+            $role,
+            [],
+            PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
+            null,
+        ));
         if ($ready) {
             $this->feed($link, $far, new PeerReadyDTO(false));
             $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);

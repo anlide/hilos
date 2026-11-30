@@ -105,7 +105,14 @@ trait ProtectedModePeerFixture
             $server->attachClient($link);
         }, null, PeerServer::class)();
         socket_write($far, new PeerHelloDTO(
-            PeerProtocol::VERSION, $nodeId, 'Node ' . $nodeId, $role, [], PeerTestMarkers::onWire(), null,
+            PeerProtocol::VERSION,
+            $nodeId,
+            'Node ' . $nodeId,
+            $role,
+            [],
+            PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
+            null,
         )->toJson() . "\n");
         $link->read();
         if (!$ready) {

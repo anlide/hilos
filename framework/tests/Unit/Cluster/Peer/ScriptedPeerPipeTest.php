@@ -145,6 +145,40 @@ final class ScriptedPeerPipeTest extends TestCase
         self::assertTrue($pipe->dialerEnd()->isEndOfStream());
     }
 
+    /** The survivor drains its readable prefix and can keep writing until an explicit cut. */
+    public function testVanishedEndDropsTrafficAndLeavesItsPeerOpen(): void
+    {
+        $pipe = new ScriptedPeerPipe('a', 'b', 12);
+        $survivor = $pipe->dialerEnd();
+        $lost = $pipe->acceptorEnd();
+        $lost->write("keep\npart");
+        $pipe->hold('b');
+        $lost->write("ial");
+        $pipe->hold('a');
+        $survivor->write('held');
+        $pipe->cutAfter('a', 1);
+
+        $pipe->vanish('b');
+        $lost->close();
+        $pipe->release('b');
+        $pipe->release('a');
+        $moved = $pipe->movedBytes();
+        $bytes = "lost\nmore than capacity";
+        self::assertSame(strlen($bytes), $survivor->write($bytes));
+        self::assertSame(1, $lost->write("\n"));
+        self::assertSame($moved, $pipe->movedBytes());
+        self::assertSame('', $lost->read(12));
+        self::assertSame("keep\npart", $survivor->read(12));
+        self::assertSame(['keep'], $pipe->deliveredFrames('b'));
+        self::assertSame('', $survivor->read(12));
+        self::assertFalse($survivor->isEndOfStream());
+        self::assertFalse($pipe->isCut());
+
+        $pipe->cut();
+        self::assertTrue($survivor->isEndOfStream());
+        self::assertTrue($lost->isEndOfStream());
+    }
+
     /** Holding one sender leaves the other direction available for a reply. */
     public function testReleaseMakesHeldWritesReadableInOrder(): void
     {

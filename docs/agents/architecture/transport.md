@@ -209,15 +209,21 @@ takes those two consequences away from the link.
 
 **The start number.**
 
-- A master names its start in the handshake: a number that is new every time
-  the process starts
-  (not in the code yet — HIL-2351).
-- A peer that meets a new start number ends its previous session with that node
-  at once, whether or not it had noticed the old link die
-  (not in the code yet — HIL-2351).
+- Both `peer_hello` and `peer_welcome` carry the required `start` field. The
+  master generates one value per process start and sends the same value on
+  all its links. Peers compare these values for equality.
+- When a candidate becomes active with a different start from the working link,
+  the peer reports one departure under the working link's identity and closes
+  every authenticated link of that node and start, including links still
+  draining. If the working link closed first, that close already reported the
+  departure. The candidate closes the node's remaining donors whose start
+  differs from its own. Their pending frames and answer waits end there.
+  The project receives the first contained cleanup failure on the peer server's
+  connection card even if scheduling the log summary fails. The new process
+  joins through a full handshake and can send and receive immediately.
 
-Today the handshake carries no such number, so a node that restarted faster
-than its peers noticed the silence arrives as a replaced link.
+Today a restart uses the same departure path as the loss of a working link.
+A second link with the same start follows the duplicate-link exchange below.
 
 **Numbers and acknowledgments.**
 
@@ -250,7 +256,7 @@ other:
 | Cause | Status |
 |---|---|
 | nothing was heard from the node for 5 seconds on any link | (not in the code yet — HIL-2358) |
-| the node came back with a new start number | (not in the code yet — HIL-2351) |
+| the node came back with a new start number | ends the old session immediately |
 | the resend buffer overflowed | `PeerSession` ends with `ResendBufferFull` |
 | the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
 | the node left by itself | (not in the code yet — HIL-2358) |

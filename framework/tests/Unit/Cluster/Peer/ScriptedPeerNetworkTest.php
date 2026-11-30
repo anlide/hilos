@@ -231,6 +231,34 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['a'], $this->network->membership('b')->joined);
     }
 
+    /** Restarting the middle node drops both local handles while its neighbors keep their old routes. */
+    public function testSilentRestartLeavesNeighborsLinkedToTheOldIncarnation(): void
+    {
+        $this->network->addNode('c');
+        $first = $this->network->link('a', 'b');
+        $second = $this->network->link('b', 'c');
+        $this->network->run();
+        $old = $this->network->server('b');
+        $before = count($this->network->journal());
+
+        $this->network->restart('b', silently: true);
+        $this->network->run();
+
+        self::assertSame(
+            ['p1 vanished b', 'p2 vanished b', 'b closed p1', 'b closed p2', 'b restarted'],
+            array_slice($this->network->journal(), $before),
+        );
+        self::assertCount(0, $old->getClients());
+        self::assertNotSame($old, $this->network->server('b'));
+        self::assertSame([], $this->neighbors('b'));
+        self::assertFalse($first->dialerEnd()->isEndOfStream());
+        self::assertFalse($second->acceptorEnd()->isEndOfStream());
+        foreach (['a', 'c'] as $id) {
+            self::assertSame(['b'], $this->neighbors($id));
+            self::assertSame([], $this->network->membership($id)->left);
+        }
+    }
+
     /** Both old links leave even if their observers fail, and the replacement serves a new handshake. */
     public function testRestartReplacesTheNodeAfterADepartureObserverThrows(): void
     {

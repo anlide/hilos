@@ -780,6 +780,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             $role,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
             null,
         ))->toJson() . "\n");
         $link->read();

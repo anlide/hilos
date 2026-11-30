@@ -1097,6 +1097,7 @@ final class PeerServerMembershipTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
             null,
         ));
 
@@ -1142,6 +1143,7 @@ final class PeerServerMembershipTest extends TestCase
             NodeRole::Master,
             [],
             PeerTestMarkers::onWire(),
+            PeerTestStart::SAME,
             PeerAddress::fromString('10.0.0.2:8095'),
         ));
 

@@ -155,6 +155,7 @@ use Hilos\Socket\SocketException;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\Transport\TlsSocketTransport;
 use Hilos\Socket\Transport\TlsContext;
+use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
 use LogicException;
 use SplQueue;
@@ -217,8 +218,17 @@ final class PeerServer extends AbstractTlsServer implements
     /** @var float Repair interval for full diagnostic reports, independent of browser subscriptions */
     private const float PROTECTED_MODE_NODE_REPORT_INTERVAL_SEC = 5.0;
 
+    /** @var int Random bytes drawn for the local start */
+    private const int START_BYTES = 8;
+
     /** @var NodeIdentity Local node identity announced to peers */
     private NodeIdentity $localIdentity;
+
+    /**
+     * One start per master process, which creates one peer server.
+     * The certificate authenticates the node. The start only needs to avoid collisions between launches of that node.
+     */
+    private readonly string $localStart;
 
     /** @var list<PeerAddress> Seed peers to dial on join */
     private array $seeds;
@@ -410,6 +420,7 @@ final class PeerServer extends AbstractTlsServer implements
         parent::__construct($host, $port, $tls->certificateFile, $tls->trustFile);
 
         $this->localIdentity = $localIdentity;
+        $this->localStart = RandomHelper::hex(self::START_BYTES);
         $this->seeds = $seeds;
         $this->tls = $tls;
         $this->localMarkers = $localMarkers;
@@ -595,6 +606,12 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         return $this->onlineNodeById($registry, $this->localIdentity->nodeId)?->name ?? $this->localIdentity->name;
+    }
+
+    /** @return string Start announced by every handshake from this master process */
+    public function localStart(): string
+    {
+        return $this->localStart;
     }
 
     /**
@@ -1464,16 +1481,17 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Switches the route after ready/ack and transfers unfinished writes before any new fan-out or
-     * notification. Ready callback failures follow the old drain marker and the activation cleanup.
-     * Activation runs inside the parsing of the candidate's own ready or ack, so the candidate parses nothing more
-     * until the old link's inbound ends - its drain marker read, or its close ({@see PeerLink::holdIncomingBehind()}).
+     * A different start retires the old process and its draining links before the new peer joins.
+     * Cleanup failures are reported against the old link that raised them.
+     * For the same start, unfinished writes transfer and further input waits for the old link's drain or close.
+     * A drain callback failure reaches the caller after the duplicate's activation cleanup.
      *
      * @param PeerLink $link Candidate link
      * @param NodeIdentity $remote Certified remote identity
      * @throws PeerTransportException When this link lost its candidate slot
      * @throws EnvException When leadership configuration is invalid
-     * @throws HilosException When the observed membership changes quorum and its duties fail
+     * @throws RandomException When a peer callback encounters a node-wide entropy refusal
+     * @throws HilosException When a link, RT recovery or membership observer fails
      */
     public function activateCandidate(PeerLink $link, NodeIdentity $remote): void
     {
@@ -1483,18 +1501,23 @@ final class PeerServer extends AbstractTlsServer implements
 
         $old = $this->activeLinkToNode($remote->nodeId);
         unset($this->candidateLinks[$remote->nodeId]);
-        $link->activate($remote);
-        $this->activeLinks[$remote->nodeId] = $link;
+        $start = $link->remoteStart();
+        if ($old === null || $old->remoteStart() !== $start) {
+            $this->retirePreviousStart($remote->nodeId, $start, $old);
+            $old = null;
+        }
         $failure = null;
         try {
+            $link->activate($remote);
+            $this->activeLinks[$remote->nodeId] = $link;
             if ($old !== null) {
-                $link->holdIncomingBehind($old);
-                $old->beginDrain($link);
+                try {
+                    $link->holdIncomingBehind($old);
+                    $old->beginDrain($link);
+                } catch (Throwable $raised) {
+                    $failure = $raised;
+                }
             }
-        } catch (Throwable $raised) {
-            $failure = $raised;
-        }
-        try {
             $this->wakeNodeDials($remote->nodeId);
             if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
                 $this->protectedMode->noteSlaveSyncChanged();
@@ -1540,6 +1563,80 @@ final class PeerServer extends AbstractTlsServer implements
                 throw $failure;
             }
         }
+    }
+
+    /**
+     * Stops every previous reader before closing a donor can release its successor.
+     * A working link that closed earlier has already published its departure.
+     *
+     * @param string $nodeId Certified node on the candidate
+     * @param ?string $newStart Start from the candidate's handshake
+     * @param ?PeerLink $old Previous working route, if still present
+     * @throws RandomException When an old link's cleanup encounters a node-wide entropy refusal
+     */
+    private function retirePreviousStart(string $nodeId, ?string $newStart, ?PeerLink $old): void
+    {
+        $links = [];
+        foreach ($this->clients as $client) {
+            if ($client->remoteIdentity()?->nodeId === $nodeId && $client->remoteStart() !== $newStart) {
+                $client->stopReading();
+                $links[] = $client;
+            }
+        }
+        if ($links === []) {
+            return;
+        }
+
+        Logger::info("Peer restarted: {$nodeId}");
+        $report = null;
+        $fatal = null;
+        $finish = function (PeerLink $source, Closure $step) use (&$report, &$fatal): void {
+            try {
+                $step();
+            } catch (RandomException $refusal) {
+                $fatal ??= $refusal;
+            } catch (Throwable $raised) {
+                $report ??= fn () => $this->reportRestartCleanupFailure($source, $raised);
+            }
+        };
+        $departing = $old?->remoteIdentity();
+        if ($departing !== null) {
+            $finish($old, fn () => $this->departNode($departing));
+        }
+        foreach ($links as $client) {
+            $finish($client, fn () => $this->dropClient($client));
+        }
+        $report?->__invoke();
+        if ($fatal !== null) {
+            throw $fatal;
+        }
+    }
+
+    /**
+     * A warning can wake the summary timer. Report a failed wake directly so the
+     * project still receives the original connection failure.
+     *
+     * @param PeerLink $source Old link whose departure or close failed
+     * @param Throwable $failure First contained cleanup failure
+     */
+    private function reportRestartCleanupFailure(PeerLink $source, Throwable $failure): void
+    {
+        $reader = "restart cleanup of peer link {$this->peerSlots[$source]}";
+        try {
+            ClientReadFailureLog::write(
+                $this->getServerName(),
+                $reader,
+                $failure,
+                hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND,
+            );
+        } catch (Throwable $logFailure) {
+            Logger::error("Failed to log {$reader}: {$logFailure->getMessage()}");
+        }
+        $this->reportContainedFailure(new ContainedFailure(
+            MasterFailureUnit::CONNECTION,
+            ClientReadFailureLog::connectionAddress($this->getServerName(), $source),
+            $failure,
+        ));
     }
 
     /**
@@ -2701,6 +2798,7 @@ final class PeerServer extends AbstractTlsServer implements
      * Candidate and draining-link closes leave membership and reader interest intact.
      *
      * @param PeerLink $link Link that closed
+     * @throws RandomException When a departure observer encounters an entropy refusal
      * @throws HilosException When upload accounting or a membership/quorum observer fails
      */
     public function onLinkClosed(PeerLink $link): void
@@ -2726,9 +2824,22 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         if (($this->activeLinks[$remote->nodeId] ?? null) !== $link) {
-            // A replaced link has finished draining while its successor remains active.
+            // The link finished draining, or its node's restart already announced the departure.
             return;
         }
+
+        $this->departNode($remote);
+    }
+
+    /**
+     * Clears the working route and publishes the loss of node reachability.
+     *
+     * @param NodeIdentity $remote Peer whose active link closed
+     * @throws RandomException When a departure observer encounters an entropy refusal
+     * @throws HilosException When RT recovery or a membership or quorum observer fails
+     */
+    private function departNode(NodeIdentity $remote): void
+    {
         unset($this->activeLinks[$remote->nodeId]);
         unset($this->protectedModeNodeReports[$remote->nodeId]);
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
@@ -2743,22 +2854,36 @@ final class PeerServer extends AbstractTlsServer implements
         $now = microtime(true);
         Logger::info("Peer left: {$remote->nodeId}");
 
+        // Each observer is owed the departure even if an earlier observer could not finish its own work.
+        $failure = null;
+        $notify = static function (Closure $step) use (&$failure): void {
+            try {
+                $step();
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        };
         // The last link to that node is gone, so its RT deltas stop arriving here and the copies
         // this node holds of its rows stop being current (HIL-711). Told outside the branch
         // below on purpose: that one is silent when the node was already marked offline by its
         // own graceful leave, and a link dropping under a node believed offline is precisely the
         // case where replication has just stopped and nothing else would say so.
-        Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($remote->nodeId, $now);
+        $notify(static fn () => Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($remote->nodeId, $now));
 
         if ($registry->markOffline($remote->nodeId, $now)) {
-            $this->coordinator?->noteMembershipChanged();
-            $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, false, $now));
-            $this->notifyLeft($remote, $now);
+            $notify(fn () => $this->coordinator?->noteMembershipChanged());
+            $notify(fn () => $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, false, $now)));
+            $notify(fn () => $this->notifyLeft($remote, $now));
         }
 
         // Fast-path leader-loss: a dropped link marks the peer offline instantly, so
         // a follower can react at once instead of waiting out the election timeout.
-        $this->coordinator?->noteNodeOffline($remote->nodeId);
+        $notify(fn () => $this->coordinator?->noteNodeOffline($remote->nodeId));
+        if ($failure !== null) {
+            throw $failure;
+        }
     }
 
     /**
