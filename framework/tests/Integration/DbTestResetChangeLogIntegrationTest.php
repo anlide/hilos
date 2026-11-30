@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use FilesystemIterator;
+use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\CLI\Commands\DbTestResetCommand;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Topology\Exception\InvalidTopologyException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\Context\HilosDbContext;
@@ -19,9 +22,17 @@ use Hilos\Database\Migration;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Seed;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Fs\ClusterDirectoryMarker;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
+use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Hilos;
+use LogicException;
 use mysqli;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use ReflectionProperty;
 
 /** Runs the offline reset on its own pair, never on the suite's primary database. */
@@ -34,6 +45,8 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
 
     private EnvAccessor $previousEnv;
     private string $previousAppClass;
+    private ?FsContext $previousFs;
+    private ?ClusterContext $previousCluster;
     /** @var array<int, DatabaseConnectionConfig> Connections to restore */
     private array $previousConfigurations;
     /** @var array<string, DatabaseBinding> Logical project registrations to restore */
@@ -55,6 +68,10 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
         parent::setUp();
         $this->previousEnv = Hilos::$env;
         $this->previousAppClass = Hilos::appClass();
+        $this->previousFs = Hilos::$fs;
+        $this->previousCluster = Hilos::$cluster;
+        Hilos::$fs = null;
+        Hilos::$cluster = null;
         $this->previousConfigurations = new ReflectionProperty(Database::class, 'configurations')->getValue();
         $this->previousDatabaseBindings = new ReflectionProperty(Database::class, 'databaseBindings')->getValue();
         $this->previousTransactionIndex = new ReflectionProperty(Database::class, 'transactionIndex')->getValue();
@@ -68,6 +85,7 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
         $this->primaryName = 'hilos-reset-' . bin2hex(random_bytes(6));
         $this->journalName = ChangeLogDatabase::name($this->primaryName);
         $this->temporaryPath = sys_get_temp_dir() . '/' . $this->primaryName;
+        ResetChangeLogEnabledHilos::$filesystem = new ResetChangeLogFsContext($this->temporaryPath, DirectoryScope::CLUSTER);
         mkdir($this->temporaryPath . '/Schema', 0777, true);
         mkdir($this->temporaryPath . '/seeds');
         file_put_contents($this->temporaryPath . '/Schema/001_fixture.sql',
@@ -108,15 +126,18 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
                 $this->server->query('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($this->journalName));
                 $this->server->close();
             }
-            foreach (glob($this->temporaryPath . '/Schema/*') as $file) {
-                unlink($file);
+            if (is_dir($this->temporaryPath)) {
+                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->temporaryPath, FilesystemIterator::SKIP_DOTS),
+                    RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+                    $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+                }
+                rmdir($this->temporaryPath);
             }
-            unlink($this->temporaryPath . '/seeds/001_fixture.sql');
-            rmdir($this->temporaryPath . '/Schema');
-            rmdir($this->temporaryPath . '/seeds');
-            rmdir($this->temporaryPath);
         } finally {
             Hilos::$env = $this->previousEnv;
+            Hilos::$fs = $this->previousFs;
+            Hilos::$cluster = $this->previousCluster;
+            ResetChangeLogEnabledHilos::$filesystem = null;
             new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
             foreach ($this->previousMigration as $property => $value) {
                 new ReflectionProperty(Migration::class, $property)->setValue(null, $value);
@@ -137,15 +158,32 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
     {
         $this->resetWith(ResetChangeLogEnabledHilos::class);
         $this->assertPreparedPair();
+        self::assertDirectoryDoesNotExist($this->temporaryPath . '/archive');
+
         Database::sqlRun('INSERT INTO `reset_fixture` VALUES (2)');
         $journal = ChangeLogDatabase::identifier($this->journalName);
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_table` (`name`) VALUES ('old-row')");
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_receipt` (`created_at`, `channel`, `action`) "
             . "VALUES (TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000, 'agent', 'old-operation')");
+        Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`) VALUES ('2026-08', 'archived')");
         Database::sqlRun("CREATE TABLE {$journal}.`stale_fixture` (`id` INT)");
+
+        $archive = $this->temporaryPath . '/archive';
+        mkdir($archive . '/stray', 0777, true);
+        file_put_contents($archive . '/2026-08.v1.jsonl.gz', 'data');
+        file_put_contents($archive . '/2026-09.v1.jsonl.gz.part', 'partial');
+        file_put_contents($archive . '/stray/leftover', 'leftover');
+        file_put_contents($archive . '/.gitignore', "*\n!.gitignore\n");
+        file_put_contents($archive . '/.gitkeep', '');
+        file_put_contents($archive . '/' . ClusterDirectoryMarker::FILE_NAME, "cluster\n");
+
+        $files = $this->temporaryPath . '/files';
+        mkdir($files, 0777, true);
+        file_put_contents($files . '/sentinel.txt', 'sentinel');
+
         Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
 
-        $this->resetWith(ResetChangeLogEnabledHilos::class);
+        $output = $this->resetWith(ResetChangeLogEnabledHilos::class);
         $this->assertPreparedPair();
         Database::sql('SELECT `id` FROM `reset_fixture` ORDER BY `id`');
         self::assertSame([1], array_map(intval(...), array_column(Database::rows(), 'id')));
@@ -153,6 +191,110 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
             Database::sql("SELECT COUNT(*) AS n FROM {$journal}.`{$table}`");
             self::assertSame(0, (int)Database::field('n'));
         }
+
+        $remaining = array_values(array_diff(scandir($archive), ['.', '..']));
+        sort($remaining);
+        $expected = ['.gitkeep', '.gitignore', ClusterDirectoryMarker::FILE_NAME];
+        sort($expected);
+        self::assertSame($expected, $remaining);
+
+        self::assertFileExists($files . '/sentinel.txt');
+        self::assertSame('sentinel', file_get_contents($files . '/sentinel.txt'));
+        self::assertStringContainsString('emptied: 4 path(s) removed.', $output);
+    }
+
+    /** @param string $failure Refusal mode */
+    #[DataProvider('archiveCleanupFailures')]
+    public function testArchiveCleanupRefusalLeavesThePairIntact(string $failure): void
+    {
+        ResetChangeLogEnabledHilos::$filesystem = new ResetChangeLogFsContext($this->temporaryPath, DirectoryScope::CLUSTER);
+        $this->resetWith(ResetChangeLogEnabledHilos::class);
+        $this->assertPreparedPair();
+
+        Database::sqlRun('INSERT INTO `reset_fixture` VALUES (2)');
+        $journal = ChangeLogDatabase::identifier($this->journalName);
+        Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`) VALUES ('2026-08', 'archived')");
+
+        $archive = $this->temporaryPath . '/archive';
+        if ($failure === 'null') {
+            ResetChangeLogEnabledHilos::$filesystem = null;
+        } elseif ($failure === 'missing') {
+            ResetChangeLogEnabledHilos::$filesystem = new ResetChangeLogFsContext($this->temporaryPath, null);
+        } elseif ($failure === 'node') {
+            ResetChangeLogEnabledHilos::$filesystem = new ResetChangeLogFsContext($this->temporaryPath, DirectoryScope::NODE);
+        } else {
+            if (!is_dir($archive)) {
+                mkdir($archive, 0777, true);
+            }
+            symlink($this->temporaryPath . '/missing-target', $archive . '/undeletable');
+        }
+
+        Hilos::$fs = null;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, ResetChangeLogEnabledHilos::class);
+        new ReflectionProperty(Migration::class, 'initialized')->setValue(null, []);
+
+        ob_start();
+        try {
+            if (in_array($failure, ['null', 'missing', 'node'], true)) {
+                $exception = null;
+                try {
+                    (new DbTestResetCommand())->execute([], []);
+                } catch (DirectoryNotFoundException | InvalidTopologyException $caught) {
+                    $exception = $caught;
+                }
+                self::assertInstanceOf(
+                    $failure === 'node' ? InvalidTopologyException::class : DirectoryNotFoundException::class,
+                    $exception,
+                );
+            } else {
+                self::assertSame(ExitCode::ERROR, (new DbTestResetCommand())->execute([], []));
+                self::assertStringContainsString($archive . '/undeletable', ob_get_contents());
+            }
+        } finally {
+            $output = ob_get_clean();
+        }
+
+        self::assertStringNotContainsString('Done.', $output);
+        $primary = ChangeLogDatabase::identifier($this->primaryName);
+        self::assertSame(
+            [['id' => '1'], ['id' => '2']],
+            $this->server->query("SELECT `id` FROM {$primary}.`reset_fixture` ORDER BY `id`")->fetch_all(MYSQLI_ASSOC),
+        );
+        self::assertSame(
+            [['month' => '2026-08', 'state' => 'archived']],
+            $this->server->query("SELECT `month`, `state` FROM {$journal}.`hilos_change_log_batch`")->fetch_all(MYSQLI_ASSOC),
+        );
+    }
+
+    /** @return array<string, array{string}> Refusals that must precede DROP */
+    public static function archiveCleanupFailures(): array
+    {
+        return [
+            'null FS' => ['null'],
+            'missing registration' => ['missing'],
+            'node scope' => ['node'],
+            'entry cannot be removed' => ['dangling'],
+        ];
+    }
+
+    public function testAProjectWithAnalyticsEmptiesBothDirectoriesBeforeTheDrop(): void
+    {
+        ResetChangeLogEnabledHilos::$filesystem = new ResetChangeLogFsContext($this->temporaryPath, DirectoryScope::CLUSTER);
+
+        $journalDir = $this->temporaryPath . '/journal/test/node';
+        mkdir($journalDir, 0777, true);
+        file_put_contents($journalDir . '/node-record.jsonl', "record\n");
+
+        $archiveDir = $this->temporaryPath . '/archive';
+        mkdir($archiveDir, 0777, true);
+        file_put_contents($archiveDir . '/2026-08.v1.jsonl.gz', "archive\n");
+
+        $output = $this->resetWith(ResetChangeLogWithAnalyticsHilos::class);
+
+        self::assertSame([], array_values(array_diff(scandir($journalDir), ['.', '..'])));
+        self::assertSame([], array_values(array_diff(scandir($archiveDir), ['.', '..'])));
+        self::assertStringContainsString("Analytics journal {$journalDir} emptied: 1 path(s) removed.\n", $output);
+        self::assertStringContainsString("Change log archive {$archiveDir} emptied: 1 path(s) removed.\n", $output);
     }
 
     public function testPrimaryOnlyResetLeavesSecondaryDatabaseAndConnectionUntouched(): void
@@ -169,7 +311,14 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
         $configuration = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
         Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
 
+        $archive = $this->temporaryPath . '/archive';
+        mkdir($archive, 0777, true);
+        file_put_contents($archive . '/sentinel.txt', 'sentinel');
+
         $this->resetWith(ResetChangeLogDisabledHilos::class);
+        self::assertNull(Hilos::$fs);
+        self::assertFileExists($archive . '/sentinel.txt');
+        self::assertSame('sentinel', file_get_contents($archive . '/sentinel.txt'));
         self::assertSame($configuration, Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX));
         self::assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
         self::assertSame([['id' => '73']], $this->server->query("SELECT `id` FROM {$journal}.`sentinel`")->fetch_all(MYSQLI_ASSOC));
@@ -177,14 +326,16 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
     }
 
     /** @param class-string<Hilos> $facade Feature declaration for this CLI invocation */
-    private function resetWith(string $facade): void
+    private function resetWith(string $facade): string
     {
+        Hilos::$fs = null;
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $facade);
         // Each real CLI invocation begins with an empty migration initialization cache.
         new ReflectionProperty(Migration::class, 'initialized')->setValue(null, []);
         ob_start();
         try {
             self::assertSame(ExitCode::SUCCESS, (new DbTestResetCommand())->execute([], []));
+            return ob_get_contents();
         } finally {
             ob_end_clean();
         }
@@ -237,6 +388,15 @@ class ResetChangeLogEnabledHilos extends Hilos
 {
     protected const array FEATURES = [HilosFeature::CHANGE_LOG];
 
+    /** @var ?FsContext Factory result configured by the case */
+    public static ?FsContext $filesystem = null;
+
+    /** @return ?FsContext Case's registered filesystem, or null to reproduce missing FS */
+    protected static function createFs(): ?FsContext
+    {
+        return self::$filesystem;
+    }
+
     /** @return HilosDbContext Unused facade data context */
     protected static function createDb(): HilosDbContext
     {
@@ -247,6 +407,39 @@ class ResetChangeLogEnabledHilos extends Hilos
 final class ResetChangeLogDisabledHilos extends ResetChangeLogEnabledHilos
 {
     protected const array FEATURES = [];
+
+    /** @return ?FsContext Never initialized without Change Log */
+    protected static function createFs(): ?FsContext
+    {
+        throw new LogicException('A reset without Change Log must not initialize FS');
+    }
+}
+
+final class ResetChangeLogWithAnalyticsHilos extends ResetChangeLogEnabledHilos
+{
+    protected const array FEATURES = [HilosFeature::ANALYTICS, HilosFeature::CHANGE_LOG];
+}
+
+final class ResetChangeLogFsContext extends FsContext
+{
+    /**
+     * @param string $root Fixture FS root
+     * @param ?DirectoryScope $archiveScope Archive owner, or null for missing registration
+     */
+    public function __construct(private readonly string $root, private readonly ?DirectoryScope $archiveScope)
+    {
+    }
+
+    /** Registers the fixture's archive, journal, and independent cluster directories. */
+    public function configure(): void
+    {
+        if ($this->archiveScope !== null) {
+            $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, $this->root . '/archive', $this->archiveScope);
+        }
+        $this->registerDirectory(self::ANALYTICS_JOURNAL, $this->root . '/journal', DirectoryScope::NODE);
+        $this->registerDirectory(self::FILES, $this->root . '/files', DirectoryScope::CLUSTER);
+        $this->setTmpPath($this->root . '/tmp', DirectoryScope::CLUSTER);
+    }
 }
 
 final class ResetChangeLogDbContext extends HilosDbContext

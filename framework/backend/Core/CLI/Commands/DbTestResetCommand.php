@@ -9,6 +9,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\Analytics\AnalyticsJournalDirectory;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Topology\Exception\InvalidTopologyException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\Database;
@@ -22,6 +23,9 @@ use Hilos\Database\Migration;
 use Hilos\Database\MysqlExceptionMapper;
 use Hilos\Database\Seed;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
+use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use mysqli_sql_exception;
@@ -32,8 +36,9 @@ use mysqli_sql_exception;
  * Resets test database: DROP DATABASE, CREATE DATABASE, migrate up, apply seeds.
  * Requires Migration and Seed paths to be configured in CLI bootstrap.
  * Uses DB_* and APP_ENV from environment. Seeds are allowed when APP_ENV=test.
- * CHANGE_LOG recreates the derived journal before primary migrations and prepares
- * its partitions after seeds; projects without the feature reset only primary.
+ * CHANGE_LOG first empties the change log archive directory before DROP, recreates
+ * the derived journal before primary migrations and prepares its partitions after
+ * seeds; projects without the feature reset only primary.
  * ANALYTICS first empties this environment and node's registered journal scope, so
  * records from the old database cannot be replayed onto reused account ids.
  *
@@ -79,7 +84,7 @@ class DbTestResetCommand extends TestOnlyCommand implements DatabaseFreeCommand
      */
     public function getDescription(): string
     {
-        return 'Reset test database and this node\'s Analytics journal (DROP, migrate, seed)';
+        return 'Reset test database, this node\'s Analytics journal and the Change Log archive (DROP, migrate, seed)';
     }
 
     /**
@@ -96,7 +101,8 @@ Description:
   Drops the database, recreates it, runs migrations, and applies all seeds
   with the files they carry.
   With ANALYTICS, first empties the registered journal scope for this environment
-  and node. Git markers, other environments and nodes, and cluster directories stay.
+  and node. With CHANGE_LOG, first empties the change log archive directory.
+  Git markers, other environments and nodes, and other cluster directories stay.
   A missing FS registration or failed cleanup refuses before the database is dropped.
   Intended for test environments. Seeds are blocked when APP_ENV is PROD or STAGING.
 
@@ -110,12 +116,14 @@ HELP;
     }
 
     /**
-     * Clears the node's optional Analytics queue, then resets the primary and optional change log.
+     * Clears the node's optional Analytics queue and Change Log archive, then resets the primary and optional change log.
      *
      * @param array<string, mixed> $options Parsed options (unused)
      * @param list<string> $args Positional args (unused)
      * @return int Exit code (0 on success)
      * @throws EnvException When DB env variables are missing or invalid, or CLUSTER_NODE_ID for the rollout claim
+     * @throws DirectoryNotFoundException When no FS context, analytics_journal or change_log_archive registration exists
+     * @throws InvalidTopologyException When analytics_journal is declared a cluster directory or change_log_archive is declared a node directory
      * @throws DatabaseConnectionException When database connect, session time zone, or SET NAMES fails
      * @throws CantConnectToMysqlServerException When MySQL is unreachable
      * @throws DatabaseRuntimeException When SET NAMES query fails
@@ -153,6 +161,23 @@ HELP;
             }
 
             echo "Analytics journal {$scope} emptied: {$sweeper->removed()} path(s) removed.\n";
+        }
+
+        if (Hilos::hasFeature(HilosFeature::CHANGE_LOG)) {
+            Hilos::appClass()::initFs();
+            $archive = self::changeLogArchivePath();
+            $sweeper = new TestPathSweeper();
+            $sweeper->emptyDirectory($archive);
+            if ($sweeper->failed() !== []) {
+                echo 'Change log archive ' . $archive . ' was left with ' . count($sweeper->failed()) . " path(s) behind:\n";
+                foreach ($sweeper->failed() as $path) {
+                    echo "  {$path}\n";
+                }
+
+                return ExitCode::ERROR;
+            }
+
+            echo "Change log archive {$archive} emptied: {$sweeper->removed()} path(s) removed.\n";
         }
 
         // Connect without database to run DROP/CREATE
@@ -222,5 +247,23 @@ HELP;
 
         echo "\n✓ Done.\n\n";
         return ExitCode::SUCCESS;
+    }
+
+    /**
+     * Resolves the change log archive cluster directory path and verifies its topology.
+     *
+     * @return string Archive directory path
+     * @throws DirectoryNotFoundException When FS context is missing or change_log_archive is not registered
+     * @throws InvalidTopologyException When change_log_archive is declared with node scope
+     */
+    private static function changeLogArchivePath(): string
+    {
+        $directory = (Hilos::$fs ?? throw new DirectoryNotFoundException('FS context is not configured'))
+            ->getDirectory(FsContext::CHANGE_LOG_ARCHIVE);
+        if ($directory->getScope() !== DirectoryScope::CLUSTER) {
+            throw InvalidTopologyException::forErrors(Hilos::appClass(), Hilos::$fs->declarationErrors());
+        }
+
+        return $directory->getPath();
     }
 }

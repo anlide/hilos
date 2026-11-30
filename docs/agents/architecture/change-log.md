@@ -570,7 +570,10 @@ untouched; no project reset subclass is needed. Database DROP/CREATE stays in
 this existing offline command, outside the Entity/DbCollection row API.
 By default the journal stays in the database forever. See [The Archive](#the-archive)
 for the retention term and the rules for moving months out and returning them.
-`test:db:reset` also leaves the archive empty (not in the code yet — HIL-2397).
+`test:db:reset` empties the archive directory before it drops the pair (the batch
+rows go with the journal database), keeps `.gitignore`, `.gitkeep` and the cluster
+directory marker, and refuses before the DROP on a missing FS context, a missing
+or `NODE` registration, or a path it cannot remove.
 
 The backup creator dumps both configured connections. It records the primary
 migration level for the derived journal connection as well: asking the migrator

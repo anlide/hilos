@@ -127,9 +127,9 @@ and which sample to copy, is under [Writing new tests](writing-tests.md#writing-
   `test:e2e-full`, pointed or not, resets for you, and so does `test:all`. **Do not treat a
   failure on a repeated run *without* a reset as a bug** — reset is the contract;
   re-running against a dirty database is not a supported scenario.
-- The stand's log root, backups, and published files are cleared by the same
-  `test:db-reset` (`test:stand:reset`) — published files because their database
-  rows no longer exist.
+- The stand's log root, backups, published files and the Change Log archive are
+  cleared by the same `test:db-reset` (`test:stand:reset`) — published files
+  and archive batches because their database rows no longer exist.
 - `test:e2e-full` **tears the stack down before it starts**, so it never inherits a
   daemon from an earlier run. It has to own that itself rather than trust its
   caller: `up -d` is idempotent, so a container left running is *kept* running, and

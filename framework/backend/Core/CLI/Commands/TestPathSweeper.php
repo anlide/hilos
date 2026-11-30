@@ -16,8 +16,8 @@ use Hilos\Fs\FsPath;
  * could not remove.
  *
  * One object rather than a helper in each command because the commands that need it —
- * {@see LogsTestResetCommand}, {@see BackupTestResetCommand}, {@see FilesTestResetCommand}, and the
- * Analytics journal reset in {@see DbTestResetCommand} — want the same two things from a sweep and
+ * {@see LogsTestResetCommand}, {@see BackupTestResetCommand}, {@see FilesTestResetCommand}, the
+ * Analytics journal reset and the Change Log archive reset in {@see DbTestResetCommand} — want the same two things from a sweep and
  * the same report out of it: how many paths went, and which ones stayed. The tally lives here for
  * the same reason the walk does; a caller that had to add up its own counts would be the walk
  * written twice.

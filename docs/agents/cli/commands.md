@@ -71,7 +71,7 @@ offline path. No presence address is needed to generate these source files.
 |---|---|---|
 | `test:stand:reset` | `cli-offline-write` | Reset the whole test stand in order: logs → backups → published files → database; stops at the first failure |
 | `test:files:reset` | `cli-offline-write` | Empty the published files directory (test env only); no-op when FILES is not declared |
-| `test:db:reset` | `cli-offline-write` | DROP and recreate the database → migrate → seed with its files (test env only); for ANALYTICS, first clears this environment and node's journal scope — runs before the database exists, but needs the server up |
+| `test:db:reset` | `cli-offline-write` | DROP and recreate the database → migrate → seed with its files (test env only); for ANALYTICS, first clears this environment and node's journal scope; for CHANGE_LOG, first empties the change log archive — runs before the database exists, but needs the server up |
 | `test:orm:forget daemon` / `test:orm:forget worker <workerId>` | `daemon` | Forget loaded ORM state in one live process; test-only use and owner restriction: [Forgetting loaded ORM state](../testing/orm-forgetting.md#forgetting-loaded-orm-state) |
 | `db:wait` | `cli-read` | Wait until MySQL is accepting connections — runs while the server is still down |
 
@@ -80,9 +80,9 @@ offline path. No presence address is needed to generate these source files.
 (the database reset runs last because database seeding populates test files through
 the storage door). The chain stops at the first step that does not succeed and returns
 its exit code. Stand state managed outside the stand chain includes the Analytics
-queue and the Change Log journal database (both reset inside `test:db:reset`),
-`test:throttle:reset` (which requires a live daemon), and transient temporary files
-under `files/tmp`.
+queue and the Change Log journal database and its archive (all reset inside
+`test:db:reset`), `test:throttle:reset` (which requires a live daemon), and
+transient temporary files under `files/tmp`.
 
 For a project with `ANALYTICS`, `test:db:reset` calls `Hilos::initFs()` and
 empties `AnalyticsJournalDirectory::currentNodePath()` before connecting or
@@ -99,6 +99,15 @@ handling; no second traversal was added. Existing test-only,
 seeds, and the `CHANGE_LOG` reset pair. The command name and options are
 unchanged; projects without `ANALYTICS` do not initialize or require an FS
 context.
+
+For a project with `CHANGE_LOG`, `test:db:reset` calls `Hilos::initFs()` and
+empties `FsContext::CHANGE_LOG_ARCHIVE` before connecting or dropping the
+database. It accepts only `CLUSTER` scope for the archive directory. A missing
+archive directory or an already empty archive succeeds. A null FS context,
+missing registration, `NODE` ownership, or deletion failure refuses the reset
+before DROP; `failed()` reports the paths and the command exits without printing
+its final `Done`. Projects without `CHANGE_LOG` do not search for or require the
+archive directory.
 
 ## System commands
 
@@ -696,9 +705,10 @@ answers), `agent:restart` (the master coordinates the stop and start over its co
 socket, and the CLI process has no database work), `test:orm:forget` (only the addressed
 live process forgets ORM state; see [the test-only canon](../testing/orm-forgetting.md#forgetting-loaded-orm-state)),
 `test:stand:reset`, `test:files:reset`, `test:logs:reset`, `test:backup:reset`,
-`test:db:reset` (when `ANALYTICS` is declared, it initializes only the filesystem
-and clears the current journal scope first; then it opens its own server-level
-connection because it drops and recreates the database `DB_DATABASE` names),
+`test:db:reset` (when `ANALYTICS` or `CHANGE_LOG` is declared, it initializes
+only the filesystem and clears the journal scope and the change log archive first;
+then it opens its own server-level connection because it drops and recreates the
+database `DB_DATABASE` names),
 `help` (prints the registry it was handed),
 `test:cluster:inspect` (talks only to the local command socket, so the multi-node harness
 can inspect a network-partitioned node that cannot reach MySQL either), the cluster client

@@ -22,7 +22,7 @@ use JsonException;
  * door (see Database\Seed).
  *
  * Scope exclusions:
- * - Analytics queue and Change Log journal database are reset inside test:db:reset.
+ * - Analytics queue, Change Log journal database and its archive are reset inside test:db:reset.
  * - test:throttle:reset is excluded because it requires an active daemon channel.
  * - Temporary upload files in files/tmp are not cleaned.
  */
