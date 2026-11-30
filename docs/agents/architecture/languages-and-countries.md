@@ -571,10 +571,8 @@ will give those refusals their user-facing text.
   `languageId`, required nullable `countryId` and `localeId`, calls that item action,
   and acknowledges success with `Locale <code> deleted.`
 - Deleting a locale removes its formats and first weekday and leaves its
-  language/country pair in the table. The intended Phase-2 fallback for that pair is the language's
-  countryless locale; without that locale, it is the default language. This
-  deletion flow does not implement the region ladder, see
-  [The Region Ladder](language-and-region.md#the-region-ladder).
+  language/country pair in the table. For that pair, the region ladder decides
+  — see [The Region Ladder](language-and-region.md#the-region-ladder).
 - A known country is never deleted — reflow would bring it back; switch it
   off instead.
 - An own country can be deleted only while no locale or name references it

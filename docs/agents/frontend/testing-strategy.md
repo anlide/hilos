@@ -681,7 +681,7 @@ polls (Angular) → online-testing (Angular).
 | Second factor | polls: second-factor | polls | HIL-1325 |
 | Legal | polls: legal-admin, legal-reconsent, legal-terms, legal-consent | polls | HIL-1325 |
 | Data and privacy | polls: data-export, privacy-erase, impersonation-settings | polls | HIL-1325 |
-| Languages and countries — each kit | the 25 i18n-* areas across binance-btc-tracker, file-gallery-manager, polls and preferans; Preferans and File Gallery Manager carry the six transferred lifecycle specs | binance-btc-tracker (Vue), file-gallery-manager (React), polls and preferans (Angular) | HIL-1504 |
+| Languages and countries — each kit | the i18n-* areas across binance-btc-tracker, file-gallery-manager and preferans; Preferans and File Gallery Manager carry the six transferred lifecycle specs | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular) | HIL-1504 |
 | Language choice — the guest's header menu and window on each kit; the profile row, the tab's language across tabs, sessions, sign-in, sign-up and a language address once | binance-btc-tracker: i18n-language-menu, i18n-language-choice, i18n-language-off, i18n-example-installation; file-gallery-manager: i18n-language-menu; preferans: i18n-language-menu; online-testing: i18n-connection-country | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular), online-testing (Angular) | HIL-2319 |
 
 tasks switched on Ways to sign in (`/profile/sign-in`) to carry them (HIL-1324);
@@ -824,14 +824,14 @@ binance-btc-tracker additionally carries the separate cluster proof in
 `tests/e2e/cluster/live/change-log.spec.ts`: one remote writer's block receipt
 reads identically through every master (HIL-1465).
 
-The current languages and countries coverage spans the same 25
-`i18n-*.spec.ts` areas across binance-btc-tracker (Vue), file-gallery-manager
-(React), polls (Angular) and preferans (Angular). Preferans carries the six
+The current languages and countries coverage spans the `i18n-*.spec.ts` areas
+across binance-btc-tracker (Vue), file-gallery-manager (React) and preferans
+(Angular). Preferans carries the six
 lifecycle specs transferred from polls and File Gallery Manager the six
 transferred from tasks; the other i18n areas stay with their current owners, and
-Vue's i18n stays in binance-btc-tracker. Their test titles match but for the
-country head scenarios of `i18n-country-card` and `i18n-country-name-write`,
-which each kit splits its own way. The Vue kit moved from chat to
+Vue's i18n stays in binance-btc-tracker. Their test titles match but for
+`country.overview`, which only `i18n-country.spec.ts` in file-gallery-manager
+carries. The Vue kit moved from chat to
 binance-btc-tracker on the owner's word
 (2026-10-15), taking about 4.4 minutes off chat-e2e, then the floor of the run. The
 country's shared head, its Overview · Names row, its live name and its live 404

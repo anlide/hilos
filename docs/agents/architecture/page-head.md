@@ -586,13 +586,13 @@ gate or enable Internationalization as a whole.
    ends in a crumb that is text, the Overview · Names row keeps its code-based
    addresses with only the tab on screen current, and no child cards stand
    under the head. The carriers are the country specs of `binance-btc-tracker`
-   (Vue), `file-gallery-manager` (React) and `polls` (Angular):
-   `i18n-country-card` reads both tabs opened directly, switched in place and
-   reloaded,
-   `i18n-country-name-write` the live name in two windows,
-   `i18n-country-name-delete` the head's title, and `i18n-country-delete` the
-   live 404 through `expectDeletedCountryCard` and
-   `expectDeletedCountryCardReloaded`. The country's own block stays in each
+   (Vue), `file-gallery-manager` (React) and `preferans` (Angular): in
+   `i18n-country.spec.ts`, `country.life` reads both tabs opened directly,
+   switched in place and reloaded, and `country.live-deletion` reads the live
+   404 through `expectDeletedCountryCard` and
+   `expectDeletedCountryCardReloaded`; in `i18n-country-names.spec.ts`,
+   `country-names.life` reads the live name in two windows and the head's title
+   when names are deleted. The country's own block stays in each
    spec, with the fixture it describes.
 
 After adoption, check both Overview and a child tab: same breadcrumb through
@@ -908,12 +908,19 @@ The head's `data-id`s are `hilos-page-head`, `hilos-page-head-block`,
 `country-head-tile`, `country-head-code`, `country-head-own` and
 `country-head-description`. The React and Angular heads and countries draw the
 same `data-id`s. Each kit reads them in the same country specs of its demo —
-`binance-btc-tracker` (Vue), `tasks` (React) and `polls` (Angular):
-`i18n-country-card` and `i18n-country-name-write` check the head, trail and row
-through `expectCountryPageHead` in `framework/frontend/e2e/i18n.ts` and the
-country block on their own, `i18n-country-name-write` also covers the live name
-in two windows, and `i18n-country-name-delete` reads the head's title.
-`i18n-country-names` reads only the Names table under that head.
+`binance-btc-tracker` (Vue), `file-gallery-manager` (React) and `preferans`
+(Angular): `country.life` in `i18n-country.spec.ts` and `country-names.life` in
+`i18n-country-names.spec.ts` check the head, trail and row through
+`expectCountryPageHead` in `framework/frontend/e2e/i18n.ts`, and
+`country-names.life` also covers the live name in two windows and the head's
+title when names are deleted. All four country-block `data-id`s are read by the
+country page unit tests of all three kits
+(`framework/frontend/vue/src/admin/i18n/details/HilosI18nCountryPage.test.ts`
+and `HilosI18nCountryNamesPage.test.ts`,
+`framework/frontend/react/test/HilosI18nCountryPage.test.tsx` and
+`HilosI18nCountryNamesPage.test.tsx`,
+`framework/frontend/angular/test/HilosI18nCountryPage.test.ts` and
+`HilosI18nCountryNamesPage.test.ts`).
 
 The implementing leaf clears only the markers for behavior it lands, in the
 same commit, following [rule-authoring.md](../rule-authoring.md#a-rule-written-ahead-of-its-code).
