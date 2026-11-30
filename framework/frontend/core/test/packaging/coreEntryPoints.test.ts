@@ -120,7 +120,6 @@ const tabLanguageTypes = ['HilosLocaleFormats', 'HilosTabLanguage']
 const languageChoiceValues = [
   'bindLanguageChoiceState',
   'hilosLanguageChoice',
-  'sendHilosGuestLanguageChoice',
   'sendHilosLanguageChoice',
 ]
 const languageChoiceTypes = ['HilosLanguageChoice']

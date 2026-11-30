@@ -15,7 +15,6 @@ import { bindLanguageAddressesState } from '../../src/language/languageAddresses
 import {
   bindLanguageChoiceState,
   hilosLanguageChoice,
-  sendHilosGuestLanguageChoice,
   sendHilosLanguageChoice,
   type HilosLanguageChoice,
 } from '../../src/language/languageChoiceState.js'
@@ -338,57 +337,6 @@ describe('reading the choice off a handshake response', () => {
   })
 })
 
-describe("sending a guest's choice", () => {
-  it('refuses before binding and after release', () => {
-    expect(() => sendHilosGuestLanguageChoice(GERMAN)).toThrow(
-      'before bindLanguageChoiceState',
-    )
-    start()
-    release?.()
-    expect(() => sendHilosGuestLanguageChoice(GERMAN)).toThrow(
-      'before bindLanguageChoiceState',
-    )
-  })
-
-  it.each([GERMAN, ENGLISH])(
-    'sends exactly the two keys of %o and waits for the server frame',
-    async (choice) => {
-      const connection = start()
-
-      const handle = sendHilosGuestLanguageChoice({
-        ...choice,
-        label: 'not on the wire',
-      } as HilosLanguageChoice)
-
-      expect(connection.sendAction).toHaveBeenCalledExactlyOnceWith(
-        'hilos_guest_language_choice',
-        choice,
-        handle.requestId,
-      )
-      connection.reply('actionSuccess', handle.requestId)
-      await handle.done
-      expect(hilosLanguageChoice.get()).toBeNull()
-
-      connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(choice))
-      expect(hilosLanguageChoice.get()).toEqual(choice)
-    },
-  )
-
-  it('keeps the confirmed choice when the server refuses', async () => {
-    const connection = start()
-    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(GERMAN))
-
-    const handle = sendHilosGuestLanguageChoice(ENGLISH)
-    const failure = expect(handle.done).rejects.toMatchObject({
-      outcome: 'fail',
-    })
-    connection.reply('actionError', handle.requestId)
-
-    await failure
-    expect(hilosLanguageChoice.get()).toEqual(GERMAN)
-  })
-})
-
 describe("sending a person's choice", () => {
   beforeEach(() => {
     // The door reads the page's address; this project runs with no browser.
@@ -404,6 +352,20 @@ describe("sending a person's choice", () => {
     expect(() => sendHilosLanguageChoice(GERMAN)).toThrow(
       'sendHilosLanguageChoice() before bindLanguageChoiceState()',
     )
+  })
+
+  it('keeps the confirmed choice when the server refuses', async () => {
+    const connection = start()
+    connection.emit(SIGNAL_HANDSHAKE_RESPONSE, response(GERMAN))
+
+    const handle = sendHilosLanguageChoice(ENGLISH)
+    const failure = expect(handle.done).rejects.toMatchObject({
+      outcome: 'fail',
+    })
+    connection.reply('actionError', handle.requestId)
+
+    await failure
+    expect(hilosLanguageChoice.get()).toEqual(GERMAN)
   })
 
   it.each([GERMAN, ENGLISH])(
@@ -574,7 +536,9 @@ describe('binding', () => {
     expect(hilosLanguageChoice.get()).toBeNull()
 
     staleRelease?.()
-    const handle = sendHilosGuestLanguageChoice(ENGLISH)
+    // The common door reads the page's address; this project runs with no browser.
+    vi.stubGlobal('location', { href: GERMAN_PAGE })
+    const handle = sendHilosLanguageChoice(ENGLISH)
     second.emit(SIGNAL_HANDSHAKE_RESPONSE, response(ENGLISH))
 
     expect(first.sendAction).not.toHaveBeenCalled()

@@ -428,10 +428,10 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
         self::assertCount(2, $frames);
         foreach ($frames as $frame) {
             $payload = $frame->data->toArray();
-            self::assertSame($this->ruId, $payload['entities']['currentUser']['languageId']);
-            self::assertSame($this->ruUaId, $payload['entities']['currentUser']['localeId']);
-            self::assertSame($this->ruId, $frame->data->selfLanguageId);
-            self::assertSame($this->ruUaId, $frame->data->selfLocaleId);
+            self::assertSame(
+                ['languageId' => $this->ruId, 'localeId' => $this->ruUaId],
+                $payload['data']['languageChoice'],
+            );
             self::assertSame($this->enId, $payload['data']['tabLanguage']['languageId']);
             self::assertSame($this->enLocaleId, $payload['data']['tabLanguage']['localeId']);
         }
@@ -449,8 +449,7 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
         foreach ($frames as $frame) {
             $payload = $frame->data->toArray();
             self::assertNull($payload['entities']['currentUser']);
-            self::assertNull($frame->data->selfLanguageId);
-            self::assertNull($frame->data->selfLocaleId);
+            self::assertNull($payload['data']['languageChoice']);
             self::assertArrayNotHasKey('languageId', $payload['data']);
             self::assertArrayNotHasKey('localeId', $payload['data']);
             self::assertSame($this->enId, $payload['data']['tabLanguage']['languageId']);
@@ -775,8 +774,8 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
 
     /**
      * @param list<SignalDTO> $frames Observed queue
-     * @param ?int $languageId Personal choice expected in currentUser
-     * @param ?int $localeId Personal choice expected in currentUser
+     * @param ?int $languageId Personal choice expected in languageChoice
+     * @param ?int $localeId Personal choice expected in languageChoice
      * @param int $tabLanguageId Resolved language expected in tabLanguage
      * @param ?int $tabLocaleId Resolved locale expected in tabLanguage
      * @param list<string> $keys Expected recipient sockets
@@ -797,12 +796,10 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
         foreach ($handshakes as $frame) {
             $payload = $frame->data->toArray();
             self::assertSame(self::PERSON, $payload['entities']['currentUser']['id']);
-            self::assertArrayHasKey('languageId', $payload['entities']['currentUser']);
-            self::assertArrayHasKey('localeId', $payload['entities']['currentUser']);
-            self::assertSame($languageId, $payload['entities']['currentUser']['languageId']);
-            self::assertSame($localeId, $payload['entities']['currentUser']['localeId']);
-            self::assertSame($languageId, $frame->data->selfLanguageId);
-            self::assertSame($localeId, $frame->data->selfLocaleId);
+            self::assertSame(
+                $languageId === null ? null : ['languageId' => $languageId, 'localeId' => $localeId],
+                $payload['data']['languageChoice'],
+            );
             self::assertArrayNotHasKey('languageId', $payload['data']);
             self::assertArrayNotHasKey('localeId', $payload['data']);
             self::assertNotNull($payload['data']['tabLanguage']);

@@ -413,7 +413,6 @@ export {
   emulateBrowserLanguages,
   expectLanguageWindowReady,
   expectLanguagePageHead,
-  expectDefaultLanguageHeader,
   expectDeletedCountryCard,
   expectDeletedCountryCardReloaded,
   expectI18nActionReply,

@@ -39,10 +39,6 @@ use Hilos\Users\AccountStandingResolver;
  * Display name updates, page snapshots, and session fields are sent through
  * browser rows after page subscription.
  *
- * `currentUser` carries the account's language and locale choice (HIL-2298): `languageId`
- * and `localeId`. Both keys are always written when `currentUser` is present; null means
- * the account has made no choice.
- *
  * Target client ID is handled by WebSocketSignalData wrapper for routing.
  *
  * Alongside the entities travels the plain `{data: {pendingAck: ...}}` section
@@ -157,7 +153,7 @@ use Hilos\Users\AccountStandingResolver;
  *
  * `languageChoice` is the person's own choice that `tabLanguage` was built from (HIL-2299), in the
  * shape {@see LanguageChoice::toArray()} writes: a guest's from the browser session, a signed-in
- * person's from the account - the same pair as `currentUser.languageId`/`localeId`. It is handed over
+ * person's from the account. It is handed over
  * as stored, even when it is not available now and the tab shows another language. The key is
  * written on every response; null means nothing was chosen or the project lacks the I18N feature.
  *
@@ -180,8 +176,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
     public const string themePick = 'themePick';
     public const string themePickInitialized = 'themePickInitialized';
     public const string timeZone = 'timeZone';
-    public const string languageId = 'languageId';
-    public const string localeId = 'localeId';
     public const string data = 'data';
     public const string pendingAck = 'pendingAck';
     public const string serverTimeMs = 'serverTimeMs';
@@ -269,8 +263,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
      * @param ?string $selfThemePick Stored theme choice, or null when there is no personal position
      * @param bool $selfThemePickInitialized Whether an account choice was ever saved, including a reset
      * @param ?string $selfTimeZone Stored personal IANA time zone, or null for automatic selection
-     * @param ?int $selfLanguageId Stored personal language id, or null for no account choice
-     * @param ?int $selfLocaleId Stored personal locale id, or null for no account choice
      * @param ?string $accessLossReason Live reason access was lost, or null when this frame reports no loss
      * @throws InvalidArgumentException When the access-loss reason is unknown or the identity is authenticated
      */
@@ -298,8 +290,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
         public readonly ?string $selfThemePick = null,
         public readonly bool $selfThemePickInitialized = false,
         public readonly ?string $selfTimeZone = null,
-        public readonly ?int $selfLanguageId = null,
-        public readonly ?int $selfLocaleId = null,
         public readonly ?string $accessLossReason = null,
     ) {
         if ($accessLossReason !== null) {
@@ -324,8 +314,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -368,8 +356,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -412,8 +398,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -459,8 +443,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -502,8 +484,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -545,8 +525,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -582,8 +560,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -625,8 +601,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -668,8 +642,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -712,8 +684,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -770,8 +740,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: $this->selfThemePick,
             selfThemePickInitialized: $this->selfThemePickInitialized,
             selfTimeZone: $this->selfTimeZone,
-            selfLanguageId: $this->selfLanguageId,
-            selfLocaleId: $this->selfLocaleId,
             selfId: $this->selfId,
             selfName: $this->selfName,
             selfAdmin: $this->selfAdmin,
@@ -814,8 +782,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
                         self::themePick => $this->selfThemePick,
                         self::themePickInitialized => $this->selfThemePickInitialized,
                         self::timeZone => $this->selfTimeZone,
-                        self::languageId => $this->selfLanguageId,
-                        self::localeId => $this->selfLocaleId,
                     ],
                 self::impersonatedBy => $this->impersonatorId === null
                     ? null
@@ -931,8 +897,6 @@ final class HandshakeResponseSignalData extends BaseDTO implements SignalDataInt
             selfThemePick: self::optionalString($currentUser, self::themePick),
             selfThemePickInitialized: self::requireBool($currentUser, self::themePickInitialized),
             selfTimeZone: self::optionalString($currentUser, self::timeZone),
-            selfLanguageId: self::optionalInt($currentUser, self::languageId),
-            selfLocaleId: self::optionalInt($currentUser, self::localeId),
             impersonatorId: $impersonatedBy === null ? null : self::requireInt($impersonatedBy, self::id),
             impersonatorName: $impersonatedBy === null ? null : self::optionalString($impersonatedBy, self::name),
             pendingAck: $pendingAck,

@@ -30,10 +30,8 @@ export interface HilosLanguageSuggestion {
 }
 
 export interface HilosLanguageMenuRow {
-  readonly languageId: number
   readonly languageCode: string
   readonly name: string
-  readonly localeId: number | null
   readonly countryName: string | null
   readonly flag: string
   /**
@@ -179,10 +177,8 @@ export function resolveLanguageMenu(
       : ''
 
   const current: HilosLanguageMenuRow = {
-    languageId: tab.languageId,
     languageCode: tab.languageCode,
     name: currentName,
-    localeId: currentLocaleId,
     countryName: currentCountryName,
     flag: currentFlag,
     choice: menuRowChoice(tab.languageId, currentLocaleId, currentCountryName),
@@ -198,10 +194,8 @@ export function resolveLanguageMenu(
       const countryName = item.locale?.countryName ?? null
 
       return {
-        languageId: item.language.id,
         languageCode: item.language.code,
         name: item.language.nativeName,
-        localeId,
         countryName,
         flag:
           item.locale?.countryCode !== null &&

@@ -7,9 +7,9 @@ connection, or choosing the language of a letter. For the reference itself —
 its tables, their one writer, the switch and the reflow — read
 [languages-and-countries.md](languages-and-countries.md).
 
-This page is written ahead of its code for epic HIL-2279. Each marker names the
-leaf that lands that sentence; that leaf clears it in the same commit, under
-[A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
+This page was written ahead of its code and now describes it. One sentence
+still ahead of the code names its leaf, HIL-2280; that leaf clears the marker
+in the same commit, under [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 
 ## Words
 
@@ -170,8 +170,7 @@ Where a choice lives:
   tabs, to record the choice at sign-up and to write a letter.
 - **A signed-in person:** the choice lives in the account — `hilos_user.language_id`
   and, when a variant was chosen, `hilos_user.locale_id`. The browser changes it through
-  the `hilos_language_choice` action with `{languageId, localeId}`. Each handshake response
-  carries `currentUser.languageId` and `currentUser.localeId`. The ladder input is the
+  the `hilos_language_choice` action with `{languageId, localeId}`. The ladder input is the
   choice of the account; a guest choice is not substituted for a signed-in person.
   All of that person's tabs, on every device and every node, switch at once
   and without a reload, by the same path the theme takes; see [theme.md](theme.md).
@@ -180,8 +179,7 @@ Where a choice lives:
 
 Every handshake response carries `data.languageChoice`, `{languageId, localeId}`
 or null: the choice the tab's language was built from — a guest's from the
-session row, a signed-in person's from the account, the same pair as
-`currentUser.languageId` and `currentUser.localeId`. It is handed over as
+session row, a signed-in person's from the account. It is handed over as
 stored, even when it is not available now and the tab shows another language;
 null means nothing was chosen or the project lacks the I18N feature. A signed-in
 person's session row may still hold a guest choice; it is not read. The mark of
@@ -197,8 +195,8 @@ On a language address the mark follows the address, see
 A response without the node or with a malformed one keeps the last answer.
 A press in the header menu or the language window sends the choice with
 `sendHilosLanguageChoice()`: a signed-in tab sends `hilos_language_choice`, a
-guest's tab `hilos_guest_language_choice`, as `sendHilosGuestLanguageChoice()`
-does. Success applies nothing in the browser. A row that shows a country
+guest's tab `hilos_guest_language_choice`. Success applies nothing in the
+browser. A row that shows a country
 chooses that variant; a row without one chooses the language alone.
 
 The profile's Language row reads `hilosLanguageChoice` and shows the native

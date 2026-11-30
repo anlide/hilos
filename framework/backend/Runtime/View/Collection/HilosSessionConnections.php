@@ -109,18 +109,4 @@ abstract class HilosSessionConnections extends HilosConnections
 
         return $acceptKeys;
     }
-
-    /**
-     * Open tabs showing this language: the number the language switch-off toast names,
-     * counted over the tab rows of every node this process's copy holds.
-     *
-     * @param int $languageId Language the tab shows
-     * @return int Open tabs showing this language
-     * @throws RtActionsStateCollectionNullException When the runtime state collection is unavailable
-     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
-     */
-    public function countOnLanguage(int $languageId): int
-    {
-        return count($this->getStateCollection()->findAllOnLanguage($languageId));
-    }
 }

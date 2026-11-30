@@ -84,27 +84,6 @@ function publish(next: HilosLanguageChoice | null): void {
 }
 
 /**
- * Ask to keep a guest's choice on this browser's session, on the application's
- * bound lifecycle. Success applies nothing here: the mark moves only by the
- * server's next handshake response. The server refuses a signed-in tab.
- *
- * @param choice The language, and the region when a variant was chosen.
- * @returns The tracked handle of the write.
- * @throws Error When no language-choice binding exists — a programming error.
- */
-export function sendHilosGuestLanguageChoice(
-  choice: HilosLanguageChoice,
-): ActionHandle {
-  if (activeBinding === null) {
-    throw new Error(
-      'sendHilosGuestLanguageChoice() before bindLanguageChoiceState(): bootHilos binds the language choice.',
-    )
-  }
-
-  return activeBinding.sendGuestChoice(choice)
-}
-
-/**
  * Ask to keep a person's choice: the one door the header menu, the language
  * window and the profile row press. Who writes it follows the session — a
  * signed-in person's account, otherwise a guest's browser session — and the

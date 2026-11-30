@@ -330,8 +330,6 @@ final class HandshakeResponseSignalDataTest extends TestCase
                         'themePick' => null,
                         'themePickInitialized' => false,
                         'timeZone' => null,
-                        'languageId' => null,
-                        'localeId' => null,
                     ],
                     'impersonatedBy' => null,
                 ],
@@ -527,8 +525,6 @@ final class HandshakeResponseSignalDataTest extends TestCase
                         'themePick' => null,
                         'themePickInitialized' => false,
                         'timeZone' => null,
-                        'languageId' => null,
-                        'localeId' => null,
                     ],
                     'impersonatedBy' => [
                         'id' => 3,
@@ -1116,7 +1112,7 @@ final class HandshakeResponseSignalDataTest extends TestCase
     public function testLanguageChoiceTravelsInGuestAndSignedInHandshakesAndReadsBack(): void
     {
         $guest = new HandshakeResponseSignalData()->withLanguageChoice(['languageId' => 3, 'localeId' => null]);
-        $signedIn = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria', selfLanguageId: 3, selfLocaleId: 11)
+        $signedIn = new HandshakeResponseSignalData(selfId: 41, selfName: 'Maria')
             ->withLanguageChoice(['languageId' => 3, 'localeId' => 11]);
 
         $this->assertSame(['languageId' => 3, 'localeId' => null], $guest->toArray()['data']['languageChoice']);
@@ -1302,8 +1298,6 @@ final class HandshakeResponseSignalDataTest extends TestCase
                 'themePick' => null,
                 'themePickInitialized' => false,
                 'timeZone' => $timeZone,
-                'languageId' => null,
-                'localeId' => null,
             ], $payload['entities']['currentUser']);
             self::assertSame(['id' => 9, 'name' => 'Admin'], $payload['entities']['impersonatedBy']);
             self::assertArrayNotHasKey('timeZone', $payload['data']);
@@ -1352,137 +1346,6 @@ final class HandshakeResponseSignalDataTest extends TestCase
     {
         $payload = new HandshakeResponseSignalData(selfId: 7)->toArray();
         $payload['entities']['currentUser']['timeZone'] = $timeZone;
-
-        $this->expectException(InvalidFormatException::class);
-
-        HandshakeResponseSignalData::fromArray($payload);
-    }
-
-    /** @return iterable<string, array{?int, ?int}> Stored personal language and locale pairs */
-    public static function personalLanguages(): iterable
-    {
-        yield 'language and locale' => [5, 12];
-        yield 'language only' => [5, null];
-        yield 'unselected' => [null, null];
-    }
-
-    /**
-     * @param ?int $languageId Stored personal language choice
-     * @param ?int $localeId Stored personal locale choice
-     */
-    #[DataProvider('personalLanguages')]
-    public function testPersonalLanguageSurvivesRoundtripAndEachResponseStamp(?int $languageId, ?int $localeId): void
-    {
-        $identity = new HandshakeResponseSignalData(
-            selfId: 7,
-            selfName: 'Person',
-            impersonatorId: 9,
-            impersonatorName: 'Admin',
-            selfLanguageId: $languageId,
-            selfLocaleId: $localeId,
-        );
-        $stamps = [
-            static fn ($dto) => $dto->withAccessLossReason(null),
-            static fn ($dto) => $dto->withPendingAck(SessionAck::SIGNED_IN),
-            static fn ($dto) => $dto->withAccountBlocked(null),
-            static fn ($dto) => $dto->withAccountStanding(null),
-            static fn ($dto) => $dto->withAdminViewMode(true),
-            static fn ($dto) => $dto->withImpersonationPolicy([
-                'viewOnly' => true, 'carryAdmin' => false, 'allowed' => true, 'accountAccess' => true,
-                'blocked' => false, 'frozen' => false, 'equal' => false,
-            ]),
-            static fn ($dto) => $dto->withThemeSettings(['switchingEnabled' => true, 'defaultTheme' => 'dark']),
-            static fn ($dto) => $dto->withTabLanguage(self::tabLanguage()),
-            static fn ($dto) => $dto->withSessionContext(
-                self::SERVER_TIME_MS,
-                self::PENDING_AUTH_STEP,
-                self::CODE_DELIVERY,
-                self::AUTH_METHODS,
-                true,
-            ),
-        ];
-        foreach ($stamps as $stamp) {
-            $response = $stamp($identity);
-            $payload = $response->toArray();
-            self::assertSame([
-                'id' => 7,
-                'name' => 'Person',
-                'admin' => false,
-                'photo' => null,
-                'themePick' => null,
-                'themePickInitialized' => false,
-                'timeZone' => null,
-                'languageId' => $languageId,
-                'localeId' => $localeId,
-            ], $payload['entities']['currentUser']);
-            self::assertSame(['id' => 9, 'name' => 'Admin'], $payload['entities']['impersonatedBy']);
-            self::assertArrayNotHasKey('languageId', $payload['data']);
-            self::assertArrayNotHasKey('localeId', $payload['data']);
-            self::assertSame($languageId, $response->selfLanguageId);
-            self::assertSame($localeId, $response->selfLocaleId);
-            $restored = HandshakeResponseSignalData::fromArray($payload);
-            self::assertSame($languageId, $restored->selfLanguageId);
-            self::assertSame($localeId, $restored->selfLocaleId);
-            self::assertSame($payload, $restored->toArray());
-        }
-    }
-
-    public function testOlderCurrentUserWithoutLanguageReadsAsNull(): void
-    {
-        $payload = new HandshakeResponseSignalData(selfId: 7)->toArray();
-        unset($payload['entities']['currentUser']['languageId'], $payload['entities']['currentUser']['localeId']);
-
-        $restored = HandshakeResponseSignalData::fromArray($payload);
-
-        self::assertNull($restored->selfLanguageId);
-        self::assertNull($restored->selfLocaleId);
-        self::assertArrayHasKey('languageId', $restored->toArray()['entities']['currentUser']);
-        self::assertArrayHasKey('localeId', $restored->toArray()['entities']['currentUser']);
-        self::assertNull($restored->toArray()['entities']['currentUser']['languageId']);
-        self::assertNull($restored->toArray()['entities']['currentUser']['localeId']);
-    }
-
-    public function testGuestDoesNotExposePersonalLanguage(): void
-    {
-        $payload = new HandshakeResponseSignalData(selfLanguageId: 5, selfLocaleId: 12)->toArray();
-
-        self::assertNull($payload['entities']['currentUser']);
-        self::assertNull($payload['entities']['impersonatedBy']);
-        self::assertArrayNotHasKey('languageId', $payload['data']);
-        self::assertArrayNotHasKey('localeId', $payload['data']);
-        $restored = HandshakeResponseSignalData::fromArray($payload);
-        self::assertNull($restored->selfLanguageId);
-        self::assertNull($restored->selfLocaleId);
-        self::assertSame($payload, $restored->toArray());
-    }
-
-    /** @return iterable<string, array{mixed}> Values that cannot carry a nullable integer */
-    public static function malformedLanguageIds(): iterable
-    {
-        yield 'string' => ['5'];
-        yield 'boolean' => [true];
-        yield 'array' => [[]];
-        yield 'float' => [1.5];
-    }
-
-    /** @param mixed $value Invalid wire type */
-    #[DataProvider('malformedLanguageIds')]
-    public function testPersonalLanguageRejectsOtherWireTypes(mixed $value): void
-    {
-        $payload = new HandshakeResponseSignalData(selfId: 7)->toArray();
-        $payload['entities']['currentUser']['languageId'] = $value;
-
-        $this->expectException(InvalidFormatException::class);
-
-        HandshakeResponseSignalData::fromArray($payload);
-    }
-
-    /** @param mixed $value Invalid wire type */
-    #[DataProvider('malformedLanguageIds')]
-    public function testPersonalLocaleRejectsOtherWireTypes(mixed $value): void
-    {
-        $payload = new HandshakeResponseSignalData(selfId: 7)->toArray();
-        $payload['entities']['currentUser']['localeId'] = $value;
 
         $this->expectException(InvalidFormatException::class);
 

@@ -231,7 +231,7 @@ export function HilosLanguageWindow() {
         className="list-group-item list-group-item-action d-flex align-items-center gap-2 position-relative"
         aria-current={row.marked ? 'true' : undefined}
         aria-busy={pending(key) ? true : undefined}
-        data-id={key}
+        data-id={`language-window-suggestion-${row.languageCode}`}
         onClick={() => void choose(row.choice, key)}
       >
         <span aria-hidden="true" className={row.flag ? undefined : 'invisible'}>
@@ -274,7 +274,7 @@ export function HilosLanguageWindow() {
         className={`list-group-item list-group-item-action d-flex align-items-center gap-2 position-relative${lang.marked ? ' active' : ''}`}
         aria-current={lang.marked ? 'true' : undefined}
         aria-busy={pending(key) ? true : undefined}
-        data-id={key}
+        data-id={`language-window-language-${lang.languageCode}`}
         onClick={() => void choose(lang.choice, key)}
       >
         <span className="fw-medium" lang={lang.languageCode}>
@@ -315,7 +315,7 @@ export function HilosLanguageWindow() {
         aria-pressed={variant.pressed ? 'true' : 'false'}
         aria-busy={pending(key) ? true : undefined}
         title={`${variant.countryName ?? COPY.noRegion} · ${variant.localeCode}`}
-        data-id={key}
+        data-id={`language-window-variant-${variant.localeCode}`}
         onClick={() => void choose(variant.choice, key)}
       >
         {variant.countryName === null ? (

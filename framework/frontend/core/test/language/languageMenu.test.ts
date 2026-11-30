@@ -112,29 +112,23 @@ describe('languageMenu', () => {
     expect(menu).not.toBeNull()
     expect(menu?.label).toBe('Language: English')
     expect(menu?.current).toEqual({
-      languageId: 1,
       languageCode: 'en',
       name: 'English',
-      localeId: null,
       countryName: null,
       flag: '',
       choice: { languageId: 1, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
       {
-        languageId: 2,
         languageCode: 'ru',
         name: 'Русский',
-        localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
         choice: { languageId: 2, localeId: 20 },
       },
       {
-        languageId: 3,
         languageCode: 'de',
         name: 'Deutsch',
-        localeId: null,
         countryName: null,
         flag: '',
         choice: { languageId: 3, localeId: null },
@@ -152,10 +146,8 @@ describe('languageMenu', () => {
     const menu = resolveLanguageMenu(tabEnGb, mockLanguages, tags)
 
     expect(menu?.current).toEqual({
-      languageId: 1,
       languageCode: 'en',
       name: 'English',
-      localeId: 11,
       countryName: 'United Kingdom',
       flag: '🇬🇧',
       choice: { languageId: 1, localeId: 11 },
@@ -168,10 +160,8 @@ describe('languageMenu', () => {
 
     expect(menu?.suggestions).toEqual([
       {
-        languageId: 2,
         languageCode: 'ru',
         name: 'Русский',
-        localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
         choice: { languageId: 2, localeId: 20 },
@@ -185,10 +175,8 @@ describe('languageMenu', () => {
 
     expect(menu?.suggestions).toEqual([
       {
-        languageId: 3,
         languageCode: 'de',
         name: 'Deutsch',
-        localeId: null,
         countryName: null,
         flag: '',
         choice: { languageId: 3, localeId: null },
@@ -202,10 +190,8 @@ describe('languageMenu', () => {
 
     expect(menu?.suggestions).toEqual([
       {
-        languageId: 3,
         languageCode: 'de',
         name: 'Deutsch',
-        localeId: null,
         countryName: null,
         flag: '',
         choice: { languageId: 3, localeId: null },
@@ -255,10 +241,8 @@ describe('languageMenu', () => {
     expect(menu).toEqual({
       label: 'Language: en',
       current: {
-        languageId: 1,
         languageCode: 'en',
         name: 'en',
-        localeId: null,
         countryName: null,
         flag: '',
         choice: { languageId: 1, localeId: null },
@@ -276,20 +260,16 @@ describe('languageMenu', () => {
     const menu = resolveLanguageMenu(unknownTab, mockLanguages, ['ru-UA'])
 
     expect(menu?.current).toEqual({
-      languageId: 99,
       languageCode: 'it',
       name: 'it',
-      localeId: null,
       countryName: null,
       flag: '',
       choice: { languageId: 99, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
       {
-        languageId: 2,
         languageCode: 'ru',
         name: 'Русский',
-        localeId: 20,
         countryName: 'Ukraine',
         flag: '🇺🇦',
         choice: { languageId: 2, localeId: 20 },
@@ -316,7 +296,6 @@ describe('languageMenu', () => {
       { languageId: 3, localeId: null },
     ])
     expect(atGb?.current.choice).toEqual({ languageId: 1, localeId: 11 })
-    expect(atNoCountry?.current.localeId).toBe(12)
     expect(atNoCountry?.current.choice).toEqual({
       languageId: 1,
       localeId: null,

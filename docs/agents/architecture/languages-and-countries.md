@@ -863,12 +863,6 @@ The `hilos_languages` group delivers that list.
 
 These keys are pointers to later work, not implementation markers:
 
-- Whether every process reads the reference locally, as with settings — the
-  first readers outside the section decide. The tab's language decided it for
-  languages, locales and countries, which every process reads (HIL-109, see
-  [One Library Holds The Reference](#one-library-holds-the-reference)).
-- Language selection and moving open tabs when a language is switched off —
-  [A Tab's Language And Region](language-and-region.md).
 - Translation — HIL-2280.
 - Synchronization with restcountries and flags — HIL-2283.
 - Manual reflow, its history, and synchronization in this section — HIL-2283.

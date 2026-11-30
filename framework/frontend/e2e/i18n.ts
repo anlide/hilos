@@ -794,36 +794,6 @@ export async function watchI18nLivePages(
 }
 
 /**
- * The adopted shared head of the default language: its code tile, one shared
- * heading and default mark. Full breadcrumbs, tabs and title are checked by
- * `expectLanguagePageHead`; the former per-page header and its counts are gone.
- * The stand's default language is English from the environment.
- *
- * @param expect The spec's expect.
- * @param page A page on the default language's Overview, Names or Locales tab.
- */
-export async function expectDefaultLanguageHeader(
-  expect: Expect,
-  page: Page,
-): Promise<void> {
-  await expect(page.getByTestId('language-head-tile')).toHaveText('en')
-  const heading = page.getByRole('heading', { level: 1 })
-  await expect(heading).toHaveCount(1)
-  await expect(heading).toHaveAttribute('data-id', 'hilos-page-head-title')
-  await expect(heading).toHaveText('English')
-  await expect(page.getByTestId('language-head-default')).toContainText(
-    'Default language',
-  )
-  for (const id of [
-    'language-card-header',
-    'language-card-tabs',
-    'language-card-counts',
-  ]) {
-    await expect(page.getByTestId(id)).toHaveCount(0)
-  }
-}
-
-/**
  * The names table of a language on a stand that knows no other language: a
  * language has no row of its own in its names table, so the table stands empty
  * and says why. The spec opens the page itself; this reads what it shows.

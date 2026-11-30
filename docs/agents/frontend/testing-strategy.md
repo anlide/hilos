@@ -1856,7 +1856,7 @@ the cluster spec.
 
 `i18n.ts` owns `i18nNameRow` and `i18nLocaleRow`, a names or locales row found
 through its stable control, and the checks the three kits meet alike:
-`expectDefaultLanguageHeader`, `expectNoOtherLanguageNames`,
+`expectNoOtherLanguageNames`,
 `expectCountryPageHead` (a country's shared head, trail and Overview · Names
 row on either tab) and `expectDeletedCountryCard` /
 `expectDeletedCountryCardReloaded` (a deleted country's tab as the live 404,

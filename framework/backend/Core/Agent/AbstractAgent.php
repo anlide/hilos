@@ -784,8 +784,6 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             selfThemePick: $user->themePick,
             selfThemePickInitialized: $user->themePickInitialized,
             selfTimeZone: $user->timeZone,
-            selfLanguageId: $user->languageId,
-            selfLocaleId: $user->localeId,
             impersonatorId: $impersonator !== null ? (int)$impersonator->id : null,
             impersonatorName: $impersonator?->name,
         );
@@ -2127,9 +2125,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     /**
      * Decides the language and the region one tab shows and writes them on its connection row (HIL-109).
      *
-     * The choice of an authenticated person is their account choice (HIL-2298); a guest choice is not
-     * substituted for them. For a guest without a person, null is passed (the guest choice branch joins
-     * in HIL-2299). The ladder decides from that choice, the reference, the tab's address, browser and
+     * The choice comes from {@see TabLanguageChoice::of()}: a guest's from the session row, a signed-in
+     * person's from the account. The ladder decides from that choice, the reference, the tab's address, browser and
      * its country. A project without the I18N feature has no language to decide and writes nothing. The
      * row is written before the response leaves, and the master holds the response behind that write
      * ({@see WorkerManager::readsBehindRtWrites()}), so a reader of the row learns the language no later
@@ -2186,8 +2183,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         string $acceptKey,
         SessionStateSignalData $state,
         ?string &$address,
-        ?int $chosenLanguageId = null,
-        ?int $chosenLocaleId = null,
+        ?int $chosenLanguageId,
+        ?int $chosenLocaleId,
     ): ?TabLanguage {
         $address = null;
         if (!Hilos::hasFeature(HilosFeature::I18N)) {

@@ -162,7 +162,7 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // document's lang as the page was served.
   bindTabLanguageState(config.connection)
   // The choice that language was built from, which the language window marks,
-  // and the door a guest's choice leaves by. No option either.
+  // and the door a choice leaves by. No option either.
   bindLanguageChoiceState(config.connection, config.actions)
   // The addresses of the languages, which only a tab whose language its address
   // names is told: there the door goes to another language's address instead of
