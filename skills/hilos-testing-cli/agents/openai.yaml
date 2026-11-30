@@ -1,4 +1,4 @@
 interface:
   display_name: "Hilos Testing CLI"
   short_description: "Composer test, migration, and CLI command choices"
-  default_prompt: "Use $hilos-testing-cli to write PHP integration tests, choose and run Hilos validation commands, or read the ORM forget canon before considering its CLI, API, or indirect use. Read the rollback-scoped integration test canon before writing or changing that test form."
+  default_prompt: "Use $hilos-testing-cli to write PHP integration tests, choose and run Hilos validation commands, or read the ORM forget canon before considering its CLI, API, or indirect use. Read the rollback-scoped integration test canon before writing or changing that test form. Before testing a protection — a refusal, a validation, an escaping, a limit — or a change that closes a vulnerability, read docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it and compose no input meant to get past the guard."

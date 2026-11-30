@@ -29,6 +29,10 @@ use `$hilos-testing-cli`.
   accessibility and geometry exceptions.
 - Before writing or reviewing literals in e2e specs or shared helpers:
   `docs/agents/code-style/magic-values.md`, "Tests".
+- Before a scenario proves a protection — a refusal, a validation, an escaping,
+  a limit — or a change closes a vulnerability:
+  [A protection is tested without attacking it](../../docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it)
+  — no input composed to get past the guard; access checks stay scenarios.
 - Before choosing or reviewing a browser time zone:
   [Explicit browser time zones](../../docs/agents/frontend/testing-strategy.md#explicit-browser-time-zones)
   — fixed literals, the authoring command and inherited context defaults.
@@ -177,6 +181,11 @@ use `$hilos-testing-cli`.
 - For foreign vocabulary in specs and shared helpers, use the existing owner
   for supporting values and keep the subject literal; see
   `docs/agents/code-style/magic-values.md`, "Tests".
+- Never write a test whose input is composed to get past a protection, not
+  even for a vulnerability the change closes: prove the guard through an honest
+  mistake it catches or a valid input the feature must accept, name the mistake
+  and not the attack, and keep access checks as feature tests
+  (`docs/agents/testing/writing-tests.md`, "A protection is tested without attacking it").
 - Use available test-command preconditions and owned cleanup; UI creation or
   sign-up stays when it is the subject. Prepare the admin/account once per
   scenario with the existing toolbox, without sharing away session isolation.

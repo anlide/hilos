@@ -27,6 +27,7 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/code-style/static-factories.md` | adding or changing `fromArray`, `fromRow`, `create`, or another named constructor |
 | `docs/agents/code-style/internal-backend-api.md` | changing backend contracts, DB actions, table actions, DTO/value-object boundaries, or typed collections |
 | `docs/agents/code-style/magic-values.md` | writing or reviewing a bare number or string in production PHP or PHP tests — tests follow only the Tests section |
+| `docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it` | writing or reviewing a PHP test whose subject is a protection — a refusal, a validation, an escaping, a limit — or a test for a change that closes a vulnerability |
 | `docs/agents/code-style/page-action-handlers.md` | editing `Page::onAction()`, action DTO routing, or action acks/errors |
 | `docs/agents/code-style/signal-handlers.md` | editing a named signal handler such as `onSignalAgent()` or `onSignalCron()` |
 | `docs/agents/code-style/php-class-members.md` | adding or reordering class constants, properties, or methods |
@@ -62,6 +63,11 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
   the digits (`magic-values.md`).
 - PHP tests follow only FOREIGN VOCABULARY: use the existing owner for supporting
   values and keep the subject literal; see `magic-values.md`, "Tests".
+- Never write a test whose input is composed to get past a protection, not
+  even for a vulnerability the change closes: prove the guard through an honest
+  mistake it catches or a valid input the feature must accept, name the mistake
+  and not the attack, and keep access checks as feature tests
+  (`docs/agents/testing/writing-tests.md`, "A protection is tested without attacking it").
 - A constant named in camelCase declares a wire field key, so its value is
   camelCase too; the `WIRE-KEY-CASE` guard fails `test:framework:unit` otherwise
   (`cross-layer-field-names.md`).

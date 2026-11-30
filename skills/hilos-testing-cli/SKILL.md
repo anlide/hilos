@@ -1,6 +1,6 @@
 ---
 name: hilos-testing-cli
-description: Run or choose Hilos tests, migration, schema, DB reset, monitoring, and CLI commands, or write a PHP integration test. Use when validating Hilos changes, writing or changing PHP integration tests, running framework or demo tests, checking migrations, resetting test databases, running frontend tests, deciding the correct composer script, or considering forgetting loaded ORM state through CLI, direct API, or a helper.
+description: Run or choose Hilos tests, migration, schema, DB reset, monitoring, and CLI commands, or write a PHP integration test. Use when validating Hilos changes, writing or changing PHP integration tests, running framework or demo tests, checking migrations, resetting test databases, running frontend tests, deciding the correct composer script, or considering forgetting loaded ORM state through CLI, direct API, or a helper. Use it too when a test's subject is a protection — a refusal, a validation, an escaping, a limit — or the change closes a vulnerability, before choosing the test's input.
 ---
 
 # Hilos Testing CLI
@@ -12,6 +12,9 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
 - Before considering ORM forget by CLI, API, or helper:
   [Forgetting loaded ORM state](../../docs/agents/testing/orm-forgetting.md#forgetting-loaded-orm-state).
 - Test commands: `docs/agents/testing/backend-suites.md`; test-writing rules: `docs/agents/testing/writing-tests.md`
+- Before writing or reviewing a test of a protection — a refusal, a validation,
+  an escaping, a limit — or a test for a change that closes a vulnerability:
+  [A protection is tested without attacking it](../../docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it).
 - Before writing or changing a rollback-scoped PHP integration test:
   [Rollback-scoped integration tests](../../docs/agents/testing/integration-tests.md).
 - The step graph, lanes, full-run verdict and narrow diagnostic repeats:
@@ -55,6 +58,11 @@ Use this skill whenever validation or CLI commands are needed. Start with `agent
   when the owner explicitly asks. This covers CLI, direct API, and indirect use;
   follow the linked canon.
 - Never run `git commit` or `git push`.
+- Never write a test whose input is composed to get past a protection, not
+  even for a vulnerability the change closes: prove the guard through an honest
+  mistake it catches or a valid input the feature must accept, name the mistake
+  and not the attack, and keep access checks as feature tests
+  (`docs/agents/testing/writing-tests.md`, "A protection is tested without attacking it").
 - A unit test may spawn a second process only as the last step of the ladder in
   `docs/agents/testing/selective.md`, section "A cross-process defect is an e2e defect
   first", and its docblock must name what stopped e2e and the stand gateway.

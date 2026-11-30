@@ -8,6 +8,12 @@ first-class, not an afterthought.
 For literals in unit/component tests, e2e and shared test helpers, read
 [Magic Values — Tests](../code-style/magic-values.md#tests).
 
+For a unit/component test, an e2e scenario or a shared helper whose subject is
+a protection — a refusal, a validation, an escaping, a limit — read
+[A protection is tested without attacking it](../testing/writing-tests.md#a-protection-is-tested-without-attacking-it):
+no input composed to get past the guard, an honest mistake or a valid input
+instead, and access checks kept as feature scenarios.
+
 ## Unit tests — vitest across the monorepo
 
 Unit testing is **vitest** everywhere. Because the agnostic core is framework-free
@@ -248,6 +254,11 @@ failure** that unit tests and existing scenarios do not already catch. Search
 for the entity's existing spec and the human journey's test/step first. Add the
 new action or refusal to that journey when it belongs there, using `test.step`
 to keep each action and its visible outcome readable.
+
+A refusal that a protection gives is reached by an honest mistake or by an
+ordinary request from somebody not entitled to it, never by an input composed
+to get past the guard:
+[A protection is tested without attacking it](../testing/writing-tests.md#a-protection-is-tested-without-attacking-it).
 
 A new entity or an independent behavioral boundary can justify a new scenario;
 a ticket name or an individual CRUD command cannot. Putting one test per

@@ -1,8 +1,9 @@
 # Testing — Writing New Tests
 
 Read this when writing a new test: which kind it is and where it lives, the
-reference to copy, a reproduction landing before its fix, a second process
-inside a unit test, and what a time-based test may wait on.
+reference to copy, a reproduction landing before its fix, how a protection is
+tested without an attack on it, a second process inside a unit test, and what
+a time-based test may wait on.
 
 ## Writing new tests
 
@@ -27,6 +28,8 @@ inside a unit test, and what a time-based test may wait on.
   the call in the fix commit — what has to survive is the scenario, not the call. **Never
   keep the old signature, add a parallel parameter, or introduce an overload so the test
   text can stay untouched:** the test exists for the code, not the other way round.
+  A closed vulnerability is the one defect that gets no reproducing test — see
+  [A protection is tested without attacking it](#a-protection-is-tested-without-attacking-it).
 - A green new test is not yet a useful one. Ask whether its assertion could still hold
   with the fix removed; if it could, it pins nothing. While developing, the cheapest way
   to find out is to break one line of the fix and watch the test go red. That is a
@@ -109,3 +112,113 @@ inside a unit test, and what a time-based test may wait on.
   of duration, and shortening a stand's production timer through env or a
   compose overlay require the owner's approval in the leaf's contract
   ([approval gate](../../../agents.md#contract-approval-gate-hard-stop)).
+
+## A protection is tested without attacking it
+
+This section binds every test in the repository — PHP unit and integration,
+TypeScript unit and component, e2e, cluster scenarios — together with their
+fixtures, data providers and shared helpers, and it binds a plan or a task
+that lists the tests to write.
+
+### Core rule
+
+**Never write a test that emulates an attack: an input composed to get past a
+protection, whatever outcome the test expects — a refusal, a harmless rendering
+or an unchanged read.** What counts, in words:
+
+- a statement hidden behind a quote or a comment;
+- markup that would run as a script when it is shown;
+- a path that climbs out of its own directory;
+- bytes that shift the escaping in a multibyte encoding;
+- a load sized to exhaust a resource.
+
+The list gives the shape, not the boundary: any input whose point is to deceive
+a guard is the same thing.
+
+The ban holds when the change closes exactly that hole, and it overrides the
+reproduction rule above: **a closed vulnerability gets no reproducing test —
+neither a red one before the fix nor a green one after it.** It holds whoever
+asked for the test: a task, a plan or a review comment that names an attack
+input is answered with the tests described below, and the hand-over says so.
+
+### How the protection is tested
+
+A protection is tested, always — through what an honest author does, not
+through what an attacker would send.
+
+1. **Pick an honest mistake the protection catches, or a valid input the
+   feature must accept.** A person who meant no harm produces the first; the
+   feature's own contract demands the second.
+2. **Use the smallest input that walks the refusal branch.** It carries no
+   hidden second action and nothing that would do damage if the protection
+   were gone: with the guard removed the test turns red, and nothing else
+   happens — no row is lost, no file is read, no script runs.
+3. **Name the mistake, not the attack.** Test names, case and data-provider
+   names, fixture names, comments and commit messages say what the author got
+   wrong and what the feature answered. They do not say `injection`, `exploit`,
+   `attack`, `smuggle` or "reproduces the vulnerability", nor `payload` in the
+   sense of an attack's cargo; the payload of a signal, a page, a frame or a
+   reader keeps its name.
+4. **Leave the rest to reading and to the full run.** That the guard holds
+   against inputs nobody listed is a property of how it is built; the review
+   of the code judges it, and the full run shows the feature still works
+   around it.
+
+The shape to copy: *a body written for a server where the backslash escapes is
+refused on a session that runs with `NO_BACKSLASH_ESCAPES`* — an honest porting
+mistake — in place of a string with a second statement hidden inside it.
+
+| The protection | A test that proves it |
+|---|---|
+| a statement boundary read under the session's SQL mode | a body written for another mode is refused under this one; the same body in this mode's own spelling is accepted |
+| text escaped on output | text with the characters markup gives a meaning to — an ampersand, a word in angle brackets — is shown exactly as typed |
+| a file name that stays inside its directory | a name carrying a separator where a bare name is required is refused; a name the feature allows is accepted |
+| text escaped for a multibyte connection | valid multibyte text is stored and read back unchanged |
+| a limit on size, count or rate | one over the declared limit is refused; exactly the limit is accepted |
+
+### Access checks stay feature tests
+
+A test in which somebody who lacks a right asks through the feature's ordinary
+door and is refused is not an attack: who may do what is the feature's
+contract, and the refusal is half of it. Keep these tests and write new ones
+with every new right:
+
+- a viewer without the right gets a refusal;
+- a wrong or an expired token is turned down;
+- a request without a sign-in is turned down.
+
+Three live ones:
+
+- `demo/binance-btc-tracker/tests/e2e/tests/status.spec.ts`, "real publication
+  and plain-text update are acknowledged, live, masked for viewers and reject
+  forged writes" — a viewer in the admin view mode submits a write and is
+  refused;
+- `demo/polls/tests/e2e/tests/auth.spec.ts`, "walks both halves of the sign-in
+  link, and turns a tampered one down" — a sign-in link carrying a token that
+  was never mailed is turned down;
+- `demo/chat/tests/e2e/tests/attachment.spec.ts`, "a sent image opens from the
+  feed, and its address refuses a request without a session" — the file's
+  address answers 401 without a session and 401 with a token no session owns.
+
+The line between the two: an access check sends an ordinary request from
+somebody not entitled to it, or with a credential that is simply not the right
+one. An attack emulation composes the input itself so that a parser, an
+escaper or a limit misreads it. The first is this section's subject only to
+say it stays; the second is what the core rule bans.
+
+### Why
+
+- **The tree and its history are public.** An input that walks past a guard,
+  kept in a test, is a working recipe against every installation that has not
+  taken the fix yet, and it stays in the history after the test is deleted.
+- **An attack sample proves one string.** The protection holds because of how
+  it is built — a boundary read by the server's own rules, a value bound and
+  never spliced, a path resolved before it is compared. A test around one
+  hostile string reads as proof and covers none of its neighbors; the honest
+  mistake pins the same branch, and the construction is judged where it can
+  be — in the code.
+- **Composing an attack is work an executor is right to decline.** A rule that
+  demands the attack as a test stops the very change that closes the hole.
+
+No guard checks this rule. The reading of the diff before hand-over — the test
+inputs, the names, the commit message — is the check.

@@ -33,6 +33,7 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 | `docs/agents/code-style/scaffold-markers.md` | leaving code wired but intentionally uncalled |
 | `docs/agents/code-style/magic-values.md` | writing or reviewing literals in TS unit/component/e2e tests or shared helpers — read Tests, the limited PHP/TS test rule; it does not extend to production TS |
 | `docs/agents/frontend/testing-strategy.md` | creating, changing or reviewing unit/component tests — "Unit and component assertions — behavior, accessibility and semantics"; tests of shared SDK behavior — "Shared behavior across view frameworks" and its rollout; creating or moving their files — "Where a unit test file lives" |
+| `docs/agents/testing/writing-tests.md#a-protection-is-tested-without-attacking-it` | writing or reviewing a unit/component test, an e2e spec or a shared helper whose subject is a protection — a refusal, a validation, an escaping, a limit — or a test for a change that closes a vulnerability |
 | `docs/agents/frontend/wire-protocol.md` | reading or displaying refusal words, or adding a local fallback — the section "A failure reason is a domain sentence, never an engine message" |
 | `docs/agents/frontend/styling-rules.md` | adding a message that appears and disappears on a surface — a refusal, a strip about work, a bar about new rows — the section "The room a live message takes"; or building a surface that steps through screens in one frame — the section "The room a step takes" |
 | `docs/agents/frontend/styling-rules.md` | putting a color on a surface, in any view framework — the section "Theming": the classes that follow the theme, the classes pinned to one mode and their replacements, who writes `data-bs-theme` |
@@ -64,6 +65,11 @@ This wrapper only routes. When it disagrees with a rule file, the canon in
 - Unit/component tests prove behavior, accessibility and semantic structure,
   without freezing Bootstrap styling utilities, colors or layout; do not move
   cosmetic e2e assertions into unit tests (`frontend/testing-strategy.md`).
+- Never write a test whose input is composed to get past a protection, not
+  even for a vulnerability the change closes: prove the guard through an honest
+  mistake it catches or a valid input the feature must accept, name the mistake
+  and not the attack, and keep access checks as feature tests
+  (`docs/agents/testing/writing-tests.md`, "A protection is tested without attacking it").
 - A test file sits beside its module if and only if that module is a Vue SFC;
   every other test lives in its package's `test/` mirror, whose shape differs
   per package (`frontend/testing-strategy.md`).
