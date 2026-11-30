@@ -370,11 +370,19 @@ on:
 An Entity also declares whether its table goes under the change log with
 `_journaled` (default `false`). `_journalSecrets` lists columns whose values and
 changes stay out; `_journalNoise` maps each excluded column to a non-empty reason
-for the screen. A personal column takes its mode from `_pii`; on a `PURGE` table,
-all other non-key, non-secret, non-noisy columns are personal. A non-personal
-binary column goes in only as a fact, and the live primary key identifies the
-record separately. A column of a journaled table left without a mode keeps a
-node from starting, including DB-only columns.
+for the screen. Take the mode of an ordinary personal column from `_pii`. On a
+`PURGE` table, all other non-key, non-secret, non-noisy columns are personal. A
+non-personal binary column goes in only as a fact, and the live primary key
+identifies the record separately. A column of a journaled table left without a
+mode keeps a node from starting, including DB-only columns.
+
+For a personal column a custom trigger writes, use the special journal mode and
+record only the fact that it changed, as described in
+[The Journal Sees What It Writes](../architecture/change-log.md#the-journal-sees-what-it-writes) (not in the code yet — HIL-2419).
+
+For a column a project's own trigger writes — its journal mode and who may
+write it — see [Custom Project Triggers](../architecture/change-log.md#custom-project-triggers).
+
 The rule and its reasons: [../architecture/change-log.md](../architecture/change-log.md).
 
 ## Whose set the table is part of

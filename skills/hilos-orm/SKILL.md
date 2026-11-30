@@ -41,7 +41,8 @@ touched ORM surfaces.
   `$hilos-backup-anonymization`
 - A table under the change log — the label on its Entity, the place of each
   column, the trigger files a migration regenerates, the receipt a write runs
-  under: `docs/agents/architecture/change-log.md`
+  under, a project's own trigger and the column it writes:
+  `docs/agents/architecture/change-log.md`
 - Records that only make sense together, written by work over several ticks:
   `docs/agents/signals/work-in-portions.md`
 - A new table also needs to say whose set it is part of, in `_setVia` and

@@ -10,21 +10,27 @@ journal's retention.
 
 The change log lets an administrator see who did what. It is not a store of
 personal data. Phase 1 is HIL-351. Phase 2 covers two epics. HIL-1413 is governed
-by [The Archive](#the-archive), and HIL-2388 covers custom project triggers.
+by [The Archive](#the-archive), and HIL-2388 by
+[Custom Project Triggers](#custom-project-triggers).
 
 Phase 1 is being built by HIL-1445 through HIL-1465. A sentence whose behavior is
 not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
-same markers.
+same markers. Custom project triggers are being built by HIL-2417 through
+HIL-2433 and carry the same markers.
 
 Four shared names are contracts here: the receipt variable, the journal database
 name, the trigger file format and the channel values. The owning leaf's interview
 may rename one and must update this page in the same commit. All other names
 belong to their leaf, not to this page.
-[The Archive](#the-archive) is written ahead of its leaves. A leaf whose interview
-changes one of its rules updates that section in the same commit.
+The trigger file format includes a custom trigger's file and header, whose shape
+the owning leaf names in [The File And Its Header](#the-file-and-its-header) in
+the same commit that introduces them.
+[The Archive](#the-archive) and [Custom Project Triggers](#custom-project-triggers)
+are written ahead of their leaves. A leaf whose interview changes one of their
+rules updates its section in the same commit.
 
 ## Core Rule
 
@@ -61,6 +67,7 @@ Each live column of a journaled table has exactly one mode:
 | Secret — hashes, keys, codes | Nothing, neither value nor fact | `_journalSecrets` |
 | Noisy — last activity, sign-in time, counters, the `updated_at` stamp | Nothing; an update touching only noisy columns is not written at all | `_journalNoise`, with a reason for each column |
 | Binary | Only the fact | SQL `binary`, `varbinary`, `blob` or `bit` family, after a non-personal verdict |
+| Written by a custom trigger | Old → new, with only the fact for a personal column | The header of the custom trigger that writes it (not in the code yet — HIL-2419) |
 | Record key | The row's identity in the journal, not a field of it | The live primary key |
 
 A column left without a mode keeps the node from starting, naming the table and
@@ -89,7 +96,6 @@ tables it journals. `JOURNALED_TABLES` in its
 list. This document keeps no per-demo inventory.
 Messages, events, attachments, guests and rename histories stay outside the
 journal. Quotes and votes are streams, not decisions.
-The column mode for a custom trigger belongs to phase 2, HIL-2388.
 
 What `HilosFeature::CHANGE_LOG` requires — its pages, browser tables and
 page-table bindings, the section agent, its CLI command and the journal's
@@ -311,6 +317,8 @@ recreated. The attribution agent calculates no journal row numbers or times;
 the feed reads those rows from the database. Both former journal `COUNT` queries
 and the `countEntries`, `concludePart` and `concludeSql` attribution methods are
 gone (HIL-1618).
+Attribute each row a custom trigger changed as described in
+[The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches) (not in the code yet — HIL-2426).
 
 An agent that writes later on its own uses its own receipt with the `agent`
 channel for a concrete autonomous operation, such as sending a completed bot
@@ -323,11 +331,15 @@ such as `bot_message`; actor, subject and session stay NULL. The source stays
 the initiating agent's id when work is handed over, while the agent becomes the
 writer reported by delivered journaled business-row facts. BotAgent opens its
 scope only for a ready, nonempty message sent to ChatAgent. The message stream
-is not journaled, so that empty receipt is deleted when the recipient closes
-the handover.
+stays outside the journal. When the recipient closes the handover, delete the
+receipt only if it is empty and all holds have been released. If a custom
+trigger on the message changes a journaled bot row, the journal entry for that
+change carries the same receipt as the original message and the receipt
+survives the handover (not in the code yet — HIL-2422).
 
 ### One Scheduled Attempt Across Parts
 
+ `JournalReceiptData::cron($ruleName, $cronExpression, $initiatorAgentId)` assigns
 `JournalReceiptData::cron($ruleName, $cronExpression, $initiatorAgentId)` assigns
 the `cron` channel with actor, subject and session NULL. The action is the rule's
 name; the source is `ruleName (expression)`, captured when the attempt starts.
@@ -767,7 +779,7 @@ history, as do copy time, restore time, and temporary space.
 - Keep the archive indefinitely.
 - Backups of other `$fs` directories and recovery of an intact batch from an
   earlier copy are separate work.
-- Custom project triggers belong to HIL-2388.
+- Custom project triggers — [Custom Project Triggers](#custom-project-triggers).
 
 ## Reading The Journal
 
@@ -912,9 +924,11 @@ demo binds it through its own Change Log context on its own frontend. The page
 draws the viewport and the core's column-mode reference. Viewport filters do not narrow
 the reference list. An untracked table carries its explicit no-label note and
 dashes for journal facts.
-`Open` appears only for a journaled table whose detail route resolves through
-the router: Vue, React and Angular draw it. The address uses the live table
-name, never a journal dictionary number.
+Show `Open` only when the table's detail route resolves through the router.
+Vue, React and Angular show it for a journaled table. For a table without the
+journal label, show `Open` only when a custom trigger hangs on it and its detail
+route resolves (not in the code yet — HIL-2428).
+Use the live table name in the address.
 
 The standalone Noisy columns page (`/hilos/change-log/noisy`) answers in its
 first `page_response` with the compatible snapshot in
@@ -955,8 +969,10 @@ columns in live-schema order with their SQL type, journal mode and storage, and
 its three service triggers with the migration each body is valid from. The
 section is schema metadata, declared `WireField::notPersonal()`, so an admin and
 a view-mode viewer receive the same one. An unknown name is refused as not
-found; an untracked table answers with `journaled` false, no modes and no
-triggers. Overview draws the table details without a list window. The Vue, React and
+found; an untracked table answers with `journaled` false, no modes and no service
+triggers. An untracked table a custom trigger hangs on also carries that
+trigger (not in the code yet — HIL-2427).
+Overview draws the table details without a list window. The Vue, React and
 Angular table shells supply the shared entity head and its row: journaled tables
 show Overview, Columns, Triggers and History; untracked tables show Overview
 and Triggers. The Tracked tables list opens a journaled table at its Overview
@@ -1005,18 +1021,19 @@ long-text values (HIL-1464).
 As with procedures in hleb's `main/App/Routines`, each trigger has its own file
 with the latest body; its history is the file's `git blame`.
 
-The trigger names are `hilos_cl_<table>_after_insert`,
-`hilos_cl_<table>_after_update` and `hilos_cl_<table>_after_delete`; the file is
-`<trigger name>.sql`, for example `hilos_cl_hilos_user_after_update.sql`.
-MariaDB's 64-character identifier limit leaves
-42 characters for the table name. The longest table name with an Entity today is
+Name the service triggers `hilos_cl_<table>_after_insert`,
+`hilos_cl_<table>_after_update` and `hilos_cl_<table>_after_delete`. Name each
+service trigger file `<trigger name>.sql`, such as `hilos_cl_hilos_user_after_update.sql`.
+With this pattern, MariaDB's 64-character identifier limit leaves 42 characters
+for the table name. The longest table name with an Entity today is
 `hilos_second_factor_backup_code`, at 31 characters.
 
-The first line is `-- valid from migration #<N>`: N is the migration from which
-this body is valid.
+Start each service trigger file with `-- valid from migration #<N>`, where N
+is the migration from which its body is valid.
 When a table leaves the journal, keep a tombstone — the same file, the same
 header and `DROP TRIGGER IF EXISTS`.
 
+In the body, use `{{change_log_database}}` for the journal database name; do not
 In the body, use `{{change_log_database}}` for the journal database name; do not
 spell out one installation's name in the SQL. The installer substitutes the
 quoted derived database name only for execution and live-catalog comparison.
@@ -1050,7 +1067,7 @@ Startup then follows these steps:
 3. Run the project's `postMigration` hook to prepare journal partitions through
    `ChangeLogPartitions::ensureUnderClaim()`, without taking the claim again.
 4. Initialize Hilos so the generator reads the project's mounted Entities.
-5. Validate the complete trigger-file set against `JournalTriggerGenerator::plan()`.
+5. Validate the service trigger files against `JournalTriggerGenerator::plan()`. Check custom trigger files under [Custom Project Triggers](#custom-project-triggers) (not in the code yet — HIL-2417).
 6. Read every trigger in the primary database, reconcile it and verify the result.
 7. Release the claim, including on failure, then start the daemon watchdog loop.
 
@@ -1060,22 +1077,28 @@ no-pending fast path. Projects without the journal connection keep their former
 startup sequence. The claim is described in
 [Nodes that start together](../orm/migrations.md#nodes-that-start-together-hil-1228).
 
-Before any trigger DDL, the installer checks all files: the complete three-event
-set and tombstones, exact names, the first-line header with N no later than the
-applied migration level, and the exact generated CREATE or DROP statement. An
-unchanged body may keep an older N; the header does not make it drift. The
-installer never rewrites source files. It refuses a missing or extra SQL file,
-a body differing from the generator, or any live primary-database trigger
-without a file, and names the offending files or triggers. Phase 1 admits no
-custom triggers, whatever their prefix.
+Before any trigger DDL, the installer checks all files. For service trigger
+files, it checks the complete three-event set and tombstones, exact names, the
+first-line header with N no later than the applied migration level, and the exact
+generated CREATE or DROP statement. An unchanged body may keep an older N. The
+header does not make it drift. The installer never rewrites source files. It
+refuses a missing required SQL file, an unrecognized SQL file, a service trigger
+body that differs from the generator's plan, or any live primary-database
+trigger without a file. It names the offending files or triggers.
+
+Admit a custom trigger's file under
+[The File And Its Header](#the-file-and-its-header) (not in the code yet — HIL-2417).
+Check its header against its body under
+[The Header Is Checked Against The Body](#the-header-is-checked-against-the-body) (not in the code yet — HIL-2418).
 
 A matching live trigger stays untouched. An absent trigger is created, a changed
 one is dropped and recreated, and a tombstone removes its old trigger if present.
 The comparison reads table, event, AFTER timing and the statement body from
 `INFORMATION_SCHEMA.TRIGGERS`; server-added DEFINER and SHOW CREATE formatting
-are not drift. A final catalog read must match the active files exactly and
-contain none of the tombstones. MariaDB does not roll back trigger DDL: a failure
-names the trigger and refuses startup; the next start safely completes the set.
+are not drift. For a custom trigger it reads BEFORE timing as well (not in the code yet — HIL-2417).
+A final catalog read must match the active files exactly and contain none of the
+tombstones. MariaDB does not roll back trigger DDL: a failure names the trigger
+and refuses startup; the next start safely completes the set.
 The unused `Migration::applyRoutines()` and its path configuration are removed;
 existing Routines files are not executed by this mechanism.
 
@@ -1088,8 +1111,135 @@ new files target the completed schema. A DML statement that reaches a broken old
 trigger fails the migration and startup normally; do not disable the journal to
 let it through. A migration with journaled DML carries a receipt naming that file.
 
-Custom project triggers, their header declaration and their five safeguards
-belong to phase 2, HIL-2388.
+## Custom Project Triggers
+
+By the owner's decisions of 2026-09-29, 2026-11-22 and 2026-11-29, a project may
+[install triggers](#installing) for its own application logic. Keep those writes
+in step with the owners of the rows they touch through five safeguards listed in
+[The Header Is Checked Against The Body](#the-header-is-checked-against-the-body),
+[The Journal Sees What It Writes](#the-journal-sees-what-it-writes),
+[One Writer Per Column](#one-writer-per-column),
+[A Substituted Row Is Read Back](#a-substituted-row-is-read-back) and
+[The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
+Chat uses one to count a bot's messages (not in the code yet — HIL-2422).
+The ecommerce-shop demo uses one to keep a product's stock across its
+warehouses (not in the code yet — HIL-2423).
+
+### The File And Its Header
+
+- Write each custom trigger by hand in its own file in the project's
+  `backend/Database/Migration/Triggers`, beside the service triggers (not in the code yet — HIL-2417).
+  `db:change-log:generate` writes only service trigger files, named
+  `hilos_cl_<table>_after_<event>.sql`.
+- Name custom triggers for the project. By the owner's decision of 2026-11-29,
+  reserve the `hilos` prefix for the framework and refuse a custom trigger name
+  that starts with it (not in the code yet — HIL-2417).
+- Declare in the header the tables and columns the trigger writes, whether it
+  inserts or deletes rows, and the migration from which its body is valid (not in the code yet — HIL-2417).
+- Admit both BEFORE and AFTER triggers (not in the code yet — HIL-2417).
+- When removing a custom trigger, keep its tombstone with the same file and
+  header and `DROP TRIGGER IF EXISTS`, as for a service trigger (not in the code yet — HIL-2417).
+
+### Installing
+
+- Install custom triggers with the service ones through the same installer at
+  [startup after migrations](#triggers-are-files) and at the restore's
+  [`installing-triggers` step](#backup-and-restore), keeping an unchanged trigger,
+  recreating a changed one and dropping one with a tombstone (not in the code yet — HIL-2417).
+- `JournalTriggerInstaller` keeps the node from starting when a live trigger
+  has no file.
+
+### The Header Is Checked Against The Body
+
+- Compare each custom trigger's body with its header before installation and
+  refuse to start, naming the file and the difference, if the body writes a
+  table or column or inserts or deletes rows beyond the declaration (not in the code yet — HIL-2418).
+- By the owner's decision of 2026-11-29, also refuse a header that declares a
+  column the body does not write (not in the code yet — HIL-2418).
+  An extra declaration would mislead the [Triggers tab](#what-the-section-shows)
+  and cause the ORM to [leave the declared column alone](#one-writer-per-column).
+- Refuse a body the check does not understand, such as a procedure call, so
+  the header can be trusted to describe what every admitted body writes (not in the code yet — HIL-2418).
+
+### The Journal Sees What It Writes
+
+- By the owner's decision of 2026-11-22, journal every table a custom trigger
+  writes into and let the table it hangs on be untracked (not in the code yet — HIL-2419).
+  Require the journal for a custom trigger because it needs a journaled
+  target (not in the code yet — HIL-2419).
+- Refuse startup and name the reason when a trigger writes into a table without
+  the journal label or into a secret or noisy column (not in the code yet — HIL-2419).
+- Use the mode *written by a custom trigger* in
+  [What An Entity Declares](#what-an-entity-declares) for each column it writes,
+  including a counter that would otherwise be noisy (not in the code yet — HIL-2419).
+  By the owner's decision of 2026-11-29, admit a personal column a custom
+  trigger writes and journal only the fact of its change (not in the code yet — HIL-2419).
+- The custom trigger's write fires the target table's service trigger inside
+  the same statement, so the journal row carries the receipt of the write that
+  fired the custom trigger (not in the code yet — HIL-2422).
+
+### One Writer Per Column
+
+- Treat a column a custom trigger writes as read-only in code and omit it from
+  ORM inserts and updates, including updates without a column list (not in the code yet — HIL-2420).
+- By the owner's decision of 2026-11-29, give an error in plain words when code
+  explicitly names such a column in a write (not in the code yet — HIL-2420).
+- Before the column exclusion described here, `Entity::saveUpdate()` writes
+  every non-key column from memory when it receives no column list. An admin
+  edit of a bot could then put back the message count read before the last message.
+
+### A Substituted Row Is Read Back
+
+- When a BEFORE trigger substitutes values in the row being written, read the
+  row back after the ORM write and use the database's values in memory and in
+  the sync frame (not in the code yet — HIL-2421).
+
+### The Owners Of The Rows It Touches
+
+- Deliver each row a custom trigger changed to its owner, which holds and
+  announces the new value so every screen shows it without a reload (not in the code yet — HIL-2425).
+- Attribute the receipt to the agent whose write fired the trigger, such as the
+  agent that wrote the message in chat, regardless of which agent opened the
+  receipt (not in the code yet — HIL-2426).
+- On a cluster, deliver the row to its owner on whichever node holds it (not in the code yet — HIL-2433).
+- Use a live probe on chat's trigger to choose how the row reaches its owner
+  and show what happens after raw SQL and a write without a receipt (HIL-2424).
+  Put the delivery mechanism here in the same commit that implements it (not in the code yet — HIL-2425).
+- The ORM's save path announces the rows it saves, and the journal agent learns
+  the writer from those announcements ([The Receipt](#the-receipt)). Relying on
+  those announcements alone would leave the owner with the old value and the
+  receipt naming the agent that opened it.
+
+### What The Section Shows
+
+- By the owner's decision of 2026-09-29, keep the body out of the section's
+  snapshots by showing only the trigger's interface, including the table it
+  hangs on, its event and timing, the tables it writes into and the migration it
+  is valid from (not in the code yet — HIL-2427).
+- In the Tables tab, count custom triggers on each table and into it, and open
+  a table without the journal label when a custom trigger hangs on it (not in the code yet — HIL-2428).
+- In a table's Triggers tab, list custom triggers on the table and into it, and
+  in Overview show when a custom trigger writes into the table (not in the code yet — HIL-2429).
+- Show the mode of a column a custom trigger writes, and mark the field the
+  trigger changed in the receipt and history (not in the code yet — HIL-2430).
+- Match Vue in React (not in the code yet — HIL-2431).
+- Match Vue in Angular and cover the behavior in component tests because the
+  Angular demos have no tables of their own (not in the code yet — HIL-2432).
+
+### The Demo Triggers
+
+- Exercise the mechanism with the [chat and ecommerce-shop triggers](#custom-project-triggers).
+- In chat, backfill the column a custom trigger maintains in the migration that
+  adds it, then let the trigger maintain it (not in the code yet — HIL-2422).
+- In ecommerce-shop, backfill the column a custom trigger maintains in the
+  migration that adds it, then let the trigger maintain it (not in the code yet — HIL-2423).
+
+### What Custom Triggers Leave Out
+
+- Keep the admin section to the [trigger's interface](#what-the-section-shows)
+  by the owner's decision of 2026-09-29.
+- A live custom trigger in an Angular demo is separate work.
+- For journal archiving, see [The Archive](#the-archive).
 
 ## Backup And Restore
 
@@ -1121,12 +1271,14 @@ After anonymization and the settlement of restored pending deliveries, the
 engine announces `RestorePhase::INSTALLING_TRIGGERS` (`installing-triggers`).
 It takes the primary schema rollout claim again, installs the journal triggers
 from the project's files through `JournalTriggerInstaller`, and releases the
-claim on success or failure, restoring the caller's connection. Its position
-after every restore write keeps those writes out of the journal. Trigger
-installation failure names the offending trigger or file and reports that the
-database has already been touched. The hot restore then rehydrates the running
-processes and enters the verification window; opening the system remains an
-explicit operator action ([protected-mode.md](protected-mode.md)).
+claim on success or failure, restoring the caller's connection. In the same
+step, install the project's custom triggers from their files so they do not
+fire on the restore's writes either (not in the code yet — HIL-2417).
+The step's position after every restore write keeps those writes out of the
+journal. Trigger installation failure names the offending trigger or file and
+reports that the database has already been touched. The hot restore then
+rehydrates the running processes and enters the verification window; opening
+the system remains an explicit operator action ([protected-mode.md](protected-mode.md)).
 
 ## On A Cluster
 
@@ -1230,11 +1382,14 @@ These proofs do not promise exactly-once business operations when a reply is los
 
 The archive is one per cluster (not in the code yet — HIL-2410). See
 [One Archive Per Cluster](#one-archive-per-cluster) for what a cluster proves.
+A row a custom trigger changed reaches its owner on whichever node holds it,
+as described in [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
 
 ## What Phase 1 Leaves Out
 
 - Archive, retention, and the Archive screen — phase 2, [The Archive](#the-archive).
-- Custom triggers, their column mode, and a test trigger in chat — phase 2, HIL-2388.
+- Custom project triggers, their column mode and the demo triggers — phase 2,
+  [Custom Project Triggers](#custom-project-triggers).
 - The MCP channel — HIL-356, when the MCP server exists.
 - A field's history in the edit modal and “what this person changed” on the
   account card — later, separate work.
@@ -1255,8 +1410,9 @@ The archive is one per cluster (not in the code yet — HIL-2410). See
   soft reference.
 - Putting the journal in the main database loses its separate storage boundary;
   use the database named from the main one.
-- Handwriting a trigger or editing it in the database bypasses the generated
-  file; regenerate and commit the file.
+- Regenerate and commit service trigger files, and edit custom triggers in
+  [their own files](#the-file-and-its-header). Handwriting a service trigger or
+  editing any trigger in the database bypasses its source file.
 - Spelling a database name in a trigger body ties it to one installation; use
   `{{change_log_database}}`.
 - A personal value or a secret in the journal violates its column modes; keep
@@ -1289,6 +1445,20 @@ The archive is one per cluster (not in the code yet — HIL-2410). See
 - Follow [In Tests](#in-tests) to age the journal by command and fire the rule
   with `test:cron:fire`. Waiting for the night or shortening the cron timer
   ties the test to the clock.
+- Write a column a custom trigger maintains only from that trigger. Writing it
+  from code creates two writers. See [One Writer Per Column](#one-writer-per-column).
+- Journal the table a custom trigger writes into. A target outside the journal
+  or a noisy or secret column hides the write from every screen. See
+  [The Journal Sees What It Writes](#the-journal-sees-what-it-writes).
+- Declare in the header exactly what the body writes. An incomplete or excessive
+  declaration misleads the Triggers tab and the ORM. See
+  [The Header Is Checked Against The Body](#the-header-is-checked-against-the-body).
+- Name a custom trigger for the project. A name starting with `hilos` takes
+  the framework's prefix. See [The File And Its Header](#the-file-and-its-header).
+- Put a custom trigger in its file and let the node install it. Creating it from
+  a migration or by hand in the database bypasses the file. See [Installing](#installing).
+- Show only the trigger's interface in the admin section. See
+  [What The Section Shows](#what-the-section-shows).
 
 ## Related
 
