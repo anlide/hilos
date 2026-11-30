@@ -125,7 +125,7 @@ import { HilosProfileTimeZone } from './HilosProfileTimeZone.js'
                   >
                     <span [attr.lang]="line.languageCode">{{ line.name }}</span>
                     @if (line.detail) {
-                      {{ ' · ' + line.detail }}
+                      {{ copy.languageSeparator + line.detail }}
                     }
                   </div>
                 </div>

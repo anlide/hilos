@@ -1,8 +1,10 @@
 // Shared LanguageWindow test cases across view layers.
 import {
+  closeLanguageWindow,
   hilosLanguageWindowView,
   hilosToasts,
   openLanguageWindow,
+  showLanguageWindowView,
 } from '@hilos/core/base'
 
 import {
@@ -218,10 +220,17 @@ export function registerLanguageWindowCases(
 
           // A variant: the one suggestion that is exactly it, and its language.
           await view.update(() =>
-            server.handshake(GERMAN_TAB_LANGUAGE, null, {
-              languageId: 2,
-              localeId: 20,
-            }),
+            server.handshake(
+              {
+                ...DEFAULT_TAB_LANGUAGE,
+                languageId: 2,
+                languageCode: 'ru',
+                localeId: 20,
+                localeCode: 'ru_UA',
+              },
+              null,
+              { languageId: 2, localeId: 20 },
+            ),
           )
           expect(
             part('language-window-suggestion-ru').getAttribute('aria-current'),
@@ -248,10 +257,11 @@ export function registerLanguageWindowCases(
 
           // The language alone: no variant pressed, "default region" read out.
           await view.update(() =>
-            server.handshake(GERMAN_TAB_LANGUAGE, null, {
-              languageId: 1,
-              localeId: null,
-            }),
+            server.handshake(
+              { ...DEFAULT_TAB_LANGUAGE, localeId: 11, localeCode: 'en_US' },
+              null,
+              { languageId: 1, localeId: null },
+            ),
           )
           expect(readText(part('language-window-row-en'))).toContain(
             'selected, default region',
@@ -266,22 +276,24 @@ export function registerLanguageWindowCases(
 
           // A region no longer offered: the language alone.
           await view.update(() =>
-            server.handshake(GERMAN_TAB_LANGUAGE, null, {
-              languageId: 2,
-              localeId: 99,
-            }),
+            server.handshake(
+              { ...GERMAN_TAB_LANGUAGE, languageId: 2, languageCode: 'ru' },
+              null,
+              { languageId: 2, localeId: 99 },
+            ),
           )
           expect(readText(part('language-window-row-ru'))).toContain(
             'selected, default region',
           )
 
-          // The chosen language switched off by a group frame: the tab's
-          // language, without a region, and the chosen one's rows are gone.
-          await view.update(() =>
+          // The group loses the switched-off language and the handshake
+          // moves the tab to German. The stored choice is still Russian.
+          await view.update(() => {
             server.languages(
               WINDOW_LANGUAGES.filter((language) => language.code !== 'ru'),
-            ),
-          )
+            )
+            server.handshake(GERMAN_TAB_LANGUAGE)
+          })
           expect(maybe('language-window-row-ru')).toBeNull()
           expect(maybe('language-window-suggestion-ru')).toBeNull()
           expect(readText(part('language-window-row-de'))).toContain(
@@ -666,10 +678,17 @@ export function registerLanguageWindowCases(
         expect(maybe('language-window-loading')).toBeNull()
 
         await view.update(() =>
-          server.handshake(DEFAULT_TAB_LANGUAGE, 1, {
-            languageId: 2,
-            localeId: 21,
-          }),
+          server.handshake(
+            {
+              ...DEFAULT_TAB_LANGUAGE,
+              languageId: 2,
+              languageCode: 'ru',
+              localeId: 21,
+              localeCode: 'ru_RU',
+            },
+            1,
+            { languageId: 2, localeId: 21 },
+          ),
         )
         expect(
           part('language-window-variant-ru_RU').getAttribute('aria-pressed'),
@@ -810,6 +829,107 @@ export function registerLanguageWindowCases(
         expect(body()).not.toBeNull()
         expect(document.activeElement).toBe(dialog())
         expect(document.activeElement).not.toBe(document.body)
+      })
+    })
+
+    it('W18 shows a refusal only in the opening that sent the choice', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        const russian = () => part('language-window-language-ru')
+
+        await open(view)
+        await click(view, russian())
+        expect(server.sendAction).toHaveBeenCalledOnce()
+        await view.update(closeLanguageWindow)
+        expect(body()).toBeNull()
+        await open(view)
+        expect(locked(russian())).toBe(true)
+
+        await view.update(() => server.reply('fail', '1'))
+        await view.settle()
+        expect(openDialog().getAttribute('aria-label')).toBe('Language')
+        expect(locked(russian())).toBe(false)
+        expect(maybe('hilos-action-error')).toBeNull()
+        expect(hilosToasts.toasts.get()).toMatchObject([
+          { message: LANGUAGE_CHOICE_REFUSAL, severity: 'error', repeats: 1 },
+        ])
+
+        await click(view, russian())
+        expect(server.sendAction).toHaveBeenCalledTimes(2)
+        await view.update(() => showLanguageWindowView('full'))
+        await view.update(() => server.reply('fail'))
+        await view.settle()
+        const opened = openDialog()
+        expect(opened.getAttribute('aria-label')).toBe('Language and region')
+        expect(opened.contains(part('hilos-action-error'))).toBe(true)
+        expect(part('hilos-action-error').textContent).toContain(
+          LANGUAGE_CHOICE_REFUSAL,
+        )
+      })
+    })
+
+    it('W19 keeps a refusal out of the opening created during reply delivery', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-language-ru'))
+
+        await view.update(() => {
+          server.reply('fail', '1')
+          void Promise.resolve().then(() => {
+            closeLanguageWindow()
+            openLanguageWindow()
+          })
+        })
+        await view.settle()
+
+        expect(openDialog().getAttribute('aria-label')).toBe('Language')
+        expect(maybe('hilos-action-error')).toBeNull()
+        expect(locked(part('language-window-language-ru'))).toBe(false)
+        expect(hilosToasts.toasts.get()).toMatchObject([
+          { message: LANGUAGE_CHOICE_REFUSAL, severity: 'error', repeats: 1 },
+        ])
+      })
+    })
+
+    it('W20 clears a visible refusal when the window reopens in one update', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-language-ru'))
+        await view.update(() => server.reply('fail'))
+        await view.settle()
+        expect(part('hilos-action-error').textContent).toContain(
+          LANGUAGE_CHOICE_REFUSAL,
+        )
+
+        await view.update(() => {
+          closeLanguageWindow()
+          openLanguageWindow()
+        })
+
+        expect(openDialog().getAttribute('aria-label')).toBe('Language')
+        expect(maybe('hilos-action-error')).toBeNull()
+        expect(server.sendAction).toHaveBeenCalledOnce()
+      })
+    })
+
+    it('W21 keeps a remounted window open after the prior component succeeds', async () => {
+      await withLanguageWindow({}, async (view) => {
+        const { server } = view
+        await open(view)
+        await click(view, part('language-window-language-ru'))
+        expect(server.sendAction).toHaveBeenCalledOnce()
+
+        await view.remount()
+        expect(hilosLanguageWindowView.get()).toBe('simple')
+        expect(openDialog().getAttribute('aria-label')).toBe('Language')
+        await view.update(() => server.reply('success', '1'))
+        await view.settle()
+
+        expect(hilosLanguageWindowView.get()).toBe('simple')
+        expect(openDialog().getAttribute('aria-label')).toBe('Language')
+        expect(locked(part('language-window-language-ru'))).toBe(false)
       })
     })
   })

@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   HILOS_I18N_LOCALE_COPY,
+  HILOS_I18N_LOCALE_FIELDS,
   createHilosI18nLocaleAdd,
   createHilosI18nLocaleEdit,
   createHilosI18nLocaleSwitchOn,
   createHilosI18nLocaleSwitchOff,
   hilosI18nLocaleCountryLabel,
+  hilosI18nLocaleChoiceLabel,
   hilosI18nLocaleSwitchOff,
   hilosI18nLocaleWindowMode,
   type HilosI18nLanguageCard,
@@ -37,16 +39,6 @@ interface LocaleWindowProps {
   opened: { rowKey: string; mode: HilosI18nLocaleWindowMode } | null
   onClose: () => void
 }
-const FIELDS = [
-  'date',
-  'time',
-  'number',
-  'phone',
-  'address',
-  'measurement',
-  'collation',
-  'firstWeekday',
-] as const
 const copy = HILOS_I18N_LOCALE_COPY
 const FOOTER =
   'modal-footer flex-column flex-md-row align-items-stretch align-items-md-center p-0 m-0 border-0 align-self-end'
@@ -655,7 +647,7 @@ function LocaleWindow({
             <div className="hilos-stack invisible" aria-hidden="true" inert>
               <div>
                 <div className="row g-2">
-                  {FIELDS.map((field) => (
+                  {HILOS_I18N_LOCALE_FIELDS.map((field) => (
                     <div
                       key={field}
                       className={field === 'address' ? 'col-12' : 'col-6'}
@@ -760,7 +752,7 @@ function LocaleWindow({
                 }}
               >
                 <div className="row g-2">
-                  {FIELDS.map((field) => (
+                  {HILOS_I18N_LOCALE_FIELDS.map((field) => (
                     <div
                       key={field}
                       className={field === 'address' ? 'col-12' : 'col-6'}
@@ -791,13 +783,7 @@ function LocaleWindow({
                         )}
                         {(templates?.[field] ?? []).map((value) => (
                           <option key={value} value={value}>
-                            {field === 'firstWeekday' &&
-                            typeof value === 'number'
-                              ? copy.weekdays[value]
-                              : field === 'measurement' &&
-                                  (value === 'metric' || value === 'imperial')
-                                ? copy.measurement[value]
-                                : value}
+                            {hilosI18nLocaleChoiceLabel(field, value)}
                           </option>
                         ))}
                       </select>

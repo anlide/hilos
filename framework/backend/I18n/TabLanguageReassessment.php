@@ -18,6 +18,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\Library\I18nLibraryAgent;
 
 /**
@@ -123,13 +124,7 @@ final class TabLanguageReassessment implements SourceChangeSubscriberInterface
                 continue;
             }
             $choice = TabLanguageChoice::of($row->userId, $row->sessionToken);
-            $tab = TabLanguageLadder::resolve(
-                $choice?->languageId,
-                $choice?->localeId,
-                BrowserLanguages::fromStored($row->browserLanguages),
-                $row->connectionCountry,
-                $row->addressLanguage,
-            );
+            $tab = TabLanguageLadder::resolve($choice, TabLadderInputs::fromRow($row))?->tab;
             if ($tab?->languageId !== $row->languageId || $tab?->localeId !== $row->localeId) {
                 $acceptKeys[] = (string)$acceptKey;
             }

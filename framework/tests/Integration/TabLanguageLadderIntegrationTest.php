@@ -6,6 +6,7 @@ namespace Hilos\Tests\Integration;
 
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -21,11 +22,14 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\BrowserLanguages;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
+use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguage;
 use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\TabLanguageLadder;
 use Hilos\I18n\Weekday;
+use ReflectionProperty;
 
 /** The two ladders of a tab's language and region over a seeded reference. */
 final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCase
@@ -34,6 +38,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
     private const string OWNER_AGENT_ID = 'test-agent:tab-language';
 
     private ?DbContext $previousDb = null;
+    private string $previousAppClass;
     private string|false $previousDefaultLanguage;
 
     /**
@@ -51,6 +56,8 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         Schema::initialize();
 
         $this->previousDb = Hilos::$db;
+        $this->previousAppClass = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, TabLanguageLadderTestHilos::class);
         $db = new TabLanguageLadderTestDbContext();
         $db->configure();
         Hilos::$db = $db;
@@ -69,6 +76,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         TruthSourceRegistry::unregisterAgent(self::OWNER_AGENT_ID);
         SourceChangeBus::reset();
         Hilos::$db = $this->previousDb;
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
         self::runStubs(down: true);
         Schema::reset();
         if ($this->previousDefaultLanguage === false) {
@@ -85,7 +93,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $es = self::switchedOnLanguage('es', 'Español', false);
         $esLocale = self::switchedOnLocale($es, null);
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null))?->tab;
 
         self::assertTab($tab, $es, $esLocale);
     }
@@ -98,7 +106,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $ar = self::switchedOnLanguage('ar', 'العربية', true);
         $arLocale = self::switchedOnLocale($ar, null);
 
-        $tab = TabLanguageLadder::resolve($ar->id, null, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($ar->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab;
 
         self::assertTab($tab, $ar, $arLocale);
         self::assertTrue($tab?->rtl);
@@ -112,8 +123,22 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
         self::switchedOnLocale($fr, null);
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
-        self::assertTab(TabLanguageLadder::resolve($fr->id + 1000, null, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id + 1000, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
         self::assertFalse(Hilos::$db->languages[$fr->id]->enabled, 'The choice is passed over, not touched');
     }
 
@@ -126,7 +151,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($fr, null);
         $variant = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
 
-        $tab = TabLanguageLadder::resolve($fr->id, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($fr->id, $variant->id),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab;
 
         self::assertTab($tab, $fr, $variant);
         self::assertSame('fr-FR', $tab?->localeCode);
@@ -145,7 +173,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         );
         $american->actions->switchOn();
 
-        $tab = TabLanguageLadder::resolve($en->id, $american->id, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($en->id, $american->id),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab;
 
         self::assertTab($tab, $en, $american);
         self::assertSame(Weekday::SUNDAY, $tab?->formats->firstWeekday);
@@ -161,7 +192,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $frLocale = self::switchedOnLocale($fr, null);
         $variant = self::createLocale($fr, self::switchedOnCountry('fr'));
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null), $fr, $frLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, $variant->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $fr,
+            $frLocale,
+        );
         self::assertFalse(Hilos::$db->locales[$variant->id]->enabled, 'The choice is passed over, not touched');
     }
 
@@ -176,7 +214,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $variant = self::switchedOnLocale($fr, $country);
 
         self::assertFalse(Hilos::$db->locales->isAvailable($variant));
-        self::assertTab(TabLanguageLadder::resolve($fr->id, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null), $fr, $frLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, $variant->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $fr,
+            $frLocale,
+        );
     }
 
     /**
@@ -193,7 +238,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
 
         self::assertFalse(Hilos::$db->locales->isAvailable($variant));
         self::assertFalse(Hilos::$db->locales->isAvailable($esLocale));
-        self::assertTab(TabLanguageLadder::resolve(null, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($es->id, $variant->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -204,7 +256,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
         $variant = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, $variant->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -216,7 +275,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $variant = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
 
         self::assertTrue(Hilos::$db->locales->isAvailable($variant));
-        self::assertTab(TabLanguageLadder::resolve($es->id, $variant->id, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($es->id, $variant->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -227,7 +293,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = self::switchedOnLanguage('fr', 'Français', false);
         self::createLocale($fr, null);
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage(null), null, null), $fr, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+            )?->tab,
+            $fr,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -237,14 +310,20 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = self::switchedOnLanguage('de', 'Deutsch', false);
         $fr = self::switchedOnLanguage('fr', 'Français', false);
 
-        $tab = TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($fr->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab;
 
         self::assertNotNull($tab);
         self::assertSame($fr->id, $tab->languageId);
         self::assertNull($tab->localeId);
         self::assertNull($tab->localeCode);
         self::assertSame(LocaleFormats::ofCatalog(BuiltInI18nCatalog::locale('de-DE'))->toArray(), $tab->formats->toArray());
-        self::assertSame($de->id, TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null)?->languageId);
+        self::assertSame($de->id, TabLanguageLadder::resolve(
+            null,
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab?->languageId);
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -253,7 +332,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $es = self::switchedOnLanguage('es', 'Español', false);
         self::createLocale($es, null);
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null))?->tab;
 
         self::assertNotNull($tab);
         self::assertSame($es->id, $tab->languageId);
@@ -268,7 +347,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         putenv(EnvConstants::HILOS_DEFAULT_LANGUAGE->name . '=fa');
         $fa = self::switchedOnLanguage('fa', 'فارسی', true);
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null))?->tab;
 
         self::assertNotNull($tab);
         self::assertSame($fa->id, $tab->languageId);
@@ -280,12 +359,15 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
     /** @throws HilosException When a database or action fails unexpectedly */
     public function testMissingDefaultLanguageRowGivesNoLanguage(): void
     {
-        self::assertNull(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null));
+        self::assertNull(TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null))?->tab);
 
         $fr = self::switchedOnLanguage('fr', 'Français', false);
         $frLocale = self::switchedOnLocale($fr, null);
 
-        self::assertNull(TabLanguageLadder::resolve($fr->id, $frLocale->id, BrowserLanguages::fromAcceptLanguage(null), null, null));
+        self::assertNull(TabLanguageLadder::resolve(
+            new LanguageChoice($fr->id, $frLocale->id),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null),
+        )?->tab);
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -298,7 +380,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = self::switchedOnLanguage('fr', 'Français', false);
         $frLocale = self::switchedOnLocale($fr, null);
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('de;q=0.5, fr;q=0.9'), null, null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('de;q=0.5, fr;q=0.9'), null, null))?->tab;
 
         self::assertTab($tab, $fr, $frLocale);
     }
@@ -312,7 +394,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $en = self::switchedOnLanguage('en', 'English', false);
         $enLocale = self::switchedOnLocale($en, null);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('uk, en'), null, null), $en, $enLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('uk, en'), null, null))?->tab,
+            $en,
+            $enLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -323,7 +409,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
         self::switchedOnLocale($fr, null);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr, uk'), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr, uk'), null, null))?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -336,7 +426,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $ar = self::switchedOnLanguage('ar', 'العربية', true);
         $arLocale = self::switchedOnLocale($ar, null);
 
-        self::assertTab(TabLanguageLadder::resolve($ar->id, null, BrowserLanguages::fromAcceptLanguage('fr'), null, null), $ar, $arLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ar->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), null, null),
+            )?->tab,
+            $ar,
+            $arLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -348,7 +445,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = self::switchedOnLanguage('de', 'Deutsch', false);
         self::switchedOnLocale($de, null);
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage('de'), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('de'), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -360,7 +464,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($fr, null);
         $variant = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr-FR'), null, null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr-FR'), null, null))?->tab;
 
         self::assertTab($tab, $fr, $variant);
         self::assertSame('fr-FR', $tab?->localeCode);
@@ -378,7 +482,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
 
         self::assertFalse(Hilos::$db->locales->isAvailable($ofSwitchedOffCountry));
         self::assertFalse(Hilos::$db->locales->isAvailable($switchedOff));
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr-BE, fr-FR'), null, null), $fr, $frLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr-BE, fr-FR'), null, null))?->tab,
+            $fr,
+            $frLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -390,7 +498,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $variant = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
 
         self::assertTrue(Hilos::$db->locales->isAvailable($variant));
-        self::assertTab(TabLanguageLadder::resolve($es->id, null, BrowserLanguages::fromAcceptLanguage('fr-FR'), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($es->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr-FR'), null, null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -402,7 +517,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($ru, null);
         $variant = self::switchedOnLocale($ru, self::switchedOnCountry('ua'));
 
-        $tab = TabLanguageLadder::resolve($ru->id, null, BrowserLanguages::fromAcceptLanguage('ru-UA'), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($ru->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA'), null, null),
+        )?->tab;
 
         self::assertTab($tab, $ru, $variant);
         self::assertSame('ru-UA', $tab?->localeCode);
@@ -417,7 +535,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $variant = self::switchedOnLocale($en, self::switchedOnCountry('gb'));
         $fr = Hilos::$db->languages->actions->create('fr', 'Français', false);
 
-        $tab = TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage('fr-FR, en-GB'), null, null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($fr->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr-FR, en-GB'), null, null),
+        )?->tab;
 
         self::assertTab($tab, $en, $variant);
         self::assertSame('en-GB', $tab?->localeCode);
@@ -433,7 +554,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $chosen = self::switchedOnLocale($fr, self::switchedOnCountry('fr'));
         self::switchedOnLocale($fr, self::switchedOnCountry('be'));
 
-        self::assertTab(TabLanguageLadder::resolve($fr->id, $chosen->id, BrowserLanguages::fromAcceptLanguage('fr-BE'), null, null), $fr, $chosen);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, $chosen->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr-BE'), null, null),
+            )?->tab,
+            $fr,
+            $chosen,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -445,7 +573,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($de, null);
         $deAt = self::switchedOnCountryWithDefaultLocale('at', $de, true);
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), 'AT', null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'AT', null))?->tab;
 
         self::assertTab($tab, $de, $deAt);
         self::assertSame('de-AT', $tab?->localeCode);
@@ -459,7 +587,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $uk = Hilos::$db->languages->actions->create('uk', 'Українська', false);
         self::switchedOnCountryWithDefaultLocale('ua', $uk, true);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('ja'), 'UA', null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ja'), 'UA', null))?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -471,7 +603,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $deAt = self::switchedOnLocale($de, self::switchedOnCountry('at'));
 
         self::assertTrue(Hilos::$db->locales->isAvailable($deAt));
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), 'AT', null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'AT', null))?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -485,7 +621,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($es, $at);
 
         self::assertFalse($at->enabled);
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('ja'), 'AT', null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ja'), 'AT', null))?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -496,8 +636,16 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = self::switchedOnLanguage('de', 'Deutsch', false);
         self::switchedOnCountryWithDefaultLocale('at', $de, true);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), 'ZZ', null), $es, $esLocale);
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), null, null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'ZZ', null))?->tab,
+            $es,
+            $esLocale,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null))?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -510,7 +658,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $deAt = self::switchedOnCountryWithDefaultLocale('at', $de, false);
 
         self::assertFalse($deAt->enabled);
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('ja'), 'AT', null), $de, $deLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ja'), 'AT', null))?->tab,
+            $de,
+            $deLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -523,7 +675,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = self::switchedOnLanguage('de', 'Deutsch', false);
         self::switchedOnCountryWithDefaultLocale('at', $de, true);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr'), 'AT', null), $fr, $frLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), 'AT', null))?->tab,
+            $fr,
+            $frLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -537,8 +693,22 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = self::switchedOnLanguage('de', 'Deutsch', false);
         self::switchedOnCountryWithDefaultLocale('at', $de, true);
 
-        self::assertTab(TabLanguageLadder::resolve($ar->id, null, BrowserLanguages::fromAcceptLanguage(null), 'AT', null), $ar, $arLocale);
-        self::assertTab(TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage(null), 'AT', null), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ar->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'AT', null),
+            )?->tab,
+            $ar,
+            $arLocale,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($fr->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'AT', null),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -551,7 +721,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($ru, self::switchedOnCountry('ru'));
         $ruUa = self::switchedOnLocale($ru, self::switchedOnCountry('ua'));
 
-        $tab = TabLanguageLadder::resolve($ru->id, null, BrowserLanguages::fromAcceptLanguage('ru-RU'), 'UA', null);
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($ru->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-RU'), 'UA', null),
+        )?->tab;
 
         self::assertTab($tab, $ru, $ruUa);
         self::assertSame('ru-UA', $tab?->localeCode);
@@ -567,7 +740,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $ruRu = self::switchedOnLocale($ru, self::switchedOnCountry('ru'));
         self::switchedOnLocale($ru, self::switchedOnCountry('ua'));
 
-        self::assertTab(TabLanguageLadder::resolve($ru->id, $ruRu->id, BrowserLanguages::fromAcceptLanguage(null), 'UA', null), $ru, $ruRu);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, $ruRu->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'UA', null),
+            )?->tab,
+            $ru,
+            $ruRu,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -579,7 +759,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($fr, null);
         $frBe = self::switchedOnLocale($fr, self::switchedOnCountry('be'));
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr'), 'BE', null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), 'BE', null))?->tab;
 
         self::assertTab($tab, $fr, $frBe);
         self::assertSame('fr-BE', $tab?->localeCode);
@@ -595,12 +775,20 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $enGb = self::switchedOnLocale($en, self::switchedOnCountry('gb'));
         $de = self::switchedOnCountry('de');
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('en-GB'), 'DE', null), $en, $enGb);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('en-GB'), 'DE', null))?->tab,
+            $en,
+            $enGb,
+        );
 
         $enDe = self::createLocale($en, $de);
 
         self::assertFalse(Hilos::$db->locales->isAvailable($enDe));
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('en-GB'), 'DE', null), $en, $enGb);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('en-GB'), 'DE', null))?->tab,
+            $en,
+            $enGb,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -611,7 +799,7 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($en, null);
         $enGb = self::switchedOnLocale($en, self::switchedOnCountry('gb'));
 
-        $tab = TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage(null), 'GB', null);
+        $tab = TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), 'GB', null))?->tab;
 
         self::assertTab($tab, $en, $enGb);
         self::assertSame('en-GB', $tab?->localeCode);
@@ -628,8 +816,22 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($ru, null);
         $ruUa = self::switchedOnCountryWithDefaultLocale('ua', $ru, true);
 
-        self::assertTab(TabLanguageLadder::resolve($ru->id, null, BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', 'de'), $de, $deLocale);
-        self::assertTab(TabLanguageLadder::resolve($ru->id, null, BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', null), $ru, $ruUa);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', 'de'),
+            )?->tab,
+            $de,
+            $deLocale,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', null),
+            )?->tab,
+            $ru,
+            $ruUa,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -641,7 +843,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         self::switchedOnLocale($de, null);
         $deAt = self::switchedOnLocale($de, self::switchedOnCountry('at'));
 
-        $tab = TabLanguageLadder::resolve($de->id, $deAt->id, BrowserLanguages::fromAcceptLanguage(null), null, 'de');
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($de->id, $deAt->id),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, 'de'),
+        )?->tab;
 
         self::assertTab($tab, $de, $deAt);
         self::assertSame('de-AT', $tab?->localeCode);
@@ -659,9 +864,30 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $ru = self::switchedOnLanguage('ru', 'Русский', false);
         $ruUa = self::switchedOnLocale($ru, self::switchedOnCountry('ua'));
 
-        self::assertTab(TabLanguageLadder::resolve($ru->id, $ruUa->id, BrowserLanguages::fromAcceptLanguage('ru-UA'), 'AT', 'de'), $de, $deAt);
-        self::assertTab(TabLanguageLadder::resolve($ru->id, $ruUa->id, BrowserLanguages::fromAcceptLanguage('ru-UA, de-CH'), 'UA', 'de'), $de, $deCh);
-        self::assertTab(TabLanguageLadder::resolve($ru->id, $ruUa->id, BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', 'de'), $de, $deLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, $ruUa->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA'), 'AT', 'de'),
+            )?->tab,
+            $de,
+            $deAt,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, $ruUa->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA, de-CH'), 'UA', 'de'),
+            )?->tab,
+            $de,
+            $deCh,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, $ruUa->id),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('ru-UA'), 'UA', 'de'),
+            )?->tab,
+            $de,
+            $deLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -673,7 +899,14 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $ru = self::switchedOnLanguage('ru', 'Русский', false);
         $ruLocale = self::switchedOnLocale($ru, null);
 
-        self::assertTab(TabLanguageLadder::resolve($ru->id, null, BrowserLanguages::fromAcceptLanguage(null), null, 'de'), $ru, $ruLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($ru->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, 'de'),
+            )?->tab,
+            $ru,
+            $ruLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -685,7 +918,11 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $en = self::switchedOnLanguage('en', 'English', false);
         $enLocale = self::switchedOnLocale($en, null);
 
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('en-US'), null, 'de'), $en, $enLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('en-US'), null, 'de'))?->tab,
+            $en,
+            $enLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -698,8 +935,19 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $de = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
 
         self::assertFalse(isset(Hilos::$db->languages['ja']));
-        self::assertTab(TabLanguageLadder::resolve(null, null, BrowserLanguages::fromAcceptLanguage('fr'), null, 'ja'), $fr, $frLocale);
-        self::assertTab(TabLanguageLadder::resolve($de->id, null, BrowserLanguages::fromAcceptLanguage('fr'), null, 'ja'), $es, $esLocale);
+        self::assertTab(
+            TabLanguageLadder::resolve(null, new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), null, 'ja'))?->tab,
+            $fr,
+            $frLocale,
+        );
+        self::assertTab(
+            TabLanguageLadder::resolve(
+                new LanguageChoice($de->id, null),
+                new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), null, 'ja'),
+            )?->tab,
+            $es,
+            $esLocale,
+        );
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */
@@ -711,7 +959,10 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
         $fr = self::switchedOnLanguage('fr', 'Français', false);
         self::switchedOnLocale($fr, null);
 
-        $tab = TabLanguageLadder::resolve($fr->id, null, BrowserLanguages::fromAcceptLanguage('fr'), 'MX', 'es');
+        $tab = TabLanguageLadder::resolve(
+            new LanguageChoice($fr->id, null),
+            new TabLadderInputs(BrowserLanguages::fromAcceptLanguage('fr'), 'MX', 'es'),
+        )?->tab;
 
         self::assertTab($tab, $es, $esMx);
         self::assertSame('es-MX', $tab?->localeCode);
@@ -827,4 +1078,9 @@ final class TabLanguageLadderIntegrationTest extends FrameworkIntegrationTestCas
 
 final class TabLanguageLadderTestDbContext extends HilosDbContext
 {
+}
+
+abstract class TabLanguageLadderTestHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::I18N];
 }

@@ -219,6 +219,23 @@ final class I18nLanguageSwitchOnTest extends IntegrationTestCase
             "Locale code 'es-es' must be a language code or a language-COUNTRY pair");
     }
 
+    public function testSwitchCommandsCreateAnAbsentBuiltInLanguageWithItsCatalogCountryNames(): void
+    {
+        $this->assertCommand(CliCommands::I18N_TEST_COUNTRY_ON, 'de', true, ['code' => 'de', 'enabled' => true]);
+        $countryId = Hilos::$db->countries['de']->id;
+        foreach ([CliCommands::I18N_TEST_LANGUAGE_ON => true, CliCommands::I18N_TEST_LANGUAGE_OFF => false] as $command => $enabled) {
+            self::assertArrayNotHasKey('es', Hilos::$db->languages);
+            $this->assertCommand($command, 'es', true, ['code' => 'es', 'enabled' => $enabled]);
+            $language = Hilos::$db->languages['es'];
+            self::assertSame($enabled, $language->enabled);
+            $name = Hilos::$db->countryNames->findBase($countryId, $language->id);
+            self::assertNotNull($name);
+            self::assertSame('Alemania', $name->name);
+            $this->assertCommand(CliCommands::I18N_TEST_LANGUAGE_DELETE, 'es', true, ['code' => 'es']);
+            self::assertNull(Hilos::$db->countryNames->findBase($countryId, $language->id));
+        }
+    }
+
     public function testCountrylessFixtureCleanupDeletesOnlyNonDefaultBuiltInLocales(): void
     {
         $this->assertCommand(CliCommands::I18N_TEST_LANGUAGE_OFF, 'es', true, ['code' => 'es', 'enabled' => false]);

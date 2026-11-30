@@ -4,11 +4,11 @@ const ASCII_A = 65
 /**
  * Convert a two-letter ISO country code into its regional indicator flag emoji.
  *
- * @param countryCode Two Latin letters in any case ('ua', 'GB'), or any other string.
+ * @param countryCode Two Latin letters in any case ('ua', 'GB'), or null when there is no country.
  * @returns The two-letter regional indicator emoji, or an empty string if not a valid two-letter code.
  */
-export function countryFlag(countryCode: string): string {
-  if (!/^[a-zA-Z]{2}$/.test(countryCode)) {
+export function countryFlag(countryCode: string | null): string {
+  if (countryCode === null || !/^[a-zA-Z]{2}$/.test(countryCode)) {
     return ''
   }
 

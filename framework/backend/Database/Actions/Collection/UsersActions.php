@@ -11,7 +11,7 @@ use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\HilosException;
 use Hilos\Core\Exception\ValidationException;
-use Hilos\I18n\AccountLanguageChoice;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -107,10 +107,10 @@ class UsersActions extends DbActions
             throw new ValidationException(ThemeSettingsCatalog::THEME_VALUE_REFUSAL);
         }
         if ($languageId === null && $localeId !== null) {
-            throw new ValidationException(AccountLanguageChoice::REGION_REFUSAL);
+            throw new ValidationException(LanguageChoiceAvailability::REGION_REFUSAL);
         }
         if ($languageId !== null) {
-            AccountLanguageChoice::assertChoosable($languageId, $localeId);
+            LanguageChoiceAvailability::assertChoosable($languageId, $localeId);
         }
 
         $objectClass = $this->objectCollection::OBJECT_CLASS;

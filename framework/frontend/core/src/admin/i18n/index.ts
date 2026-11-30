@@ -9,6 +9,7 @@ export {
 } from './hilosI18nOverview.js'
 export {
   LANGUAGE_CARD_DATA,
+  HILOS_I18N_LANGUAGE_CARD_COPY,
   languageCardSchema,
   createHilosI18nLanguageCard,
   type HilosI18nLanguageCard,
@@ -220,6 +221,7 @@ export {
   HILOS_I18N_LOCALE_SWITCH_ON_ACTION,
   HILOS_I18N_LOCALE_SWITCH_OFF_ACTION,
   HILOS_I18N_LOCALE_COPY,
+  HILOS_I18N_LOCALE_FIELDS,
   LOCALE_TEMPLATES_DATA,
   localeTemplatesSchema,
   createHilosI18nLocaleTemplates,
@@ -230,6 +232,7 @@ export {
   hilosI18nLocaleSwitchOff,
   hilosI18nLocaleWindowMode,
   hilosI18nLocaleCountryLabel,
+  hilosI18nLocaleChoiceLabel,
   type HilosI18nLocaleTemplates,
   type HilosI18nLocaleWindowMode,
   type HilosI18nLocaleAddForm,

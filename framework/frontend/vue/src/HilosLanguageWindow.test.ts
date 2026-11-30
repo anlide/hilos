@@ -14,20 +14,7 @@ const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
   await withLanguageWindowState(input, async (server) => {
     const host = document.body.appendChild(document.createElement('div'))
     let app: App | undefined
-    let destroyed = false
-    const unmount = async (): Promise<void> => {
-      if (destroyed) {
-        return
-      }
-      destroyed = true
-      try {
-        app?.unmount()
-        await nextTick()
-      } finally {
-        host.remove()
-      }
-    }
-    try {
+    const mount = async (): Promise<void> => {
       app = createApp({ render: () => h(HilosLanguageWindow) })
       const mountErrors: unknown[] = []
       app.config.errorHandler = (failure) => mountErrors.push(failure)
@@ -37,6 +24,9 @@ const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
         throw mountErrors[0]
       }
       await nextTick()
+    }
+    try {
+      await mount()
       await steps({
         root: host,
         server,
@@ -53,10 +43,18 @@ const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
           await vi.advanceTimersByTimeAsync(milliseconds)
           await nextTick()
         },
-        unmount,
+        async remount() {
+          app?.unmount()
+          await mount()
+        },
       })
     } finally {
-      await unmount()
+      try {
+        app?.unmount()
+        await nextTick()
+      } finally {
+        host.remove()
+      }
     }
   })
 }

@@ -328,6 +328,23 @@ final class HilosI18nLanguageLocalesTableIntegrationTest extends FrameworkIntegr
         $this->assertNull($this->rows(1)['1:1'][HilosI18nLanguageLocalesTableRow::countryName]);
     }
 
+    public function testAnEmptyBaseCountryNameGivesANullLabelInTheWindow(): void
+    {
+        $name = Hilos::$db->countryNames->findBase($this->britain->id, $this->english->id);
+        $this->assertNotNull($name);
+        $this->changes->taken = [];
+        $name->actions->edit('');
+
+        $table = new HilosI18nLanguageLocalesTable();
+        $this->assertNull($this->rows(1)['1:2'][HilosI18nLanguageLocalesTableRow::countryName]);
+        $this->assertSame($this->rows(1)['1:2'], $table->findRow('1:2')?->toArray());
+        $built = $this->built(1);
+        $this->assertCount(1, $built);
+        $this->assertSame('1:2', $built[0]->rowKey);
+        $this->assertNotNull($built[0]->row);
+        $this->assertNull($built[0]->row->toArray()[HilosI18nLanguageLocalesTableRow::countryName]);
+    }
+
     /** @throws HilosException When an i18n collection cannot be read */
     public function testARowIsFoundByItsKeyAndHeldOnlyByTheWindowOfItsLanguage(): void
     {

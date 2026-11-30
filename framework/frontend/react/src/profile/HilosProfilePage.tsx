@@ -184,7 +184,9 @@ export function HilosProfilePage({ context, binding }: HilosProfilePageProps) {
                   data-id="profile-language"
                 >
                   <span lang={language.languageCode}>{language.name}</span>
-                  {language.detail !== null ? ` · ${language.detail}` : null}
+                  {language.detail !== null
+                    ? `${COPY.languageSeparator}${language.detail}`
+                    : null}
                 </div>
               </div>
               <button

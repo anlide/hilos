@@ -95,16 +95,13 @@ let languageMenuSeq = 0
             (keydown)="onMenuKeydown($event)"
           >
             @for (row of rows(); track row.languageCode) {
-              @let current = row.languageCode === model.current.languageCode;
               <button
                 type="button"
                 class="dropdown-item d-flex align-items-center gap-2"
                 role="menuitemradio"
-                [attr.aria-checked]="current"
-                [attr.aria-label]="
-                  row.countryName ? row.name + ', ' + row.countryName : null
-                "
-                [class.active]="current"
+                [attr.aria-checked]="row.checked"
+                [attr.aria-label]="row.accessibleName"
+                [class.active]="row.checked"
                 [disabled]="busy() || unavailable()"
                 [attr.aria-describedby]="
                   unavailable() ? connectionStatusTextId : null
@@ -121,7 +118,7 @@ let languageMenuSeq = 0
                 @if (row.countryName) {
                   <span class="visually-hidden">, {{ row.countryName }}</span>
                 }
-                @if (current) {
+                @if (row.checked) {
                   <i class="bi bi-check2" aria-hidden="true"></i>
                 }
               </button>

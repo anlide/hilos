@@ -184,22 +184,15 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         $definition = DefaultLanguage::definition();
         Database::transactionStart();
         try {
-            $created = !isset(Hilos::$db->languages[$definition->code]);
-            if ($created) {
-                $language = Hilos::$db->languages->actions->create(
+            $language = Hilos::$db->languages[$definition->code]
+                ?? Hilos::$db->languages->actions->createWithCatalogNames(
                     $definition->code,
                     $definition->nativeName,
                     $definition->rtl,
                 );
-            } else {
-                $language = Hilos::$db->languages[$definition->code];
-            }
             $language->actions->switchOn();
 
             $this->switchOnCatalogCountrylessLocale($language);
-            if ($created) {
-                Hilos::$db->countryNames->actions->takeAllFromCatalog($language);
-            }
 
             Database::transactionCommit();
         } catch (HilosException $failure) {
@@ -520,8 +513,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
             $dto = I18nTestLanguageCreateDTO::fromArray($data->payload);
             Database::transactionStart();
             try {
-                $language = Hilos::$db->languages->actions->create($dto->code, $dto->nativeName, $dto->rtl);
-                Hilos::$db->countryNames->actions->takeAllFromCatalog($language);
+                $language = Hilos::$db->languages->actions->createWithCatalogNames($dto->code, $dto->nativeName, $dto->rtl);
                 if ($dto->enabled) {
                     $language->actions->switchOn();
                 }
@@ -803,7 +795,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         try {
             Database::transactionStart();
             $language = Hilos::$db->languages[$definition->code]
-                ?? Hilos::$db->languages->actions->create($definition->code, $definition->nativeName, $definition->rtl);
+                ?? Hilos::$db->languages->actions->createWithCatalogNames($definition->code, $definition->nativeName, $definition->rtl);
             $language->actions->switchOn();
             Database::transactionCommit();
         } catch (WiringRefusal $refusal) {
@@ -842,7 +834,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
         try {
             Database::transactionStart();
             $language = Hilos::$db->languages[$definition->code]
-                ?? Hilos::$db->languages->actions->create($definition->code, $definition->nativeName, $definition->rtl);
+                ?? Hilos::$db->languages->actions->createWithCatalogNames($definition->code, $definition->nativeName, $definition->rtl);
             $language->actions->switchOff();
             Database::transactionCommit();
         } catch (WiringRefusal $refusal) {

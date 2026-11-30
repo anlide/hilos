@@ -1,5 +1,7 @@
 import { z } from 'zod'
 import { type ActionHandle } from '../../connection/actionLifecycle.js'
+import { READER_WEEKDAY_NAMES } from '../../format/readerWords.js'
+import { localeFormatsShape } from '../../language/localeFormats.js'
 import {
   type RowEditNoticeKind,
   type RowEditState,
@@ -44,10 +46,15 @@ export const localeTemplatesSchema = z.strictObject({
   number: z.array(z.string()),
   phone: z.array(z.string()),
   address: z.array(z.string()),
-  measurement: z.array(z.enum(['metric', 'imperial'])),
+  measurement: z.array(localeFormatsShape.measurement),
   collation: z.array(z.string()),
-  firstWeekday: z.array(hilosI18nLocaleFormatsSchema.shape.firstWeekday),
+  firstWeekday: z.array(localeFormatsShape.firstWeekday),
 })
+
+/** Locale form fields in their display order. */
+export const HILOS_I18N_LOCALE_FIELDS = Object.freeze(
+  localeTemplatesSchema.keyof().options,
+)
 
 export type HilosI18nLocaleTemplates = z.infer<typeof localeTemplatesSchema>
 
@@ -126,15 +133,7 @@ export const HILOS_I18N_LOCALE_COPY = {
   },
   measurement: { metric: 'Metric', imperial: 'Imperial' },
   /** The days of the week by their value: Sunday is 0, through Saturday as 6. */
-  weekdays: [
-    'Sunday',
-    'Monday',
-    'Tuesday',
-    'Wednesday',
-    'Thursday',
-    'Friday',
-    'Saturday',
-  ],
+  weekdays: READER_WEEKDAY_NAMES,
   choose: 'Choose…',
   plate: {
     addKnown:
@@ -181,8 +180,26 @@ function localeChoice(
 }
 
 /**
- * The notice about one field another tab changed, naming a day by its name and
- * any other format as it is stored.
+ * Display a locale choice using the form's words for weekdays and units.
+ *
+ * @param field The format the value belongs to.
+ * @param value The chosen value, or an empty string when unset.
+ */
+export function hilosI18nLocaleChoiceLabel(
+  field: keyof HilosI18nLocaleFormats,
+  value: LocaleChoice,
+): string {
+  if (field === 'firstWeekday' && typeof value === 'number') {
+    return HILOS_I18N_LOCALE_COPY.weekdays[value]
+  }
+  if (field === 'measurement' && (value === 'metric' || value === 'imperial')) {
+    return HILOS_I18N_LOCALE_COPY.measurement[value]
+  }
+  return String(value)
+}
+
+/**
+ * The notice about one field another tab changed.
  *
  * @param field The changed format.
  * @param incoming The value the other tab gave it.
@@ -191,10 +208,7 @@ function localeConflictLine(
   field: keyof HilosI18nLocaleFormats,
   incoming: LocaleChoice,
 ): string {
-  const value =
-    field === 'firstWeekday' && typeof incoming === 'number'
-      ? HILOS_I18N_LOCALE_COPY.weekdays[incoming]
-      : incoming
+  const value = hilosI18nLocaleChoiceLabel(field, incoming)
   return `${HILOS_I18N_LOCALE_COPY.labels[field]} changed elsewhere to "${value}"; your choice stays selected.`
 }
 

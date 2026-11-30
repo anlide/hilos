@@ -727,6 +727,23 @@ describe('locale window core', () => {
     },
   )
 
+  it('names incoming units in a conflict by their display label', () => {
+    const own = row('en-AD', null, null)
+    const { controller, focused, context } = setup([own])
+    const add = createHilosI18nLocaleAdd(controller, context)
+    add.start()
+    add.open(own.rowKey)
+    add.setField('measurement', 'imperial')
+    focused.set(row('en-AD', formats, null))
+
+    expect(add.state.get().conflict).toBe(true)
+    expect(add.noticeText.get()).toBe(
+      'Units changed elsewhere to "Metric"; your choice stays selected.',
+    )
+    expect(add.form.get().measurement).toBe('imperial')
+    add.dispose()
+  })
+
   it('names a day changed elsewhere by its name, and sends the chosen day as a number', async () => {
     const original = row('en-GB', formats, formats)
     const { controller, focused, context, sent } = setup([original])

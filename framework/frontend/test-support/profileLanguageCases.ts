@@ -4,11 +4,13 @@ import {
   HILOS_PROFILE_ROOT_COPY,
   hilosLanguageWindowView,
   type HilosLanguageChoice,
+  type HilosTabLanguage,
 } from '@hilos/core/base'
 
 import {
   DEFAULT_AVAILABLE_LANGUAGES,
   DEFAULT_TAB_LANGUAGE,
+  GERMAN_TAB_LANGUAGE,
 } from './languageMenuFixtures.js'
 import {
   languagesWithoutLocaleCountry,
@@ -76,9 +78,10 @@ function choice(code: string, localeCode: string | null): HilosLanguageChoice {
 async function present(
   view: ProfileLanguageView,
   picked: HilosLanguageChoice | null,
+  tab: HilosTabLanguage = DEFAULT_TAB_LANGUAGE,
 ): Promise<HTMLElement> {
   await view.update(() => {
-    view.server.handshake(picked, DEFAULT_TAB_LANGUAGE)
+    view.server.handshake(picked, tab)
     view.server.languages(DEFAULT_AVAILABLE_LANGUAGES)
   })
   const line = row(view.root)
@@ -127,7 +130,13 @@ export function registerProfileLanguageCases(
 
     it('shows only the language when no variant was chosen', async () => {
       await withProfileLanguage(async (view) => {
-        const line = await present(view, choice('ru', null))
+        const line = await present(view, choice('ru', null), {
+          ...DEFAULT_TAB_LANGUAGE,
+          languageId: 2,
+          languageCode: 'ru',
+          localeId: null,
+          localeCode: null,
+        })
 
         expect(shown(line)).toBe('Русский')
         expect(nameOf(line).getAttribute('lang')).toBe('ru')
@@ -142,6 +151,20 @@ export function registerProfileLanguageCases(
         expect(shown(line)).toBe('English · automatic')
         expect(nameOf(line).textContent).toBe('English')
         expect(nameOf(line).getAttribute('lang')).toBe('en')
+      })
+    })
+
+    it('marks the tab language automatic on a different language address', async () => {
+      await withProfileLanguage(async (view) => {
+        const line = await present(
+          view,
+          choice('en', 'en_GB'),
+          GERMAN_TAB_LANGUAGE,
+        )
+
+        expect(shown(line)).toBe('Deutsch · automatic')
+        expect(nameOf(line).textContent).toBe('Deutsch')
+        expect(nameOf(line).getAttribute('lang')).toBe('de')
       })
     })
 
@@ -182,7 +205,13 @@ export function registerProfileLanguageCases(
         const line = await present(view, choice('en', 'en_GB'))
 
         await view.update(() =>
-          view.server.handshake(choice('ru', 'ru_RU'), DEFAULT_TAB_LANGUAGE),
+          view.server.handshake(choice('ru', 'ru_RU'), {
+            ...DEFAULT_TAB_LANGUAGE,
+            languageId: 2,
+            languageCode: 'ru',
+            localeId: 4,
+            localeCode: 'ru_RU',
+          }),
         )
 
         expect(row(view.root)).toBe(line)

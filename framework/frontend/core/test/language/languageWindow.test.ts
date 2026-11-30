@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ActionError,
   ActionLifecycle,
   type ActionLifecycleSource,
+  type ActionResult,
 } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import {
@@ -15,6 +17,8 @@ import {
   type HilosLanguageChoice,
 } from '../../src/language/languageChoiceState.js'
 import {
+  bindLanguageWindowSession,
+  chooseInLanguageWindow,
   closeLanguageWindow,
   hilosLanguageWindowContent,
   hilosLanguageWindowView,
@@ -30,6 +34,11 @@ import {
 } from '../../src/language/tabLanguageState.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/base/index.js'
+import { bindImpersonation } from '../../src/session/impersonation.js'
+import { bindSessionScope } from '../../src/session/sessionScope.js'
+import { bindSignOut } from '../../src/session/signOut.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { createSignal } from '../../src/state/signal.js'
 
 const english: HilosAvailableLanguage = {
   id: 1,
@@ -93,6 +102,20 @@ const tabEnglish: HilosTabLanguage = {
   },
 }
 
+const tabRussian: HilosTabLanguage = {
+  ...tabEnglish,
+  languageId: 2,
+  languageCode: 'ru',
+  localeId: 20,
+  localeCode: 'ru',
+}
+
+const tabRussianUkraine: HilosTabLanguage = {
+  ...tabRussian,
+  localeId: 21,
+  localeCode: 'ru-UA',
+}
+
 describe('languageWindow', () => {
   afterEach(() => {
     closeLanguageWindow()
@@ -111,6 +134,7 @@ describe('languageWindow', () => {
       noRegions: 'No regions',
       defaultRegion: 'selected, default region',
       loading: 'Loading languages',
+      refusalTitle: "Couldn't change language",
     })
   })
 
@@ -150,58 +174,262 @@ describe('languageWindow', () => {
     })
   })
 
+  describe('submitting from an opening', () => {
+    const choice = { languageId: 2, localeId: 21 }
+    const refusal = new ActionError(
+      'hilos_guest_language_choice',
+      'fail',
+      'This region is unavailable.',
+    )
+    let release: (() => void) | undefined
+
+    function bindWindow() {
+      const listeners = new Set<(signal: ProjectSignal) => void>()
+      const connection = {
+        state: 'connected',
+        on(event: string, listener: (signal: ProjectSignal) => void) {
+          if (event === 'projectSignal') listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      } as unknown as HilosConnection
+      const scopes = new ScopeManager()
+      const actions = new ActionLifecycle(
+        connection as unknown as ActionLifecycleSource,
+      )
+      let resolve!: (result: ActionResult) => void
+      let reject!: (error: ActionError) => void
+      const done = new Promise<ActionResult>((resolveAction, rejectAction) => {
+        resolve = resolveAction
+        reject = rejectAction
+      })
+      const dispatch = vi.spyOn(actions, 'dispatch').mockReturnValue({
+        requestId: '1',
+        loading: createSignal(false),
+        done,
+      })
+      const stopSignOut = bindSignOut(scopes, actions)
+      const stopImpersonation = bindImpersonation(scopes, actions)
+      bindSessionScope(connection, scopes)
+      const stopChoice = bindLanguageChoiceState(connection, actions)
+      const stopWindow = bindLanguageWindowSession()
+      const stopTab = bindTabLanguageState(connection)
+      const navigate = vi.fn()
+      const stopAddresses = bindLanguageAddressesState(connection, { navigate })
+      vi.stubGlobal('location', { href: 'https://example.org/' })
+      release = () => {
+        stopAddresses()
+        stopTab()
+        stopWindow()
+        stopChoice()
+        stopImpersonation()
+        stopSignOut()
+        hilosAvailableLanguages.clear()
+        vi.unstubAllGlobals()
+      }
+      function session(
+        currentUser: { id: number; name: string } | null,
+        impersonatedBy: { id: number; name: string } | null = null,
+      ) {
+        for (const listener of listeners) {
+          listener({
+            type: SIGNAL_HANDSHAKE_RESPONSE,
+            data: {
+              entities: { currentUser, impersonatedBy },
+              data: { accessLossReason: null },
+            },
+          } as ProjectSignal)
+        }
+      }
+      function onGermanAddress(): void {
+        vi.stubGlobal('location', { href: 'https://de.example.org/tasks/12' })
+        hilosAvailableLanguages.ingest(languages)
+        for (const listener of listeners) {
+          listener({
+            type: SIGNAL_HANDSHAKE_RESPONSE,
+            data: {
+              data: {
+                tabLanguage: {
+                  ...tabEnglish,
+                  languageId: german.id,
+                  languageCode: german.code,
+                },
+                languageAddresses: {
+                  hosts: { de: 'de.example.org' },
+                  mainHost: 'example.org',
+                },
+              },
+            },
+          } as ProjectSignal)
+        }
+      }
+      return { dispatch, resolve, reject, session, navigate, onGermanAddress }
+    }
+
+    afterEach(() => {
+      release?.()
+      release = undefined
+    })
+
+    it('sends nothing when closed or impersonated', () => {
+      const { dispatch, session } = bindWindow()
+      expect(chooseInLanguageWindow(choice)).toBeNull()
+      session({ id: 2, name: 'Bob' }, { id: 1, name: 'Ada' })
+      openLanguageWindow()
+      expect(chooseInLanguageWindow(choice)).toBeNull()
+      expect(dispatch).not.toHaveBeenCalled()
+    })
+
+    it.each(['simple', 'full'] as const)(
+      'closes after success in the simple view, with %s active at reply',
+      async (view) => {
+        const { dispatch, resolve } = bindWindow()
+        openLanguageWindow()
+        const submission = chooseInLanguageWindow(choice)!
+        showLanguageWindowView('full')
+        showLanguageWindowView(view)
+
+        expect(dispatch).toHaveBeenCalledWith(
+          'hilos_guest_language_choice',
+          choice,
+        )
+        expect(submission.isCurrent()).toBe(true)
+        resolve({ message: 'Language changed.' })
+        await expect(submission.handle.done).resolves.toEqual({
+          message: 'Language changed.',
+        })
+        expect(submission.isCurrent()).toBe(true)
+        expect(hilosLanguageWindowView.get()).toBe(
+          view === 'simple' ? null : 'full',
+        )
+      },
+    )
+
+    it('keeps a current refusal on the same opening across view changes', async () => {
+      const { reject } = bindWindow()
+      openLanguageWindow()
+      const submission = chooseInLanguageWindow(choice)!
+      showLanguageWindowView('full')
+      reject(refusal)
+
+      await expect(submission.handle.done).rejects.toBe(refusal)
+      expect(submission.isCurrent()).toBe(true)
+      expect(hilosLanguageWindowView.get()).toBe('full')
+    })
+
+    it('ignores a late success after closing and reopening', async () => {
+      const { resolve } = bindWindow()
+      openLanguageWindow()
+      const submission = chooseInLanguageWindow(choice)!
+      closeLanguageWindow()
+      openLanguageWindow()
+      resolve({ message: 'Language changed.' })
+
+      await expect(submission.handle.done).resolves.toEqual({})
+      expect(submission.isCurrent()).toBe(false)
+      expect(hilosLanguageWindowView.get()).toBe('simple')
+    })
+
+    it('preserves the original refusal after closing and reopening', async () => {
+      const { reject } = bindWindow()
+      openLanguageWindow()
+      const submission = chooseInLanguageWindow(choice)!
+      closeLanguageWindow()
+      openLanguageWindow()
+      reject(refusal)
+
+      await expect(submission.handle.done).rejects.toBe(refusal)
+      expect(submission.isCurrent()).toBe(false)
+      expect(hilosLanguageWindowView.get()).toBe('simple')
+    })
+
+    it.each(['current', 'reopened', 'unmounted'])(
+      'navigates after a choice on a language address only if its opening still owns the reply (%s)',
+      async (state) => {
+        const { navigate, onGermanAddress, resolve } = bindWindow()
+        onGermanAddress()
+        openLanguageWindow()
+        let mounted = true
+        const submission = chooseInLanguageWindow(choice, () => mounted)!
+        expect(navigate).not.toHaveBeenCalled()
+
+        if (state === 'reopened') {
+          closeLanguageWindow()
+          openLanguageWindow()
+        }
+        if (state === 'unmounted') {
+          mounted = false
+        }
+        resolve({})
+        await submission.handle.done
+
+        expect(navigate.mock.calls).toEqual(
+          state === 'current' ? [['https://example.org/tasks/12']] : [],
+        )
+        expect(hilosLanguageWindowView.get()).toBe(
+          state === 'current' ? null : 'simple',
+        )
+      },
+    )
+
+    it('closes on sign-in, sign-out, and the start and end of impersonation', () => {
+      const { session } = bindWindow()
+      const ada = { id: 1, name: 'Ada' }
+      const bob = { id: 2, name: 'Bob' }
+
+      openLanguageWindow()
+      session(ada)
+      expect(hilosLanguageWindowView.get()).toBeNull()
+
+      openLanguageWindow()
+      session(bob, ada)
+      expect(hilosLanguageWindowView.get()).toBeNull()
+
+      openLanguageWindow()
+      session(ada)
+      expect(hilosLanguageWindowView.get()).toBeNull()
+
+      openLanguageWindow()
+      session(null)
+      expect(hilosLanguageWindowView.get()).toBeNull()
+    })
+  })
+
   describe('languageWindowMark', () => {
-    /** Ukrainian is not in the list: switched off or removed since it was chosen. */
-    const ukrainian = { languageId: 5, localeId: 50 }
+    const unavailableChoice = { languageId: 5, localeId: 50 }
 
     it('marks nothing for a tab without a language', () => {
-      expect(languageWindowMark(null, null, languages)).toBeNull()
-      expect(languageWindowMark(ukrainian, null, languages)).toBeNull()
+      expect(languageWindowMark(null, null)).toBeNull()
+      expect(languageWindowMark(unavailableChoice, null)).toBeNull()
     })
 
     it('marks the tab language without its fitted region when nothing is chosen', () => {
-      expect(languageWindowMark(null, tabEnglish, languages)).toEqual({
+      expect(languageWindowMark(null, tabEnglish)).toEqual({
         languageId: 1,
         localeId: null,
       })
-      expect(
-        languageWindowMark(
-          null,
-          { ...tabEnglish, localeId: 11, localeCode: 'en-US' },
-          languages,
-        ),
-      ).toEqual({ languageId: 1, localeId: null })
+      expect(languageWindowMark(null, tabRussianUkraine)).toEqual({
+        languageId: 2,
+        localeId: null,
+      })
     })
 
-    it('marks the chosen language and region over the tab language', () => {
+    it('marks the chosen language and its applied region', () => {
       expect(
-        languageWindowMark(
-          { languageId: 2, localeId: 21 },
-          tabEnglish,
-          languages,
-        ),
+        languageWindowMark({ languageId: 2, localeId: 21 }, tabRussianUkraine),
       ).toEqual({ languageId: 2, localeId: 21 })
       expect(
-        languageWindowMark(
-          { languageId: 2, localeId: null },
-          tabEnglish,
-          languages,
-        ),
+        languageWindowMark({ languageId: 2, localeId: null }, tabRussian),
       ).toEqual({ languageId: 2, localeId: null })
     })
 
     it('marks the chosen language alone when its region is not available', () => {
       expect(
-        languageWindowMark(
-          { languageId: 2, localeId: 22 },
-          tabEnglish,
-          languages,
-        ),
+        languageWindowMark({ languageId: 2, localeId: 22 }, tabRussian),
       ).toEqual({ languageId: 2, localeId: null })
     })
 
     it('marks the tab language without a region for a language not available', () => {
-      expect(languageWindowMark(ukrainian, tabEnglish, languages)).toEqual({
+      expect(languageWindowMark(unavailableChoice, tabEnglish)).toEqual({
         languageId: 1,
         localeId: null,
       })
@@ -209,21 +437,19 @@ describe('languageWindow', () => {
   })
 
   describe("the window's marks of a choice", () => {
-    /**
-     * The window the tab shows for a choice, the tab speaking English.
-     *
-     * @param choice The person's choice, or null when nothing was chosen.
-     */
-    function windowFor(choice: HilosLanguageChoice | null) {
+    function windowFor(choice: HilosLanguageChoice | null, tab = tabEnglish) {
       return resolveLanguageWindow(
-        languageWindowMark(choice, tabEnglish, languages),
+        languageWindowMark(choice, tab),
         languages,
         browserTags,
       )
     }
 
     it('presses a chosen region and marks its suggestion', () => {
-      const content = windowFor({ languageId: 2, localeId: 21 })
+      const content = windowFor(
+        { languageId: 2, localeId: 21 },
+        tabRussianUkraine,
+      )
 
       const russianRow = content?.languages[1]
       expect(russianRow?.marked).toBe(true)
@@ -249,7 +475,7 @@ describe('languageWindow', () => {
     })
 
     it('marks a chosen language without a region', () => {
-      const content = windowFor({ languageId: 2, localeId: null })
+      const content = windowFor({ languageId: 2, localeId: null }, tabRussian)
 
       const russianRow = content?.languages[1]
       expect(russianRow?.marked).toBe(true)
@@ -262,8 +488,8 @@ describe('languageWindow', () => {
     })
 
     it('marks a chosen language alone when its region is not available', () => {
-      expect(windowFor({ languageId: 2, localeId: 22 })).toEqual(
-        windowFor({ languageId: 2, localeId: null }),
+      expect(windowFor({ languageId: 2, localeId: 22 }, tabRussian)).toEqual(
+        windowFor({ languageId: 2, localeId: null }, tabRussian),
       )
     })
 
@@ -335,6 +561,8 @@ describe('languageWindow', () => {
                 localeId: 10,
                 localeCode: 'en',
                 countryName: null,
+                label: 'No region',
+                title: 'No region · en',
                 flag: '',
                 pressed: false,
                 choice: { languageId: 1, localeId: 10 },
@@ -343,6 +571,8 @@ describe('languageWindow', () => {
                 localeId: 11,
                 localeCode: 'en-US',
                 countryName: 'United States',
+                label: 'United States',
+                title: 'United States · en-US',
                 flag: '🇺🇸',
                 pressed: false,
                 choice: { languageId: 1, localeId: 11 },
@@ -362,6 +592,8 @@ describe('languageWindow', () => {
                 localeId: 20,
                 localeCode: 'ru',
                 countryName: null,
+                label: 'No region',
+                title: 'No region · ru',
                 flag: '',
                 pressed: false,
                 choice: { languageId: 2, localeId: 20 },
@@ -370,6 +602,8 @@ describe('languageWindow', () => {
                 localeId: 21,
                 localeCode: 'ru-UA',
                 countryName: 'Ukraine',
+                label: 'Ukraine',
+                title: 'Ukraine · ru-UA',
                 flag: '🇺🇦',
                 pressed: false,
                 choice: { languageId: 2, localeId: 21 },
@@ -389,6 +623,8 @@ describe('languageWindow', () => {
                 localeId: 30,
                 localeCode: 'de',
                 countryName: null,
+                label: 'No region',
+                title: 'No region · de',
                 flag: '',
                 pressed: false,
                 choice: { languageId: 3, localeId: 30 },
@@ -661,7 +897,7 @@ describe('languageWindow', () => {
 
       conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
         data: {
-          tabLanguage: tabEnglish,
+          tabLanguage: tabRussianUkraine,
           languageChoice: { languageId: 2, localeId: 21 },
         },
       })
@@ -691,11 +927,6 @@ describe('languageWindow', () => {
     })
 
     describe('on a language address', () => {
-      const tabRussian: HilosTabLanguage = {
-        ...tabEnglish,
-        languageId: 2,
-        languageCode: 'ru',
-      }
       const addresses = {
         hosts: { ru: 'ru.example.org' },
         mainHost: 'example.org',
@@ -745,7 +976,7 @@ describe('languageWindow', () => {
 
         conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
           data: {
-            tabLanguage: tabRussian,
+            tabLanguage: { ...tabEnglish, localeId: 11, localeCode: 'en-US' },
             languageChoice: choice,
             languageAddresses: null,
           },
@@ -768,7 +999,7 @@ describe('languageWindow', () => {
 
         conn.emit(SIGNAL_HANDSHAKE_RESPONSE, {
           data: {
-            tabLanguage: tabRussian,
+            tabLanguage: tabRussianUkraine,
             languageChoice: { languageId: 2, localeId: 21 },
             languageAddresses: addresses,
           },

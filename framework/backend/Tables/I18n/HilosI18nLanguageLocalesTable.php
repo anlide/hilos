@@ -408,12 +408,7 @@ final class HilosI18nLanguageLocalesTable extends TableDefinition implements Win
                     $localesByCountry[$locale->countryId] = $locale;
                 }
             }
-            $namesByCountry = [];
-            foreach (Hilos::$db->countryNames->whereColumnIs(ObjectCountryName::languageId, $languageId) as $name) {
-                if ($name->localeId === null) {
-                    $namesByCountry[$name->countryId] = $name->name;
-                }
-            }
+            $namesByCountry = Hilos::$db->countryNames->baseNamesInLanguage($languageId);
 
             $rows[] = self::row($language, null, null, $ownLocale)->toArray() + [self::ORDER_KEY => self::orderCode(null)];
             foreach ($this->countriesByCode() as $country) {
@@ -608,7 +603,7 @@ final class HilosI18nLanguageLocalesTable extends TableDefinition implements Win
         return self::row(
             $language,
             $country,
-            Hilos::$db->countryNames->findBase((int) $country->id, (int) $language->id)?->name,
+            Hilos::$db->countryNames->labelOf((int) $country->id, (int) $language->id),
             $country->locales->filter(static fn (DbLocale $locale): bool => $locale->languageId === $language->id)->first(),
         );
     }

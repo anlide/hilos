@@ -115,7 +115,7 @@ const timeZoneValues = [
 ]
 /** The tab's language and region, shared by the base. */
 const tabLanguageValues = ['bindTabLanguageState', 'hilosTabLanguage']
-const tabLanguageTypes = ['HilosLocaleFormats', 'HilosTabLanguage']
+const tabLanguageTypes = ['HilosTabLanguage']
 /** The choice that language was built from, and the ways to make one. */
 const languageChoiceValues = [
   'bindLanguageChoiceState',
@@ -140,6 +140,7 @@ const languageMenuTypes = [
   'HilosLanguageSuggestion',
 ]
 const languageWindowValues = [
+  'chooseInLanguageWindow',
   'closeLanguageWindow',
   'hilosLanguageWindowContent',
   'hilosLanguageWindowView',
@@ -1612,11 +1613,21 @@ describe('core public entries', () => {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(tabLanguageExports.get(name))
     }
+    const localeFormatsExports = exportsOf('language/localeFormats.ts')
+    expect(baseExports.get('HilosLocaleFormats')).toBeDefined()
+    expect(baseExports.get('HilosLocaleFormats')).toBe(
+      localeFormatsExports.get('HilosLocaleFormats'),
+    )
+    expect(baseExports.has('languageChoiceInForce')).toBe(false)
     const languageChoiceExports = exportsOf('language/languageChoiceState.ts')
     for (const name of [...languageChoiceValues, ...languageChoiceTypes]) {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(languageChoiceExports.get(name))
     }
+    type PublicBase = typeof import('@hilos/core/base')
+    expectTypeOf<
+      Parameters<PublicBase['sendHilosLanguageChoice']>
+    >().toEqualTypeOf<[choice: base.HilosLanguageChoice]>()
     const browserLanguagesExports = exportsOf('language/browserLanguages.ts')
     for (const name of [
       'bindBrowserLanguages',
@@ -1650,6 +1661,21 @@ describe('core public entries', () => {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(languageWindowExports.get(name))
     }
+    const i18nExports = exportsOf('admin/i18n/index.ts')
+    const localeWindowExports = exportsOf('admin/i18n/hilosI18nLocaleWindow.ts')
+    for (const name of [
+      'HILOS_I18N_LOCALE_FIELDS',
+      'hilosI18nLocaleChoiceLabel',
+    ]) {
+      expect(i18nExports.get(name), name).toBeDefined()
+      expect(i18nExports.get(name), name).toBe(localeWindowExports.get(name))
+    }
+    expect(i18nExports.get('HILOS_I18N_LANGUAGE_CARD_COPY')).toBeDefined()
+    expect(i18nExports.get('HILOS_I18N_LANGUAGE_CARD_COPY')).toBe(
+      exportsOf('admin/i18n/hilosI18nLanguage.ts').get(
+        'HILOS_I18N_LANGUAGE_CARD_COPY',
+      ),
+    )
     const profileHeadExports = exportsOf('profile/profileHead.ts')
     for (const name of [...profileHeadValues, ...profileHeadTypes]) {
       expect(baseExports.get(name), name).toBe(profileHeadExports.get(name))
@@ -2093,6 +2119,23 @@ describe('core public entries', () => {
     const closure = runtimeClosure('format/moment.ts')
     expect(closure).not.toContain('session/sessionScope.ts')
     expect(closure).not.toContain('legal/legalAgreements.ts')
+  })
+
+  it('exposes writable locale formats and add fields to admin consumers and readonly formats to tabs', () => {
+    type TabFormats = import('@hilos/core/base').HilosLocaleFormats
+    type AdminFormats = import('@hilos/core/admin/i18n').HilosI18nLocaleFormats
+    type AdminAddForm = import('@hilos/core/admin/i18n').HilosI18nLocaleAddForm
+    type EditableFormats = {
+      -readonly [Field in keyof TabFormats]: TabFormats[Field]
+    }
+    type EditableAddForm = {
+      [Field in keyof EditableFormats]: EditableFormats[Field] | ''
+    }
+
+    expectTypeOf<TabFormats>().toEqualTypeOf<Readonly<EditableFormats>>()
+    expectTypeOf<TabFormats>().not.toEqualTypeOf<EditableFormats>()
+    expectTypeOf<AdminFormats>().toEqualTypeOf<EditableFormats>()
+    expectTypeOf<AdminAddForm>().toEqualTypeOf<EditableAddForm>()
   })
 
   it('keeps the entire base runtime closure free of public Status and admin implementations', () => {

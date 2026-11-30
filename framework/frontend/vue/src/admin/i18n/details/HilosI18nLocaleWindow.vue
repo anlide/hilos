@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import {
   HILOS_I18N_LOCALE_COPY,
+  HILOS_I18N_LOCALE_FIELDS as fields,
   createHilosI18nLocaleAdd,
   createHilosI18nLocaleEdit,
   createHilosI18nLocaleSwitchOn,
   createHilosI18nLocaleSwitchOff,
+  hilosI18nLocaleChoiceLabel,
   hilosI18nLocaleCountryLabel,
   hilosI18nLocaleSwitchOff,
   type HilosI18nLanguageCard,
   type HilosI18nLanguageContext,
-  type HilosI18nLocaleFormats,
   type HilosI18nLocaleRow,
   type HilosI18nLocaleTemplates,
   type HilosI18nLocaleWindowMode,
@@ -36,16 +37,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 const copy = HILOS_I18N_LOCALE_COPY
-const fields = [
-  'date',
-  'time',
-  'number',
-  'phone',
-  'address',
-  'measurement',
-  'collation',
-  'firstWeekday',
-] as const
 const editor = createHilosI18nLocaleEdit(props.controller, props.context)
 const creator = createHilosI18nLocaleAdd(props.controller, props.context)
 const switcher = createHilosI18nLocaleSwitchOn(props.context)
@@ -343,17 +334,6 @@ async function confirm(): Promise<void> {
   }
 }
 
-function choiceLabel(
-  field: (typeof fields)[number],
-  value: HilosI18nLocaleFormats[(typeof fields)[number]],
-): string {
-  return field === 'firstWeekday' && typeof value === 'number'
-    ? copy.weekdays[value]
-    : field === 'measurement' && (value === 'metric' || value === 'imperial')
-      ? copy.measurement[value]
-      : String(value)
-}
-
 function changeField(field: (typeof fields)[number], event: Event): void {
   const target = event.target
   if (!(target instanceof HTMLSelectElement)) return
@@ -618,7 +598,7 @@ async function submit(): Promise<void> {
                     :key="value"
                     :value="value"
                   >
-                    {{ choiceLabel(field, value) }}
+                    {{ hilosI18nLocaleChoiceLabel(field, value) }}
                   </option>
                 </select>
               </div>

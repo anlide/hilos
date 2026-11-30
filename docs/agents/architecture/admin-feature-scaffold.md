@@ -544,8 +544,7 @@ the section's pages. The languages and countries browser tables are registered
 in the active I18N carriers, including Preferans (HIL-1474, HIL-1475, HIL-2020).
 The project lists the feature in `Hilos::FEATURES` and registers the library's agent pair in `Hilos::AGENTS`.
 It registers a thin subclass of `AbstractHilosLanguagesGroup` in `Hilos::GROUPS`
-with `I18nLibraryAgent` as its subscription owner and passes `i18n: true` to
-`bootHilos`.
+with `I18nLibraryAgent` as its subscription owner.
 It registers three thin section pages in the server topology (HIL-1470).
 Run `db:framework:pull` and apply the generated project migrations for the required
 units: the five reference tables and the library's reflow record.

@@ -38,10 +38,12 @@ import {
 } from '@angular/core'
 import {
   HILOS_I18N_LOCALE_COPY,
+  HILOS_I18N_LOCALE_FIELDS,
   createHilosI18nLocaleAdd,
   createHilosI18nLocaleEdit,
   createHilosI18nLocaleSwitchOff,
   createHilosI18nLocaleSwitchOn,
+  hilosI18nLocaleChoiceLabel,
   hilosI18nLocaleCountryLabel,
   hilosI18nLocaleSwitchOff,
 } from '@hilos/core/admin/i18n'
@@ -72,20 +74,8 @@ import {
   createHilosTrackedAction,
 } from '@hilos/angular/base'
 
-/** The formats of a locale, in the order the form lists them. */
-const FIELDS = [
-  'date',
-  'time',
-  'number',
-  'phone',
-  'address',
-  'measurement',
-  'collation',
-  'firstWeekday',
-] as const
-
 /** One of the formats. */
-type LocaleField = (typeof FIELDS)[number]
+type LocaleField = (typeof HILOS_I18N_LOCALE_FIELDS)[number]
 
 /** The pair the page opened the window over, and the mode it opened in. */
 export interface HilosI18nLocaleWindowOpening {
@@ -644,7 +634,8 @@ export class HilosI18nLocaleWindow {
   readonly closed = output<void>()
 
   protected readonly copy = HILOS_I18N_LOCALE_COPY
-  protected readonly fields = FIELDS
+  protected readonly fields = HILOS_I18N_LOCALE_FIELDS
+  protected readonly choiceLabel = hilosI18nLocaleChoiceLabel
   protected readonly footer = FOOTER
 
   // The language the window was opened under: every action of this opening
@@ -1053,17 +1044,6 @@ export class HilosI18nLocaleWindow {
     } finally {
       if (this.openingToken === opening) this.ownSwitching.set(false)
     }
-  }
-
-  protected choiceLabel(
-    field: LocaleField,
-    value: HilosI18nLocaleFormats[LocaleField],
-  ): string {
-    return field === 'firstWeekday' && typeof value === 'number'
-      ? this.copy.weekdays[value]
-      : field === 'measurement' && (value === 'metric' || value === 'imperial')
-        ? this.copy.measurement[value]
-        : String(value)
   }
 
   protected changeField(field: LocaleField, event: Event): void {

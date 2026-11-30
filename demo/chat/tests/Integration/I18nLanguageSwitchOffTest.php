@@ -27,8 +27,10 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\Language as EntityLanguage;
+use Hilos\I18n\BrowserLanguages;
 use Hilos\I18n\Browser\LanguageCardBrowserData;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\Exception\DefaultLanguageProtectedException;
 use Hilos\I18n\I18nTestCommandConstants;
 use Hilos\I18n\Library\I18nLibraryAgent;
@@ -146,9 +148,10 @@ final class I18nLanguageSwitchOffTest extends IntegrationTestCase
         $frenchId = Hilos::$db->languages['fr']->id;
         $englishId = Hilos::$db->languages['en']->id;
         $this->underAgent($this->agent, static function () use ($frenchId, $englishId): void {
-            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-a', null, null, null, $frenchId, null);
-            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-b', null, null, null, $frenchId, null);
-            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-c', null, null, null, $englishId, null);
+            $inputs = new TabLadderInputs(BrowserLanguages::fromAcceptLanguage(null), null, null);
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-a', $inputs, $frenchId, null);
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-b', $inputs, $frenchId, null);
+            Hilos::$rt->connections->actions->setTabLanguage('switch-off-tab-c', $inputs, $englishId, null);
         });
 
         $page = new LanguageDetailPage($this->agent);

@@ -91,12 +91,16 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
     private const string TOKEN_BROWSER = '00112233445566778899aabbccddeeff';
     private const string TOKEN_ENGLISH = 'ffeeddccbbaa99887766554433221100';
     private const string TOKEN_LATE = 'abcdefabcdefabcdefabcdefabcdef01';
+    private const string TOKEN_COUNTRY = 'abcdefabcdefabcdefabcdefabcdef02';
+    private const string TOKEN_ADDRESS = 'abcdefabcdefabcdefabcdefabcdef03';
     private const string TAB_ACCOUNT = 'tab-switch-account';
     private const string TAB_ACCOUNT_SECOND = 'tab-switch-account-second';
     private const string TAB_CHOSEN = 'tab-switch-chosen';
     private const string TAB_BROWSER = 'tab-switch-browser';
     private const string TAB_ENGLISH = 'tab-switch-english';
     private const string TAB_LATE = 'tab-switch-late';
+    private const string TAB_COUNTRY = 'tab-switch-country';
+    private const string TAB_ADDRESS = 'tab-switch-address';
 
     private TabLanguageSwitchTestSessionsLibrary $sessions;
     private TabLanguageSwitchTestHost $host;
@@ -158,6 +162,70 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         ]);
         $this->assertRows($this->openingRows());
         $this->assertStoredChoices();
+    }
+
+    /** Both automatic picks are decided again using the inputs saved by the opening handshakes. */
+    public function testSwitchingOffTheLanguagePickedByCountryAndAddressRunsBothLaddersAgain(): void
+    {
+        $this->asLibrary(function (): void {
+            $country = Hilos::$db->countries['ua'];
+            $country->actions->switchOff();
+            $country->actions->update($country->currencySymbol, $country->currencyCode, $this->ids['ru-UA-locale']);
+            $country->actions->switchOn();
+        });
+        foreach ([self::TOKEN_COUNTRY, self::TOKEN_ADDRESS] as $token) {
+            Hilos::$db->sessions->actions->createAnonymous($token);
+        }
+
+        $this->overrideConnectionCountry('UA');
+        $this->handshake(self::TAB_COUNTRY, self::TOKEN_COUNTRY);
+        $this->assertTold($this->carryFrames(), [self::TAB_COUNTRY => ['ru', 'ru-UA']]);
+        $this->overrideConnectionCountry(null);
+
+        $previousHosts = getenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
+        $previousMainHost = getenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=ru=ru.example.org');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+        try {
+            $this->handshake(self::TAB_ADDRESS, self::TOKEN_ADDRESS, 'de', origin: 'https://ru.example.org');
+            $this->assertTold($this->carryFrames(), [self::TAB_ADDRESS => ['ru', 'ru']]);
+
+            $this->asLibrary(static fn () => Hilos::$db->languages['ru']->actions->switchOff());
+            $frames = $this->tick();
+
+            $tabs = [
+                self::TAB_ACCOUNT => ['en', 'en'],
+                self::TAB_ACCOUNT_SECOND => ['en', 'en'],
+                self::TAB_CHOSEN => ['en', 'en'],
+                self::TAB_BROWSER => ['de', 'de'],
+                self::TAB_COUNTRY => ['en', 'en'],
+                self::TAB_ADDRESS => ['de', 'de'],
+            ];
+            $this->assertOneRestateOf($frames, array_keys($tabs));
+            $this->assertTold($frames, $tabs);
+            $this->assertRows($tabs);
+
+            $this->asLibrary(static fn () => Hilos::$db->languages['ru']->actions->switchOn());
+            $frames = $this->tick();
+            $tabs = [
+                self::TAB_ACCOUNT => ['ru', 'ru-UA'],
+                self::TAB_ACCOUNT_SECOND => ['ru', 'ru-UA'],
+                self::TAB_CHOSEN => ['ru', 'ru-RU'],
+                self::TAB_BROWSER => ['ru', 'ru-UA'],
+                self::TAB_COUNTRY => ['ru', 'ru-UA'],
+                self::TAB_ADDRESS => ['ru', 'ru'],
+            ];
+            $this->assertOneRestateOf($frames, array_keys($tabs));
+            $this->assertTold($frames, $tabs);
+            $this->assertRows($tabs);
+        } finally {
+            putenv($previousHosts === false
+                ? EnvConstants::HILOS_LANGUAGE_HOSTS->name
+                : EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . $previousHosts);
+            putenv($previousMainHost === false
+                ? EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name
+                : EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $previousMainHost);
+        }
     }
 
     /** @throws HilosException When the reference, a handshake or a delivery hop fails */
@@ -587,15 +655,41 @@ final class TabLanguageSwitchIntegrationTest extends HilosSessionIntegrationTest
         });
     }
 
+    /** @param ?string $country The country new connections arrive from, or null to clear it */
+    private function overrideConnectionCountry(?string $country): void
+    {
+        ExecutionContext::run(
+            new ExecutionFrame(agentId: $this->sessions->getId()),
+            fn () => $this->sessions->onSignalCommand(
+                new CommandRequestDTO('connection-country-cid', CliCommands::I18N_TEST_CONNECTION_COUNTRY, [
+                    I18nTestCommandConstants::FIELD_COUNTRY => $country,
+                ]),
+                '',
+                '',
+            ),
+        );
+        $replies = array_values(array_filter(
+            $this->carryFrames(),
+            static fn (SignalDTO $frame): bool => $frame->data instanceof CommandReplyDTO,
+        ));
+        self::assertCount(1, $replies);
+        self::assertInstanceOf(CommandReplyDTO::class, $replies[0]->data);
+        self::assertTrue($replies[0]->data->isOk());
+    }
+
     /**
      * @param string $acceptKey Tab arriving
      * @param string $token Browser cookie token
      * @param ?string $acceptLanguage What the browser sent in Accept-Language, or null when it sent no header
+     * @param ?string $origin Origin sent by the browser, or null when it sent no header
      */
-    private function handshake(string $acceptKey, string $token, ?string $acceptLanguage = null): void
+    private function handshake(string $acceptKey, string $token, ?string $acceptLanguage = null, ?string $origin = null): void
     {
         $handshake = WebSocketHandshakeSignalDTO::fromArray(new WebSocketHandshakeSignalDTO(
-            headers: $acceptLanguage === null ? [] : [strtolower(HttpConstants::HEADER_ACCEPT_LANGUAGE) => $acceptLanguage],
+            headers: array_filter([
+                strtolower(HttpConstants::HEADER_ACCEPT_LANGUAGE) => $acceptLanguage,
+                strtolower(HttpConstants::HEADER_ORIGIN) => $origin,
+            ], static fn (?string $value): bool => $value !== null),
             acceptKey: $acceptKey,
             cookies: [],
             clientIp: null,

@@ -136,8 +136,8 @@ function openTimeZone(): void {
           <div class="fw-semibold small">{{ COPY.language }}</div>
           <div class="small text-body-secondary" data-id="profile-language">
             <span :lang="language.languageCode">{{ language.name }}</span
-            ><template v-if="language.detail">
-              · {{ language.detail }}</template
+            ><template v-if="language.detail"
+              >{{ COPY.languageSeparator }}{{ language.detail }}</template
             >
           </div>
         </div>

@@ -56,6 +56,24 @@ class LanguagesActions extends DbActions
     }
 
     /**
+     * Creates a switched-off language and takes in its catalog country names within the caller's transaction.
+     *
+     * @param string $code Two lowercase ISO 639-1 letters
+     * @param string $nativeName Name in the language itself
+     * @param bool $rtl Whether writing runs right to left
+     * @return Language New switched-off language
+     * @throws ValidationException When the code exists or the language or catalog names are invalid
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function createWithCatalogNames(string $code, string $nativeName, bool $rtl): Language
+    {
+        $language = $this->create($code, $nativeName, $rtl);
+        Hilos::$db->countryNames->actions->takeAllFromCatalog($language);
+
+        return $language;
+    }
+
+    /**
      * Adds a switched-off language a person typed in; a known one brings the catalog's base
      * country names in it, unlocked, in the same transaction.
      *
@@ -70,8 +88,7 @@ class LanguagesActions extends DbActions
     {
         Database::transactionStart();
         try {
-            $language = $this->create($code, $nativeName, $rtl);
-            Hilos::$db->countryNames->actions->takeAllFromCatalog($language);
+            $language = $this->createWithCatalogNames($code, $nativeName, $rtl);
             Database::transactionCommit();
         } catch (Throwable $failure) {
             Database::transactionRollbackSilent();

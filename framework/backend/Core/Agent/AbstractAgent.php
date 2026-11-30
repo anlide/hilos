@@ -76,9 +76,10 @@ use Hilos\Files\HilosFiles;
 use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\I18n\BrowserLanguages;
-use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\LanguageChoice;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguageAddresses;
+use Hilos\I18n\DTO\TabLanguageDecision;
 use Hilos\I18n\LanguageAddresses;
 use Hilos\I18n\TabLanguageChoice;
 use Hilos\I18n\TabLanguageLadder;
@@ -685,7 +686,7 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             DataExportGroup::leave($acceptKey, $this->getAgentSignalSource());
         }
         $choice = TabLanguageChoice::of($identity->selfId, $state->sessionToken);
-        $tabLanguage = $this->settleTabLanguage($acceptKey, $state, $address, $choice?->languageId, $choice?->localeId);
+        $decision = $this->settleTabLanguage($acceptKey, $state, $choice);
 
         $this->sendToUser(
             $signalName,
@@ -705,9 +706,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
                 ->withAdminViewMode(Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true)
                 ->withImpersonationPolicy(ImpersonationPolicySignalData::current()->toArray())
                 ->withThemeSettings(ThemeSettingsSignalData::current()->toArray())
-                ->withTabLanguage($tabLanguage?->toArray())
+                ->withTabLanguage($decision?->tab->toArray())
                 ->withLanguageChoice($choice?->toArray())
-                ->withLanguageAddresses($this->tabLanguageAddresses($address, $tabLanguage)?->toArray()),
+                ->withLanguageAddresses($this->tabLanguageAddresses($decision?->byAddress === true)?->toArray()),
         );
     }
 
@@ -718,15 +719,14 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * The handshake never fails over them: a declaration that cannot be read - which the daemon start has
      * refused already - is logged under this agent, and the tab is handed none.
      *
-     * @param ?string $address Code of the language of the tab's address its language was decided with; null for none
-     * @param ?TabLanguage $tabLanguage Language the tab is told; null when it is told none
+     * @param bool $byAddress Whether the tab's language was set by the address of its page
      * @return ?TabLanguageAddresses Language hosts and the main host; null when the tab's language is not set by its
      *     address or the declaration cannot be read
      */
-    private function tabLanguageAddresses(?string $address, ?TabLanguage $tabLanguage): ?TabLanguageAddresses
+    private function tabLanguageAddresses(bool $byAddress): ?TabLanguageAddresses
     {
         try {
-            return LanguageAddresses::forTab($address, $tabLanguage?->languageCode);
+            return LanguageAddresses::forTab($byAddress);
         } catch (EnvException $exception) {
             $this->logAgentError('The language addresses of the tab could not be read: ' . $exception->getMessage());
 
@@ -2166,12 +2166,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @param string $acceptKey Accept key of the tab's connection
      * @param SessionStateSignalData $state Session state frame the response answers; its headers and its country belong to its
      *     initiator
-     * @param ?string $address Receives the code of the language the tab's address declares, as the ladder was given it,
-     *     whether its rung took it or not ({@see tabAddressLanguage()}); null without the I18N feature, for no address,
-     *     or when the reads failed before it
-     * @param ?int $chosenLanguageId Account or guest chosen language id, or null for none
-     * @param ?int $chosenLocaleId Account or guest chosen locale id, or null for none
-     * @return ?TabLanguage The tab's language and region; null without the I18N feature, while the default
+     * @param ?LanguageChoice $choice The account or guest choice, or null when none was stored
+     * @return ?TabLanguageDecision The tab's language, region and whether its address decided the language;
+     *     null without the I18N feature, while the default
      *     language has no row, when the ladder or the read of the tab's row failed, or when the row could not take the write
      * @throws RtActionsCollectionNameNullException When the connections collection name is unavailable
      * @throws RtActionsStateCollectionNullException When the connections state collection is unavailable
@@ -2179,81 +2176,41 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @throws InvalidArgumentException When the queued RT-sync signal of the language write cannot be named
      * @throws HilosException Whatever the project's read of its own connection fields raises
      */
-    private function settleTabLanguage(
-        string $acceptKey,
-        SessionStateSignalData $state,
-        ?string &$address,
-        ?int $chosenLanguageId,
-        ?int $chosenLocaleId,
-    ): ?TabLanguage {
-        $address = null;
+    private function settleTabLanguage(string $acceptKey, SessionStateSignalData $state, ?LanguageChoice $choice): ?TabLanguageDecision
+    {
         if (!Hilos::hasFeature(HilosFeature::I18N)) {
             return null;
         }
 
         $connections = Hilos::$rt?->sessionConnectionsRegistry();
-        $country = null;
-        $browser = null;
+        $row = null;
+        $inputs = null;
         try {
-            $country = $state->connectionCountry !== null && $acceptKey === $state->initiatorAcceptKey()
-                ? $state->connectionCountry
-                : ($connections[$acceptKey] ?? null)?->connectionCountry;
-            $address = $this->tabAddressLanguage($acceptKey, $state);
-            // Read last: a browser list in hand means every read of the row and of the declaration succeeded.
-            $browser = $state->acceptLanguage !== null && $acceptKey === $state->initiatorAcceptKey()
-                ? BrowserLanguages::fromAcceptLanguage($state->acceptLanguage)
-                : BrowserLanguages::fromStored(($connections[$acceptKey] ?? null)?->browserLanguages);
-            $tabLanguage = TabLanguageLadder::resolve($chosenLanguageId, $chosenLocaleId, $browser, $country, $address);
+            $row = $connections[$acceptKey] ?? null;
+            // A complete input means every read of the row and of the declaration succeeded.
+            $inputs = TabLadderInputs::fromRow($row)->overlaidBy($state, $acceptKey);
+            $decision = TabLanguageLadder::resolve($choice, $inputs);
         } catch (WiringRefusal) {
             $this->logAgentError('The tab language could not be decided: a read of the language reference or of the tab\'s row was refused');
-            $tabLanguage = null;
+            $decision = null;
         } catch (HilosException $exception) {
             $this->logAgentError('The tab language could not be decided: ' . $exception->getMessage());
-            $tabLanguage = null;
+            $decision = null;
         }
 
         $actions = $connections?->actions;
-        if ($browser === null || !$actions instanceof HilosSessionConnectionsActions) {
-            return $tabLanguage;
+        if ($row === null || $inputs === null || !$actions instanceof HilosSessionConnectionsActions) {
+            return $decision;
         }
         try {
-            $actions->setTabLanguage(
-                $acceptKey,
-                $browser->toStored(),
-                $country,
-                $address,
-                $tabLanguage?->languageId,
-                $tabLanguage?->localeId,
-            );
+            $actions->setTabLanguage($acceptKey, $inputs, $decision?->tab->languageId, $decision?->tab->localeId);
         } catch (RtWriteBackpressureException $refusal) {
             $this->logAgentError('The tab language could not be written on its connection row: ' . $refusal->getMessage());
 
             return null;
         }
 
-        return $tabLanguage;
-    }
-
-    /**
-     * The language of the address of one tab's page (HIL-2313): the one socket that connected reads it off
-     * the Origin its handshake frame carries, every other socket and every frame without an Origin read the
-     * one its connection row remembers.
-     *
-     * Asked only of a project with the I18N feature: without it the declaration is not read.
-     *
-     * @param string $acceptKey Accept key of the tab's connection
-     * @param SessionStateSignalData $state Session state frame the response answers; its Origin belongs to its initiator
-     * @return ?string Exact built-in code of the language declared for the tab's address; null when the tab is on the
-     *     main address or when it has no row
-     * @throws EnvException When the key is absent from the environment catalog
-     * @throws EnvInvalidValueException When the declaration is malformed, which the daemon start has refused already
-     * @throws HilosException Whatever the project's read of its own connection fields raises, a refused read included
-     */
-    private function tabAddressLanguage(string $acceptKey, SessionStateSignalData $state): ?string
-    {
-        return $state->pageOrigin !== null && $acceptKey === $state->initiatorAcceptKey()
-            ? LanguageAddresses::languageOfOrigin($state->pageOrigin)
-            : (Hilos::$rt?->sessionConnectionsRegistry()[$acceptKey] ?? null)?->addressLanguage;
+        return $decision;
     }
 
     /**

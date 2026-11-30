@@ -14,6 +14,7 @@ use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\I18n\Country\IpCountryFile;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 
 /**
@@ -76,9 +77,6 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
     public const string connectionCountry = 'connectionCountry';
     public const string pageOrigin = 'pageOrigin';
 
-    /** A connection's country: ISO 3166-1 alpha-2 in upper case, as the IP-to-country lookup answers it (HIL-2311). */
-    private const string CONNECTION_COUNTRY_PATTERN = '/^[A-Z]{2}$/D';
-
     /**
      * @param string $sessionToken Session cookie token the named sockets belong to now
      * @param ?int $sessionId Database session row id, or null when no session row exists
@@ -140,7 +138,7 @@ final class SessionStateSignalData extends BaseDTO implements SignalDataInterfac
             }
         }
 
-        if ($connectionCountry !== null && preg_match(self::CONNECTION_COUNTRY_PATTERN, $connectionCountry) !== 1) {
+        if ($connectionCountry !== null && !IpCountryFile::isCountryCode($connectionCountry)) {
             throw new InvalidArgumentException('A connection country is two uppercase letters');
         }
 

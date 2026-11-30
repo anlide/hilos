@@ -74,7 +74,7 @@ final class LanguageChoiceAvailability
             return self::UNAVAILABLE_REFUSAL;
         }
         $language = Hilos::$db->languages->offsetExists($languageId) ? Hilos::$db->languages[$languageId] : null;
-        if ($language === null || !$language->enabled) {
+        if ($language === null || !Hilos::$db->languages->isAvailable($language)) {
             return self::LANGUAGE_REFUSAL;
         }
         if ($localeId !== null) {

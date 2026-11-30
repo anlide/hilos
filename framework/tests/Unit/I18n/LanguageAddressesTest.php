@@ -262,7 +262,7 @@ final class LanguageAddressesTest extends TestCase
         putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
         putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
 
-        $addresses = LanguageAddresses::forTab('de', 'de');
+        $addresses = LanguageAddresses::forTab(true);
 
         $this->assertInstanceOf(TabLanguageAddresses::class, $addresses);
         $this->assertSame(
@@ -271,21 +271,12 @@ final class LanguageAddressesTest extends TestCase
         );
     }
 
-    /** @return iterable<string, array{?string, ?string}> Language of the tab's address and the language the ladder gave it */
-    public static function tabsNotSetByTheirAddress(): iterable
-    {
-        yield 'address language not taken' => ['de', 'en'];
-        yield 'main address' => [null, 'en'];
-        yield 'no language told' => ['de', null];
-    }
-
-    #[DataProvider('tabsNotSetByTheirAddress')]
-    public function testATabWhoseLanguageIsNotSetByItsAddressIsHandedNothing(?string $addressLanguage, ?string $tabLanguage): void
+    public function testATabWhoseLanguageIsNotSetByItsAddressIsHandedNothing(): void
     {
         putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
         putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
 
-        $this->assertNull(LanguageAddresses::forTab($addressLanguage, $tabLanguage));
+        $this->assertNull(LanguageAddresses::forTab(false));
     }
 
     /**

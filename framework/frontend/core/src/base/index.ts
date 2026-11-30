@@ -413,9 +413,9 @@ export {
 export {
   bindTabLanguageState,
   hilosTabLanguage,
-  type HilosLocaleFormats,
   type HilosTabLanguage,
 } from '../language/tabLanguageState.js'
+export { type HilosLocaleFormats } from '../language/localeFormats.js'
 export {
   bindLanguageChoiceState,
   hilosLanguageChoice,
@@ -439,6 +439,7 @@ export {
   type HilosLanguageSuggestion,
 } from '../language/languageMenu.js'
 export {
+  chooseInLanguageWindow,
   closeLanguageWindow,
   hilosLanguageWindowContent,
   hilosLanguageWindowView,

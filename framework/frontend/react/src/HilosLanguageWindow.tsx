@@ -9,28 +9,21 @@
 // whether the window has anything to draw yet. Bootstrap classes only, no CSS
 // of its own (styling-rules.md).
 import {
+  chooseInLanguageWindow,
   closeLanguageWindow,
+  computedSignal,
   focusInitial,
-  hilosImpersonation,
   hilosLanguageWindowContent,
   hilosLanguageWindowView,
-  hilosSignedIn,
   LANGUAGE_WINDOW_COPY as COPY,
-  sendHilosLanguageChoice,
   showLanguageWindowView,
   type HilosLanguageChoice,
   type HilosLanguageWindowLanguage,
   type HilosLanguageWindowSuggestion,
   type HilosLanguageWindowVariant,
+  type ReadonlySignal,
 } from '@hilos/core/base'
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { HilosActionError } from './HilosActionError.js'
 import { HilosModal } from './HilosModal.js'
@@ -53,29 +46,25 @@ function dialogOf(node: HTMLElement | null): HTMLElement | null {
 export function HilosLanguageWindow() {
   const view = useSignal(hilosLanguageWindowView)
   const content = useSignal(hilosLanguageWindowContent)
-  const signedIn = useSignal(hilosSignedIn)
-  const impersonation = useSignal(hilosImpersonation)
   const action = useTrackedAction()
-  const { busy, loading, clearError } = action
+  const { busy, loading } = action
+  const [refusalOwner, setRefusalOwner] = useState<ReadonlySignal<boolean>>(
+    () => computedSignal(() => false),
+  )
+  const showRefusal = useSignal(refusalOwner)
   const open = view !== null
   const root = useRef<HTMLDivElement>(null)
   const namePrefix = useId()
   /** The data-id of the row whose write is out, the one its spinner stands on. */
   const [submitted, setSubmitted] = useState<string | null>(null)
-  // React state lags a render: a second click in the same tick would reach
-  // sendHilosLanguageChoice before `busy` turns true, so the send guards itself.
+  // React state lags a render, so a second click can arrive before `busy` turns
+  // true. Keep a synchronous guard around the shared submission.
   const sending = useRef(false)
-  // An answer belongs to the opening that sent it. Closing and reopening while
-  // the write is pending must not let its success close the new opening.
-  const opening = useRef(0)
+  const mounted = useRef(false)
   // A row unmounts while it still owns focus. The layout effect below reads
   // this after the commit, once the browser has moved that focus to the body.
   const focusedRowLeft = useRef(false)
   const previousView = useRef(view)
-  // The mount is not a change of person. Compared here, not skipped by a
-  // one-shot flag, so a StrictMode replay of the first effect does not close
-  // the window.
-  const identity = useRef({ signedIn, impersonation })
   // React 19 calls this cleanup while the button still owns focus. The layout
   // effect below reads the flag after the commit, once focus has fallen to
   // the body.
@@ -90,33 +79,12 @@ export function HilosLanguageWindow() {
     }
   }, [])
 
-  useEffect(() => {
-    opening.current += 1
-    if (open) {
-      clearError()
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
     }
-  }, [open, clearError])
-  useEffect(
-    () => () => {
-      opening.current += 1
-    },
-    [],
-  )
-
-  // A sign-in, a sign-out or impersonation closes the open window: a guest's
-  // choice and an account's are kept in different places, and a choice begun is
-  // no longer addressed to the person in the tab.
-  useEffect(() => {
-    const previous = identity.current
-    identity.current = { signedIn, impersonation }
-    if (
-      previous.signedIn === signedIn &&
-      previous.impersonation === impersonation
-    ) {
-      return
-    }
-    closeLanguageWindow()
-  }, [signedIn, impersonation])
+  }, [])
 
   // The footer button that switched the view is gone with the view it named,
   // and the title changed under it: after the commit, focus goes to the
@@ -194,28 +162,20 @@ export function HilosLanguageWindow() {
     choice: HilosLanguageChoice,
     key: string,
   ): Promise<void> {
-    if (
-      hilosLanguageWindowView.get() === null ||
-      sending.current ||
-      hilosImpersonation.get() !== null
-    ) {
-      return
-    }
-    const sentFrom = opening.current
+    if (sending.current) return
+    const submission = chooseInLanguageWindow(choice, () => mounted.current)
+    if (submission === null) return
+
     sending.current = true
     setSubmitted(key)
-    let success: boolean
+    setRefusalOwner(computedSignal(submission.isCurrent))
     try {
-      success = await action.run(sendHilosLanguageChoice(choice))
+      await action.run(submission.handle)
     } finally {
       sending.current = false
     }
-    if (
-      success &&
-      opening.current === sentFrom &&
-      hilosLanguageWindowView.get() === 'simple'
-    ) {
-      closeLanguageWindow()
+    if (submission.isCurrent()) {
+      setSubmitted(null)
     }
   }
 
@@ -314,7 +274,7 @@ export function HilosLanguageWindow() {
         className={`btn btn-sm d-inline-flex align-items-center gap-1 position-relative ${variant.pressed ? 'btn-primary' : 'btn-outline-secondary'}`}
         aria-pressed={variant.pressed ? 'true' : 'false'}
         aria-busy={pending(key) ? true : undefined}
-        title={`${variant.countryName ?? COPY.noRegion} · ${variant.localeCode}`}
+        title={variant.title}
         data-id={`language-window-variant-${variant.localeCode}`}
         onClick={() => void choose(variant.choice, key)}
       >
@@ -328,7 +288,7 @@ export function HilosLanguageWindow() {
             {variant.flag}
           </span>
         )}
-        <span>{variant.countryName ?? COPY.noRegion}</span>
+        <span>{variant.label}</span>
         {spin ? (
           <span
             className="position-absolute top-50 start-0 translate-middle-y ms-2 spinner-border spinner-border-sm"
@@ -406,7 +366,8 @@ export function HilosLanguageWindow() {
           <fieldset className="m-0 p-0 border-0" disabled={modalBusy}>
             <HilosActionError
               action={action}
-              detailsTitle="Couldn't change language"
+              suppressed={!showRefusal}
+              detailsTitle={COPY.refusalTitle}
             />
             <div
               data-id="hilos-language-window-state"

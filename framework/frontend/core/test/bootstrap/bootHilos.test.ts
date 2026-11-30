@@ -11,6 +11,8 @@ import {
   type TableViewportDescriptor,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
+import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import { hilosTabLanguage } from '../../src/language/tabLanguageState.js'
 import { UPLOAD_ACTION_INIT } from '../../src/uploads/uploadProtocol.js'
 import {
   SIGNAL_HANDSHAKE_RESPONSE,
@@ -3952,51 +3954,61 @@ describe('bootHilos', () => {
     expect(hilosImpersonation.get()).toBeNull()
   })
 
-  it.each([true, undefined])(
-    'joins the languages group after the handshake only when i18n is enabled (%s)',
-    (i18n) => {
-      const socket = scriptedSocket()
-      const { connection, actions } = createHilosConnection({
-        url: 'ws://test/ws',
-        webSocketFactory: () => socket.socket,
-      })
-      const router = bootHilos({
-        connection,
-        actions,
-        scopes: new ScopeManager(),
-        viewLayer: 'vue',
-        router: createAppPageRouter({ main: { path: '/', admin: false } }),
-        navigationEnvironment: fakeNavigation('/'),
-        ...(i18n === true ? { i18n } : {}),
-      })
-      const joins = () =>
-        socket.sent.filter(
-          (frame) => frame.type === SIGNAL_TYPE_GROUP_SUBSCRIBE,
-        )
+  it('joins the languages group after the current handshake names a tab language', () => {
+    const socket = scriptedSocket()
+    const { connection, actions } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket.socket,
+    })
+    const router = bootHilos({
+      connection,
+      actions,
+      scopes: new ScopeManager(),
+      viewLayer: 'vue',
+      router: createAppPageRouter({ main: { path: '/', admin: false } }),
+      navigationEnvironment: fakeNavigation('/'),
+    })
+    const joins = () =>
+      socket.sent.filter((frame) => frame.type === SIGNAL_TYPE_GROUP_SUBSCRIBE)
 
-      try {
-        socket.open()
-        socket.message({ type: SIGNAL_TYPE_HANDSHAKE, data: { build: 'test' } })
-        expect(joins()).toEqual([])
+    try {
+      socket.open()
+      socket.message({ type: SIGNAL_TYPE_HANDSHAKE, data: { build: 'test' } })
+      expect(joins()).toEqual([])
 
-        socket.message({
-          type: SIGNAL_HANDSHAKE_RESPONSE,
-          data: {
-            entities: { currentUser: null },
-            data: { accessLossReason: null },
-          },
-        })
-        expect(joins()).toEqual(
-          i18n === true
-            ? [{ type: SIGNAL_TYPE_GROUP_SUBSCRIBE, group: 'hilos_languages' }]
-            : [],
-        )
-      } finally {
-        router.stop()
-        connection.close()
+      socket.message({
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          entities: { currentUser: null },
+          data: { accessLossReason: null, tabLanguage: null },
+        },
+      })
+      expect(joins()).toEqual([])
+
+      const tabLanguage = {
+        languageId: 1,
+        languageCode: 'en',
+        rtl: false,
+        localeId: null,
+        localeCode: null,
+        formats: HILOS_DEFAULT_READER_FORMATS,
       }
-    },
-  )
+      socket.message({
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          entities: { currentUser: null },
+          data: { accessLossReason: null, tabLanguage },
+        },
+      })
+      expect(hilosTabLanguage.get()).toEqual(tabLanguage)
+      expect(joins()).toEqual([
+        { type: SIGNAL_TYPE_GROUP_SUBSCRIBE, group: 'hilos_languages' },
+      ])
+    } finally {
+      router.stop()
+      connection.close()
+    }
+  })
 
   it('binds the account standing so it follows the handshake (HIL-945)', () => {
     const connection = fakeConnection()

@@ -54,6 +54,7 @@ import { bindSignOut } from '../session/signOut.js'
 import { bindBrowserLanguages } from '../language/browserLanguages.js'
 import { bindLanguageAddressesState } from '../language/languageAddresses.js'
 import { bindLanguageChoiceState } from '../language/languageChoiceState.js'
+import { bindLanguageWindowSession } from '../language/languageWindow.js'
 import { bindTabLanguageState } from '../language/tabLanguageState.js'
 import { bindThemeState } from '../theme/themeState.js'
 import { bindTimeZoneState } from '../timeZone/timeZoneState.js'
@@ -125,12 +126,6 @@ export interface BootHilosConfig {
    */
   notifications?: boolean
   /**
-   * Activate the live list of the languages people can choose: join the
-   * languages group, whose answer carries the list. Set only where the backend
-   * declares `HilosFeature::I18N` and registers the languages group. Default off.
-   */
-  i18n?: boolean
-  /**
    * Browser binding for the navigator; defaults to the window-backed one. Tests
    * inject a fake to stay DOM-free.
    */
@@ -164,6 +159,7 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
   // The choice that language was built from, which the language window marks,
   // and the door a choice leaves by. No option either.
   bindLanguageChoiceState(config.connection, config.actions)
+  bindLanguageWindowSession()
   // The addresses of the languages, which only a tab whose language its address
   // names is told: there the door goes to another language's address instead of
   // keeping a choice. No option: a tab on the main address is told null.
@@ -246,13 +242,11 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
       sessionUserId(config.scopes, config.session),
     )
   }
-  if (config.i18n === true) {
-    bindAvailableLanguagesScope(
-      config.connection,
-      hilosAvailableLanguages,
-      sessionUserId(config.scopes, config.session),
-    )
-  }
+  bindAvailableLanguagesScope(
+    config.connection,
+    hilosAvailableLanguages,
+    sessionUserId(config.scopes, config.session),
+  )
   const pages = bindPageScope(config.connection, config.scopes, {
     entityTypes: config.pageEntityTypes,
     pageResponseMatchers: config.pageResponseMatchers,

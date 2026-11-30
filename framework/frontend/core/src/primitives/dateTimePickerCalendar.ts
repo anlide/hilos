@@ -8,6 +8,7 @@ import {
   type CalendarDate,
 } from '../calendar/calendarDate.js'
 import { calendarMonthMatrix } from '../calendar/monthMatrix.js'
+import { writeMonthYear } from '../format/readerWords.js'
 import {
   computedSignal,
   createSignal,
@@ -198,7 +199,7 @@ export function createPickerCalendar(
       grid: {
         year,
         month,
-        title: `${factors.monthNames[month - 1]!.full} ${String(year).padStart(4, '0')}`,
+        title: writeMonthYear(factors.monthNames[month - 1]!.full, year),
         weekdays: matrix.weekdays.map((weekday) => ({
           weekday,
           ...factors.weekdayNames[weekday]!,

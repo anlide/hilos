@@ -10,25 +10,9 @@ import {
   type HilosConnection,
 } from '../connection/HilosConnection.js'
 import { applyDocumentLanguage } from '../dom/applyDocumentLanguage.js'
-import { type DateTimePickerWeekday } from '../primitives/dateTimePickerFactors.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../protocol/constants.js'
 import { createSignal, type ReadonlySignal } from '../state/signal.js'
-
-/**
- * The display values of a tab's region, as the server writes them: seven formats
- * and the first day of the week.
- */
-export interface HilosLocaleFormats {
-  readonly date: string
-  readonly time: string
-  readonly number: string
-  readonly phone: string
-  readonly address: string
-  readonly measurement: 'metric' | 'imperial'
-  readonly collation: string
-  /** Sunday is 0, through Saturday as 6. */
-  readonly firstWeekday: DateTimePickerWeekday
-}
+import { localeFormatsShape, type HilosLocaleFormats } from './localeFormats.js'
 
 /**
  * A tab's active language and region. The region's id and code are null when
@@ -43,16 +27,7 @@ export interface HilosTabLanguage {
   readonly formats: HilosLocaleFormats
 }
 
-const localeFormatsSchema = z.object({
-  date: z.string(),
-  time: z.string(),
-  number: z.string(),
-  phone: z.string(),
-  address: z.string(),
-  measurement: z.enum(['metric', 'imperial']),
-  collation: z.string(),
-  firstWeekday: z.literal([0, 1, 2, 3, 4, 5, 6]),
-}) satisfies z.ZodType<HilosLocaleFormats>
+const localeFormatsSchema = z.object(localeFormatsShape)
 const LOCALE_FORMAT_KEYS = localeFormatsSchema.keyof().options
 const tabLanguageSchema = z.object({
   languageId: z.int(),
@@ -64,7 +39,7 @@ const tabLanguageSchema = z.object({
 }) satisfies z.ZodType<HilosTabLanguage>
 // A response without the key or with a malformed node fails this schema and
 // keeps the last answer; only a well-formed node or an explicit null replaces it.
-const handshakeTabLanguageSchema = z.object({
+export const handshakeTabLanguageSchema = z.object({
   data: z.object({ tabLanguage: tabLanguageSchema.nullable() }),
 })
 

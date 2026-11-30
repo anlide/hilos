@@ -18,8 +18,11 @@ use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
+use Hilos\I18n\DTO\LanguageChoice;
 use Hilos\I18n\DTO\LocaleFormats;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\I18n\DTO\TabLanguage;
+use Hilos\I18n\DTO\TabLanguageDecision;
 
 /**
  * Decides the language and the region a tab shows: the language ladder first, then the region
@@ -55,20 +58,16 @@ use Hilos\I18n\DTO\TabLanguage;
  * default locale of a country gives its language even when that locale itself is switched off;
  * the region then comes from the rungs below.
  *
- * A rung writes nothing and remembers nothing: the ladder reads the reference and its five inputs
+ * A rung writes nothing and remembers nothing: the ladder reads the reference and its supplied inputs
  * only.
  */
 final class TabLanguageLadder
 {
     /**
-     * @param ?int $chosenLanguageId Primary id of the language the person chose; null when there is no choice
-     * @param ?int $chosenLocaleId Primary id of the locale the person chose; null when there is no choice
-     * @param BrowserLanguages $browser Languages the tab's browser asks for; an empty request skips the browser's rungs
-     * @param ?string $connectionCountry ISO 3166-1 alpha-2 code of the connection's country, in either case; null when the
-     *     country is unknown, which skips the country's rungs
-     * @param ?string $addressLanguage Exact code of the language of the page's address; null on the main address, which
-     *     skips the address's rung
-     * @return ?TabLanguage The tab's language and region; null while the default language has no row yet, whatever the choice
+     * @param ?LanguageChoice $choice The person's stored language and optional region, or null
+     * @param TabLadderInputs $inputs The browser's languages, connection country and language of the page's address
+     * @return ?TabLanguageDecision The tab's language and region and whether its address decided the language;
+     *     null while the default language has no row
      * @throws EnvException When the default language key is absent from the environment catalog
      * @throws EnvInvalidValueException When the default language code is absent or unknown
      * @throws ItemNotFoundException When a row vanishes between its lookup and its read
@@ -77,28 +76,28 @@ final class TabLanguageLadder
      * @throws LogicException When collection classes are not configured or the catalog has no locale of the default language
      * @throws HilosException When a locale's language or country, or a country's default locale, cannot be read
      */
-    public static function resolve(
-        ?int $chosenLanguageId,
-        ?int $chosenLocaleId,
-        BrowserLanguages $browser,
-        ?string $connectionCountry,
-        ?string $addressLanguage,
-    ): ?TabLanguage {
+    public static function resolve(?LanguageChoice $choice, TabLadderInputs $inputs): ?TabLanguageDecision
+    {
         $defaultCode = DefaultLanguage::code();
         if (!isset(Hilos::$db->languages[$defaultCode])) {
             return null;
         }
-        $country = self::country($connectionCountry);
-        $language = self::language($addressLanguage, $chosenLanguageId, $browser, $country, $defaultCode);
-        $locale = self::locale($language, $chosenLocaleId, $browser, $country, $defaultCode);
+        $country = self::country($inputs->connectionCountry);
+        $addressLanguage = $inputs->addressLanguage === null ? null : (Hilos::$db->languages[$inputs->addressLanguage] ?? null);
+        $byAddress = $addressLanguage !== null && Hilos::$db->languages->isAvailable($addressLanguage);
+        $language = $byAddress ? $addressLanguage : self::language($choice?->languageId, $inputs->browser, $country, $defaultCode);
+        $locale = self::locale($language, $choice?->localeId, $inputs->browser, $country, $defaultCode);
 
-        return new TabLanguage(
-            $language->id,
-            $language->code,
-            $language->rtl,
-            $locale?->id,
-            $locale?->code,
-            $locale === null ? self::catalogFormats($defaultCode) : LocaleFormats::ofLocale($locale),
+        return new TabLanguageDecision(
+            new TabLanguage(
+                $language->id,
+                $language->code,
+                $language->rtl,
+                $locale?->id,
+                $locale?->code,
+                $locale === null ? self::catalogFormats($defaultCode) : LocaleFormats::ofLocale($locale),
+            ),
+            $byAddress,
         );
     }
 
@@ -126,46 +125,42 @@ final class TabLanguageLadder
     }
 
     /**
-     * @param ?string $addressLanguage Code of the language of the page's address, or null
      * @param ?int $chosenLanguageId Primary id of the chosen language, or null
      * @param BrowserLanguages $browser Languages the browser asks for
      * @param ?Country $country The connection's switched-on country, or null
      * @param string $defaultCode Code of the default language
-     * @return Language The address's language when it exists and is switched on; otherwise the chosen language when
-     *     it exists and is switched on, the default one when it does not; without a choice the first switched-on
+     * @return Language The chosen language when it exists and is switched on, the default one when it does not;
+     *     without a choice the first switched-on
      *     language the browser asks for, then the language of the country's default locale when that language is
      *     switched on, else the default one
      * @throws ItemNotFoundException When the default language has no row, or a row vanishes between its lookup and its read
      * @throws DatabaseException When reading languages fails
      * @throws InvalidArgumentException When a loaded object has the wrong type
      * @throws LogicException When collection classes are not configured
-     * @throws HilosException When the country's default locale or its language cannot be read
+     * @throws HilosException When a language's availability or the country's default locale cannot be read
      */
     private static function language(
-        ?string $addressLanguage,
         ?int $chosenLanguageId,
         BrowserLanguages $browser,
         ?Country $country,
         string $defaultCode,
     ): Language {
-        if ($addressLanguage !== null
-            && isset(Hilos::$db->languages[$addressLanguage])
-            && Hilos::$db->languages[$addressLanguage]->enabled
-        ) {
-            return Hilos::$db->languages[$addressLanguage];
-        }
         if ($chosenLanguageId !== null) {
-            return isset(Hilos::$db->languages[$chosenLanguageId]) && Hilos::$db->languages[$chosenLanguageId]->enabled
-                ? Hilos::$db->languages[$chosenLanguageId]
+            $chosen = Hilos::$db->languages[$chosenLanguageId] ?? null;
+
+            return $chosen !== null && Hilos::$db->languages->isAvailable($chosen)
+                ? $chosen
                 : Hilos::$db->languages[$defaultCode];
         }
         foreach ($browser->languages() as $code) {
-            if (isset(Hilos::$db->languages[$code]) && Hilos::$db->languages[$code]->enabled) {
-                return Hilos::$db->languages[$code];
+            $language = Hilos::$db->languages[$code] ?? null;
+            if ($language !== null && Hilos::$db->languages->isAvailable($language)) {
+                return $language;
             }
         }
-        if ($country?->defaultLocale?->language->enabled === true) {
-            return $country->defaultLocale->language;
+        $countryLanguage = $country?->defaultLocale?->language;
+        if ($countryLanguage !== null && Hilos::$db->languages->isAvailable($countryLanguage)) {
+            return $countryLanguage;
         }
 
         return Hilos::$db->languages[$defaultCode];
@@ -191,11 +186,7 @@ final class TabLanguageLadder
         ?Country $country,
         string $defaultCode,
     ): ?Locale {
-        if ($chosenLocaleId !== null
-            && isset(Hilos::$db->locales[$chosenLocaleId])
-            && Hilos::$db->locales[$chosenLocaleId]->languageId === $language->id
-            && Hilos::$db->locales->isAvailable(Hilos::$db->locales[$chosenLocaleId])
-        ) {
+        if ($chosenLocaleId !== null && LanguageChoiceAvailability::isChoosable($language->id, $chosenLocaleId)) {
             return Hilos::$db->locales[$chosenLocaleId];
         }
         if ($country !== null) {

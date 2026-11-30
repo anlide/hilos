@@ -14,23 +14,9 @@ import { HilosLanguageWindow } from '../src/HilosLanguageWindow.js'
 const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
   await withLanguageWindowState(input, async (server) => {
     const host = document.body.appendChild(document.createElement('div'))
-    let mounted: { unmount(): void } | undefined
-    let destroyed = false
-    const unmount = async (): Promise<void> => {
-      if (destroyed) {
-        return
-      }
-      destroyed = true
-      try {
-        mounted?.unmount()
-      } finally {
-        // Also owns roots registered by a render that failed before returning.
-        cleanup()
-        host.remove()
-      }
-    }
+    const mount = () => render(<HilosLanguageWindow />, { container: host })
     try {
-      mounted = render(<HilosLanguageWindow />, { container: host })
+      mount()
       await steps({
         root: host,
         server,
@@ -47,10 +33,19 @@ const withLanguageWindow: WithLanguageWindow = async (input, steps) => {
             await vi.advanceTimersByTimeAsync(milliseconds)
           })
         },
-        unmount,
+        async remount() {
+          cleanup()
+          document.body.appendChild(host)
+          mount()
+        },
       })
     } finally {
-      await unmount()
+      // Also owns roots registered by a render that failed before returning.
+      try {
+        cleanup()
+      } finally {
+        host.remove()
+      }
     }
   })
 }

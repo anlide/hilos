@@ -25,7 +25,7 @@ import {
   languageChoiceMove,
   navigateToLanguageAddress,
 } from './languageAddresses.js'
-import { hilosTabLanguage } from './tabLanguageState.js'
+import { hilosTabLanguage, type HilosTabLanguage } from './tabLanguageState.js'
 
 const LANGUAGE_CHOICE_ACTION = 'hilos_language_choice'
 const GUEST_LANGUAGE_CHOICE_ACTION = 'hilos_guest_language_choice'
@@ -34,6 +34,26 @@ const GUEST_LANGUAGE_CHOICE_ACTION = 'hilos_guest_language_choice'
 export interface HilosLanguageChoice {
   readonly languageId: number
   readonly localeId: number | null
+}
+
+/**
+ * The part of the stored choice the server applied to this tab.
+ *
+ * @param choice The person's stored language and region.
+ * @param tab The language and region the server resolved for the tab.
+ */
+export function languageChoiceInForce(
+  choice: HilosLanguageChoice | null,
+  tab: HilosTabLanguage | null,
+): HilosLanguageChoice | null {
+  if (choice === null || tab === null || choice.languageId !== tab.languageId) {
+    return null
+  }
+
+  return {
+    languageId: choice.languageId,
+    localeId: choice.localeId === tab.localeId ? choice.localeId : null,
+  }
 }
 
 const languageChoiceSchema = z.object({
@@ -106,6 +126,14 @@ function publish(next: HilosLanguageChoice | null): void {
 export function sendHilosLanguageChoice(
   choice: HilosLanguageChoice,
 ): ActionHandle {
+  return sendLanguageChoice(choice)
+}
+
+/** Submit a choice with an optional guard on navigation after a successful write. */
+export function sendLanguageChoice(
+  choice: HilosLanguageChoice,
+  canNavigateOnSuccess: () => boolean = () => true,
+): ActionHandle {
   if (activeBinding === null) {
     throw new Error(
       'sendHilosLanguageChoice() before bindLanguageChoiceState(): bootHilos binds the language choice.',
@@ -145,7 +173,9 @@ export function sendHilosLanguageChoice(
   return {
     ...handle,
     done: handle.done.then((result) => {
-      navigateToLanguageAddress(move.url)
+      if (canNavigateOnSuccess()) {
+        navigateToLanguageAddress(move.url)
+      }
 
       return result
     }),

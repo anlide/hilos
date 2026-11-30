@@ -5,10 +5,8 @@
 // here: both halves are projections bound elsewhere — the zone by
 // bindTimeZoneState, the region by bindTabLanguageState — and this signal only
 // combines them (docs/agents/architecture/language-and-region.md).
-import {
-  hilosTabLanguage,
-  type HilosLocaleFormats,
-} from '../language/tabLanguageState.js'
+import { type HilosLocaleFormats } from '../language/localeFormats.js'
+import { hilosTabLanguage } from '../language/tabLanguageState.js'
 import { computedSignal, type ReadonlySignal } from '../state/signal.js'
 import { hilosTimeZone } from '../timeZone/timeZoneState.js'
 

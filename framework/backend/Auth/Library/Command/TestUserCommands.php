@@ -11,7 +11,7 @@ use Hilos\Core\Exception\ValidationException;
 use Hilos\Database\Database;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\I18n\AccountLanguageChoice;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Legal\LegalCatalogResolver;
 use Hilos\Theme\ThemeSettingsCatalog;
 use Hilos\WiringRefusal;
@@ -61,16 +61,15 @@ final class TestUserCommands extends AbstractLibraryCommands
         $localeId = null;
         if ($languageCode !== null) {
             if (!Hilos::hasFeature(HilosFeature::I18N)) {
-                throw new ValidationException(AccountLanguageChoice::UNAVAILABLE_REFUSAL);
+                throw new ValidationException(LanguageChoiceAvailability::UNAVAILABLE_REFUSAL);
             }
             if (!isset(Hilos::$db->languages[$languageCode])) {
-                throw new ValidationException(AccountLanguageChoice::LANGUAGE_REFUSAL);
+                throw new ValidationException(LanguageChoiceAvailability::LANGUAGE_REFUSAL);
             }
-            $language = Hilos::$db->languages[$languageCode];
-            $languageId = $language->id;
+            $languageId = Hilos::$db->languages[$languageCode]->id;
             if ($localeCode !== null) {
                 if (!isset(Hilos::$db->locales[$localeCode])) {
-                    throw new ValidationException(AccountLanguageChoice::REGION_REFUSAL);
+                    throw new ValidationException(LanguageChoiceAvailability::REGION_REFUSAL);
                 }
                 $localeId = Hilos::$db->locales[$localeCode]->id;
             }

@@ -9,6 +9,7 @@ use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Item\Locale as ObjectLocale;
 use Hilos\Database\View\Item\Locale;
 use Hilos\HilosException;
@@ -44,15 +45,27 @@ class LocaleActions extends DbActions
         }
         LocaleTemplates::refuseUnknown($formats);
 
-        $this->object->dateFormat = $formats->date;
-        $this->object->timeFormat = $formats->time;
-        $this->object->numberFormat = $formats->number;
-        $this->object->phoneFormat = $formats->phone;
-        $this->object->addressFormat = $formats->address;
-        $this->object->measurementSystem = $formats->measurement->value;
-        $this->object->collation = $formats->collation;
-        $this->object->firstWeekday = $formats->firstWeekday->value;
+        self::applyFormats($this->object, $formats);
         $this->object->sync();
+    }
+
+    /**
+     * Assigns validated formats before the action persists the locale.
+     *
+     * @param ObjectLocale $locale Object being created or updated
+     * @param LocaleFormats $formats Display formats and first weekday
+     * @throws DatabaseException When an object property cannot be written
+     */
+    public static function applyFormats(ObjectLocale $locale, LocaleFormats $formats): void
+    {
+        $locale->dateFormat = $formats->date;
+        $locale->timeFormat = $formats->time;
+        $locale->numberFormat = $formats->number;
+        $locale->phoneFormat = $formats->phone;
+        $locale->addressFormat = $formats->address;
+        $locale->measurementSystem = $formats->measurement->value;
+        $locale->collation = $formats->collation;
+        $locale->firstWeekday = $formats->firstWeekday->value;
     }
 
     /** @throws HilosException When ownership or persistence refuses the write */

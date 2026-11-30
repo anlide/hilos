@@ -73,6 +73,7 @@
   "src/language/languageChoiceState.ts",
   "src/language/languageMenu.ts",
   "src/language/languageWindow.ts",
+  "src/language/localeFormats.ts",
   "src/language/tabLanguageState.ts",
   "src/layout.ts",
   "src/legal/legalAgreements.ts",

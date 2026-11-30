@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\Actions\Collection;
 
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Database\Actions\Item\LocaleActions;
 use Hilos\Database\Object\Collection\Locales as ObjectLocales;
 use Hilos\Database\Object\Item\Locale as ObjectLocale;
 use Hilos\Database\View\Collection\Locales as DbCollectionLocales;
@@ -47,14 +48,7 @@ class LocalesActions extends DbActions
         $locale->code = $code;
         $locale->languageId = $language->id;
         $locale->countryId = $country?->id;
-        $locale->dateFormat = $formats->date;
-        $locale->timeFormat = $formats->time;
-        $locale->numberFormat = $formats->number;
-        $locale->phoneFormat = $formats->phone;
-        $locale->addressFormat = $formats->address;
-        $locale->measurementSystem = $formats->measurement->value;
-        $locale->collation = $formats->collation;
-        $locale->firstWeekday = $formats->firstWeekday->value;
+        LocaleActions::applyFormats($locale, $formats);
         $locale->enabled = false;
         $locale->sync();
         $this->addObjectToCollection($locale);
@@ -94,13 +88,6 @@ class LocalesActions extends DbActions
      */
     private static function matchesCatalog(Locale $locale, LocaleDefinition $definition): bool
     {
-        return $locale->dateFormat === $definition->dateFormat
-            && $locale->timeFormat === $definition->timeFormat
-            && $locale->numberFormat === $definition->numberFormat
-            && $locale->phoneFormat === $definition->phoneFormat
-            && $locale->addressFormat === $definition->addressFormat
-            && $locale->measurementSystem->value === $definition->measurementSystem
-            && $locale->collation === $definition->collation
-            && $locale->firstWeekday->value === $definition->firstWeekday;
+        return LocaleFormats::ofLocale($locale)->toArray() === LocaleFormats::ofCatalog($definition)->toArray();
     }
 }

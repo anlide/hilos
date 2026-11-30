@@ -7,6 +7,7 @@ namespace Hilos\Runtime\View\Actions\Collection;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\HilosException;
+use Hilos\I18n\DTO\TabLadderInputs;
 use Hilos\Runtime\Exception\Actions\RtActionsCallbackNotSetException;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\Actions\RtActionsItemClassException;
@@ -133,9 +134,7 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
      * {@see repointSessionToken()}: the socket died before its response was stamped.
      *
      * @param string $acceptKey Accept key of the tab's connection
-     * @param ?string $browserLanguages Stored tags the tab's browser asked for, by weight, or null when it named nothing usable
-     * @param ?string $connectionCountry Country of the tab's connection, ISO 3166-1 alpha-2, or null when it is unknown
-     * @param ?string $addressLanguage Code of the language whose declared host the tab's page is on, or null on the main address
+     * @param TabLadderInputs $inputs Browser languages, connection country and language of the page's address
      * @param ?int $languageId Primary id of the language the tab shows, or null when none is decided
      * @param ?int $localeId Primary id of the locale the tab shows, or null when no stored locale fits
      *
@@ -146,14 +145,8 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      * @throws HilosException Whatever the project's read of its own connection fields raises
      */
-    public function setTabLanguage(
-        string $acceptKey,
-        ?string $browserLanguages,
-        ?string $connectionCountry,
-        ?string $addressLanguage,
-        ?int $languageId,
-        ?int $localeId,
-    ): void {
+    public function setTabLanguage(string $acceptKey, TabLadderInputs $inputs, ?int $languageId, ?int $localeId): void
+    {
         $this->ensureCanWrite();
 
         $state = $this->getStateCollection()->get($acceptKey);
@@ -162,14 +155,15 @@ abstract class HilosSessionConnectionsActions extends HilosConnectionsActions
         }
 
         $diff = [];
+        $browserLanguages = $inputs->browser->toStored();
         if ($state->browserLanguages !== $browserLanguages) {
             $diff[StateHilosSessionConnection::browserLanguages] = $browserLanguages;
         }
-        if ($state->connectionCountry !== $connectionCountry) {
-            $diff[StateHilosSessionConnection::connectionCountry] = $connectionCountry;
+        if ($state->connectionCountry !== $inputs->connectionCountry) {
+            $diff[StateHilosSessionConnection::connectionCountry] = $inputs->connectionCountry;
         }
-        if ($state->addressLanguage !== $addressLanguage) {
-            $diff[StateHilosSessionConnection::addressLanguage] = $addressLanguage;
+        if ($state->addressLanguage !== $inputs->addressLanguage) {
+            $diff[StateHilosSessionConnection::addressLanguage] = $inputs->addressLanguage;
         }
         if ($state->languageId !== $languageId) {
             $diff[StateHilosSessionConnection::languageId] = $languageId;

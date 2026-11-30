@@ -149,22 +149,17 @@ final class LanguageAddresses
     /**
      * The language addresses a tab is handed in its handshake response (HIL-2314).
      *
-     * Only a tab whose language is set by the address of its page gets them: the language of its address
-     * is the language the ladder gave it. The equality of the codes means the address step took the
-     * tab - an address language that is not available is taken by no step, so the ladder gives the
-     * tab another language and the tab gets nothing.
+     * Only a tab whose language was decided by the address rung gets them.
      *
-     * @param ?string $addressLanguage Code of the language declared for the tab's address; null when the tab
-     *     is on the main address
-     * @param ?string $tabLanguageCode Code of the language the ladder gave the tab; null when it gave none
+     * @param bool $byAddress Whether the ladder took its address rung
      * @return ?TabLanguageAddresses Every declared language host and the main host; null when the tab's
      *     language is not set by its address, or when no language address is declared to hand over
      * @throws EnvException When a key is absent from the environment catalog
      * @throws EnvInvalidValueException When a declaration is malformed, which the daemon start has refused already
      */
-    public static function forTab(?string $addressLanguage, ?string $tabLanguageCode): ?TabLanguageAddresses
+    public static function forTab(bool $byAddress): ?TabLanguageAddresses
     {
-        if ($addressLanguage === null || $addressLanguage !== $tabLanguageCode) {
+        if (!$byAddress) {
             return null;
         }
         $mainHost = self::mainHost();

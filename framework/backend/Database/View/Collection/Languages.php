@@ -16,6 +16,7 @@ use Hilos\Database\View\Item\Language;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\DTO\AvailableLanguageRow;
 use Hilos\I18n\DTO\AvailableLanguagesSignalData;
@@ -67,6 +68,32 @@ class Languages extends DbCollection
     }
 
     /**
+     * @param Language $language Stored language
+     * @return bool Whether the language is switched on and offered to people
+     * @throws HilosException When the stored language cannot be read
+     */
+    public function isAvailable(Language $language): bool
+    {
+        return $language->enabled;
+    }
+
+    /**
+     * @return ?int Primary id of the configured default language, or null before its row is created
+     * @throws DatabaseException When the language cannot be read
+     * @throws LogicException When collection classes are not configured
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws ItemNotFoundException When the language disappears during lookup
+     * @throws EnvException When the default language setting is absent
+     * @throws EnvInvalidValueException When its configured code is unknown
+     */
+    public function defaultLanguageId(): ?int
+    {
+        $code = DefaultLanguage::code();
+
+        return isset($this[$code]) ? $this[$code]->id : null;
+    }
+
+    /**
      * Projects the complete catalog held by the i18n library.
      *
      * @return AvailableLanguagesSignalData Available languages with their available locales
@@ -76,12 +103,13 @@ class Languages extends DbCollection
      * @throws CollectionNotFoundException When a reference collection is missing
      * @throws DbCollectionNotReadableException When a reference collection is unreadable
      * @throws ItemNotFoundException When a locale's required country is missing
+     * @throws HilosException When a language or a locale's relations cannot be read
      */
     public function available(): AvailableLanguagesSignalData
     {
         $enabledLanguages = [];
         foreach ($this->getIterator() as $language) {
-            if ($language->enabled) {
+            if ($this->isAvailable($language)) {
                 $enabledLanguages[$language->id] = $language;
             }
         }
@@ -89,7 +117,7 @@ class Languages extends DbCollection
         $countryNames = null;
         $localesByLanguage = [];
         foreach (Hilos::$db->locales as $locale) {
-            if (!$locale->enabled || !isset($enabledLanguages[$locale->languageId])) {
+            if (!Hilos::$db->locales->isAvailable($locale)) {
                 continue;
             }
 
@@ -97,12 +125,9 @@ class Languages extends DbCollection
             $countryName = null;
             if ($locale->countryId !== null) {
                 $country = Hilos::$db->countries[$locale->countryId];
-                if (!$country->enabled) {
-                    continue;
-                }
                 $countryCode = $country->code;
                 $countryNames ??= Hilos::$db->countries->namesInInterfaceLanguage();
-                $countryName = $countryNames[$country->id] ?? $countryCode;
+                $countryName = $countryNames[$country->id] ?? strtoupper($countryCode);
             }
             $localesByLanguage[$locale->languageId][] = new AvailableLocaleRow($locale->id, $locale->code, $countryCode, $countryName);
         }

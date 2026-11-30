@@ -8,6 +8,7 @@ import {
 } from '../language/availableLanguages.js'
 import {
   hilosLanguageChoice,
+  languageChoiceInForce,
   type HilosLanguageChoice,
 } from '../language/languageChoiceState.js'
 import {
@@ -59,6 +60,7 @@ export const HILOS_PROFILE_ROOT_COPY = {
   name: 'Name',
   email: 'Email',
   language: 'Language',
+  languageSeparator: ' · ',
   timeZone: 'Time zone',
   theme: 'Theme',
   automatic: 'automatic',
@@ -130,16 +132,9 @@ export interface HilosProfileLanguageLine {
 }
 
 /**
- * Resolve the Language row from the person's choice, not from the language
- * picked for the tab. A choice still in the list keeps that language and the
- * country of its variant — or no country, when the variant is gone or has
- * none. With no choice, or a chosen language missing from the list, the row
- * names the tab's language and marks it automatic. The sample is `current`
- * of `resolveLanguageMenu`, where a tab language missing from the list is
- * named by its code; here the choice comes first and the tab is only the
- * fallback.
- *
- * Exported for the core tests. It does not leave through `@hilos/core/base`.
+ * Resolve the Language row from the choice the server applied. The language's
+ * code serves as its name until it has an available row. An automatic choice
+ * shows the tab language with an explicit indication.
  *
  * @param choice The person's stored choice, or null when nothing was chosen.
  * @param tab The tab's language, or null before it arrives or without I18N.
@@ -155,31 +150,17 @@ export function resolveProfileLanguage(
     return null
   }
 
-  const chosen =
-    choice === null
-      ? undefined
-      : languages.find((language) => language.id === choice.languageId)
-
-  if (choice !== null && chosen !== undefined) {
-    return {
-      name: chosen.nativeName,
-      languageCode: chosen.code,
-      detail:
-        choice.localeId === null
-          ? null
-          : (chosen.locales.find((locale) => locale.id === choice.localeId)
-              ?.countryName ?? null),
-    }
-  }
-
-  const tabLanguage = languages.find(
-    (language) => language.id === tab.languageId,
-  )
+  const chosen = languageChoiceInForce(choice, tab)
+  const language = languages.find((entry) => entry.id === tab.languageId)
 
   return {
-    name: tabLanguage?.nativeName ?? tab.languageCode,
-    languageCode: tabLanguage?.code ?? tab.languageCode,
-    detail: HILOS_PROFILE_ROOT_COPY.automatic,
+    name: language?.nativeName ?? tab.languageCode,
+    languageCode: language?.code ?? tab.languageCode,
+    detail:
+      chosen === null
+        ? HILOS_PROFILE_ROOT_COPY.automatic
+        : (language?.locales.find((locale) => locale.id === chosen.localeId)
+            ?.countryName ?? null),
   }
 }
 

@@ -87,6 +87,27 @@ final class IpCountryFileTest extends TestCase
         self::assertSame('', file_get_contents($this->logFile));
     }
 
+    public function testACountryCodeWithATrailingNewlineIsIgnored(): void
+    {
+        $this->useTheDirectory();
+
+        // One 24-bit node points both branches at the only record, after the 16-byte separator.
+        $node = "\x00\x00\x11\x00\x00\x11";
+        $record = "\xE1\x47country\xE1\x48iso_code\x43UA\n";
+        $metadata = "\xE4"
+            . "\x5Bbinary_format_major_version\xA1\x02"
+            . "\x4Anode_count\xC1\x01"
+            . "\x4Brecord_size\xA1\x18"
+            . "\x4Aip_version\xA1\x04";
+        file_put_contents(
+            $this->directory . '/' . IpCountryFile::FILE_NAME,
+            $node . str_repeat("\0", 16) . $record . "\xAB\xCD\xEFMaxMind.com" . $metadata,
+        );
+
+        self::assertNull((new IpCountryFile())->countryOf('81.2.69.160'));
+        self::assertSame('', file_get_contents($this->logFile), 'The valid file was read without a format error');
+    }
+
     public function testWhatIsNotAnAddressHasNoCountry(): void
     {
         $this->useTheDirectory();

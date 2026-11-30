@@ -3,9 +3,9 @@
 // each delivered as its own handshake response through the real bindings.
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import { type HilosLocaleFormats } from '../../src/language/localeFormats.js'
 import {
   bindTabLanguageState,
-  type HilosLocaleFormats,
   type HilosTabLanguage,
 } from '../../src/language/tabLanguageState.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'

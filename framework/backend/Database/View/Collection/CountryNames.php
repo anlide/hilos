@@ -130,6 +130,21 @@ class CountryNames extends DbCollection
     }
 
     /**
+     * @param int $countryId Named country primary id
+     * @param int $languageId Writing language primary id
+     * @return ?string Nonempty base name, or null when no label is available
+     * @throws DatabaseException When the name cannot be read
+     * @throws LogicException When collection classes are not configured
+     * @throws InvalidArgumentException When a loaded object has the wrong type
+     */
+    public function labelOf(int $countryId, int $languageId): ?string
+    {
+        $name = $this->findBase($countryId, $languageId)?->name;
+
+        return $name === '' ? null : $name;
+    }
+
+    /**
      * @param int $countryId Named country id
      * @param int $languageId Writing language id
      * @param int $localeId Override locale id

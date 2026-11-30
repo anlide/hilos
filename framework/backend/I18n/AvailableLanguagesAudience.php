@@ -17,6 +17,7 @@ use Hilos\Database\Exception\View\CollectionNotFoundException;
 use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Groups\AbstractHilosLanguagesGroup;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\I18n\Library\I18nLibraryAgent;
 
 /** Coalesces committed catalog writes into one snapshot per pass of the writer's worker. */
@@ -59,6 +60,7 @@ final class AvailableLanguagesAudience implements SourceChangeSubscriberInterfac
      * @throws CollectionNotFoundException When a reference collection is missing
      * @throws DbCollectionNotReadableException When a reference collection is unreadable
      * @throws ItemNotFoundException When a required reference row is missing
+     * @throws HilosException When a locale's language or country cannot be read
      */
     public static function onAgentTick(I18nLibraryAgent $agent): void
     {

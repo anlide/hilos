@@ -34,8 +34,10 @@ export interface HilosLanguageMenuRow {
   readonly name: string
   readonly countryName: string | null
   readonly flag: string
+  readonly checked: boolean
+  readonly accessibleName: string
   /**
-   * What pressing the row chooses: a row showing a country chooses its
+   * What pressing the row chooses: a row with a country chooses its
    * language and that variant; a row without one chooses the language alone,
    * its region fitted by the server.
    */
@@ -125,19 +127,36 @@ export function suggestBrowserLanguages(
 }
 
 /**
- * What pressing a menu row chooses: the variant the row shows, or the language
- * alone when the row shows no country.
+ * The text, flag, and choice of a language with its optional country.
  *
- * @param languageId The row's language.
- * @param localeId The row's region, or null when it has none.
- * @param countryName The country the row shows, or null when it shows none.
+ * @param language The row's language.
+ * @param locale The row's region, or null when it has none.
+ * @param checked Whether this is the menu's current row.
  */
-function menuRowChoice(
-  languageId: number,
-  localeId: number | null,
-  countryName: string | null,
-): HilosLanguageChoice {
-  return { languageId, localeId: countryName !== null ? localeId : null }
+export function resolveLanguageRow(
+  language: Pick<HilosAvailableLanguage, 'id' | 'code' | 'nativeName'>,
+  locale: HilosAvailableLocale | null,
+  checked: boolean,
+): HilosLanguageMenuRow {
+  const countryCode = locale?.countryCode ?? null
+  const countryName =
+    countryCode === null ? null : (locale?.countryName ?? null)
+
+  return {
+    languageCode: language.code,
+    name: language.nativeName,
+    countryName,
+    flag: countryFlag(countryCode),
+    checked,
+    accessibleName:
+      countryName === null
+        ? language.nativeName
+        : `${language.nativeName}, ${countryName}`,
+    choice: {
+      languageId: language.id,
+      localeId: countryCode === null ? null : (locale?.id ?? null),
+    },
+  }
 }
 
 /**
@@ -157,54 +176,25 @@ export function resolveLanguageMenu(
     return null
   }
 
-  const currentLang =
-    languages !== null
-      ? languages.find((lang) => lang.id === tab.languageId)
-      : undefined
-
+  const currentLang = languages?.find((lang) => lang.id === tab.languageId)
   const currentLocale =
-    currentLang !== undefined && tab.localeId !== null
-      ? currentLang.locales.find((loc) => loc.id === tab.localeId)
-      : undefined
-
-  const currentName = currentLang?.nativeName ?? tab.languageCode
-  const currentLocaleId = currentLocale?.id ?? null
-  const currentCountryName = currentLocale?.countryName ?? null
-  const currentFlag =
-    currentLocale?.countryCode !== null &&
-    currentLocale?.countryCode !== undefined
-      ? countryFlag(currentLocale.countryCode)
-      : ''
-
-  const current: HilosLanguageMenuRow = {
-    languageCode: tab.languageCode,
-    name: currentName,
-    countryName: currentCountryName,
-    flag: currentFlag,
-    choice: menuRowChoice(tab.languageId, currentLocaleId, currentCountryName),
-  }
+    currentLang?.locales.find((loc) => loc.id === tab.localeId) ?? null
+  const current = resolveLanguageRow(
+    {
+      id: tab.languageId,
+      code: tab.languageCode,
+      nativeName: currentLang?.nativeName ?? tab.languageCode,
+    },
+    currentLocale,
+    true,
+  )
 
   const rawSuggestions =
     languages !== null ? suggestBrowserLanguages(tags, languages) : []
 
   const suggestions: HilosLanguageMenuRow[] = rawSuggestions
     .filter((item) => item.language.id !== tab.languageId)
-    .map((item) => {
-      const localeId = item.locale?.id ?? null
-      const countryName = item.locale?.countryName ?? null
-
-      return {
-        languageCode: item.language.code,
-        name: item.language.nativeName,
-        countryName,
-        flag:
-          item.locale?.countryCode !== null &&
-          item.locale?.countryCode !== undefined
-            ? countryFlag(item.locale.countryCode)
-            : '',
-        choice: menuRowChoice(item.language.id, localeId, countryName),
-      }
-    })
+    .map(({ language, locale }) => resolveLanguageRow(language, locale, false))
 
   return {
     label: formatHilosLanguageLabel(current.name),

@@ -215,6 +215,24 @@ final class HilosI18nNamesTableIntegrationTest extends FrameworkIntegrationTestC
         ], $this->rows(new HilosI18nLanguageNamesTable(), 2)[1][HilosI18nNameTableRow::corrections]);
     }
 
+    public function testAnEmptyBaseCountryNameGivesANullCorrectionLabel(): void
+    {
+        Hilos::$db->languageNames->actions->createManual($this->german, $this->english, null, 'German');
+        $name = Hilos::$db->countryNames->findBase($this->britain->id, $this->english->id);
+        $this->assertNotNull($name);
+        $this->changes->taken = [];
+        $name->actions->edit('');
+
+        $table = new HilosI18nLanguageNamesTable();
+        $correction = $this->rows($table, 2)[1][HilosI18nNameTableRow::corrections][0];
+        $this->assertSame('gb', $correction[HilosI18nNameTableRow::countryCode]);
+        $this->assertNull($correction[HilosI18nNameTableRow::countryName]);
+        $built = $this->built($table, 2);
+        $this->assertCount(1, $built);
+        $this->assertNotNull($built[0]->row);
+        $this->assertSame($correction, $built[0]->row->toArray()[HilosI18nNameTableRow::corrections][0]);
+    }
+
     /** @throws HilosException When a name cannot be written or the window read */
     public function testTheCountryTableReadsTheNamesOfItsCountry(): void
     {

@@ -1,5 +1,8 @@
 import { z } from 'zod'
-import { type HilosConnection } from '../connection/HilosConnection.js'
+import {
+  isProjectSignalFromCurrentSocket,
+  type HilosConnection,
+} from '../connection/HilosConnection.js'
 import {
   SIGNAL_HANDSHAKE_RESPONSE,
   SIGNAL_TYPE_GROUP_RESPONSE,
@@ -14,6 +17,7 @@ import {
   subscribeSignal,
   type ReadonlySignal,
 } from '../state/signal.js'
+import { handshakeTabLanguageSchema } from './tabLanguageState.js'
 
 /** The singleton group carrying the languages available to every tab. */
 export const LANGUAGES_GROUP = 'hilos_languages'
@@ -73,9 +77,9 @@ export const hilosAvailableLanguages = createHilosAvailableLanguagesStore()
 
 /**
  * Follow the languages group for guests and signed-in users. Register before
- * opening the socket so the join can follow its handshake response. Changing
- * the person behind the connection drops its groups (HIL-1284), so join again
- * and keep the shared list until a fresh one arrives.
+ * opening the socket so the join can follow the current socket's handshake
+ * response naming a tab language. Changing the person drops the connection's
+ * groups (HIL-1284), so rejoin and keep the list until a fresh one arrives.
  *
  * @param connection The application's Hilos connection.
  * @param store The list to feed, usually {@link hilosAvailableLanguages}.
@@ -86,11 +90,15 @@ export function bindAvailableLanguagesScope(
   store: HilosAvailableLanguagesStore,
   userId: ReadonlySignal<number | null>,
 ): void {
-  let sessionAnswered = false
+  let hasCurrentLanguageAnswer: (() => boolean) | null = null
   let joined = false
 
   function maybeJoin(): void {
-    if (connection.state === 'connected' && sessionAnswered && !joined) {
+    if (
+      connection.state === 'connected' &&
+      hasCurrentLanguageAnswer?.() &&
+      !joined
+    ) {
       joined = connection.subscribeToGroup(LANGUAGES_GROUP)
     }
   }
@@ -123,10 +131,21 @@ export function bindAvailableLanguagesScope(
 
   connection.on('projectSignal', (signal) => {
     switch (signal.type) {
-      case SIGNAL_HANDSHAKE_RESPONSE:
-        sessionAnswered = true
+      case SIGNAL_HANDSHAKE_RESPONSE: {
+        if (!isProjectSignalFromCurrentSocket(signal)) break
+        const answer = handshakeTabLanguageSchema.safeParse(signal.data)
+        // A malformed node leaves the tab's last answer in place. The check
+        // still follows this frame so an identity update cannot join ahead of
+        // the next handshake, which might name no language.
+        const languageKnown = answer.success
+          ? answer.data.data.tabLanguage !== null
+          : hasCurrentLanguageAnswer !== null
+        hasCurrentLanguageAnswer = languageKnown
+          ? () => isProjectSignalFromCurrentSocket(signal)
+          : null
         maybeJoin()
         break
+      }
       case SIGNAL_TYPE_GROUP_RESPONSE:
         ingestJoinAnswer(signal.data as GroupResponse)
         break
@@ -144,7 +163,7 @@ export function bindAvailableLanguagesScope(
   connection.on('state', (state) => {
     if (state !== 'connected') {
       joined = false
-      sessionAnswered = false
+      hasCurrentLanguageAnswer = null
     }
   })
   // After a freeze the database may have changed. Joining fetches a fresh list.

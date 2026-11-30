@@ -6,6 +6,16 @@ import { type HilosConnection } from '../../connection/HilosConnection.js'
 import { type ScopeManager } from '../../state/ScopeManager.js'
 import { computedSignal, type ReadonlySignal } from '../../state/signal.js'
 
+/** The overview card's descriptions of the native name and switcher status. */
+export const HILOS_I18N_LANGUAGE_CARD_COPY = {
+  nativeName:
+    'How the language calls itself — this is how people see it in the language switcher.',
+  switcher: (enabled: boolean): string =>
+    enabled
+      ? 'In the language switcher: people can choose it.'
+      : 'Not in the language switcher: people do not see it.',
+} as const
+
 /** The page-data key of the main language card. */
 export const LANGUAGE_CARD_DATA = 'languageCard'
 

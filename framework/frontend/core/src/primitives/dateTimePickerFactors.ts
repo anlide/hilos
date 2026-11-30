@@ -1,3 +1,9 @@
+import {
+  READER_AM,
+  READER_MONTH_LABELS,
+  READER_PM,
+  READER_WEEKDAY_LABELS,
+} from '../format/readerWords.js'
 import type { DateTimePickerPart } from './dateTimePickerValue.js'
 
 /** Sunday is 0, through Saturday as 6. */
@@ -67,29 +73,8 @@ export const DEFAULT_DATE_TIME_PICKER_FACTORS: Readonly<DateTimePickerFactors> =
     dateOrder: Object.freeze(['day', 'month', 'year'] as const),
     dateSeparator: '/',
     hourCycle: 'h23',
-    monthNames: Object.freeze([
-      Object.freeze({ short: 'Jan', full: 'January' }),
-      Object.freeze({ short: 'Feb', full: 'February' }),
-      Object.freeze({ short: 'Mar', full: 'March' }),
-      Object.freeze({ short: 'Apr', full: 'April' }),
-      Object.freeze({ short: 'May', full: 'May' }),
-      Object.freeze({ short: 'Jun', full: 'June' }),
-      Object.freeze({ short: 'Jul', full: 'July' }),
-      Object.freeze({ short: 'Aug', full: 'August' }),
-      Object.freeze({ short: 'Sep', full: 'September' }),
-      Object.freeze({ short: 'Oct', full: 'October' }),
-      Object.freeze({ short: 'Nov', full: 'November' }),
-      Object.freeze({ short: 'Dec', full: 'December' }),
-    ]),
-    weekdayNames: Object.freeze([
-      Object.freeze({ short: 'Sun', full: 'Sunday' }),
-      Object.freeze({ short: 'Mon', full: 'Monday' }),
-      Object.freeze({ short: 'Tue', full: 'Tuesday' }),
-      Object.freeze({ short: 'Wed', full: 'Wednesday' }),
-      Object.freeze({ short: 'Thu', full: 'Thursday' }),
-      Object.freeze({ short: 'Fri', full: 'Friday' }),
-      Object.freeze({ short: 'Sat', full: 'Saturday' }),
-    ]),
+    monthNames: READER_MONTH_LABELS,
+    weekdayNames: READER_WEEKDAY_LABELS,
     placeholders: Object.freeze({
       year: 'yyyy',
       month: 'mm',
@@ -100,8 +85,8 @@ export const DEFAULT_DATE_TIME_PICKER_FACTORS: Readonly<DateTimePickerFactors> =
       meridiem: '--',
       offset: 'UTC±--',
     }),
-    amLabel: 'AM',
-    pmLabel: 'PM',
+    amLabel: READER_AM,
+    pmLabel: READER_PM,
   })
 
 export const DEFAULT_DATE_TIME_PICKER_LABELS: Readonly<DateTimePickerLabels> =

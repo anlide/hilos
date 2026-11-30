@@ -35,15 +35,6 @@ final class IpCountryFile
     /** Name of the MaxMind DB country file inside the IP-to-country directory. */
     public const string FILE_NAME = 'country.mmdb';
 
-    /** A country code as the file is trusted to carry it: ISO 3166-1 alpha-2, upper case. */
-    private const string COUNTRY_CODE_PATTERN = '/^[A-Z]{2}$/';
-
-    /**
-     * A country a test may substitute: two uppercase letters and nothing after them.
-     * The file's own pattern has no D, and a trailing newline must not pass as a country.
-     */
-    private const string OVERRIDE_COUNTRY_PATTERN = '/^[A-Z]{2}$/D';
-
     /** Key of the country map inside a record of the file. */
     private const string RECORD_COUNTRY = 'country';
 
@@ -61,6 +52,15 @@ final class IpCountryFile
 
     /** Path of the file, set when the directory is found, for the journal line. */
     private string $path;
+
+    /**
+     * @param string $code Candidate ISO 3166-1 alpha-2 code
+     * @return bool Whether the code consists of exactly two uppercase ASCII letters
+     */
+    public static function isCountryCode(string $code): bool
+    {
+        return preg_match('/^[A-Z]{2}$/D', $code) === 1;
+    }
 
     /**
      * Never throws. A substitute set for tests is answered before the file is touched. Otherwise a
@@ -100,7 +100,7 @@ final class IpCountryFile
         }
         $code = $record[self::RECORD_COUNTRY][self::RECORD_ISO_CODE] ?? null;
 
-        return is_string($code) && preg_match(self::COUNTRY_CODE_PATTERN, $code) === 1 ? $code : null;
+        return is_string($code) && self::isCountryCode($code) ? $code : null;
     }
 
     /**
@@ -116,7 +116,7 @@ final class IpCountryFile
      */
     public function overrideCountryForTest(?string $country): ?string
     {
-        if ($country !== null && preg_match(self::OVERRIDE_COUNTRY_PATTERN, $country) !== 1) {
+        if ($country !== null && !self::isCountryCode($country)) {
             throw new HilosInvalidArgumentException('A connection country is two uppercase letters');
         }
         $previous = $this->overrideCountry;

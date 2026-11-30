@@ -7,12 +7,14 @@ import {
 } from '@hilos/core/base'
 import { vi } from 'vitest'
 
+import { bindLanguageWindowSession } from '../core/src/language/languageWindow.js'
 import {
   withLanguageMenuState,
   type LanguageMenuInput,
   type LanguageMenuRunner,
   type LanguageMenuServer,
 } from './languageMenuFixtures.js'
+import { recordingStorage } from './profileLanguageFixtures.js'
 
 export type LanguageWindowRunner = LanguageMenuRunner
 
@@ -35,7 +37,7 @@ export interface LanguageWindowView {
   update(change: () => void): Promise<void>
   settle(): Promise<void>
   advance(milliseconds: number): Promise<void>
-  unmount(): Promise<void>
+  remount(): Promise<void>
 }
 
 export type WithLanguageWindow = (
@@ -82,50 +84,28 @@ export const WINDOW_LANGUAGES: readonly HilosAvailableLanguage[] = [
   },
 ]
 
-/**
- * A browser storage that keeps nothing and remembers every key written to it.
- *
- * @param writes Where the written keys go.
- */
-function recordingStorage(writes: string[]): Storage {
-  return {
-    get length() {
-      return 0
-    },
-    clear: () => {
-      writes.push('*')
-    },
-    getItem: () => null,
-    key: () => null,
-    removeItem: (name: string) => {
-      writes.push(name)
-    },
-    setItem: (name: string) => {
-      writes.push(name)
-    },
-  }
-}
-
 export async function withLanguageWindowState(
   input: LanguageWindowInput,
   steps: (server: LanguageWindowServer) => Promise<void>,
 ): Promise<void> {
+  const { beforeMount, ...menuInput } = input
   await withLanguageMenuState(
-    {
-      ...input,
-      languages: input.languages ?? WINDOW_LANGUAGES,
-      beforeMount(server) {
+    { ...menuInput, languages: input.languages ?? WINDOW_LANGUAGES },
+    async (server) => {
+      const stopWindow = bindLanguageWindowSession()
+      try {
         if (input.languages === null) {
           hilosAvailableLanguages.clear()
         }
-        input.beforeMount?.(server)
-      },
-    },
-    async (server) => {
-      const storageWrites: string[] = []
-      vi.stubGlobal('localStorage', recordingStorage(storageWrites))
-      vi.stubGlobal('sessionStorage', recordingStorage(storageWrites))
-      await steps(Object.assign(server, { storageWrites }))
+        beforeMount?.(server)
+
+        const storageWrites: string[] = []
+        vi.stubGlobal('localStorage', recordingStorage(storageWrites))
+        vi.stubGlobal('sessionStorage', recordingStorage(storageWrites))
+        await steps(Object.assign(server, { storageWrites }))
+      } finally {
+        stopWindow()
+      }
     },
   )
 }

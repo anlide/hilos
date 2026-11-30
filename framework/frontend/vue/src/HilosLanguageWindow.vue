@@ -15,21 +15,18 @@ window, and the pressed row carries the deferred spinner. On success the simple
 view closes and gives focus back to whoever opened it; the full one stays, so
 the next region can be pressed. A refusal keeps the window open with the
 server's words in it and the action's toast. The answer belongs to the opening
-that sent it: a window closed under a write — by a sign-in, a sign-out or
-impersonation, which close it because the choice was addressed to someone else,
-or by maintenance — and opened again is not closed by the late success. A
-hidden data-state marker tells tests whether the window has anything to draw
-yet. Bootstrap classes only, no CSS of its own (styling-rules.md). -->
+that sent it. Core closes the window when the session changes. A refusal that
+arrives after the window closes still reaches the person as a toast. A hidden
+data-state marker tells tests whether the window has anything to draw yet.
+Bootstrap classes only, no CSS of its own (styling-rules.md). -->
 <script setup lang="ts">
 import {
+  chooseInLanguageWindow,
   closeLanguageWindow,
   focusInitial,
-  hilosImpersonation,
   hilosLanguageWindowContent,
   hilosLanguageWindowView,
-  hilosSignedIn,
   LANGUAGE_WINDOW_COPY as COPY,
-  sendHilosLanguageChoice,
   showLanguageWindowView,
   type HilosLanguageChoice,
 } from '@hilos/core/base'
@@ -45,13 +42,19 @@ defineOptions({ name: 'HilosLanguageWindow' })
 
 const view = useSignal(hilosLanguageWindowView)
 const content = useSignal(hilosLanguageWindowContent)
-const signedIn = useSignal(hilosSignedIn)
-const impersonation = useSignal(hilosImpersonation)
 const action = useTrackedAction()
 const busy = computed(() => action.busy.value)
 const loading = computed(() => action.loading.value)
+const refusalIsCurrent = ref<(() => boolean) | null>(null)
+const showRefusal = computed(
+  () => view.value !== null && refusalIsCurrent.value?.() === true,
+)
 /** The data-id of the row whose write is out, the one its spinner stands on. */
 const submitted = ref<string | null>(null)
+let mounted = true
+onBeforeUnmount(() => {
+  mounted = false
+})
 
 const root = ref<HTMLElement>()
 const namePrefix = useId()
@@ -77,24 +80,6 @@ function focusDialog(): void {
     focusInitial(target, 'dialog')
   }
 }
-
-// An answer belongs to the opening that sent it. Closing and reopening while
-// the write is pending must not let its success close the new opening.
-let opening = 0
-watch(
-  view,
-  (next, previous) => {
-    if ((next === null) === (previous === null)) {
-      return
-    }
-    opening++
-    if (next !== null) {
-      action.clearError()
-    }
-  },
-  { flush: 'sync' },
-)
-onBeforeUnmount(() => opening++)
 
 /**
  * Whether the row's own write is out: the row is aria-busy.
@@ -123,22 +108,15 @@ function spinning(key: string): boolean {
  * @param key The row's data-id.
  */
 async function choose(choice: HilosLanguageChoice, key: string): Promise<void> {
-  if (
-    hilosLanguageWindowView.get() === null ||
-    action.busy.value ||
-    hilosImpersonation.get() !== null
-  ) {
-    return
-  }
-  const sentFrom = opening
+  if (busy.value) return
+  const submission = chooseInLanguageWindow(choice, () => mounted)
+  if (submission === null) return
+
   submitted.value = key
-  const success = await action.run(sendHilosLanguageChoice(choice))
-  if (
-    success &&
-    opening === sentFrom &&
-    hilosLanguageWindowView.get() === 'simple'
-  ) {
-    closeLanguageWindow()
+  refusalIsCurrent.value = submission.isCurrent
+  await action.run(submission.handle)
+  if (submission.isCurrent()) {
+    submitted.value = null
   }
 }
 
@@ -151,11 +129,6 @@ watch(view, async (next, previous) => {
   await nextTick()
   focusDialog()
 })
-
-// A sign-in, a sign-out or impersonation closes the open window: a guest's
-// choice and an account's are kept in different places, and a choice begun is
-// no longer addressed to the person in the tab.
-watch([signedIn, impersonation], () => closeLanguageWindow())
 
 // A live redraw can take away the row that held focus — a language or a region
 // switched off, the browser asking for others; focus stays in the window.
@@ -192,7 +165,8 @@ watch(content, async () => {
     <div ref="root" data-id="language-window">
       <HilosActionError
         :action="action"
-        details-title="Couldn't change language"
+        :suppressed="!showRefusal"
+        :details-title="COPY.refusalTitle"
       />
       <div
         data-id="hilos-language-window-state"
@@ -300,7 +274,7 @@ watch(content, async () => {
                     pending(`language-window-variant-${variant.localeCode}`) ||
                     undefined
                   "
-                  :title="`${variant.countryName ?? COPY.noRegion} · ${variant.localeCode}`"
+                  :title="variant.title"
                   :data-id="`language-window-variant-${variant.localeCode}`"
                   @click="
                     choose(
@@ -329,7 +303,7 @@ watch(content, async () => {
                     }"
                     >{{ variant.flag }}</span
                   >
-                  <span>{{ variant.countryName ?? COPY.noRegion }}</span>
+                  <span>{{ variant.label }}</span>
                   <span
                     v-if="
                       spinning(`language-window-variant-${variant.localeCode}`)

@@ -116,6 +116,8 @@ describe('languageMenu', () => {
       name: 'English',
       countryName: null,
       flag: '',
+      checked: true,
+      accessibleName: 'English',
       choice: { languageId: 1, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
@@ -124,6 +126,8 @@ describe('languageMenu', () => {
         name: 'Русский',
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        checked: false,
+        accessibleName: 'Русский, Ukraine',
         choice: { languageId: 2, localeId: 20 },
       },
       {
@@ -131,6 +135,8 @@ describe('languageMenu', () => {
         name: 'Deutsch',
         countryName: null,
         flag: '',
+        checked: false,
+        accessibleName: 'Deutsch',
         choice: { languageId: 3, localeId: null },
       },
     ])
@@ -150,6 +156,8 @@ describe('languageMenu', () => {
       name: 'English',
       countryName: 'United Kingdom',
       flag: '🇬🇧',
+      checked: true,
+      accessibleName: 'English, United Kingdom',
       choice: { languageId: 1, localeId: 11 },
     })
   })
@@ -164,6 +172,8 @@ describe('languageMenu', () => {
         name: 'Русский',
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        checked: false,
+        accessibleName: 'Русский, Ukraine',
         choice: { languageId: 2, localeId: 20 },
       },
     ])
@@ -179,6 +189,8 @@ describe('languageMenu', () => {
         name: 'Deutsch',
         countryName: null,
         flag: '',
+        checked: false,
+        accessibleName: 'Deutsch',
         choice: { languageId: 3, localeId: null },
       },
     ])
@@ -194,6 +206,8 @@ describe('languageMenu', () => {
         name: 'Deutsch',
         countryName: null,
         flag: '',
+        checked: false,
+        accessibleName: 'Deutsch',
         choice: { languageId: 3, localeId: null },
       },
     ])
@@ -245,6 +259,8 @@ describe('languageMenu', () => {
         name: 'en',
         countryName: null,
         flag: '',
+        checked: true,
+        accessibleName: 'en',
         choice: { languageId: 1, localeId: null },
       },
       suggestions: [],
@@ -264,6 +280,8 @@ describe('languageMenu', () => {
       name: 'it',
       countryName: null,
       flag: '',
+      checked: true,
+      accessibleName: 'it',
       choice: { languageId: 99, localeId: null },
     })
     expect(menu?.suggestions).toEqual([
@@ -272,6 +290,8 @@ describe('languageMenu', () => {
         name: 'Русский',
         countryName: 'Ukraine',
         flag: '🇺🇦',
+        checked: false,
+        accessibleName: 'Русский, Ukraine',
         choice: { languageId: 2, localeId: 20 },
       },
     ])
@@ -300,6 +320,19 @@ describe('languageMenu', () => {
       languageId: 1,
       localeId: null,
     })
+  })
+
+  it('keeps a region whose country has a code even when its name is missing', () => {
+    const unnamed = {
+      ...german,
+      locales: [{ ...german.locales[0], countryName: null }],
+    }
+    const row = resolveLanguageMenu(tabEnglish, [unnamed], ['de-DE'])
+      ?.suggestions[0]
+
+    expect(row?.accessibleName).toBe('Deutsch')
+    expect(row?.flag).toBe('🇩🇪')
+    expect(row?.choice).toEqual({ languageId: 3, localeId: 30 })
   })
 
   it('returns null when tab is null', () => {

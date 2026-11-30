@@ -10,6 +10,7 @@ import {
   ElementRef,
   Injector,
   afterNextRender,
+  computed,
   effect,
   inject,
   signal,
@@ -17,16 +18,13 @@ import {
   viewChild,
 } from '@angular/core'
 import {
+  chooseInLanguageWindow,
   closeLanguageWindow,
   focusInitial,
-  hilosImpersonation,
   hilosLanguageWindowContent,
   hilosLanguageWindowView,
-  hilosSignedIn,
   LANGUAGE_WINDOW_COPY,
-  sendHilosLanguageChoice,
   showLanguageWindowView,
-  subscribeSignal,
   type HilosLanguageChoice,
 } from '@hilos/core/base'
 
@@ -56,8 +54,8 @@ let languageWindowSeq = 0
           <fieldset class="m-0 p-0 border-0" [disabled]="modalBusy">
             <hilos-action-error
               [action]="action"
-              [suppressed]="suppressActionError()"
-              detailsTitle="Couldn't change language"
+              [suppressed]="!showRefusal()"
+              [detailsTitle]="copy.refusalTitle"
             />
             <div
               data-id="hilos-language-window-state"
@@ -166,11 +164,7 @@ let languageWindowSeq = 0
                                   variant.pressed ? 'true' : 'false'
                                 "
                                 [attr.aria-busy]="pending(key) || null"
-                                [title]="
-                                  (variant.countryName ?? copy.noRegion) +
-                                  ' · ' +
-                                  variant.localeCode
-                                "
+                                [title]="variant.title"
                                 [attr.data-id]="
                                   'language-window-variant-' +
                                   variant.localeCode
@@ -190,9 +184,7 @@ let languageWindowSeq = 0
                                     >{{ variant.flag }}</span
                                   >
                                 }
-                                <span>{{
-                                  variant.countryName ?? copy.noRegion
-                                }}</span>
+                                <span>{{ variant.label }}</span>
                                 @if (spinning(key)) {
                                   <span
                                     class="position-absolute top-50 start-0 translate-middle-y ms-2 spinner-border spinner-border-sm"
@@ -306,10 +298,12 @@ let languageWindowSeq = 0
 export class HilosLanguageWindow {
   protected readonly view = hilosSignal(hilosLanguageWindowView)
   protected readonly content = hilosSignal(hilosLanguageWindowContent)
-  private readonly signedIn = hilosSignal(hilosSignedIn)
-  private readonly impersonation = hilosSignal(hilosImpersonation)
   protected readonly action = createHilosTrackedAction()
-  protected readonly suppressActionError = signal(true)
+  // A close and reopen can land in the same render pass.
+  private readonly refusalIsCurrent = signal<(() => boolean) | null>(null)
+  protected readonly showRefusal = computed(
+    () => this.view() !== null && this.refusalIsCurrent()?.() === true,
+  )
   protected readonly busy = this.action.busy
   protected readonly copy = LANGUAGE_WINDOW_COPY
   protected readonly showView = showLanguageWindowView
@@ -318,42 +312,9 @@ export class HilosLanguageWindow {
   private readonly namePrefix = `hilos-language-window-${languageWindowSeq++}`
   private readonly windowBody = viewChild<ElementRef<HTMLElement>>('windowBody')
   private readonly injector = inject(Injector)
-  private opening = 0
+  private readonly destroyRef = inject(DestroyRef)
 
   constructor() {
-    // The reply can arrive between renders. Observe every open/close boundary
-    // synchronously, including a close and reopen in the same render pass.
-    let open = this.view() !== null
-    const stop = subscribeSignal(hilosLanguageWindowView, (view) => {
-      const next = view !== null
-      if (next === open) {
-        return
-      }
-      open = next
-      this.opening++
-      this.suppressActionError.set(true)
-      if (open) {
-        this.action.clearError()
-      }
-    })
-    inject(DestroyRef).onDestroy(() => {
-      stop()
-      this.opening++
-    })
-
-    let signedIn = this.signedIn()
-    let impersonation = this.impersonation()
-    effect(() => {
-      const nextSignedIn = this.signedIn()
-      const nextImpersonation = this.impersonation()
-      if (nextSignedIn === signedIn && nextImpersonation === impersonation) {
-        return
-      }
-      signedIn = nextSignedIn
-      impersonation = nextImpersonation
-      untracked(closeLanguageWindow)
-    })
-
     let previousView = this.view()
     effect(() => {
       const view = this.view()
@@ -388,24 +349,18 @@ export class HilosLanguageWindow {
     choice: HilosLanguageChoice,
     key: string,
   ): Promise<void> {
-    if (
-      hilosLanguageWindowView.get() === null ||
-      this.busy() ||
-      hilosImpersonation.get() !== null
-    ) {
-      return
-    }
+    if (this.busy()) return
+    const submission = chooseInLanguageWindow(
+      choice,
+      () => !this.destroyRef.destroyed,
+    )
+    if (submission === null) return
 
-    const sentFrom = this.opening
     this.submitted.set(key)
-    const success = await this.action.run(sendHilosLanguageChoice(choice))
-    if (this.opening !== sentFrom) {
-      return
-    }
-    if (!success) {
-      this.suppressActionError.set(false)
-    } else if (hilosLanguageWindowView.get() === 'simple') {
-      closeLanguageWindow()
+    this.refusalIsCurrent.set(submission.isCurrent)
+    await this.action.run(submission.handle)
+    if (submission.isCurrent()) {
+      this.submitted.set(null)
     }
   }
 

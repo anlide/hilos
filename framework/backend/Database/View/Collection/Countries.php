@@ -22,7 +22,6 @@ use Hilos\I18n\Catalog\BuiltInI18nCatalog;
 use Hilos\I18n\DTO\CountryCardSummary;
 use Hilos\I18n\DTO\CountryLocaleChoice;
 use Hilos\I18n\DTO\CountryOverviewTally;
-use Hilos\I18n\DefaultLanguage;
 
 /**
  * Countries support code strings and primary-id integers as offsets.
@@ -111,17 +110,15 @@ class Countries extends DbCollection
      * @throws DatabaseException When the language or country name lookup fails
      * @throws LogicException When collection classes are not configured
      * @throws InvalidArgumentException When a loaded object has the wrong type
+     * @throws ItemNotFoundException When the language disappears during lookup
      * @throws EnvException When the default language setting is absent
      * @throws EnvInvalidValueException When its configured code is unknown
      */
     public function nameInDefaultLanguage(int $countryId): ?string
     {
-        $defaultLanguageId = isset(Hilos::$db->languages[DefaultLanguage::code()])
-            ? Hilos::$db->languages[DefaultLanguage::code()]->id
-            : null;
-        $name = $defaultLanguageId === null ? null : Hilos::$db->countryNames->findBase($countryId, $defaultLanguageId)?->name;
+        $defaultLanguageId = Hilos::$db->languages->defaultLanguageId();
 
-        return $name === '' ? null : $name;
+        return $defaultLanguageId === null ? null : Hilos::$db->countryNames->labelOf($countryId, $defaultLanguageId);
     }
 
     /**

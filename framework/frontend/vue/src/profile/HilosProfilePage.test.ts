@@ -5,17 +5,12 @@
 // row (HIL-1434).
 import {
   ActionLifecycle,
-  bindAvailableLanguagesScope,
   bindImpersonation,
-  bindLanguageChoiceState,
   bindSessionScope,
   bindSignOut,
-  bindTabLanguageState,
   bindThemeState,
   bindTimeZoneState,
-  closeLanguageWindow,
   createSignal,
-  hilosAvailableLanguages,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
   HILOS_PROFILE_IDENTITIES_LIST,
   HILOS_PROFILE_ROOT_COPY,
@@ -24,20 +19,14 @@ import {
   readProfileRenameMemory,
   resolveHilosProfileSignInMethods,
   ScopeManager,
-  sessionUserId,
   setHilosThemePick,
-  SIGNAL_HANDSHAKE_RESPONSE,
-  SIGNAL_LANGUAGES_STATE,
-  type ActionLifecycleSource,
   type HilosConnection,
-  type HilosLanguageChoice,
   type HilosPageIdentity,
   type HilosProfileBinding,
   type HilosProfilePageContext,
   type HilosProfileRename,
   type HilosProfileSignInMethod,
   type HilosRouter,
-  type HilosTabLanguage,
   type PageRouteMatch,
   type ProjectSignal,
 } from '@hilos/core/base'
@@ -47,7 +36,7 @@ import { nextTick } from 'vue'
 
 import { registerProfileLanguageCases } from '../../../test-support/profileLanguageCases.js'
 import {
-  recordingStorage,
+  withProfileLanguageState,
   type WithProfileLanguage,
 } from '../../../test-support/profileLanguageFixtures.js'
 import {
@@ -361,24 +350,6 @@ function accountThemePage(binding: HilosProfileBinding = nameOnly()) {
 /** The profile page around the shared Language row cases. */
 const withProfileLanguage: WithProfileLanguage = async (steps) => {
   const { connection, scopes, wrapper } = accountThemePage()
-  const sendAction = vi.fn<
-    (action: string, data: unknown, requestId?: string) => boolean
-  >(() => true)
-  Object.assign(connection, { sendAction })
-  const storageWrites: string[] = []
-  vi.stubGlobal('localStorage', recordingStorage(storageWrites))
-  vi.stubGlobal('sessionStorage', recordingStorage(storageWrites))
-  const heard = connection as unknown as HilosConnection
-  const actions = new ActionLifecycle(heard as unknown as ActionLifecycleSource)
-  bindLanguageChoiceState(heard, actions)
-  bindTabLanguageState(heard)
-  bindAvailableLanguagesScope(
-    heard,
-    hilosAvailableLanguages,
-    sessionUserId(scopes),
-  )
-  hilosAvailableLanguages.clear()
-
   let destroyed = false
   const unmount = async (): Promise<void> => {
     if (destroyed) {
@@ -389,46 +360,30 @@ const withProfileLanguage: WithProfileLanguage = async (steps) => {
     await nextTick()
   }
 
-  try {
-    await steps({
-      root: wrapper.element,
-      server: {
-        sendAction,
-        storageWrites,
-        handshake(
-          choice: HilosLanguageChoice | null,
-          tabLanguage: HilosTabLanguage | null,
-        ): void {
-          connection.emit(SIGNAL_HANDSHAKE_RESPONSE, {
-            entities: { currentUser: { id: 1, name: 'Ann Lee' } },
-            data: { languageChoice: choice, tabLanguage },
-          })
-        },
-        languages(list): void {
-          connection.emit(SIGNAL_LANGUAGES_STATE, { languages: list })
-        },
-        impersonate(): void {
-          scopes.session.data.set('impersonatedBy', { type: 'user', id: 9 })
-        },
-      },
-      async update(change): Promise<void> {
-        change()
-        await nextTick()
-        await nextTick()
-      },
-      unmount,
-    })
-  } finally {
-    scopes.session.data.set('impersonatedBy', null)
-    // A repeat bind returns the tab and the choice to null. Release leaves
-    // the last answer, so the rows that do not bind a language stay as they are.
-    bindLanguageChoiceState(heard, actions)()
-    bindTabLanguageState(heard)()
-    hilosAvailableLanguages.clear()
-    closeLanguageWindow()
-    await unmount()
-    vi.unstubAllGlobals()
-  }
+  await withProfileLanguageState(
+    {
+      emit: connection.emit,
+      assignSendAction: (sendAction) =>
+        Object.assign(connection, { sendAction }),
+      scopes,
+    },
+    async (server) => {
+      try {
+        await steps({
+          root: wrapper.element,
+          server,
+          async update(change): Promise<void> {
+            change()
+            await nextTick()
+            await nextTick()
+          },
+          unmount,
+        })
+      } finally {
+        await unmount()
+      }
+    },
+  )
 }
 
 registerProfileLanguageCases(

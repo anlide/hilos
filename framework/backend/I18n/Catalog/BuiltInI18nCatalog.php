@@ -4510,21 +4510,7 @@ final class BuiltInI18nCatalog
             return null;
         }
 
-        $parts = explode('-', $code, 2);
-
-        return new LocaleDefinition(
-            code: $code,
-            languageCode: $parts[0],
-            countryCode: isset($parts[1]) ? strtolower($parts[1]) : null,
-            dateFormat: $row[self::KEY_DATE_FORMAT],
-            timeFormat: $row[self::KEY_TIME_FORMAT],
-            numberFormat: $row[self::KEY_NUMBER_FORMAT],
-            phoneFormat: $row[self::KEY_PHONE_FORMAT],
-            addressFormat: $row[self::KEY_ADDRESS_FORMAT],
-            measurementSystem: $row[self::KEY_MEASUREMENT_SYSTEM],
-            collation: $row[self::KEY_COLLATION],
-            firstWeekday: $row[self::KEY_FIRST_WEEKDAY],
-        );
+        return self::localeDefinition($code, $row);
     }
 
     /**
@@ -4569,20 +4555,7 @@ final class BuiltInI18nCatalog
     public static function locales(): iterable
     {
         foreach (self::LOCALES as $code => $row) {
-            $parts = explode('-', $code, 2);
-            yield new LocaleDefinition(
-                code: $code,
-                languageCode: $parts[0],
-                countryCode: isset($parts[1]) ? strtolower($parts[1]) : null,
-                dateFormat: $row[self::KEY_DATE_FORMAT],
-                timeFormat: $row[self::KEY_TIME_FORMAT],
-                numberFormat: $row[self::KEY_NUMBER_FORMAT],
-                phoneFormat: $row[self::KEY_PHONE_FORMAT],
-                addressFormat: $row[self::KEY_ADDRESS_FORMAT],
-                measurementSystem: $row[self::KEY_MEASUREMENT_SYSTEM],
-                collation: $row[self::KEY_COLLATION],
-                firstWeekday: $row[self::KEY_FIRST_WEEKDAY],
-            );
+            yield self::localeDefinition($code, $row);
         }
     }
 
@@ -4616,6 +4589,30 @@ final class BuiltInI18nCatalog
             self::LOCALES,
             self::DEFAULT_LOCALES,
             self::COUNTRY_NAMES,
+        );
+    }
+
+    /**
+     * @param string $code Canonical locale code
+     * @param array<string, string|int> $row Catalog values for the locale
+     * @return LocaleDefinition Locale and its display formats
+     */
+    private static function localeDefinition(string $code, array $row): LocaleDefinition
+    {
+        $parts = explode('-', $code, 2);
+
+        return new LocaleDefinition(
+            code: $code,
+            languageCode: $parts[0],
+            countryCode: isset($parts[1]) ? strtolower($parts[1]) : null,
+            dateFormat: $row[self::KEY_DATE_FORMAT],
+            timeFormat: $row[self::KEY_TIME_FORMAT],
+            numberFormat: $row[self::KEY_NUMBER_FORMAT],
+            phoneFormat: $row[self::KEY_PHONE_FORMAT],
+            addressFormat: $row[self::KEY_ADDRESS_FORMAT],
+            measurementSystem: $row[self::KEY_MEASUREMENT_SYSTEM],
+            collation: $row[self::KEY_COLLATION],
+            firstWeekday: $row[self::KEY_FIRST_WEEKDAY],
         );
     }
 }

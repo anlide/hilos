@@ -24,6 +24,7 @@ import {
 import {
   HILOS_I18N_LANGUAGE_DELETE_ACTION,
   HILOS_I18N_LANGUAGE_DELETE_COPY,
+  HILOS_I18N_LANGUAGE_CARD_COPY,
   HILOS_I18N_LANGUAGE_MARKS,
   HILOS_I18N_LANGUAGE_WINDOW_COPY,
   createHilosI18nLanguageCard,
@@ -275,8 +276,7 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
                   {{ current.nativeName }}
                 </dd>
                 <dd class="col-md-6 small text-body-secondary mb-0">
-                  How the language calls itself — this is how people see it in
-                  the language switcher.
+                  {{ cardCopy.nativeName }}
                 </dd>
               </div>
               <div class="row align-items-baseline g-2 py-2">
@@ -331,11 +331,7 @@ import { HilosI18nLanguageWindow } from './HilosI18nLanguageWindow.js'
                     class="small text-body-secondary"
                     data-id="language-card-availability-hint"
                   >
-                    {{
-                      current.enabled
-                        ? 'In the language switcher: people can choose it.'
-                        : 'Not in the language switcher: people do not see it.'
-                    }}
+                    {{ cardCopy.switcher(current.enabled) }}
                   </div>
                 </div>
                 <div>
@@ -430,6 +426,7 @@ export class HilosI18nLanguagePage {
 
   protected readonly page = HilosPages.I18N_LANGUAGE
   protected readonly copy = HILOS_I18N_LANGUAGE_WINDOW_COPY
+  protected readonly cardCopy = HILOS_I18N_LANGUAGE_CARD_COPY
   protected readonly deleteCopy = HILOS_I18N_LANGUAGE_DELETE_COPY
   protected readonly deleteAction = HILOS_I18N_LANGUAGE_DELETE_ACTION
   protected readonly marks = HILOS_I18N_LANGUAGE_MARKS

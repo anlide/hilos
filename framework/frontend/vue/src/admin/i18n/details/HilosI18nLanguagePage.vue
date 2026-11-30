@@ -2,6 +2,7 @@
 browser datum for both the initial view and live updates. -->
 <script setup lang="ts">
 import {
+  HILOS_I18N_LANGUAGE_CARD_COPY as cardCopy,
   createHilosI18nLanguageCard,
   HILOS_I18N_LANGUAGE_MARKS,
   createHilosI18nLanguageCardWindow,
@@ -322,10 +323,9 @@ const deleted = (): void => {
           <dt class="col-sm-4">Native name</dt>
           <dd class="col-sm-8">
             <span data-id="language-card-name">{{ card.nativeName }}</span>
-            <span class="d-block small text-body-secondary"
-              >How the language calls itself — this is how people see it in the
-              language switcher.</span
-            >
+            <span class="d-block small text-body-secondary">{{
+              cardCopy.nativeName
+            }}</span>
           </dd>
           <dt class="col-sm-4">
             <label for="language-card-rtl">Writing direction</label>
@@ -366,11 +366,7 @@ const deleted = (): void => {
               <span
                 class="d-block small text-body-secondary"
                 data-id="language-card-availability-hint"
-                >{{
-                  card.enabled
-                    ? 'In the language switcher: people can choose it.'
-                    : 'Not in the language switcher: people do not see it.'
-                }}</span
+                >{{ cardCopy.switcher(card.enabled) }}</span
               >
               <div class="mt-2">
                 <HilosI18nLanguageSwitchOff

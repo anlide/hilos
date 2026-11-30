@@ -56,7 +56,7 @@ use Hilos\Auth\Library\DTO\LanguageChoiceActionDTO;
 use Hilos\Auth\Library\DTO\ThemeAdoptActionDTO;
 use Hilos\Auth\Library\DTO\ThemePickActionDTO;
 use Hilos\Auth\Library\DTO\TimeZonePickActionDTO;
-use Hilos\I18n\AccountLanguageChoice;
+use Hilos\I18n\LanguageChoiceAvailability;
 use Hilos\Auth\Library\DTO\AuthOtherSessionsEndSignalData;
 use Hilos\Auth\Library\DTO\AuthPasswordChangedSignalData;
 use Hilos\Auth\Library\DTO\AuthRecoveryGrantedSignalData;
@@ -776,9 +776,6 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
 
     /** Refusal of a language choice without the caller's current signed-in session. */
     private const string LANGUAGE_CHOICE_SESSION_REFUSAL = 'Language choice requires your current signed-in session';
-
-    /** Refusal of a language choice when I18N is not enabled. */
-    private const string LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL = AccountLanguageChoice::UNAVAILABLE_REFUSAL;
 
     /**
      * Action name of the dispatch running right now, or null outside one.
@@ -3750,7 +3747,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
     private function chooseLanguage(string $acceptKey, LanguageChoiceActionDTO $dto): void
     {
         if (!Hilos::hasFeature(HilosFeature::I18N)) {
-            throw new ValidationException(self::LANGUAGE_CHOICE_UNAVAILABLE_REFUSAL);
+            throw new ValidationException(LanguageChoiceAvailability::UNAVAILABLE_REFUSAL);
         }
 
         $connection = Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey);

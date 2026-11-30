@@ -695,6 +695,18 @@ const tabRussian: HilosTabLanguage = {
   languageCode: 'ru',
 }
 
+const tabEnglishGb: HilosTabLanguage = {
+  ...tabEnglish,
+  localeId: 11,
+  localeCode: 'en-GB',
+}
+
+const tabRussianUkraine: HilosTabLanguage = {
+  ...tabRussian,
+  localeId: 21,
+  localeCode: 'ru-UA',
+}
+
 const tabMissing: HilosTabLanguage = {
   ...tabEnglish,
   languageId: 99,
@@ -747,7 +759,7 @@ describe('profile language line', () => {
     expect(
       resolveProfileLanguage(
         { languageId: 1, localeId: 11 },
-        tabEnglish,
+        tabEnglishGb,
         profileLanguages,
       ),
     ).toEqual({
@@ -759,7 +771,7 @@ describe('profile language line', () => {
     expect(
       resolveProfileLanguage(
         { languageId: 2, localeId: null },
-        tabEnglish,
+        tabRussian,
         profileLanguages,
       ),
     ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
@@ -767,7 +779,7 @@ describe('profile language line', () => {
     expect(
       resolveProfileLanguage(
         { languageId: 2, localeId: 20 },
-        tabEnglish,
+        tabRussian,
         profileLanguages,
       ),
     ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
@@ -793,7 +805,7 @@ describe('profile language line', () => {
     expect(
       resolveProfileLanguage(
         { languageId: 2, localeId: 99 },
-        tabEnglish,
+        tabRussian,
         profileLanguages,
       ),
     ).toEqual({ name: 'Русский', languageCode: 'ru', detail: null })
@@ -814,6 +826,17 @@ describe('profile language line', () => {
       languageCode: 'de',
       detail: 'automatic',
     })
+  })
+
+  it("shows the address's language as automatic when a different language is stored", () => {
+    const german = { id: 3, code: 'de', nativeName: 'Deutsch', locales: [] }
+    expect(
+      resolveProfileLanguage(
+        { languageId: 1, localeId: 11 },
+        { ...tabEnglish, languageId: 3, languageCode: 'de' },
+        [...profileLanguages, german],
+      ),
+    ).toEqual({ name: 'Deutsch', languageCode: 'de', detail: 'automatic' })
   })
 
   it('follows the choice, the tab, and the list live', () => {
@@ -840,14 +863,22 @@ describe('profile language line', () => {
       expect(store.language.get()).toBeNull()
 
       hilosAvailableLanguages.ingest(profileLanguages)
-      emitLanguageFrame(connection, { languageId: 1, localeId: 11 }, tabEnglish)
+      emitLanguageFrame(
+        connection,
+        { languageId: 1, localeId: 11 },
+        tabEnglishGb,
+      )
       expect(store.language.get()).toEqual({
         name: 'English',
         languageCode: 'en',
         detail: 'United Kingdom',
       })
 
-      emitLanguageFrame(connection, { languageId: 2, localeId: 21 }, tabEnglish)
+      emitLanguageFrame(
+        connection,
+        { languageId: 2, localeId: 21 },
+        tabRussianUkraine,
+      )
       expect(store.language.get()).toEqual({
         name: 'Русский',
         languageCode: 'ru',
@@ -891,12 +922,14 @@ describe('profile language line', () => {
           languageCode: 'en',
           detail: 'United Kingdom',
         },
+        { name: 'English', languageCode: 'en', detail: 'automatic' },
         {
           name: 'Русский',
           languageCode: 'ru',
           detail: 'Ukraine',
         },
         { name: 'Русский', languageCode: 'ru', detail: null },
+        { name: 'Русский', languageCode: 'ru', detail: 'automatic' },
         {
           name: 'English',
           languageCode: 'en',

@@ -725,8 +725,7 @@ The project:
 - registers the `ip_country` directory with `registerIpCountryDirectory()` in
   its `FsContext::configure()` (HIL-2310, [filesystem.md](filesystem.md#node-or-cluster));
 - registers a thin subclass of `AbstractHilosLanguagesGroup` in `Hilos::GROUPS`
-  with `I18nLibraryAgent` as its subscription owner and passes `i18n: true` to
-  `bootHilos`.
+  with `I18nLibraryAgent` as its subscription owner.
 
 `I18nFeature` declares the group requirement, and `FeatureActivationValidator`
 checks it at startup.
@@ -833,7 +832,8 @@ up the mockup installation (`I18N_EXAMPLE_INSTALLATION`) for a single test,
 arms reverse-order teardown, and refuses if any required address is already occupied.
 Follow [Feature Declaration](../app-topology.md) and the
 [activation recipe](admin-feature-scaffold.md).
-Eight demos register `hilos_languages` and pass `i18n: true` to `bootHilos`.
+Eight demos register `hilos_languages`. The browser joins when the current
+socket's handshake response names a tab language.
 They are `chat`, `binance-btc-tracker`, `ecommerce-shop`, `file-gallery-manager`,
 `tasks`, `online-testing`, `polls` and `preferans`.
 

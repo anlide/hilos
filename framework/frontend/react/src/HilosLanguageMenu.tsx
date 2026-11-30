@@ -346,21 +346,15 @@ export function HilosLanguageMenu() {
           onKeyDown={onMenuKeydown}
         >
           {rows.map((row) => {
-            const current = row.languageCode === menuModel.current.languageCode
-
             return (
               <button
                 key={row.languageCode}
                 ref={rememberFocusedRow}
                 type="button"
-                className={`dropdown-item d-flex align-items-center gap-2${current ? ' active' : ''}`}
+                className={`dropdown-item d-flex align-items-center gap-2${row.checked ? ' active' : ''}`}
                 role="menuitemradio"
-                aria-checked={current}
-                aria-label={
-                  row.countryName
-                    ? `${row.name}, ${row.countryName}`
-                    : undefined
-                }
+                aria-checked={row.checked}
+                aria-label={row.accessibleName}
                 disabled={busy || unavailable}
                 aria-describedby={
                   unavailable ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
@@ -380,7 +374,9 @@ export function HilosLanguageMenu() {
                 {row.countryName && (
                   <span className="visually-hidden">, {row.countryName}</span>
                 )}
-                {current && <i className="bi bi-check2" aria-hidden="true" />}
+                {row.checked && (
+                  <i className="bi bi-check2" aria-hidden="true" />
+                )}
               </button>
             )
           })}

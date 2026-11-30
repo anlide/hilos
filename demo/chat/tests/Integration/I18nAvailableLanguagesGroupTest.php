@@ -123,8 +123,8 @@ final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
                     self::localeRow('ru', null, null),
                     self::localeRow('ru-IT', 'it', 'belgium'),
                     self::localeRow('ru-US', 'us', 'Belgium'),
-                    self::localeRow('ru-CA', 'ca', 'ca'),
-                    self::localeRow('ru-GB', 'gb', 'gb'),
+                    self::localeRow('ru-CA', 'ca', 'CA'),
+                    self::localeRow('ru-GB', 'gb', 'GB'),
                 ]),
             ]],
         ], $response->data->toArray());

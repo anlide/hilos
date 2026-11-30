@@ -7,6 +7,11 @@ import {
   LANGUAGES_GROUP,
   SIGNAL_LANGUAGES_STATE,
 } from '../../src/language/availableLanguages.js'
+import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import {
+  bindTabLanguageState,
+  type HilosTabLanguage,
+} from '../../src/language/tabLanguageState.js'
 import { NOTIFICATION_GROUP } from '../../src/notifications/notificationCenter.js'
 import {
   SIGNAL_HANDSHAKE_RESPONSE,
@@ -85,10 +90,23 @@ class TestSocket implements WebSocketLike {
   }
 }
 
-function answerSession(socket: TestSocket, userId: number | null = null): void {
+const tabEnglish: HilosTabLanguage = {
+  languageId: english.id,
+  languageCode: english.code,
+  rtl: false,
+  localeId: null,
+  localeCode: null,
+  formats: HILOS_DEFAULT_READER_FORMATS,
+}
+
+function answerSession(
+  socket: TestSocket,
+  userId: number | null = null,
+  tabLanguage: HilosTabLanguage | null = tabEnglish,
+): void {
   socket.message(SIGNAL_HANDSHAKE_RESPONSE, {
     entities: { currentUser: userId === null ? null : { id: userId } },
-    data: { accessLossReason: null },
+    data: { accessLossReason: null, tabLanguage },
   })
 }
 
@@ -115,9 +133,13 @@ describe('available languages', () => {
         .mockReturnValueOnce(socket)
         .mockReturnValueOnce(nextSocket),
     })
-    closeConnection = () => connection.close()
     const scopes = new ScopeManager()
     bindSessionScope(connection, scopes)
+    const releaseTab = bindTabLanguageState(connection)
+    closeConnection = () => {
+      releaseTab()
+      connection.close()
+    }
     const store = createHilosAvailableLanguagesStore()
     bindAvailableLanguagesScope(connection, store, sessionUserId(scopes))
     connection.connect()
@@ -222,14 +244,33 @@ describe('available languages', () => {
     expect(nextSocket.joins()).toEqual([])
     expect(store.languages.get()).toEqual([english])
 
-    answerSession(nextSocket)
+    answerSession(nextSocket, 42, null)
+    expect(nextSocket.joins()).toEqual([])
+    expect(store.languages.get()).toEqual([english])
+
+    answerSession(nextSocket, 42)
     expect(nextSocket.joins()).toEqual([join])
+  })
+
+  it('waits for a tab language when the default language has no row yet', () => {
+    const { socket } = boot()
+    socket.open()
+    answerSession(socket, null, null)
+    answerSession(socket, 42, null)
+    expect(socket.joins()).toEqual([])
+
+    answerSession(socket, 42)
+    expect(socket.joins()).toEqual([join])
   })
 
   it('joins again after protected mode releases the connection', () => {
     const { socket, store } = joinAsGuest()
     socket.message(SIGNAL_LANGUAGES_STATE, { languages: [english] })
 
+    socket.message(SIGNAL_HANDSHAKE_RESPONSE, {
+      entities: { currentUser: null },
+      data: { accessLossReason: null },
+    })
     socket.message(SIGNAL_TYPE_PROTECTED_MODE, {
       active: true,
       operation: 'restore',

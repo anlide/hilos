@@ -30,8 +30,6 @@ use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Exception\View\CollectionNotManualException;
-use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\Country as ObjectCountry;
 use Hilos\Database\Object\Item\CountryName as ObjectCountryName;
 use Hilos\Database\Object\Item\Language as ObjectLanguage;
@@ -42,7 +40,6 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\I18n\Catalog\BuiltInI18nCatalog;
-use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\DTO\CountryLocaleChoice;
 
 /**
@@ -268,7 +265,7 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
         $country = Hilos::$db->countries[$id];
 
         return $this->containsRowInMemory(
-            [$this->rowForCountry($country, $this->defaultLanguageId())->toArray()],
+            [$this->rowForCountry($country, Hilos::$db->languages->defaultLanguageId())->toArray()],
             (string) $country->id,
             $this->scopeSearch($query),
         );
@@ -287,8 +284,6 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
      * @throws InvalidArgumentException When a loaded row has the wrong type
      * @throws EnvException When the default language setting is absent
      * @throws EnvInvalidValueException When its configured code is unknown
-     * @throws ObjectGetIdStringNotImplementedException When a matched name cannot name its id
-     * @throws CollectionNotManualException When a name collection refuses a matched item
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
      * @throws InvalidFormatException When a projected ID is not positive
@@ -296,8 +291,8 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
-        $defaultLanguageId = $this->defaultLanguageId();
-        $baseNames = $this->baseNames($defaultLanguageId);
+        $defaultLanguageId = Hilos::$db->languages->defaultLanguageId();
+        $baseNames = $defaultLanguageId === null ? [] : Hilos::$db->countryNames->baseNamesInLanguage($defaultLanguageId);
         $result = Hilos::$db->countries->queryPageItems(new TableQueryDTO());
 
         return $this->filterInMemory(
@@ -367,7 +362,7 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
         return $this->mutation(
             $change->mutationType,
             (string) $country->id,
-            $this->rowForCountry($country, $this->defaultLanguageId()),
+            $this->rowForCountry($country, Hilos::$db->languages->defaultLanguageId()),
         );
     }
 
@@ -399,7 +394,7 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
         return $this->mutation(
             TableMutationType::Update,
             (string) $country->id,
-            $this->rowForCountry($country, $this->defaultLanguageId()),
+            $this->rowForCountry($country, Hilos::$db->languages->defaultLanguageId()),
         );
     }
 
@@ -431,7 +426,7 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
         return $this->mutation(
             TableMutationType::Update,
             (string) $country->id,
-            $this->rowForCountry($country, $this->defaultLanguageId()),
+            $this->rowForCountry($country, Hilos::$db->languages->defaultLanguageId()),
         );
     }
 
@@ -519,52 +514,7 @@ final class HilosI18nCountriesTable extends TableDefinition implements ViewportT
             return null;
         }
 
-        $name = Hilos::$db->countryNames->findBase($country->id, $defaultLanguageId)?->name;
-
-        return $name === '' ? null : $name;
-    }
-
-    /**
-     * @param ?int $defaultLanguageId Id of the installation default language
-     * @return array<int, string> Non-empty base names in that language, by country id
-     * @throws DatabaseException When the names cannot be read
-     * @throws LogicException When a collection is not configured
-     * @throws InvalidArgumentException When a loaded name has the wrong type
-     * @throws ObjectGetIdStringNotImplementedException When a matched name cannot name its id
-     * @throws CollectionNotManualException When the name collection refuses a matched item
-     */
-    private function baseNames(?int $defaultLanguageId): array
-    {
-        if ($defaultLanguageId === null) {
-            return [];
-        }
-
-        $names = [];
-        foreach (Hilos::$db->countryNames->whereColumnIs(ObjectCountryName::languageId, $defaultLanguageId) as $countryName) {
-            if ($countryName->localeId !== null || $countryName->name === '') {
-                continue;
-            }
-            $names[$countryName->countryId] = $countryName->name;
-        }
-
-        return $names;
-    }
-
-    /**
-     * @return ?int Id of the installation default language, or null when that language has no row
-     * @throws DatabaseException When the language cannot be read
-     * @throws LogicException When the language collection is not configured
-     * @throws InvalidArgumentException When a loaded language has the wrong type
-     * @throws EnvException When the default language setting is absent
-     * @throws EnvInvalidValueException When its configured code is unknown
-     */
-    private function defaultLanguageId(): ?int
-    {
-        if (!isset(Hilos::$db->languages[DefaultLanguage::code()])) {
-            return null;
-        }
-
-        return Hilos::$db->languages[DefaultLanguage::code()]->id;
+        return Hilos::$db->countryNames->labelOf($country->id, $defaultLanguageId);
     }
 
     /**

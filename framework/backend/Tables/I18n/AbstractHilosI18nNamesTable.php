@@ -32,7 +32,6 @@ use Hilos\Database\View\Item\Language as DbLanguage;
 use Hilos\Database\View\Item\LanguageName;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\I18n\DefaultLanguage;
 
 /**
  * One table of names on two places of the i18n section: the names of a language and the names of a country (HIL-1477).
@@ -231,7 +230,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
         }
         $language = $this->rowLanguage($rowKey, $subjectId);
 
-        return $language === null ? null : $this->rowFor($subjectId, $language, $this->defaultLanguageId());
+        return $language === null ? null : $this->rowFor($subjectId, $language, Hilos::$db->languages->defaultLanguageId());
     }
 
     /**
@@ -367,7 +366,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
         $subjectId = $this->subjectIdOf($query);
         $rows = [];
         if ($subjectId !== null) {
-            $defaultLanguageId = $this->defaultLanguageId();
+            $defaultLanguageId = Hilos::$db->languages->defaultLanguageId();
             foreach ($this->languagesByCode() as $language) {
                 if (!$this->excludesRowLanguage($subjectId, (int) $language->id)) {
                     $rows[] = $this->rowFor($subjectId, $language, $defaultLanguageId)->toArray();
@@ -456,8 +455,9 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
         $language = Hilos::$db->languages[$languageId];
 
         $type = $change->mutationType === TableMutationType::Create ? TableMutationType::Create : TableMutationType::Update;
+        $row = $this->rowFor($subjectId, $language, Hilos::$db->languages->defaultLanguageId());
 
-        return [$this->mutation($type, (string) $language->id, $this->rowFor($subjectId, $language, $this->defaultLanguageId()))];
+        return [$this->mutation($type, (string) $language->id, $row)];
     }
 
     /**
@@ -471,7 +471,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
     private function rowUpdates(int $subjectId, array $languageIds): array
     {
         $mutations = [];
-        $defaultLanguageId = $languageIds === [] ? null : $this->defaultLanguageId();
+        $defaultLanguageId = $languageIds === [] ? null : Hilos::$db->languages->defaultLanguageId();
         foreach ($languageIds as $languageId) {
             if (isset(Hilos::$db->languages[$languageId]) && !$this->excludesRowLanguage($subjectId, $languageId)) {
                 $language = Hilos::$db->languages[$languageId];
@@ -507,7 +507,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
         $localeId = isset(Hilos::$db->countryNames[(int) $change->sourceId])
             ? Hilos::$db->countryNames[(int) $change->sourceId]->localeId
             : self::rowId($change->row, ObjectCountryName::localeId);
-        if ($countryId === null || $localeId !== null || $languageId === null || $languageId !== $this->defaultLanguageId()) {
+        if ($countryId === null || $localeId !== null || $languageId === null || $languageId !== Hilos::$db->languages->defaultLanguageId()) {
             return [];
         }
 
@@ -571,6 +571,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
     private function corrections(int $subjectId, int $languageId, ?int $defaultLanguageId): array
     {
         $overrides = $this->overrideNames($subjectId, $languageId);
+        $countryNames = $defaultLanguageId === null ? [] : Hilos::$db->countryNames->baseNamesInLanguage($defaultLanguageId);
         $corrections = [];
         foreach (Hilos::$db->locales->whereColumnIs(ObjectLocale::languageId, $languageId) as $locale) {
             if ($locale->countryId === null || !isset(Hilos::$db->countries[$locale->countryId])) {
@@ -585,9 +586,7 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
                 HilosI18nNameTableRow::nameId => $override?->id,
                 HilosI18nNameTableRow::localeCode => $locale->code,
                 HilosI18nNameTableRow::countryCode => $country->code,
-                HilosI18nNameTableRow::countryName => $defaultLanguageId === null
-                    ? null
-                    : Hilos::$db->countryNames->findBase((int) $country->id, $defaultLanguageId)?->name,
+                HilosI18nNameTableRow::countryName => $countryNames[$country->id] ?? null,
                 HilosI18nNameTableRow::name => $override?->name,
             ];
         }
@@ -614,20 +613,5 @@ abstract class AbstractHilosI18nNamesTable extends TableDefinition implements Wi
         usort($languages, static fn(DbLanguage $left, DbLanguage $right): int => strcmp($left->code, $right->code));
 
         return $languages;
-    }
-
-    /**
-     * Finds the stored default language, whose names label the countries of the corrections.
-     *
-     * @return ?int Primary id of the default language, or null when it is not stored yet
-     * @throws HilosException When the environment or the languages cannot be read
-     */
-    private function defaultLanguageId(): ?int
-    {
-        if (!isset(Hilos::$db->languages[DefaultLanguage::code()])) {
-            return null;
-        }
-
-        return Hilos::$db->languages[DefaultLanguage::code()]->id;
     }
 }

@@ -12,6 +12,7 @@ use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Exception\View\CollectionNotFoundException;
 use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\I18n\DTO\AvailableLanguagesSignalData;
 
 /**
@@ -43,6 +44,7 @@ abstract class AbstractHilosLanguagesGroup extends AbstractGroup
      * @throws CollectionNotFoundException When a reference collection is missing
      * @throws DbCollectionNotReadableException When a reference collection is unreadable
      * @throws ItemNotFoundException When a required reference row is missing
+     * @throws HilosException When a locale's language or country cannot be read
      */
     protected function buildGroupPayload(array $params): AvailableLanguagesSignalData
     {

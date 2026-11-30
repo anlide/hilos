@@ -1,5 +1,6 @@
 import { useContext, useMemo, useState } from 'react'
 import {
+  HILOS_I18N_LANGUAGE_CARD_COPY,
   createHilosI18nLanguageCard,
   createHilosI18nLanguageCardWindow,
   HILOS_I18N_LANGUAGE_WINDOW_COPY,
@@ -332,8 +333,7 @@ function LanguageCard({ context }: HilosI18nLanguagePageProps) {
               <dd className="col-sm-8">
                 <span data-id="language-card-name">{card.nativeName}</span>
                 <span className="d-block small text-body-secondary">
-                  How the language calls itself — this is how people see it in
-                  the language switcher.
+                  {HILOS_I18N_LANGUAGE_CARD_COPY.nativeName}
                 </span>
               </dd>
               <dt className="col-sm-4">
@@ -377,9 +377,7 @@ function LanguageCard({ context }: HilosI18nLanguagePageProps) {
                     className="d-block small text-body-secondary"
                     data-id="language-card-availability-hint"
                   >
-                    {card.enabled
-                      ? 'In the language switcher: people can choose it.'
-                      : 'Not in the language switcher: people do not see it.'}
+                    {HILOS_I18N_LANGUAGE_CARD_COPY.switcher(card.enabled)}
                   </span>
                   <div className="mt-2">
                     <HilosI18nLanguageSwitchOff context={context} card={card} />

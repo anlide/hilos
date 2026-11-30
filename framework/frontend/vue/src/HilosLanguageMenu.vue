@@ -316,11 +316,9 @@ onBeforeUnmount(() => {
         type="button"
         class="dropdown-item d-flex align-items-center gap-2"
         role="menuitemradio"
-        :aria-checked="row.languageCode === menuModel.current.languageCode"
-        :aria-label="
-          row.countryName ? `${row.name}, ${row.countryName}` : undefined
-        "
-        :class="{ active: row.languageCode === menuModel.current.languageCode }"
+        :aria-checked="row.checked"
+        :aria-label="row.accessibleName"
+        :class="{ active: row.checked }"
         :disabled="busy || unavailable"
         :aria-describedby="
           unavailable ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
@@ -335,11 +333,7 @@ onBeforeUnmount(() => {
         ><span v-if="row.countryName" class="visually-hidden"
           >, {{ row.countryName }}</span
         >
-        <i
-          v-if="row.languageCode === menuModel.current.languageCode"
-          class="bi bi-check2"
-          aria-hidden="true"
-        ></i>
+        <i v-if="row.checked" class="bi bi-check2" aria-hidden="true"></i>
       </button>
       <hr class="dropdown-divider" role="separator" />
       <button

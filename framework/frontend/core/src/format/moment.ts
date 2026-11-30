@@ -9,7 +9,7 @@
 // formats by the browser's locale: the formats come from the server, which reads
 // the browser's languages only on the two ladders
 // (docs/agents/architecture/time-zones.md, language-and-region.md).
-import { type HilosLocaleFormats } from '../language/tabLanguageState.js'
+import { type HilosLocaleFormats } from '../language/localeFormats.js'
 import { offsetMs } from '../session/serverClock.js'
 import { usableTimeZone } from '../timeZone/timeZoneRule.js'
 import { hilosTimeZone } from '../timeZone/timeZoneState.js'
@@ -22,6 +22,8 @@ import {
   READER_TOMORROW,
   READER_WEEKDAY_NAMES,
   READER_YESTERDAY,
+  writeMonthYear,
+  writeYear,
 } from './readerWords.js'
 
 /** Options for presenting an absolute moment in the effective reader's zone. */
@@ -61,7 +63,6 @@ interface LocalMoment extends LocalDay {
 const DATE_TOKENS = /YYYY|MM|DD/gu
 const TIME_TOKENS = /HH|hh|mm|ss|SSS|a/gu
 const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/u
-const YEAR_DIGITS = 4
 const PART_DIGITS = 2
 const HALF_DAY_HOURS = 12
 const DAYS_PER_WEEK = 7
@@ -196,17 +197,6 @@ function dayOrdinal(local: LocalDay): number {
  */
 function pad(value: number): string {
   return String(value).padStart(PART_DIGITS, '0')
-}
-
-/**
- * A year as YYYY: four digits at least, a minus before years before 1 BC.
- *
- * @param year The astronomical year.
- */
-function writeYear(year: number): string {
-  const digits = String(Math.abs(year)).padStart(YEAR_DIGITS, '0')
-
-  return year < 0 ? `-${digits}` : digits
 }
 
 /**
@@ -430,7 +420,7 @@ function formatInTimeZone(
             )) ?? writeDate(formats.date, local)
       break
     case 'monthYear':
-      text = `${READER_MONTH_NAMES[local.month - 1]} ${writeYear(local.year)}`
+      text = writeMonthYear(READER_MONTH_NAMES[local.month - 1], local.year)
       break
     case 'weekday':
       text =
