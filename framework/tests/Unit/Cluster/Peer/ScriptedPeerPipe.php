@@ -1,0 +1,145 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use InvalidArgumentException;
+
+/** A duplex peer connection whose writes and cuts are driven by the test. */
+final class ScriptedPeerPipe
+{
+    public const int DEFAULT_CAPACITY_BYTES = 65536;
+
+    private readonly ScriptedPeerTransport $dialer;
+    private readonly ScriptedPeerTransport $acceptor;
+    private bool $cut = false;
+    /** @var list<Closure(): void> Observers in registration order */
+    private array $cutObservers = [];
+
+    /**
+     * @param string $dialerNodeId Node opening the connection
+     * @param string $acceptorNodeId Node accepting the connection
+     * @param int $capacityBytes Unread byte allowance per direction
+     */
+    public function __construct(
+        private readonly string $dialerNodeId,
+        private readonly string $acceptorNodeId,
+        int $capacityBytes = self::DEFAULT_CAPACITY_BYTES,
+    ) {
+        if ($dialerNodeId === $acceptorNodeId) {
+            throw new InvalidArgumentException('The two pipe ends need distinct node IDs');
+        }
+        if ($capacityBytes < 0) {
+            throw new InvalidArgumentException('Pipe capacity cannot be negative');
+        }
+        $this->dialer = new ScriptedPeerTransport($this, $dialerNodeId, $acceptorNodeId, $capacityBytes);
+        $this->acceptor = new ScriptedPeerTransport($this, $acceptorNodeId, $dialerNodeId, $capacityBytes);
+    }
+
+    /** @return ScriptedPeerTransport Dialer's handle for both socket and transport */
+    public function dialerEnd(): ScriptedPeerTransport
+    {
+        return $this->dialer;
+    }
+
+    /** @return ScriptedPeerTransport Acceptor's handle for both socket and transport */
+    public function acceptorEnd(): ScriptedPeerTransport
+    {
+        return $this->acceptor;
+    }
+
+    /** @param string $fromNodeId Sender whose subsequent writes stay in flight */
+    public function hold(string $fromNodeId): void
+    {
+        $this->receiverFor($fromNodeId)->holdIncoming();
+    }
+
+    /** @param string $fromNodeId Sender whose held bytes become readable */
+    public function release(string $fromNodeId): void
+    {
+        $this->receiverFor($fromNodeId)->releaseIncoming();
+    }
+
+    /**
+     * @param string $fromNodeId Sender whose frames to count
+     * @param int $frames Absolute frame number, including handshake frames
+     */
+    public function cutAfter(string $fromNodeId, int $frames): void
+    {
+        $this->receiverFor($fromNodeId)->cutAfterFrame($frames);
+    }
+
+    /**
+     * @param string $fromNodeId Sender whose frames to inspect
+     * @param string $frameType Wire type of the frame that triggers the cut
+     */
+    public function cutAfterFirst(string $fromNodeId, string $frameType): void
+    {
+        $this->receiverFor($fromNodeId)->cutOnFrameType($frameType);
+    }
+
+    /** Both readers may drain the bytes that reached them before the cut. */
+    public function cut(): void
+    {
+        if ($this->cut) {
+            return;
+        }
+        $this->cut = true;
+        $this->dialer->discardHeld();
+        $this->acceptor->discardHeld();
+        foreach ($this->cutObservers as $observer) {
+            $observer();
+        }
+        $this->cutObservers = [];
+    }
+
+    /**
+     * @internal Orders the network's cut and link-drop entries.
+     * @param Closure(): void $observer Runs once the pipe is cut, immediately if it already was
+     */
+    public function afterCut(Closure $observer): void
+    {
+        if ($this->cut) {
+            $observer();
+        } else {
+            $this->cutObservers[] = $observer;
+        }
+    }
+
+    /** @return bool Whether the connection has stopped accepting bytes */
+    public function isCut(): bool
+    {
+        return $this->cut;
+    }
+
+    /**
+     * @param string $fromNodeId Sender of the frames
+     * @return list<string> Frames whose terminating LF was read, without the LF
+     */
+    public function deliveredFrames(string $fromNodeId): array
+    {
+        return $this->receiverFor($fromNodeId)->deliveredFrames;
+    }
+
+    /** @return int Bytes admitted into either direction plus bytes actually read back */
+    public function movedBytes(): int
+    {
+        return $this->dialer->movedBytes + $this->acceptor->movedBytes;
+    }
+
+    /**
+     * @internal Routes transport writes and the test's controls to the same incoming stream.
+     * @param string $fromNodeId Sender of the bytes
+     * @return ScriptedPeerTransport End that receives the bytes
+     */
+    public function receiverFor(string $fromNodeId): ScriptedPeerTransport
+    {
+        return match ($fromNodeId) {
+            $this->dialerNodeId => $this->acceptor,
+            $this->acceptorNodeId => $this->dialer,
+            default => throw new InvalidArgumentException("Unknown pipe sender '{$fromNodeId}'"),
+        };
+    }
+}

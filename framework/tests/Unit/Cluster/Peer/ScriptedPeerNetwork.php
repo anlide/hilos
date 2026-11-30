@@ -1,0 +1,246 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Hilos;
+use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\AbstractClient;
+use InvalidArgumentException;
+use PHPUnit\Framework\Assert;
+use Throwable;
+
+/**
+ * A cut after a chosen frame or a hold in one direction needs a window shorter than a stand tick.
+ * Stand scenarios exercise the whole chain; here real peer servers take turns on scripted pipes.
+ */
+final class ScriptedPeerNetwork
+{
+    public const int MAX_ROUNDS = 1000;
+
+    private readonly ?EnvAccessor $previousEnv;
+    private readonly ?ClusterContext $previousCluster;
+    private readonly ?SignalRouter $previousRouter;
+    private readonly ?RtContext $previousRt;
+    /** @var array<string, string|false> Process values displaced by the shared test environment */
+    private array $previousSettings = [];
+    /** @var array<string, ScriptedPeerNode> Nodes in tick order */
+    private array $nodes = [];
+    /** @var array<int, ScriptedPeerPipe> Pipes in creation order, starting at one */
+    private array $pipes = [];
+    /** @var list<string> */
+    private array $events = [];
+    private bool $closed = false;
+
+    /** Keep link timers out of ordinary traffic and leave peer subsystems to the scenario. */
+    public function __construct()
+    {
+        $this->previousEnv = Hilos::$env;
+        $this->previousCluster = Hilos::$cluster;
+        $this->previousRouter = Hilos::$sr;
+        $this->previousRt = Hilos::$rt;
+        Hilos::$env = new EnvAccessor();
+        foreach ([
+            'SOCKET_READ_BUFFER_SIZE' => '65536',
+            'CLUSTER_ENABLED' => 'true',
+            'CLUSTER_LINK_KEEPALIVE_INTERVAL_MS' => '60000',
+            'CLUSTER_LINK_TIMEOUT_MS' => '60000',
+        ] as $key => $value) {
+            $this->previousSettings[$key] = getenv($key);
+            putenv($key . '=' . $value);
+        }
+    }
+
+    /**
+     * @param string $nodeId Unique id within this network
+     * @param NodeRole $role Role to announce
+     * @param list<string> $capabilities Tags to announce
+     * @param ?SignalRouter $router Router for this incarnation
+     * @param ?RtContext $rt Runtime for this incarnation
+     */
+    public function addNode(
+        string $nodeId,
+        NodeRole $role = NodeRole::Master,
+        array $capabilities = [],
+        ?SignalRouter $router = null,
+        ?RtContext $rt = null,
+    ): void {
+        if (isset($this->nodes[$nodeId])) {
+            throw new InvalidArgumentException("Node '{$nodeId}' already exists");
+        }
+        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt);
+    }
+
+    /**
+     * @param string $dialerNodeId Node opening the link
+     * @param string $acceptorNodeId Node answering the hello
+     * @param int $capacityBytes Maximum unread bytes per direction
+     * @return ScriptedPeerPipe Connection the scenario can hold or cut
+     */
+    public function link(
+        string $dialerNodeId,
+        string $acceptorNodeId,
+        int $capacityBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES,
+    ): ScriptedPeerPipe {
+        $dialer = $this->node($dialerNodeId);
+        $acceptor = $this->node($acceptorNodeId);
+        $number = count($this->pipes) + 1;
+        $pipe = new ScriptedPeerPipe($dialerNodeId, $acceptorNodeId, $capacityBytes);
+        $this->pipes[$number] = $pipe;
+        $this->events[] = "p{$number} open {$dialerNodeId}>{$acceptorNodeId}";
+        $pipe->afterCut(function () use ($number): void {
+            $this->events[] = "p{$number} cut";
+        });
+        foreach ([$dialer, $acceptor] as $node) {
+            $isDialer = $node === $dialer;
+            $end = $isDialer ? $pipe->dialerEnd() : $pipe->acceptorEnd();
+            $from = $end->verifiedPeerName();
+            $end->onFrameRead = function (string $line) use ($number, $from, $node): void {
+                $frameType = ScriptedPeerTransport::frameType($line);
+                if ($frameType !== null) {
+                    $this->events[] = "p{$number} {$from}>{$node->id} {$frameType}";
+                }
+            };
+            $onDrop = function () use ($node, $number, $end): void {
+                $end->onFrameRead = null;
+                $this->events[] = "{$node->id} closed p{$number}";
+            };
+            $node->within(fn () => $node->attach($pipe, $isDialer, $onDrop));
+        }
+
+        return $pipe;
+    }
+
+    /** @param string $nodeId Node whose process-local state and connections to discard */
+    public function restart(string $nodeId): void
+    {
+        $old = $this->node($nodeId);
+        $replacement = new ScriptedPeerNode($nodeId, $old->role, $old->capabilities, null, null);
+        try {
+            $old->within($old->disconnect(...));
+        } finally {
+            $this->nodes[$nodeId] = $replacement;
+            $this->events[] = "{$nodeId} restarted";
+        }
+    }
+
+    /** Tick each server once per round until buffered reads, traffic and connection changes settle. */
+    public function run(): void
+    {
+        $readBufferReady = Closure::bind(static fn (PeerLink $link): bool => $link->readBufferReady, null, AbstractClient::class);
+        for ($round = 0; $round < self::MAX_ROUNDS; ++$round) {
+            $bytes = $this->movedBytes();
+            $events = count($this->events);
+            $continuedRead = false;
+            foreach ($this->nodes as $node) {
+                $node->within(static function () use ($node, $readBufferReady, &$continuedRead): void {
+                    // A buffered read spends this turn parsing. Its next transport probe can still find bytes or EOF.
+                    $continuedRead = $continuedRead || array_any($node->server->getClients(), $readBufferReady);
+                    $node->server->onTick();
+                });
+            }
+            if (!$continuedRead && $this->movedBytes() === $bytes && count($this->events) === $events) {
+                return;
+            }
+        }
+        Assert::fail("Peer network did not settle after " . self::MAX_ROUNDS . " rounds.\n" . implode("\n", array_slice($this->events, -20)));
+    }
+
+    /**
+     * @template T
+     * @param string $nodeId Node to enter
+     * @param Closure(): T $work Work to run with that node's facade
+     * @return T Result of the work
+     */
+    public function within(string $nodeId, Closure $work): mixed
+    {
+        return $this->node($nodeId)->within($work);
+    }
+
+    /**
+     * @param string $nodeId Node to inspect in its own turn
+     * @return PeerServer Current incarnation's server
+     */
+    public function server(string $nodeId): PeerServer
+    {
+        return $this->node($nodeId)->server;
+    }
+
+    /**
+     * @param string $nodeId Node whose transitions to inspect
+     * @return RecordingMembershipObserver Observer for the current incarnation
+     */
+    public function membership(string $nodeId): RecordingMembershipObserver
+    {
+        return $this->node($nodeId)->membership;
+    }
+
+    /** @return list<string> Connection events and delivered frame types in occurrence order */
+    public function journal(): array
+    {
+        return $this->events;
+    }
+
+    /** Discard the network and put every facade and process setting back as found. */
+    public function close(): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $failure = null;
+        try {
+            foreach ($this->pipes as $pipe) {
+                $pipe->cut();
+            }
+            foreach ($this->nodes as $node) {
+                try {
+                    $node->within($node->disconnect(...));
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+            }
+        } finally {
+            $this->nodes = [];
+            $this->pipes = [];
+            $this->events = [];
+            Hilos::$cluster = $this->previousCluster;
+            Hilos::$sr = $this->previousRouter;
+            Hilos::$rt = $this->previousRt;
+            Hilos::$env = $this->previousEnv;
+            foreach ($this->previousSettings as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+            $this->closed = true;
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param string $nodeId Node named by the scenario
+     * @return ScriptedPeerNode Current incarnation
+     */
+    private function node(string $nodeId): ScriptedPeerNode
+    {
+        return $this->nodes[$nodeId] ?? throw new InvalidArgumentException("Unknown node '{$nodeId}'");
+    }
+
+    /** @return int Bytes accepted and read since the first connection */
+    private function movedBytes(): int
+    {
+        $bytes = 0;
+        foreach ($this->pipes as $pipe) {
+            $bytes += $pipe->movedBytes();
+        }
+        return $bytes;
+    }
+}

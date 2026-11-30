@@ -82,6 +82,16 @@ inside a unit test, and what a time-based test may wait on.
   (`appendFromAnotherProcess()`, docblock `:226-243`). Measuring the live process
   table — `Process`; measuring a file's metadata — bare `proc_open()` without
   pipes.
+- **Peer connection faults in unit tests.** Use
+  [ScriptedPeerNetwork](../../../framework/tests/Unit/Cluster/Peer/ScriptedPeerNetwork.php)
+  to run real peer servers and [ScriptedPeerPipe](../../../framework/tests/Unit/Cluster/Peer/ScriptedPeerPipe.php)
+  to cut after a chosen frame or hold one direction. This is reason 2 on the
+  [testing ladder](selective.md#a-cross-process-defect-is-an-e2e-defect-first).
+  The fault window is shorter than a stand tick. The stand exercises the whole chain.
+  Start any subsystem the scenario needs inside the owning node's `within()`.
+  The network has no clock controls. A feature that needs a deadline to fall due
+  moves its own moment as described in [Time-based features](../cli/commands.md#time-based-features-no-universal-clock).
+  Existing socket-pair tests keep using `NamedPeerTestTransport`.
 - **Time-based features** (grace periods, token/session expiry, digests,
   scheduled rounds/settlement, cron rules, delivery windows, polling and
   reporting intervals, heartbeats and staleness, cooldowns, rotations by age,

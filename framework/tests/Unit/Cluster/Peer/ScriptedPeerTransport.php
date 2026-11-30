@@ -1,0 +1,226 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Socket\Transport\SocketTransportInterface;
+use InvalidArgumentException;
+
+/** One peer link's socket handle and transport. Its buffers belong to the incoming direction. */
+final class ScriptedPeerTransport implements SocketTransportInterface
+{
+    /** @var list<string> Complete lines consumed by this reader */
+    public private(set) array $deliveredFrames = [];
+    public private(set) int $movedBytes = 0;
+    /** @var ?Closure(string): void Network journal observing complete lines while this end has a peer link */
+    public ?Closure $onFrameRead = null;
+
+    private string $readable = '';
+    private ?string $held = null;
+    private string $writeFragment = '';
+    private string $readFragment = '';
+    private int $writtenFrames = 0;
+    private ?int $cutAtFrame = null;
+    private ?string $cutFrameType = null;
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection shared with the other end
+     * @param string $nodeId Node that owns this handle
+     * @param string $peerNodeId Node identified by the peer certificate
+     * @param int $capacityBytes Maximum unread bytes at this end
+     */
+    public function __construct(
+        private readonly ScriptedPeerPipe $pipe,
+        private readonly string $nodeId,
+        private readonly string $peerNodeId,
+        private readonly int $capacityBytes,
+    ) {
+    }
+
+    /**
+     * @internal Used by the journal and type-triggered cuts.
+     * @param string $line One complete line without its LF
+     * @return ?string Wire type from the envelope, or null if the line has no string type
+     */
+    public static function frameType(string $line): ?string
+    {
+        $envelope = json_decode($line, true);
+        $type = is_array($envelope) ? ($envelope[PeerDTO::TYPE] ?? null) : null;
+        return is_string($type) ? $type : null;
+    }
+
+    /**
+     * @param EventLoop $loop Unused by the in-memory transport
+     * @param Closure(): void $wake Unused because the test drives reads and writes
+     */
+    public function attachEventLoop(EventLoop $loop, Closure $wake): void
+    {
+    }
+
+    /** The test drives I/O directly and installs no watches. */
+    public function detachEventLoop(): void
+    {
+    }
+
+    /**
+     * @param int $length Most bytes to consume in this read
+     * @return string Readable prefix, empty when waiting or drained
+     */
+    public function read(int $length): string
+    {
+        $bytes = substr($this->readable, 0, $length);
+        $this->readable = substr($this->readable, strlen($bytes));
+        $this->movedBytes += strlen($bytes);
+
+        $start = 0;
+        while (($lf = strpos($bytes, "\n", $start)) !== false) {
+            $line = $this->readFragment . substr($bytes, $start, $lf - $start);
+            $this->deliveredFrames[] = $line;
+            $this->readFragment = '';
+            $this->onFrameRead?->__invoke($line);
+            $start = $lf + 1;
+        }
+        $this->readFragment .= substr($bytes, $start);
+        return $bytes;
+    }
+
+    /**
+     * @param string $data Bytes offered to the far end
+     * @return int Bytes accepted, including any suffix swallowed by a cut
+     */
+    public function write(string $data): int
+    {
+        return $this->pipe->receiverFor($this->nodeId)->receive($data);
+    }
+
+    /** Closing either handle cuts the shared connection. */
+    public function close(): void
+    {
+        $this->pipe->cut();
+    }
+
+    /** @return bool Whether this reader has drained a cut connection */
+    public function isEndOfStream(): bool
+    {
+        return $this->pipe->isCut() && $this->readable === '';
+    }
+
+    /** @return bool Always false for an already authenticated test connection */
+    public function needsHandshake(): bool
+    {
+        return false;
+    }
+
+    /** @return bool Always true because the peer identity is already available */
+    public function advanceHandshake(): bool
+    {
+        return true;
+    }
+
+    /** @return string Node ID vouched for by this end */
+    public function verifiedPeerName(): string
+    {
+        return $this->peerNodeId;
+    }
+
+    /** @internal Keep subsequent writes in flight until release or cut. */
+    public function holdIncoming(): void
+    {
+        $this->held ??= '';
+    }
+
+    /** @internal Append held bytes behind any older readable bytes. */
+    public function releaseIncoming(): void
+    {
+        if ($this->held !== null) {
+            $this->readable .= $this->held;
+            $this->held = null;
+        }
+    }
+
+    /** @internal A cut discards the bytes still in flight. */
+    public function discardHeld(): void
+    {
+        $this->held = null;
+    }
+
+    /**
+     * @internal
+     * @param int $frames Absolute incoming frame number at which to cut
+     */
+    public function cutAfterFrame(int $frames): void
+    {
+        if ($frames <= $this->writtenFrames) {
+            throw new InvalidArgumentException('The cut must name an incoming frame still to be written');
+        }
+        $this->cutAtFrame = $frames;
+    }
+
+    /**
+     * @internal
+     * @param string $frameType Wire type of the incoming frame at which to cut
+     */
+    public function cutOnFrameType(string $frameType): void
+    {
+        $this->cutFrameType = $frameType;
+    }
+
+    /**
+     * @param string $data Far end's offered write
+     * @return int Bounded prefix accepted, or the full length if the cut consumed the suffix
+     */
+    private function receive(string $data): int
+    {
+        if ($this->pipe->isCut()) {
+            return strlen($data);
+        }
+        $available = $this->capacityBytes - strlen($this->readable);
+        if ($this->held !== null) {
+            $available -= strlen($this->held);
+        }
+        $bytes = substr($data, 0, $available);
+        $start = 0;
+        $frames = $this->writtenFrames;
+        while (($lf = strpos($bytes, "\n", $start)) !== false) {
+            $line = substr($bytes, $start, $lf - $start);
+            if ($start === 0) {
+                $line = $this->writeFragment . $line;
+            }
+            $start = $lf + 1;
+            ++$frames;
+            if (
+                $frames === $this->cutAtFrame
+                || ($this->cutFrameType !== null && self::frameType($line) === $this->cutFrameType)
+            ) {
+                $this->enqueue(substr($bytes, 0, $start));
+                $this->writtenFrames = $frames;
+                $this->writeFragment = '';
+                $this->pipe->cut();
+                return strlen($data);
+            }
+        }
+        if ($start === 0) {
+            $this->writeFragment .= $bytes;
+        } else {
+            $this->writeFragment = substr($bytes, $start);
+        }
+        $this->writtenFrames = $frames;
+        $this->enqueue($bytes);
+        return strlen($bytes);
+    }
+
+    /** @param string $bytes Bytes charged to capacity and traffic exactly once */
+    private function enqueue(string $bytes): void
+    {
+        if ($this->held === null) {
+            $this->readable .= $bytes;
+        } else {
+            $this->held .= $bytes;
+        }
+        $this->movedBytes += strlen($bytes);
+    }
+}

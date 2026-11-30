@@ -1,0 +1,153 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Core\Daemon\ClientSocketDetacher;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Hilos;
+use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\ClientInterface;
+use Throwable;
+
+/** A peer server and the process-local state it reads while the network gives it a turn. */
+final class ScriptedPeerNode implements ClientSocketDetacher
+{
+    public readonly ClusterContext $cluster;
+    public readonly PeerServer $server;
+    public readonly RecordingMembershipObserver $membership;
+
+    private readonly NodeIdentity $identity;
+    /** @var array<int, array{ScriptedPeerPipe, Closure(): void}> Pipe and drop notification for each live local PeerLink */
+    private array $connections = [];
+
+    /**
+     * @param string $id Stable node id
+     * @param NodeRole $role Role announced to peers
+     * @param list<string> $capabilities Tags announced to peers
+     * @param ?SignalRouter $router Router installed during this node's turns
+     * @param ?RtContext $rt Runtime installed during this node's turns
+     */
+    public function __construct(
+        public readonly string $id,
+        public readonly NodeRole $role,
+        public readonly array $capabilities,
+        private readonly ?SignalRouter $router,
+        private readonly ?RtContext $rt,
+    ) {
+        $name = 'Node ' . $id;
+        $settings = [
+            'CLUSTER_NODE_ID' => $id,
+            'CLUSTER_NODE_NAME' => $name,
+            'CLUSTER_NODE_ROLE' => $role->value,
+            'CLUSTER_NODE_CAPABILITIES' => implode(',', $capabilities),
+            'CLUSTER_PEER_ADVERTISE' => '',
+            'CLUSTER_PEER_HOST' => '127.0.0.1',
+            'CLUSTER_PEER_PORT' => '0',
+        ];
+        $previous = [];
+        try {
+            foreach ($settings as $key => $value) {
+                $previous[$key] = getenv($key);
+                putenv($key . '=' . $value);
+            }
+            $this->cluster = new ClusterContext();
+            $this->within(function () use ($id, $name, $role, $capabilities): void {
+                $this->cluster->identity();
+                $this->membership = new RecordingMembershipObserver();
+                $this->cluster->registerMembershipObserver($this->membership);
+                $this->identity = NodeIdentity::of($id, $name, $role, $capabilities);
+                $this->server = new PeerServer('127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+                $this->server->setClientSocketDetacher($this);
+            });
+        } finally {
+            foreach ($previous as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+        }
+    }
+
+    /**
+     * @template T
+     * @param Closure(): T $work Work for this node, possibly nested inside another node's turn
+     * @return T Result from the node
+     */
+    public function within(Closure $work): mixed
+    {
+        $cluster = Hilos::$cluster;
+        $router = Hilos::$sr;
+        $rt = Hilos::$rt;
+        Hilos::$cluster = $this->cluster;
+        Hilos::$sr = $this->router;
+        Hilos::$rt = $this->rt;
+        try {
+            return $work();
+        } finally {
+            Hilos::$cluster = $cluster;
+            Hilos::$sr = $router;
+            Hilos::$rt = $rt;
+        }
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection to register as accepted or promoted from a dial
+     * @param bool $dialer Whether to send the opening hello
+     * @param Closure(): void $onDrop Records this end leaving the server
+     */
+    public function attach(ScriptedPeerPipe $pipe, bool $dialer, Closure $onDrop): void
+    {
+        $end = $dialer ? $pipe->dialerEnd() : $pipe->acceptorEnd();
+        $link = new PeerLink($end, $this->server, $this->identity, $dialer, $end);
+        $attach = Closure::bind(
+            static function (PeerServer $server, PeerLink $link): void {
+                $server->addClient($link);
+                $server->attachClient($link);
+            },
+            null,
+            PeerServer::class,
+        );
+        $attach($this->server, $link);
+        $this->connections[spl_object_id($link)] = [$pipe, $onDrop];
+        if ($dialer) {
+            $link->startHandshake();
+        }
+    }
+
+    /** @param ClientInterface $client Link that dropClient is about to close */
+    public function detachClientSocket(ClientInterface $client): void
+    {
+        $id = spl_object_id($client);
+        if (isset($this->connections[$id])) {
+            // When the server initiates the cut, transport close follows this detach in the same drop.
+            [$pipe, $onDrop] = $this->connections[$id];
+            $pipe->afterCut($onDrop);
+            unset($this->connections[$id]);
+        }
+    }
+
+    /** Cut every connection before dropping the local ends of this incarnation. */
+    public function disconnect(): void
+    {
+        foreach ($this->connections as [$pipe]) {
+            $pipe->cut();
+        }
+        $failure = null;
+        foreach ($this->server->getClients() as $link) {
+            try {
+                $this->server->dropClient($link);
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+}
