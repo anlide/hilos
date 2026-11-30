@@ -59,12 +59,14 @@ final class TasksFsContextTest extends TestCase
             FsContext::LEGAL_EXPORT,
             FsContext::STATUS,
             FsContext::IP_COUNTRY,
+            FsContext::CHANGE_LOG_ARCHIVE,
         ], array_keys($context->getDirectories()));
         self::assertSame(DirectoryScope::CLUSTER, $context->getTmp()->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::FILES)->getScope());
         self::assertSame(DirectoryScope::NODE, $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::DATA_EXPORT)->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::LEGAL_EXPORT)->getScope());
+        self::assertSame(DirectoryScope::CLUSTER, $context->change_log_archive->getScope());
         self::assertSame([], $context->declarationErrors());
         $dataRoot = dirname(__DIR__, 2) . '/data';
         self::assertSame($dataRoot . '/analytics_journal', $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getPath());

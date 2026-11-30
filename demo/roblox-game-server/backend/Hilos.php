@@ -9,6 +9,7 @@ use Demo\RobloxGameServer\Agents\Hilos\DataExportAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\RobloxGameServer\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\RobloxGameServer\Agents\Hilos\FilesLibraryAgent;
@@ -25,6 +26,7 @@ use Demo\RobloxGameServer\Core\Agent\Daemon\RobloxGameServerAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
@@ -356,6 +358,10 @@ class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         AnalyticsJournalAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsJournalAgent::class,

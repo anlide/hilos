@@ -297,7 +297,9 @@ use Demo\Tasks\Pages\Hilos\ProfileDataPage;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -788,6 +790,12 @@ final class TasksTopologyRegistryTest extends TestCase
         ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]);
         self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertTrue((new DemoHilosChangeLogAgentDaemon())->requiresMonopolisticProcess());
+        self::assertSame([
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
+        ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]));
+        self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertSame(HilosChangeLogFeedTable::class, Hilos::TABLES[TasksTableContext::hilosChangeLogFeed]);
         self::assertSame([TasksTableContext::hilosChangeLogFeed => []], Hilos::PAGE_TABLES[ChangeLogFeedPage::PAGE]);
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);

@@ -42,6 +42,7 @@ use Demo\Chat\Agents\Hilos\DataExportAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosSuperfanAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosLogsAgent;
@@ -58,6 +59,7 @@ use Demo\Chat\Core\Agent\Daemon\ChatContextAnalyzerAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosSuperfanAgentDaemon;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
@@ -646,6 +648,10 @@ final class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         DemoHilosLogsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosLogsAgent::class,

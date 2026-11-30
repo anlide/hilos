@@ -104,9 +104,8 @@ page, table, binding or agent; the project's topology test checks the command
 and the schema unit. The activation steps are *change_log — the Change Log
 section* in [admin-feature-scaffold.md](admin-feature-scaffold.md). It mounts
 no runtime state and depends on no Backup feature. Its derived schema follows
-the primary migration track; the six journal tables are checked against the
-real second database, rather than listed as primary-table migration
-requirements.
+the primary migration track. The schema check looks for the six journal tables
+and the batch table in the derived database.
 
 ## What A Trigger Writes
 
@@ -442,6 +441,10 @@ carries soft actor, subject and session numbers; the log carries a canonical
 record key and nullable hash. Field rows distinguish inline, fact-only and long
 values; their presence flags distinguish an absent side from SQL NULL.
 
+The archive's batch table shares the derived database. It is unpartitioned,
+unjournaled, and keyed by UTC receipt month in `YYYY-MM` form. Its collection
+uses the ordinary ORM row cache and supports whole-set reads.
+
 The framework collection keys, Entities, Object collections and physical tables
 are:
 
@@ -453,13 +456,15 @@ are:
 | `changeLogEntries` | `ChangeLogEntry` / `ChangeLogEntries` | `hilos_change_log` | `true` |
 | `changeLogChanges` | `ChangeLogChange` / `ChangeLogChanges` | `hilos_change_log_change` | `true` |
 | `changeLogValues` | `ChangeLogValue` / `ChangeLogValues` | `hilos_change_log_value` | `true` |
+| `changeLogBatches` | `ChangeLogBatch` / `ChangeLogBatches` | `hilos_change_log_batch` | `false` |
 
-All six Entities declare `_journaled = false` and `_setVia = Entity::SET_STANDALONE`.
+All seven Entities declare `_journaled = false` and `_setVia = Entity::SET_STANDALONE`.
 The five trigger-written collections refuse ORM writes; the receipt is written by
 the framework. The aggregate `change_log` schema unit uses
-`FrameworkSchemaCatalog::CHANGE_LOG_TABLES`, which lists the six Entity `_table`
-names in their existing creation order; the DDL stubs and partition declarations
-are unchanged. Each Entity carries its exact personal-data verdict under schema
+`FrameworkSchemaCatalog::CHANGE_LOG_TABLES`, which lists the six journal tables
+in creation order followed by the batch table. The aggregate DDL stubs include the
+batch table and keep the four partition declarations on the journal tables.
+Each Entity carries its exact personal-data verdict under schema
 index 1; see [The personal-data verdict](../orm/entity.md#the-personal-data-verdict).
 The removed `ChangeLogTablesWithoutEntity` provider is not needed for the journal;
 providers remain the mechanism for genuinely unmapped tables. Coverage,
@@ -581,12 +586,13 @@ the Entity/DbCollection row API. Named-database collections do not replace them
 or change the data-plus-journal backup pair and its restore gates.
 
 The `hilos_change_log` section agent remains one cluster agent in a monopolistic
-worker. With `CHANGE_LOG` enabled, the framework's leader lifecycle starts its
-`CLUSTER` + `LEADER` registration directly; projects do not add it to the
-`INITIAL_AGENTS_START` list. Change Log pages and tables read through typed
-collection APIs on `Hilos::$db`, including the overview, table catalog/detail,
-history, feed and receipt/entry reads below. The separate database is not a
-permanent reason to bypass the ORM.
+worker. With `CHANGE_LOG` enabled, the framework's leader lifecycle starts the
+`CLUSTER` + `LEADER` registrations for the section agent and the
+`hilos_change_log_archiver` archive owner directly. Both start outside the
+project's `INITIAL_AGENTS_START` list. Change Log pages and tables read through
+typed collection APIs on `Hilos::$db`, including the overview, table
+catalog/detail, history, feed and receipt/entry reads below. The separate
+database is not a permanent reason to bypass the ORM.
 
 **The April placeholder is not the model.** The applied
 `demo/chat/backend/Database/Migration/Schema/016_create_hilos_change_log.sql`
@@ -609,8 +615,9 @@ Here “the archive” means the journal's archive, and a backup's file is a “
 
 ### Retention
 
-- Give the journal one setting, its only one, for a retention term or forever
-  by default, and apply the setting on every node at once (not in the code yet — HIL-2390).
+- The journal has one setting for its retention term and defaults to forever.
+- Apply the current retention term on every node through ordinary settings
+  synchronization, without a restart (not in the code yet — HIL-2400).
 - Switching to forever stops the nightly transfer and keeps all batches already
   in the archive listed and available to return (not in the code yet — HIL-2400).
 
@@ -629,7 +636,7 @@ changes in different months. See
 - When moving an operation, take the changes written on the first of the next
   month under its receipt out of that next month's history too (not in the code yet — HIL-2391).
 - Count receipts with all their changes when measuring a batch's records and
-  weight (not in the code yet — HIL-2390).
+  weight (not in the code yet — HIL-2391).
 
 Cutting by each row's own month would leave an operation's tail in the database.
 The Feed lists nonempty receipts and changes without a receipt, leaving that tail
@@ -638,9 +645,10 @@ through which channel.
 
 ### The Owner And Its Directory
 
-- Give the archive its own owner, one agent per cluster in a
-  [monopolistic worker](../agent-system/monopolistic-agent.md), and start it through
-  the framework lifecycle like the section agent (not in the code yet — HIL-2390).
+- The archive owner runs once per cluster in a
+  [monopolistic worker](../agent-system/monopolistic-agent.md). The framework's
+  leader lifecycle starts it alongside the section agent and handles each start
+  failure independently.
   A transfer can block for minutes, so running it in the section agent would
   leave the section's pages unanswered.
 - Declare a transfer as a long operation under the worker watchdog rule from
@@ -648,10 +656,18 @@ through which channel.
   Declare a return under the same rule (not in the code yet — HIL-2392).
 - In a project with the journal, register the archive as a `$fs`
   [cluster directory](filesystem.md#node-or-cluster) and refuse startup if it is
-  missing or configured as a node directory (not in the code yet — HIL-2390).
-- Track each batch as moving to the archive, in the archive, returning, or
-  returned (not in the code yet — HIL-2390).
+  missing or configured as a node directory.
+- The journal database stores one batch row per UTC receipt month taken for
+  transfer. With no row, the month is wholly in the database and has never been
+  archived. A row holds its state (moving to the archive, in the archive,
+  returning, or returned), the night-transfer protection flag, the journal entry
+  count, the weight in database bytes, and the archive file size once present.
+  A full backup carries those rows in the journal database's SQL.
+  See [In A Backup](#in-a-backup).
   For a returned batch's protection, see [Returning A Month](#returning-a-month).
+- The section agent serves the Archive tab and reads the batches
+  (not in the code yet — HIL-2401). The archive owner is their only writer.
+  Its `OWNS_DB` claim grants `Add` and `Update` and provides its reader interest.
 - Keep archived batches indefinitely, with no deletion through retention or a
   button.
 
@@ -827,8 +843,8 @@ methods that inspect the live schema restore the caller's active connection
 afterward, including when a read fails. Journal queries use their Entity
 binding's explicit connection index and leave the active connection unchanged.
 The overview's `ChangeLogDatabase::approximateBytes()` value sums the data and
-index bytes of the six physical journal tables. The freshness and bounded-read
-contract is in
+index bytes of the six physical journal tables, excluding the batch table. The
+freshness and bounded-read contract is in
 [DbCollection](../orm/db-collection.md#collections-in-a-named-database). The
 ORM emits no sync frames for trigger inserts.
 
@@ -1260,8 +1276,8 @@ Restore order is **import → migrations → anonymization → pending deliverie
 installing-triggers → rehydrating → verification window → unfreeze**.
 `BackupRestorer` imports every connection, but never runs the migrator on the
 journal connection: the primary track owns its schema. This also leaves a
-schema-only restore with exactly the six empty journal tables, without the
-migrator's bookkeeping tables. The journal dump carries no migration-level
+schema-only restore with six empty journal tables and an empty batch table, without
+the migrator's bookkeeping tables. The journal dump carries no migration-level
 marker, because that marker is an `ALTER TABLE migration` statement and the
 journal has no such table. Restore resolves the primary dump's marker and does
 not ask the journal dump for one; its sidecar still records the primary level.

@@ -130,6 +130,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\ConcertTickets\Agents\Hilos\FilesLibraryAgent;
@@ -141,6 +142,7 @@ use Demo\ConcertTickets\Browser\ConcertTicketsBrowserRef;
 use Demo\ConcertTickets\Browser\Data\SelfConnectionBrowserData;
 use Demo\ConcertTickets\Browser\List\ProfileSessionsBrowserList;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
@@ -505,6 +507,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_UPLOADS,
             HilosAgentType::HILOS_IMAGES,
             AgentType::HILOS_CHANGE_LOG,
+            AgentType::HILOS_CHANGE_LOG_ARCHIVER,
             AgentType::HILOS_DAEMON,
             AgentType::HILOS_LOGS,
             HilosAgentType::HILOS_OAUTH,
@@ -1504,6 +1507,12 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
         ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]);
         self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertTrue((new DemoHilosChangeLogAgentDaemon())->requiresMonopolisticProcess());
+        self::assertSame([
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
+        ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]));
+        self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertSame(HilosChangeLogFeedTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogFeed]);
         self::assertSame([ConcertTicketsTableContext::hilosChangeLogFeed => []], Hilos::PAGE_TABLES[ChangeLogFeedPage::PAGE]);
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);

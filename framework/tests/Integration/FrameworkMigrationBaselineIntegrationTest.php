@@ -306,7 +306,7 @@ final class FrameworkMigrationBaselineIntegrationTest extends FrameworkIntegrati
             if ($index === DatabaseConnectionDefaults::PRIMARY_INDEX) {
                 $this->assertNotEmpty($entities);
             } else {
-                $this->assertCount($tables === [] ? 0 : 6, $entities);
+                $this->assertCount($tables === [] ? 0 : 7, $entities);
             }
             $this->assertNoMismatches(EntitySchemaAudit::audit($entities, $index));
             $this->assertNoMismatches(EntitySchemaAudit::auditTableCoverage($entities, [], $index));

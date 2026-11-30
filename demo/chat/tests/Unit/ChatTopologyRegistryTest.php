@@ -94,7 +94,9 @@ use Demo\Chat\Pages\Hilos\Moderation\ModerationKindRulesPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\Chat\Pages\Hilos\Legal\LegalPage;
 use Demo\Chat\Pages\Hilos\Legal\LegalDocumentPage;
 use Demo\Chat\Pages\Hilos\Legal\LegalDocumentSetPage;
@@ -958,6 +960,12 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame(DemoHilosChangeLogAgent::class, AgentRegistry::workerClass(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertSame(DemoHilosChangeLogAgentDaemon::class, AgentRegistry::daemonClass(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertTrue((new DemoHilosChangeLogAgentDaemon())->requiresMonopolisticProcess());
+        self::assertSame([
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
+        ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]));
+        self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertSame(HilosChangeLogFeedTable::class, Hilos::TABLES[ChatTableContext::hilosChangeLogFeed]);
         self::assertSame(HilosChangeLogHistoryTable::class, Hilos::TABLES[ChatTableContext::hilosChangeLogHistory]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[ChatTableContext::hilosChangeLogTables]);

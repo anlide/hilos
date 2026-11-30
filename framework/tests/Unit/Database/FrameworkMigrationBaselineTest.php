@@ -198,16 +198,28 @@ final class FrameworkMigrationBaselineTest extends TestCase
         $project = $this->project('aggregates', BaselineAggregatesHilos::class);
         $pair = $this->installer()->planBaseline($project)[0]->publications[0]->pair;
         $this->assertSame(
-            $this->stub('user') . "\n" . $this->stub('session') . "\n" . $this->stub('analytics') . "\n" . $this->stub('change_log'),
+            implode("\n", [
+                $this->stub('user'),
+                $this->stub('session'),
+                $this->stub('analytics'),
+                $this->stub('setting'),
+                $this->stub('change_log'),
+            ]),
             $this->body($pair->upSql),
         );
         $this->assertSame(
-            implode("\n", [$this->stub('change_log', true), $this->stub('analytics', true), $this->stub('session', true), $this->stub('user', true)]),
+            implode("\n", [
+                $this->stub('change_log', true),
+                $this->stub('setting', true),
+                $this->stub('analytics', true),
+                $this->stub('session', true),
+                $this->stub('user', true),
+            ]),
             $this->body($pair->downSql),
         );
         $this->assertSame(1, $this->schema->unit('change_log')->connection);
         $this->assertSame(28, substr_count($this->stub('analytics'), 'CREATE TABLE'));
-        $this->assertSame(6, substr_count($this->stub('change_log'), 'CREATE TABLE'));
+        $this->assertSame(7, substr_count($this->stub('change_log'), 'CREATE TABLE'));
         $this->assertStringContainsString('{{change_log_database}}', $pair->upSql);
         $this->assertStringContainsString('DELIMITER $$', $pair->downSql);
         $this->assertStringContainsString("SIGNAL SQLSTATE '45000'", $pair->downSql);

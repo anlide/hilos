@@ -8,6 +8,7 @@ use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\RobloxGameServer\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\RobloxGameServer\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\RobloxGameServer\Browser\Data\SelfConnectionBrowserData;
@@ -18,6 +19,7 @@ use Demo\RobloxGameServer\Browser\RobloxGameServerBrowserSource;
 use Demo\RobloxGameServer\Constants\AgentType;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\RobloxGameServer\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\RobloxGameServer\Database\RobloxGameServerDbContext;
@@ -421,6 +423,12 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]);
         self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertTrue((new DemoHilosChangeLogAgentDaemon())->requiresMonopolisticProcess());
+        self::assertSame([
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
+        ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]));
+        self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);
         self::assertArrayNotHasKey(ChangeLogTablePage::PAGE, Hilos::PAGE_TABLES);
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);

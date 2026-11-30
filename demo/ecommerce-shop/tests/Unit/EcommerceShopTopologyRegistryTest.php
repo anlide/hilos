@@ -26,8 +26,10 @@ use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Runtime\State\Item\HilosProfileNameChange;
 use Demo\EcommerceShop\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\EcommerceShop\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\EcommerceShop\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\EcommerceShop\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\EcommerceShop\Pages\Hilos\AnalyticsPage;
 use Demo\EcommerceShop\Pages\Hilos\Analytics\BrowserSessionPage;
 use Demo\EcommerceShop\Pages\Hilos\Analytics\BrowserSessionsPage;
@@ -273,6 +275,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\Schema\FrameworkExtensionGuard;
@@ -839,6 +842,12 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]);
         self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG]));
         self::assertTrue((new DemoHilosChangeLogAgentDaemon())->requiresMonopolisticProcess());
+        self::assertSame([
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
+        ], Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]);
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope(Hilos::AGENTS[AgentType::HILOS_CHANGE_LOG_ARCHIVER]));
+        self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertSame(HilosChangeLogFeedTable::class, Hilos::TABLES[EcommerceShopTableContext::hilosChangeLogFeed]);
         self::assertSame([EcommerceShopTableContext::hilosChangeLogFeed => []], Hilos::PAGE_TABLES[ChangeLogFeedPage::PAGE]);
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);
@@ -1471,6 +1480,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             AgentType::HILOS_INDEX,
             AgentType::HILOS_ANALYTICS,
             AgentType::HILOS_CHANGE_LOG,
+            AgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
             AgentType::HILOS_DAEMON,
@@ -2854,7 +2864,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
         }
     }
 
-    /** Settings is configure-only; its catalog carries the three example keys and nothing a feature requires. */
+    /** The configure-only Settings section uses the demo's catalog with its feature keys. */
     public function testSettingsAdminFeatureIsActivated(): void
     {
         $this->assertSame(SettingsPage::class, Hilos::PAGES[SettingsPage::PAGE]);
@@ -2899,6 +2909,7 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             FilesSettingsCatalog::UNBOUND_TTL_HOURS_KEY,
             FilesSettingsCatalog::MAX_TOTAL_BYTES_KEY,
             UploadsSettingsCatalog::MEMORY_POOL_BYTES_KEY,
+            ChangeLogRetention::SETTING_KEY,
         ], array_keys($catalog));
         foreach (ThemeSettingsCatalog::KEYS as $key) {
             $this->assertSame(ThemeSettingsCatalog::getCatalog()[$key], $catalog[$key]);

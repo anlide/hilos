@@ -139,7 +139,7 @@ final class SecondFactorTrustRestrictionSweepIntegrationTest extends HilosSessio
 
     /** Journal tables, children first, as a case raises and drops them. */
     private const array JOURNAL_TABLES = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 

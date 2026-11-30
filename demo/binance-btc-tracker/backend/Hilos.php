@@ -9,6 +9,7 @@ use Demo\BinanceBtcTracker\Agents\Hilos\DataExportAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\BinanceBtcTracker\Agents\Hilos\NotificationsLibraryAgent;
@@ -22,6 +23,7 @@ use Demo\BinanceBtcTracker\Core\Agent\Daemon\BinanceBtcTrackerAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\BinanceBtcTracker\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
@@ -378,6 +380,10 @@ class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         AnalyticsJournalAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsJournalAgent::class,

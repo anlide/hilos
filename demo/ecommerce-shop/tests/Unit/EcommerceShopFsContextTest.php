@@ -24,11 +24,19 @@ final class EcommerceShopFsContextTest extends TestCase
         $context->configure();
 
         self::assertSame(
-            [FsContext::ANALYTICS_JOURNAL, FsContext::DATA_EXPORT, FsContext::STATUS, FsContext::FILES, FsContext::IP_COUNTRY],
+            [
+                FsContext::ANALYTICS_JOURNAL,
+                FsContext::DATA_EXPORT,
+                FsContext::STATUS,
+                FsContext::FILES,
+                FsContext::IP_COUNTRY,
+                FsContext::CHANGE_LOG_ARCHIVE,
+            ],
             array_keys($context->getDirectories()),
         );
         self::assertSame(DirectoryScope::NODE, $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::DATA_EXPORT)->getScope());
+        self::assertSame(DirectoryScope::CLUSTER, $context->change_log_archive->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::FILES)->getScope());
         self::assertSame(DirectoryScope::CLUSTER, $context->getTmp()->getScope());
         self::assertSame([], $context->declarationErrors());

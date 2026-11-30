@@ -14,8 +14,11 @@ use Hilos\Core\Source\SourceMirrorSubscriberInterface;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\Mutation\TableMutationType;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\Settings\Exception\SettingValueRefusedException;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -24,8 +27,10 @@ use Hilos\Database\Settings\SettingsCommandConstants;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\WebSocket\Delivery\DeliverySettingsCatalog;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Testing\IntegrationTest;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * The test-only settings batch against the real settings table (HIL-1856).
@@ -41,6 +46,8 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
 {
     /** @var string Correlation id the batch is answered under */
     private const string CORRELATION_ID = 'settings-test-write';
+
+    private const string RETENTION_REFUSAL = 'Retention must be 0 (forever), 3, 6, 12, 24 or 60 months';
 
     public function testEveryPairIsOneWriteAndOneChangeInTheOrderGiven(): void
     {
@@ -96,6 +103,71 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
             array_map(static fn(array $row): array => [$row['key'], $row['value']], $rows),
         );
         self::assertSame([[TableMutationType::Create, $rows[0]['id']]], SettingsChangeRecorder::$changes);
+    }
+
+    /** @return iterable<string, array{string}> Forms that integer normalization would otherwise accept */
+    public static function malformedRetentionValues(): iterable
+    {
+        yield 'negative zero' => ['-0'];
+        yield 'leading space' => [' 6'];
+        yield 'trailing space' => ['6 '];
+    }
+
+    /** @param string $value Invalid original form of a supported retention term */
+    #[DataProvider('malformedRetentionValues')]
+    public function testMalformedRetentionCannotCreateAnOverride(string $value): void
+    {
+        Hilos::$setting = new SettingsAccessor(ChangeLogSettingsCatalog::class);
+
+        try {
+            Hilos::$db->settings->actions->add(ChangeLogRetention::SETTING_KEY, $value, Hilos::$setting->catalog());
+            self::fail('The original form must be refused on add');
+        } catch (SettingValueRefusedException $exception) {
+            self::assertSame(self::RETENTION_REFUSAL, $exception->getMessage());
+            self::assertSame([], self::persisted());
+        }
+    }
+
+    /** @param string $value Invalid original form of a supported retention term */
+    #[DataProvider('malformedRetentionValues')]
+    public function testMalformedRetentionLeavesTheExistingOverride(string $value): void
+    {
+        Hilos::$setting = new SettingsAccessor(ChangeLogSettingsCatalog::class);
+        Hilos::$db->settings->actions->add(ChangeLogRetention::SETTING_KEY, 12, Hilos::$setting->catalog());
+
+        try {
+            Hilos::$db->settings[ChangeLogRetention::SETTING_KEY]->actions->updateValue($value);
+            self::fail('The original form must be refused on update');
+        } catch (SettingValueRefusedException $exception) {
+            self::assertSame(self::RETENTION_REFUSAL, $exception->getMessage());
+            self::assertSame([ChangeLogRetention::SETTING_KEY => '12'], array_column(self::persisted(), 'value', 'key'));
+        }
+    }
+
+    public function testRetentionWritesNormalizeIntegersAndDigitStrings(): void
+    {
+        Hilos::$setting = new SettingsAccessor(ChangeLogSettingsCatalog::class);
+        Hilos::$db->settings->actions->add(ChangeLogRetention::SETTING_KEY, '006', Hilos::$setting->catalog());
+        self::assertSame([ChangeLogRetention::SETTING_KEY => '6'], array_column(self::persisted(), 'value', 'key'));
+        self::assertSame(6, Hilos::$setting[ChangeLogRetention::SETTING_KEY]->int());
+
+        Hilos::$db->settings[ChangeLogRetention::SETTING_KEY]->actions->updateValue(12);
+        self::assertSame([ChangeLogRetention::SETTING_KEY => '12'], array_column(self::persisted(), 'value', 'key'));
+        self::assertSame(12, Hilos::$setting[ChangeLogRetention::SETTING_KEY]->int());
+
+        Hilos::$db->settings[ChangeLogRetention::SETTING_KEY]->actions->updateValue('000');
+        self::assertSame([ChangeLogRetention::SETTING_KEY => '0'], array_column(self::persisted(), 'value', 'key'));
+        self::assertSame(0, Hilos::$setting[ChangeLogRetention::SETTING_KEY]->int());
+    }
+
+    public function testOrdinaryIntegerRuleStillReceivesNormalizedValues(): void
+    {
+        $key = DeliverySettingsCatalog::WINDOW_MS_KEY;
+        Hilos::$db->settings->actions->add($key, ' 250', Hilos::$setting->catalog());
+        self::assertSame([$key => '250'], array_column(self::persisted(), 'value', 'key'));
+
+        Hilos::$db->settings[$key]->actions->updateValue('500 ');
+        self::assertSame([$key => '500'], array_column(self::persisted(), 'value', 'key'));
     }
 
     /**

@@ -25,6 +25,9 @@ final class HilosAgentType
     /** Change Log section agent: the only reader of the journal for the section. */
     public const string HILOS_CHANGE_LOG = 'hilos_change_log';
 
+    /** Change Log archive owner and sole writer of batches, one per cluster. */
+    public const string HILOS_CHANGE_LOG_ARCHIVER = 'hilos_change_log_archiver';
+
     /** Legal section agent: serves its five pages and holds their tallies. */
     public const string HILOS_LEGAL = 'hilos_legal';
 

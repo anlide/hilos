@@ -54,6 +54,7 @@ final class ConcertTicketsFsContextTest extends TestCase
                 FsContext::FILES,
                 FsContext::ANALYTICS_JOURNAL,
                 FsContext::DATA_EXPORT,
+                FsContext::CHANGE_LOG_ARCHIVE,
             ], array_keys($context->getDirectories()));
             self::assertSame($publishedPath, $context->getDirectory(FsContext::FILES)->getPath());
             self::assertSame(dirname(__DIR__, 2) . '/data/files/tmp', $context->tmp->getPath());
@@ -61,6 +62,7 @@ final class ConcertTicketsFsContextTest extends TestCase
             self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::FILES)->getScope());
             self::assertSame(DirectoryScope::NODE, $context->getDirectory(FsContext::ANALYTICS_JOURNAL)->getScope());
             self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::DATA_EXPORT)->getScope());
+            self::assertSame(DirectoryScope::CLUSTER, $context->change_log_archive->getScope());
             self::assertSame([], $context->declarationErrors());
         } finally {
             Hilos::$env = $previousEnv;

@@ -67,6 +67,7 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::changeLogEntries => AccountErasureExemption::Trace,
         HilosDbContext::changeLogChanges => AccountErasureExemption::Trace,
         HilosDbContext::changeLogValues => AccountErasureExemption::Trace,
+        HilosDbContext::changeLogBatches => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusIncidents => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusIncidentUpdates => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusWorks => AccountErasureExemption::NotPersonal,

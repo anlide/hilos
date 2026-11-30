@@ -10,6 +10,7 @@ use Hilos\Auth\AccountDeletion\AccountDeletionSettings;
 use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Files\FilesSettingsCatalog;
 use Hilos\Files\Upload\UploadsSettingsCatalog;
@@ -75,6 +76,7 @@ final class EcommerceShopSettingsCatalog implements CatalogProviderInterface
             AuthThrottleSettingsCatalog::getCatalog(),
             FilesSettingsCatalog::getCatalog(),
             UploadsSettingsCatalog::getCatalog(),
+            ChangeLogSettingsCatalog::getCatalog(),
         );
     }
 }

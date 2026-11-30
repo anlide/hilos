@@ -47,6 +47,7 @@ final class ChatFsContextTest extends TestCase
                 FsContext::ANALYTICS_JOURNAL => DirectoryScope::NODE,
                 FsContext::STATUS => DirectoryScope::CLUSTER,
                 FsContext::IP_COUNTRY => DirectoryScope::CLUSTER,
+                FsContext::CHANGE_LOG_ARCHIVE => DirectoryScope::CLUSTER,
             ],
             array_map(static fn(FsDirectory $directory): DirectoryScope => $directory->getScope(), $context->getDirectories()),
         );

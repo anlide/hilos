@@ -8,7 +8,7 @@ use Demo\RobloxGameServer\Hilos;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 
-/** Shared uploads, published files and exports, with a node-local analytics journal. */
+/** Shared uploads, published files, exports and the change log archive, plus the node-local analytics journal. */
 final class RobloxGameServerFsContext extends FsContext
 {
     /** Registers the storage directories used by this demo's activated features. */
@@ -28,6 +28,11 @@ final class RobloxGameServerFsContext extends FsContext
         $this->registerDirectory(
             FsContext::DATA_EXPORT,
             dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/data_export',
+            DirectoryScope::CLUSTER,
+        );
+        $this->registerDirectory(
+            FsContext::CHANGE_LOG_ARCHIVE,
+            dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/change_log_archive',
             DirectoryScope::CLUSTER,
         );
     }

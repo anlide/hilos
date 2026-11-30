@@ -194,9 +194,9 @@ cannot give. `EntitySchemaAudit::auditTableCoverage()` asks the opposite questio
 `BASE TABLE` of the live schema must be the table of an audited Entity, or a table
 declared to have none. The framework declares its own in
 `Hilos\Database\Schema\FrameworkTablesWithoutEntity` — `migration` and the analytics
-tables live outside the ORM. The six journal tables are mapped by framework Entities
-in the built-in `change_log` binding (schema index 1, row connection 0); their full
-collection chains mount under `HilosDbContext` only when `CHANGE_LOG` is enabled.
+tables live outside the ORM. Framework Entities map the six journal tables and the
+batch table in the built-in `change_log` binding (schema index 1, row connection 0).
+Their full collection chains mount under `HilosDbContext` only when `CHANGE_LOG` is enabled.
 Their exact collection, Entity, and table names are listed in
 [Where The Journal Lives](../architecture/change-log.md#where-the-journal-lives).
 An unmapped table's provider also carries its personal-data verdict, for the reason
@@ -345,12 +345,12 @@ declares the verdicts on its own columns and inherits the base's; see
 
 At backup and restore, `PiiRegistry` places the Entity's verdict under its
 binding's `schemaIndex`, independent of the row connection and ambient database
-index. The verdict itself does not name a connection index. The six journal Entity
-verdicts are collected from the mounted Entities at schema index 1; the journal no
+index. The verdict itself does not name a connection index. Seven verdicts are
+collected from mounted Entities at schema index 1. The change-log database no
 longer has a `TablesWithoutEntityProvider` entry. Providers remain for tables that
 are genuinely unmapped.
 
-The journal Entity verdicts are:
+The change-log database Entity verdicts are:
 
 | Entity | `_pii` | `_piiNotPersonal` |
 |---|---|---|
@@ -360,6 +360,7 @@ The journal Entity verdicts are:
 | `ChangeLogEntry` | `record_key`: `AnonymizationStrategy::MASK`; `record_key_hash`: `AnonymizationStrategy::NULLIFY` | `id`, `created_at`, `receipt_id`, `table_id`, `mutation_type` |
 | `ChangeLogChange` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present` |
 | `ChangeLogValue` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `change_id` |
+| `ChangeLogBatch` | `[]` | `month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_bytes` |
 
 How to choose a strategy, and what the gates of a restore and of a startup refuse
 on:

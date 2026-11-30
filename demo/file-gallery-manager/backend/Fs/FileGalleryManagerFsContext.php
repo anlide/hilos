@@ -9,7 +9,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 
-/** Shared account exports and the node-local analytics journal. */
+/** Shared account exports and the change log archive, plus the node-local analytics journal. */
 final class FileGalleryManagerFsContext extends FsContext
 {
     /**
@@ -30,5 +30,10 @@ final class FileGalleryManagerFsContext extends FsContext
             DirectoryScope::CLUSTER,
         );
         $this->registerIpCountryDirectory(dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/ip_country');
+        $this->registerDirectory(
+            FsContext::CHANGE_LOG_ARCHIVE,
+            dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/change_log_archive',
+            DirectoryScope::CLUSTER,
+        );
     }
 }

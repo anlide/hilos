@@ -73,7 +73,7 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
     {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         if ($down) {
-            foreach (['hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+            foreach (['hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
                 'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table'] as $table) {
                 Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
             }

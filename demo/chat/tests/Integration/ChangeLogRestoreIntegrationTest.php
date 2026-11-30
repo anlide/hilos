@@ -21,6 +21,7 @@ use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\RestoreEnvGuard;
 use Hilos\Backup\RestorePhase;
 use Hilos\Constants\AppEnv;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
@@ -33,6 +34,7 @@ use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\Schema;
+use Hilos\Hilos;
 use Hilos\HilosException;
 use Closure;
 use JsonException;
@@ -49,9 +51,12 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
 
     private const array VISIBILITY_PRIVILEGES = ['EVENT', 'SELECT', 'SHOW VIEW', 'TRIGGER'];
 
+    private const string BATCH_MONTH = '2026-09';
+
     /** @var list<string> Exact journal schema, including tables that may carry no rows */
     private const array JOURNAL_TABLES = [
         'hilos_change_log',
+        'hilos_change_log_batch',
         'hilos_change_log_change',
         'hilos_change_log_field',
         'hilos_change_log_receipt',
@@ -127,6 +132,9 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             return $id;
         });
         $this->seedEveryJournalField();
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sql("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`, `file_bytes`) VALUES (?, ?, ?)",
+            [self::BATCH_MONTH, ChangeLogBatchState::Archived->value, 8192]);
         $registry = PiiRegistry::collect();
         foreach (self::LEGACY_PII as $table => $strategies) {
             $this->assertSame($strategies, $registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table), $table);
@@ -142,6 +150,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertArchiveHasNoTriggers(BackupScope::FULL);
 
         Database::sql('UPDATE `hilos_user` SET `name` = ?, `admin` = 1 WHERE `id` = ?', ['Written after archive', $userId]);
+        Database::sql("UPDATE {$journal}.`hilos_change_log_batch` SET `state` = ?, `file_bytes` = NULL WHERE `month` = ?",
+            [ChangeLogBatchState::Returned->value, self::BATCH_MONTH]);
         $this->assertSame($archivedCounts['hilos_change_log'] + 1, $this->journalCounts()['hilos_change_log']);
         $phases = [];
         new BackupRestorer()->restore(
@@ -156,6 +166,10 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
 
         $this->assertSame($archivedCounts, $this->journalCounts());
+        $batch = Hilos::$db->changeLogBatches[self::BATCH_MONTH];
+        $this->assertSame(self::BATCH_MONTH, $batch->getIdString());
+        $this->assertSame(ChangeLogBatchState::Archived->value, $batch->state);
+        $this->assertSame(8192, $batch->file_bytes);
         $restoredRows = $this->journalRows();
         foreach ($archivedRows as $table => $rows) {
             $this->assertNotEmpty($rows, $table . ' must exercise real restore rows');
@@ -204,15 +218,17 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     {
         $this->assertOrdinaryVisibilityBoundary();
         $this->acquireVisibility();
-        $this->assertSame(178, Migration::getCurrentIndex());
-        $this->assertSame(69, Migration::migrateDown(109));
+        $this->assertSame(179, Migration::getCurrentIndex());
+        $this->assertSame(70, Migration::migrateDown(109));
         Schema::reset();
         Database::sql('INSERT INTO `moderator_prompt_piece` (`section`, `prompt_piece`) VALUES (?, ?)',
             ['message_rule', 'Historical non-personal moderation rule']);
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Historical archive person']);
         $userId = Database::lastInsertId();
         $this->seedEveryJournalField(legacy: true);
-        $archivedCounts = $this->journalCounts();
+        $historicalTables = array_values(array_diff(self::JOURNAL_TABLES, ['hilos_change_log_batch']));
+        $this->assertSame($historicalTables, $this->tableNames(ChangeLogDatabase::configuredName()));
+        $archivedCounts = $this->journalCounts($historicalTables);
 
         // Label only this test-data dump as production, then return to the test environment.
         $previousEnv = getenv('APP_ENV');
@@ -229,19 +245,19 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertArchiveHasNoTriggers(BackupScope::FULL);
         $this->assertStringContainsString('CREATE TABLE `moderator_prompt_piece`',
             file_get_contents($this->storeRoot . '/unpacked/db-0.sql'));
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach ($historicalTables as $table) {
             $this->assertStringContainsString('CREATE TABLE `' . $table . '`',
                 file_get_contents($this->storeRoot . '/unpacked/db-1.sql'));
         }
 
-        $this->assertSame(69, Migration::migrateUp());
+        $this->assertSame(70, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
         $decision = RestoreEnvGuard::decide(AppEnv::fromString($archive->env), AppEnv::TEST, false)->decision;
         $this->assertSame(RestoreEnvDecision::REQUIRE_ANONYMIZATION, $decision);
         new BackupRestorer()->restore(self::ARCHIVE_ID, BackupScope::FULL, $decision);
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
 
-        $this->assertSame(178, Migration::getCurrentIndex());
+        $this->assertSame(179, Migration::getCurrentIndex());
         $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->assertArrayNotHasKey('moderator_prompt_piece', $schema);
         $this->assertArrayHasKey('hilos_account_operation', $schema);
@@ -252,7 +268,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             'chat_moderation_model', 'chat_moderation_url', 'chat_moderation_provider', 'chat_moderation_timeout_sec',
         ])->rows());
         $this->assertSame('User ' . $userId, Database::sql('SELECT `name` FROM `hilos_user` WHERE `id` = ?', [$userId])->field('name'));
-        $this->assertSame($archivedCounts, $this->journalCounts());
+        $this->assertSame($archivedCounts, $this->journalCounts($historicalTables));
+        $this->assertSame(0, $this->journalCounts()['hilos_change_log_batch']);
         $this->assertInstalledTriggersMatchFiles();
         AnonymizationStartupGuard::assertLiveSchemaClassified();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -756,24 +773,27 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         }
     }
 
-    /** @return array<string, list<array<string, mixed>>> All journal columns in stable physical identity order */
+    /** @return array<string, list<array<string, mixed>>> Rows governed by the frozen verdicts, in id order */
     private function journalRows(): array
     {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $rows = [];
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach (array_keys(self::LEGACY_PII) as $table) {
             Database::sql("SELECT * FROM {$journal}.`{$table}` ORDER BY `id`");
             $rows[$table] = Database::rows();
         }
         return $rows;
     }
 
-    /** @return array<string, int> Row counts of all six journal tables */
-    private function journalCounts(): array
+    /**
+     * @param list<string> $tables Tables present at the migration level under test
+     * @return array<string, int> Row counts by table
+     */
+    private function journalCounts(array $tables = self::JOURNAL_TABLES): array
     {
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $counts = [];
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach ($tables as $table) {
             Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`{$table}`");
             $counts[$table] = (int)Database::field('count');
         }

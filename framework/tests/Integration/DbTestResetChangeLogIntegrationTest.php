@@ -28,7 +28,7 @@ use ReflectionProperty;
 final class DbTestResetChangeLogIntegrationTest extends TestCase
 {
     private const array JOURNAL_TABLES = [
-        'hilos_change_log', 'hilos_change_log_change', 'hilos_change_log_field',
+        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_change', 'hilos_change_log_field',
         'hilos_change_log_receipt', 'hilos_change_log_table', 'hilos_change_log_value',
     ];
 

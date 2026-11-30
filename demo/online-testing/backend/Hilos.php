@@ -184,7 +184,9 @@ use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\OnlineTesting\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\OnlineTesting\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -344,6 +346,10 @@ final class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         OnlineTestingAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => OnlineTestingAgent::class,

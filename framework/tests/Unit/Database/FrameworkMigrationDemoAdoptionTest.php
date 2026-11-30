@@ -30,6 +30,12 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
     /** Session stub snapshot the HIL-1919 part was published with; the HIL-2299 part declares the current one. */
     private const string SESSION_MOMENTS_UP_SHA256 = '23f447ec772e747c535d9f74208b2c8ff91fd8461341a1745ea0d7fb53ea37ad';
 
+    private const string JOURNAL_MOMENTS_CHANGE = '20261110164648748072_HIL-1929_journal_moments';
+
+    private const string JOURNAL_BATCHES_CHANGE = '20261129233819038309_HIL-2390_change_log_batches';
+
+    private const string JOURNAL_BATCHES_PAIR = 'framework_change_a2662b24afbba672c3731a54fe5de14d55ca4bcddc56a157afee243bfbf15058';
+
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
 
     /** Operation stub snapshot the HIL-1987 parts were published with; later operation parts declare the current one. */
@@ -865,14 +871,12 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             self::assertSame(FrameworkMigrationOrigin::CHANGE, $change->kind);
             self::assertSame(['change_log'], $change->units);
             self::assertCount(1, $change->parts);
-            self::assertSame('20261110164648748072_HIL-1929_journal_moments/change_log', $change->parts[0]->key());
+            self::assertSame(self::JOURNAL_MOMENTS_CHANGE . '/change_log', $change->parts[0]->key());
             $source = $catalog->part($change->parts[0]->changeId, 'change_log');
             self::assertFalse($source->introducesUnit);
             self::assertSame([], $source->requires);
-            self::assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit('change_log')->upPath)),
-                $source->afterStubUpSha256);
-            self::assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($schema->unit('change_log')->downPath)),
-                $source->afterStubDownSha256);
+            self::assertSame('a224a62bd71057f1c67945e7a53ca03fefd96583f28569025a6435a1cb3af85a', $source->afterStubUpSha256);
+            self::assertSame('fb9828f509bdf71a6be348b2e837e033e2c5a82e2cc3aa1e96707f600d27f804', $source->afterStubDownSha256);
             $origins[] = $change;
             $authProofIndices = [154, 111, 111, 92, 92, 94];
             $authProofParts = [
@@ -1025,11 +1029,45 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                     $origins[] = $install;
                 }
             }
+            $batchChangeIndices = [179, 136, 136, 118, 134, 119];
+            if (isset($batchChangeIndices[$index])) {
+                $base = $project->root . '/' . $batchChangeIndices[$index] . '_' . self::JOURNAL_BATCHES_PAIR;
+                $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+            }
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
         $plans = new FrameworkMigrationInstaller()->plan(...$projects);
         self::assertSame([[], [], [], [], [], [], [], [], [], [], [], [], []], array_column($plans, 'publications'));
+    }
+
+    public function testJournalDemosCarryTheBatchChange(): void
+    {
+        $schema = new FrameworkSchemaCatalog();
+        $catalog = new FrameworkMigrationCatalog($schema);
+        $unit = $schema->unit(FrameworkSchemaCatalog::CHANGE_LOG);
+        $source = $catalog->part(self::JOURNAL_BATCHES_CHANGE, $unit->key);
+        self::assertSame([self::JOURNAL_MOMENTS_CHANGE . '/change_log'], $source->requires);
+        self::assertFalse($source->introducesUnit);
+        $catalog->verifyCurrentStubs([$unit->key]);
+
+        $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        $indices = [179, 136, 136, 118, 134, 119, null, null, 21, null, 21, 20, null];
+        foreach ($projects as $index => $project) {
+            $selected = array_column($schema->selectedUnits($project->facade), 'key');
+            $number = $indices[$index];
+            if ($number === null) {
+                self::assertNotContains($unit->key, $selected);
+                self::assertSame([], glob($project->root . '/*_' . self::JOURNAL_BATCHES_PAIR . '*.sql'));
+                continue;
+            }
+            self::assertContains($unit->key, $selected);
+            $base = $project->root . '/' . sprintf('%03d', $number) . '_' . self::JOURNAL_BATCHES_PAIR;
+            $origin = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
+            self::assertSame(FrameworkMigrationOrigin::CHANGE, $origin->kind);
+            self::assertSame([$unit->key], $origin->units);
+            self::assertSame([$source->toArray()], $this->partRecords($origin->parts));
+        }
     }
 
     public function testEveryAuthDemoCarriesTheNewCopyInstallWithoutRewritingItsHistory(): void
@@ -1272,6 +1310,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $fenceBase = $root . '/017_framework_install_account_merge_fence';
         $momentChanges[] = $this->fenceInstallPair($root, 17, $catalog, $schema);
         $momentChanges[] = $this->assertMergeObservationPair($root, 18, $catalog, $schema);
+        $batchBase = $root . '/021_' . self::JOURNAL_BATCHES_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($batchBase . '.sql'), FsPath::read($batchBase . '_down.sql'));
         $probeUnit = $schema->unit('probe_value');
         $probeBase = $root . '/015_framework_install_probe_value';
         $probeUp = FsPath::read($probeBase . '.sql');
@@ -1308,6 +1348,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $fenceBase . '.sql',
             $fenceBase . '_down.sql',
             ...$this->mergeObservationFiles($root, 18),
+            $batchBase . '.sql',
+            $batchBase . '_down.sql',
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
@@ -1550,6 +1592,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $fenceBase = $root . '/015_framework_install_account_merge_fence';
         $momentChanges[] = $this->fenceInstallPair($root, 15, $catalog, $schema);
         $momentChanges[] = $this->assertMergeObservationPair($root, 16, $catalog, $schema);
+        $batchBase = $root . '/020_' . self::JOURNAL_BATCHES_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($batchBase . '.sql'), FsPath::read($batchBase . '_down.sql'));
         self::assertSame([
             $base . '.sql',
             $base . '_down.sql',
@@ -1565,6 +1609,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $fenceBase . '.sql',
             $fenceBase . '_down.sql',
             ...$this->mergeObservationFiles($root, 16),
+            $batchBase . '.sql',
+            $batchBase . '_down.sql',
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);

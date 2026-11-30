@@ -503,7 +503,7 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
             password: $config->password, database: ChangeLogDatabase::configuredName(), port: $config->port, charset: $config->charset);
         Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        $journalTables = ['hilos_change_log_field', 'hilos_change_log_value', 'hilos_change_log_change',
+        $journalTables = ['hilos_change_log_batch', 'hilos_change_log_field', 'hilos_change_log_value', 'hilos_change_log_change',
             'hilos_change_log', 'hilos_change_log_receipt', 'hilos_change_log_table'];
         $previousDb = Hilos::$db;
         $triggerPath = new ReflectionProperty(JournalTriggerFiles::class, 'path')->getValue();

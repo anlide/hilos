@@ -20,6 +20,7 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
+use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Hilos;
 
@@ -36,6 +37,7 @@ class FrameworkSchemaCatalog
         ChangeLogEntry::_table,
         ChangeLogChange::_table,
         ChangeLogValue::_table,
+        ChangeLogBatch::_table,
     ];
 
     private const string USER = 'user';

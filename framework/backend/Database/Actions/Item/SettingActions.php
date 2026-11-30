@@ -95,8 +95,7 @@ class SettingActions extends DbActions
                 "Setting '{$this->object->key}' cannot be stored without a value; delete the row to reset it",
             );
         }
-        $value = SettingValueRules::typed($this->object->key, $this->object->type, $value);
-        SettingValueRules::assertValid($this->object->key, $value);
+        $value = SettingValueRules::normalizeForWrite($this->object->key, $this->object->type, $value);
 
         $this->object->value = $this->serializeValue($value, $this->object->type);
 

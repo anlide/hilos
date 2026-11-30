@@ -99,7 +99,7 @@ final class AccountMergeRecoveryIntegrationTest extends HilosSessionIntegrationT
 
     private const array EXTRA_TABLES = ['hilos_passkey_credential', 'hilos_account_merge_copy'];
     private const array JOURNAL_TABLES = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 

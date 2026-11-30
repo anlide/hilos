@@ -15,6 +15,7 @@ use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Auth\Impersonation\ImpersonationSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Files\FilesSettingsCatalog;
 use Hilos\Files\Upload\UploadsSettingsCatalog;
@@ -93,6 +94,7 @@ final class PollsSettingsCatalog implements CatalogProviderInterface
             FilesSettingsCatalog::getCatalog(),
             UploadsSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
+            ChangeLogSettingsCatalog::getCatalog(),
         );
     }
 }

@@ -278,12 +278,12 @@ final class FrameworkMigrationCatalogTest extends TestCase
 
         $units = new FrameworkSchemaCatalog()->selectedUnits(SchemaChangeLogHilos::class);
         $this->assertSame(
-            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session', 'change_log'],
+            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session', 'setting', 'change_log'],
             array_column($units, 'key'),
         );
         $journal = $units[array_key_last($units)];
         $this->assertSame(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $journal->tables);
-        $this->assertCount(6, $journal->tables);
+        $this->assertCount(7, $journal->tables);
         $this->assertSame(ChangeLogDatabase::CONNECTION_INDEX, $journal->connection);
         $this->assertFalse($journal->bootstrapOwned);
         $this->assertStringContainsString('{{change_log_database}}', file_get_contents($journal->upPath));

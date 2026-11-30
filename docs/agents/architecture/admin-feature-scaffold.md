@@ -707,7 +707,8 @@ For its data and privacy boundaries, read
 ### change_log — the Change Log section
 
 1. Declare `HilosFeature::CHANGE_LOG` in `FEATURES`. It mounts no runtime row
-   and does not depend on Backup.
+   and does not depend on Backup. Activate its required `HilosFeature::SETTINGS`
+   by following [the Settings steps](#settings--configure-only).
 2. Run `db:framework:pull` to bring the aggregate `change_log` unit into the
    project's primary migration track. Its current `create_hilos_change_log.sql`
    form uses `{{change_log_database}}` for the derived schema. Apply the generated
@@ -740,10 +741,13 @@ For its data and privacy boundaries, read
    `db:change-log:generate`. Commit generated trigger files; unchanged bodies
    keep their older valid-from headers. Generate the complete set before
    starting a daemon.
-6. Register a thin `AbstractHilosChangeLogAgent` subclass and a monopolistic
-   daemon under `HilosAgentType::HILOS_CHANGE_LOG`. Register a thin subclass of
-   every page base class in `ChangeLogFeature::requirements()->requiredPages`
-   in `PAGES`. Register every framework table in `requiredTables` in `TABLES`
+6. Register a thin `AbstractHilosChangeLogAgent` subclass under
+   `HilosAgentType::HILOS_CHANGE_LOG` and a thin
+   `AbstractHilosChangeLogArchiverAgent` subclass under
+   `HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER`. Give each a monopolistic daemon.
+   Register a thin subclass of every page base class in
+   `ChangeLogFeature::requirements()->requiredPages` in `PAGES`.
+   Register every framework table in `requiredTables` in `TABLES`
    and the project `TableContext`, and bind every page-table pair in
    `requiredPageTables` in `PAGE_TABLES`.
    The journal's six typed collection chains mount under `CHANGE_LOG`; the serving
@@ -757,11 +761,13 @@ For its data and privacy boundaries, read
    collections. The bounds, immutable snapshots, connection handling and
    reading rights are in
    [Reading The Journal](change-log.md#reading-the-journal).
-   With `CHANGE_LOG` enabled, this framework journal registration is enough for
-   the leader lifecycle to start the `CLUSTER` + `LEADER` agent directly. Do not
-   add it to the project's `INITIAL_AGENTS_START` list; this feature-specific
-   hook is not a general auto-start registry.
-7. In a Vue, React or Angular project, mount every page the `admin/change-log`
+   With `CHANGE_LOG` enabled, the same framework leader lifecycle starts both
+   `CLUSTER` + `LEADER` registrations directly. Keep both agents out of the
+   project's `INITIAL_AGENTS_START` list.
+7. Fold `ChangeLogSettingsCatalog::getCatalog()` into the project's
+   `SETTINGS_CATALOG` for the journal retention setting. Register
+   `FsContext::CHANGE_LOG_ARCHIVE` as `DirectoryScope::CLUSTER`.
+8. In a Vue, React or Angular project, mount every page the `admin/change-log`
    entry of `@hilos/vue`, `@hilos/react` or `@hilos/angular` exports through
    thin wrappers carrying the project's connection, scopes and tracked actions;
    none of them is in the context-free default admin view map.
@@ -770,7 +776,7 @@ The schema, receipt, trigger and restore contracts live in
 [change-log.md](change-log.md). Which tables a demo journals follows the rule
 in [What An Entity Declares](change-log.md#what-an-entity-declares), and the
 demo's README names them. Where
-Backup is already active, it collects the six journal verdicts from the journal
+Backup is already active, it collects seven verdicts from the change-log database
 Entities mounted by `CHANGE_LOG`, under schema index 1. Do not register
 `ChangeLogTablesWithoutEntity` for the journal; providers remain only for
 genuinely unmapped tables. Activating the journal does not activate Backup; the

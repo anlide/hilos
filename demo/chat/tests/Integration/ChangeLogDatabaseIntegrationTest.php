@@ -21,6 +21,7 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
+use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Database\Schema\EntityDatabaseStartupGuard;
 use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Database\Schema\EntitySchemaMismatch;
@@ -32,7 +33,7 @@ use Demo\Chat\Hilos;
  */
 final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
 {
-    /** @var array<string, list<string>> Exact columns of the six journal tables. */
+    /** @var array<string, list<string>> Exact columns of the change-log database tables. */
     private const array COLUMNS = [
         'hilos_change_log_table' => ['id', 'name'],
         'hilos_change_log_field' => ['id', 'table_id', 'name'],
@@ -48,9 +49,10 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             'old_present', 'new_present', 'old_value', 'new_value',
         ],
         'hilos_change_log_value' => ['id', 'created_at', 'change_id', 'old_value', 'new_value'],
+        'hilos_change_log_batch' => ['month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes'],
     ];
 
-    /** @var array<string, array<string, string>> Required composite indexes in order. */
+    /** @var array<string, array<string, string>> Required indexes in column order. */
     private const array INDEXES = [
         'hilos_change_log_receipt' => [
             'PRIMARY' => 'id,created_at',
@@ -73,6 +75,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             'PRIMARY' => 'id,created_at',
             'uk_hcl_value_change' => 'change_id,created_at',
         ],
+        'hilos_change_log_batch' => ['PRIMARY' => 'month'],
     ];
 
     /** Stable backup id for the test's isolated /tmp output. */
@@ -81,7 +84,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
     /**
      * @throws DatabaseException When the live schema cannot be inspected
      */
-    public function testSeparateSchemaHasTheSixTablesAndTheirIndexes(): void
+    public function testSeparateSchemaHasTheSevenTablesAndTheirIndexes(): void
     {
         $this->assertSame([0, 1], Database::getConfiguredIndices());
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX)->database;
@@ -168,13 +171,13 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
         $this->assertSame($before, self::partitionNames());
     }
 
-    /** The real partitioned tables and both dictionaries match all six mounted declarations. */
+    /** The journal tables and the batch table match their mounted declarations. */
     public function testMountedJournalEntitiesMatchTheirRealSchema(): void
     {
         ChangeLogPartitions::ensure(new DateTimeImmutable('first day of this month', new DateTimeZone('UTC')));
         $entities = [
             ChangeLogTable::class, ChangeLogField::class, ChangeLogReceipt::class,
-            ChangeLogEntry::class, ChangeLogChange::class, ChangeLogValue::class,
+            ChangeLogEntry::class, ChangeLogChange::class, ChangeLogValue::class, ChangeLogBatch::class,
         ];
         $mounted = Hilos::$db->getMountedEntities();
         foreach ($entities as $entity) {

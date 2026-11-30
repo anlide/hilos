@@ -13,6 +13,7 @@ use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
 use Hilos\Core\Feature\Definition\LogsFeature;
 use Hilos\Core\Feature\Definition\NotificationDeliveryFeature;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Files\FilesSettingsCatalog;
 use Hilos\Files\Upload\UploadsSettingsCatalog;
@@ -90,6 +91,7 @@ final class RobloxGameServerSettingsCatalog implements CatalogProviderInterface
             FilesSettingsCatalog::getCatalog(),
             UploadsSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
+            ChangeLogSettingsCatalog::getCatalog(),
         );
     }
 }

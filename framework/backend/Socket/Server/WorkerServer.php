@@ -4369,7 +4369,7 @@ abstract class WorkerServer extends AbstractServer implements
      * freeze; what the window adds is that it now happens mid-operation rather than only at the end.
      *
      * The framework brings back only what it knows: the agents the freeze itself stopped, plus
-     * the per-node registry list, enabled leader-hosted change log, Status components and delivery
+     * the per-node registry list, enabled leader-hosted Change Log agents, Status components and delivery
      * channel owners this default starts.
      * Anything else this node was running is the application's call - a project that starts local agents by overriding
      * {@see onInitialWorkersReady()} has to override this hook too, or those agents stay down
@@ -4630,7 +4630,7 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
-     * Requests the enabled leader-hosted journal through the ordinary start gates, containing failure.
+     * Requests the enabled leader-hosted Change Log agents through the ordinary start gates, containing each failure.
      * NODE replicas and POLICY singletons keep their existing bootstrap and placement paths.
      * A refused first start under freeze is retried on lift even when no roster entry was remembered.
      */
@@ -4640,23 +4640,25 @@ abstract class WorkerServer extends AbstractServer implements
             return;
         }
 
-        $registryEntry = Hilos::appClass()::AGENTS[HilosAgentType::HILOS_CHANGE_LOG] ?? null;
-        if (
-            AgentRegistry::scope($registryEntry) !== AgentScope::CLUSTER
-            || AgentRegistry::placement($registryEntry) !== AgentPlacement::LEADER
-        ) {
-            return;
-        }
+        foreach ([HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER] as $agentType) {
+            $registryEntry = Hilos::appClass()::AGENTS[$agentType] ?? null;
+            if (
+                AgentRegistry::scope($registryEntry) !== AgentScope::CLUSTER
+                || AgentRegistry::placement($registryEntry) !== AgentPlacement::LEADER
+            ) {
+                continue;
+            }
 
-        try {
-            $this->startAgent(HilosAgentType::HILOS_CHANGE_LOG, null);
-        } catch (Throwable $throwable) {
-            Logger::error('Failed to start change-log agent ' . HilosAgentType::HILOS_CHANGE_LOG . ': ' . $throwable->getMessage());
-            $this->reportContainedFailure(new ContainedFailure(
-                MasterFailureUnit::AGENT_START,
-                $this->buildAgentId(HilosAgentType::HILOS_CHANGE_LOG, null),
-                $throwable,
-            ));
+            try {
+                $this->startAgent($agentType, null);
+            } catch (Throwable $throwable) {
+                Logger::error('Failed to start change-log agent ' . $agentType . ': ' . $throwable->getMessage());
+                $this->reportContainedFailure(new ContainedFailure(
+                    MasterFailureUnit::AGENT_START,
+                    $this->buildAgentId($agentType, null),
+                    $throwable,
+                ));
+            }
         }
     }
 

@@ -15,13 +15,45 @@ use Hilos\Hilos;
  *
  * Stands in the two write paths of the settings layer — the row that is created and the row that
  * is updated — so a value of an incompatible type or refused by its rule never reaches the database,
- * whoever writes it. It validates that the value matches its catalog type (or orphan type) and
- * normalizes it to the expected PHP type, then enforces any catalog validation rule declared for
- * the key. A key whose catalog entry names no rule passes untouched once typed: rules are opt-in
- * per key, and a settings layer without a single rule declared validates only value types.
+ * whoever writes it. It normalizes the value to its catalog type (or orphan type). A catalog rule
+ * normally checks the normalized value. Rules implementing RawSettingValueRuleInterface check the
+ * submitted value before normalization. A key with no rule only goes through type validation.
  */
 final class SettingValueRules
 {
+    /**
+     * Runs the catalog rule at its declared stage and normalizes the value for storage.
+     *
+     * @param string $key Setting key being written
+     * @param string $type Setting type (string, integer, float, boolean)
+     * @param mixed $value Original submitted value
+     * @return mixed Normalized typed value (int, float, bool, or string)
+     * @throws SettingValueRefusedException When the value fails its type check or catalog rule
+     * @throws SettingTypeMismatchException When the setting type is not supported
+     * @throws SettingInvalidValueException When the catalog names a rule that is not one
+     */
+    public static function normalizeForWrite(string $key, string $type, mixed $value): mixed
+    {
+        try {
+            $rule = Hilos::$setting?->ruleFor($key);
+        } catch (SettingInvalidValueException $exception) {
+            // Preserve the type refusal's precedence over a malformed rule declaration.
+            self::typed($key, $type, $value);
+            throw $exception;
+        }
+
+        if ($rule !== null && is_a($rule, RawSettingValueRuleInterface::class, true)) {
+            self::assertRule($rule, $value);
+
+            return self::typed($key, $type, $value);
+        }
+
+        $normalized = self::typed($key, $type, $value);
+        self::assertRule($rule, $normalized);
+
+        return $normalized;
+    }
+
     /**
      * Converts and validates a setting value according to its declared type.
      *
@@ -103,7 +135,16 @@ final class SettingValueRules
      */
     public static function assertValid(string $key, mixed $value): void
     {
-        $rule = Hilos::$setting?->ruleFor($key);
+        self::assertRule(Hilos::$setting?->ruleFor($key), $value);
+    }
+
+    /**
+     * @param ?class-string<SettingValueRuleInterface> $rule Resolved catalog rule
+     * @param mixed $value Value at the stage the rule checks
+     * @throws SettingValueRefusedException When the rule refuses the value
+     */
+    private static function assertRule(?string $rule, mixed $value): void
+    {
         if ($rule === null) {
             return;
         }

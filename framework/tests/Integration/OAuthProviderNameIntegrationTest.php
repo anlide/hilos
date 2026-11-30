@@ -431,7 +431,7 @@ final class OAuthProviderNameIntegrationTest extends ProfileIntegrationTestCase
         Database::configure(1, $primary->host, $primary->user, $primary->password,
             ChangeLogDatabase::configuredName(), $primary->port, $primary->charset);
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        $tables = ['hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+        $tables = ['hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
             'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table'];
         foreach ($tables as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");

@@ -9,6 +9,7 @@ use Demo\ConcertTickets\Agents\Hilos\DataExportAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\ConcertTickets\Agents\Hilos\FilesLibraryAgent;
@@ -28,6 +29,7 @@ use Demo\ConcertTickets\Core\Agent\Daemon\ConcertTicketsAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
@@ -354,6 +356,10 @@ final class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         DemoHilosDaemonAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosDaemonAgent::class,

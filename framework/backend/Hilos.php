@@ -1337,6 +1337,7 @@ abstract class Hilos implements TruthSourceOwner
         static::refuseAnalyticsWithoutPrivacyDeclaration();
         static::refuseAnalyticsWithoutJournalDirectory();
         static::refuseI18nWithoutIpCountryDirectory();
+        static::refuseChangeLogWithoutArchiveDirectory();
         static::refuseClosedRegistrationWithSelfRegisteringMethods();
         static::refuseMisdeclaredDirectories();
 
@@ -1657,6 +1658,25 @@ abstract class Hilos implements TruthSourceOwner
     }
 
     /**
+     * Refuses a project that declares Change Log and registers no directory for archived journal months.
+     *
+     * @throws IncompleteFeatureActivationException When CHANGE_LOG is declared and no change_log_archive directory is registered
+     */
+    protected static function refuseChangeLogWithoutArchiveDirectory(): void
+    {
+        if (!in_array(HilosFeature::CHANGE_LOG, static::FEATURES, true)
+            || static::$fs?->hasDirectory(FsContext::CHANGE_LOG_ARCHIVE) === true
+        ) {
+            return;
+        }
+
+        throw IncompleteFeatureActivationException::forErrors(
+            static::class,
+            ['HilosFeature::CHANGE_LOG keeps archived journal months in the change_log_archive directory, but the FS context registers none'],
+        );
+    }
+
+    /**
      * Refuses an AUTH project that closes registration and wires a method whose sign-in opens an account (HIL-2185).
      *
      * An SMS code and a provider sign-in create the account of a person they do not find, and
@@ -1706,7 +1726,7 @@ abstract class Hilos implements TruthSourceOwner
      * The rules live with the context, in declarationErrors(), so a project's unit test reads its
      * own declaration without the facade.
      *
-     * @throws InvalidTopologyException When tmp or a reserved cluster directory is declared NODE,
+     * @throws InvalidTopologyException When tmp or a reserved cluster directory (including change_log_archive) is declared NODE,
      *     analytics_journal is declared CLUSTER, or one path is declared by two owners
      */
     protected static function refuseMisdeclaredDirectories(): void

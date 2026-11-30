@@ -9,6 +9,8 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogAgent;
+use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
+use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\ChangeLogFeature;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\FeatureRegistry;
@@ -25,11 +27,14 @@ use Hilos\Database\View\Item\ChangeLogReceipt as DbItemChangeLogReceipt;
 use Hilos\Database\View\Collection\ChangeLogReceipts as DbCollectionChangeLogReceipts;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseNames;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Object\Objects;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Database\Schema\FrameworkExtensionGuard;
+use Hilos\Database\Settings\Library\SettingsLibraryAgent;
+use Hilos\Database\Settings\Library\SettingsLibraryAgentDaemon;
 use ReflectionProperty;
 use Hilos\Database\Entity\Item\ChangeLogTable;
 use Hilos\Database\Entity\Item\ChangeLogField;
@@ -37,7 +42,11 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
+use Hilos\Database\Entity\Item\ChangeLogBatch;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Pages\AbstractHilosSettingsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogNoisyPage;
@@ -52,6 +61,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
+use Hilos\Tables\Settings\HilosSettingsTable;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -77,6 +87,7 @@ final class ChangeLogFeatureActivationTest extends TestCase
                 HilosDbContext::changeLogEntries => ChangeLogEntry::class,
                 HilosDbContext::changeLogChanges => ChangeLogChange::class,
                 HilosDbContext::changeLogValues => ChangeLogValue::class,
+                HilosDbContext::changeLogBatches => ChangeLogBatch::class,
             ];
             foreach ([false, true] as $enabled) {
                 $appClass->setValue(null, $enabled ? ChangeLogFeatureCompleteHilos::class : ChangeLogFeatureUndeclaredHilos::class);
@@ -92,7 +103,7 @@ final class ChangeLogFeatureActivationTest extends TestCase
                         continue;
                     }
                     $store = $context->mountedObjectCollection($key);
-                    self::assertFalse($store->cachesRows());
+                    self::assertSame($key === HilosDbContext::changeLogBatches, $store->cachesRows());
                     self::assertFalse($store->isAllLoaded());
                     self::assertSame(Objects::LAZY_STRATEGY_KEY, $store->getLazyStrategy());
                     self::assertSame(DatabaseNames::CHANGE_LOG, $entityClass::getDatabaseName());
@@ -161,7 +172,7 @@ final class ChangeLogFeatureActivationTest extends TestCase
         $definition = (new FeatureRegistry())->definition(HilosFeature::CHANGE_LOG);
         self::assertInstanceOf(ChangeLogFeature::class, $definition);
         self::assertFalse($definition->mountsRuntime());
-        self::assertSame([], $definition->requirements()->requires);
+        self::assertSame([HilosFeature::SETTINGS], $definition->requirements()->requires);
         self::assertSame([], $definition->requirements()->requiredDbTables);
         self::assertSame([CliCommands::CHANGE_LOG_GENERATE], $definition->requirements()->requiredCliCommands);
     }
@@ -170,6 +181,45 @@ final class ChangeLogFeatureActivationTest extends TestCase
     {
         ChangeLogFeatureCompleteHilos::validateFeatureActivation();
         self::assertArrayNotHasKey(ChangeLogFeatureDashboardPage::PAGE, ChangeLogFeatureCompleteHilos::PAGE_TABLES);
+    }
+
+    /** @return iterable<string, array{?FsContext}> Filesystem states without an archive directory */
+    public static function missingArchiveDirectory(): iterable
+    {
+        yield 'no filesystem' => [null];
+        yield 'no archive directory' => [new ChangeLogFeatureFsContext()];
+    }
+
+    /** @param ?FsContext $context Filesystem without the archive directory */
+    #[DataProvider('missingArchiveDirectory')]
+    public function testMissingArchiveDirectoryIsRefusedOnlyWhenDeclared(?FsContext $context): void
+    {
+        $previousFs = HilosFacade::$fs;
+        HilosFacade::$fs = $context;
+        try {
+            ChangeLogFeatureUndeclaredHilos::checkArchiveDirectory();
+            $this->expectException(IncompleteFeatureActivationException::class);
+            $this->expectExceptionMessage(
+                'HilosFeature::CHANGE_LOG keeps archived journal months in the change_log_archive directory, but the FS context registers none',
+            );
+            ChangeLogFeatureCompleteHilos::checkArchiveDirectory();
+        } finally {
+            HilosFacade::$fs = $previousFs;
+        }
+    }
+
+    public function testRegisteredArchiveDirectoryPasses(): void
+    {
+        $previousFs = HilosFacade::$fs;
+        HilosFacade::$fs = null;
+        try {
+            ChangeLogFeatureCompleteHilos::initFs();
+            ChangeLogFeatureCompleteHilos::checkArchiveDirectory();
+            self::assertSame(DirectoryScope::CLUSTER, HilosFacade::$fs->change_log_archive->getScope());
+            self::assertSame([], HilosFacade::$fs->declarationErrors());
+        } finally {
+            HilosFacade::$fs = $previousFs;
+        }
     }
 
     /** @return array<string, array{class-string<HilosFacade>, string}> Missing registrations and their refusals */
@@ -191,12 +241,21 @@ final class ChangeLogFeatureActivationTest extends TestCase
             'tables page' => [ChangeLogFeatureMissingTablesPageHilos::class, AbstractHilosChangeLogTablesPage::class],
             'table page' => [ChangeLogFeatureMissingTablePageHilos::class, AbstractHilosChangeLogTablePage::class],
             'reader' => [ChangeLogFeatureMissingAgentHilos::class, 'is not registered in AGENTS'],
+            'archive owner' => [
+                ChangeLogFeatureMissingArchiverHilos::class,
+                HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER . ' is not registered in AGENTS',
+            ],
             'feed table' => [ChangeLogFeatureMissingFeedHilos::class, HilosChangeLogFeedTable::class],
             'tables table' => [ChangeLogFeatureMissingTablesHilos::class, HilosChangeLogTablesTable::class],
             'history table' => [ChangeLogFeatureMissingHistoryHilos::class, HilosChangeLogHistoryTable::class],
             'feed binding' => [ChangeLogFeatureMissingFeedBindingHilos::class, 'PAGE_TABLES'],
             'tables binding' => [ChangeLogFeatureMissingTablesBindingHilos::class, 'PAGE_TABLES'],
             'table binding' => [ChangeLogFeatureMissingHistoryBindingHilos::class, 'PAGE_TABLES'],
+            'settings feature' => [
+                ChangeLogFeatureMissingSettingsHilos::class,
+                'HilosFeature::CHANGE_LOG is declared but the HilosFeature::SETTINGS it is built on is not',
+            ],
+            'retention fragment' => [ChangeLogFeatureMissingRetentionHilos::class, 'does not fold in ' . ChangeLogSettingsCatalog::class],
             'undeclared feature' => [ChangeLogFeatureUndeclaredHilos::class, 'is not declared in FEATURES'],
         ];
     }
@@ -214,9 +273,27 @@ final class ChangeLogFeatureActivationTest extends TestCase
     }
 }
 
-class ChangeLogFeatureCompleteHilos extends HilosFacade
+/** Settings registrations shared by the catalog activation fixtures. */
+abstract class ChangeLogFeatureSettingsHilos extends HilosFacade
+{
+    public const array PAGES = [ChangeLogFeatureSettingsPage::PAGE => ChangeLogFeatureSettingsPage::class];
+
+    public const array AGENTS = [
+        HilosAgentType::HILOS_SETTINGS_LIBRARY => [
+            AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+        ],
+    ];
+
+    public const array TABLES = [HilosSettingsTable::TABLE => HilosSettingsTable::class];
+
+    public const array PAGE_TABLES = [ChangeLogFeatureSettingsPage::PAGE => [HilosSettingsTable::TABLE => []]];
+}
+
+class ChangeLogFeatureCompleteHilos extends ChangeLogFeatureSettingsHilos
 {
     public const array PAGES = [
+        ...parent::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
@@ -228,13 +305,19 @@ class ChangeLogFeatureCompleteHilos extends HilosFacade
     ];
 
     public const array AGENTS = [
+        ...parent::AGENTS,
         HilosAgentType::HILOS_CHANGE_LOG => [
             AgentRegistryKey::WORKER => ChangeLogFeatureAgent::class,
             AgentRegistryKey::DAEMON => ChangeLogFeatureAgentDaemon::class,
         ],
+        HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER => [
+            AgentRegistryKey::WORKER => ChangeLogFeatureArchiverAgent::class,
+            AgentRegistryKey::DAEMON => ChangeLogFeatureArchiverAgentDaemon::class,
+        ],
     ];
 
     public const array TABLES = [
+        ...parent::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
@@ -244,6 +327,7 @@ class ChangeLogFeatureCompleteHilos extends HilosFacade
     ];
 
     public const array PAGE_TABLES = [
+        ...parent::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
@@ -252,12 +336,32 @@ class ChangeLogFeatureCompleteHilos extends HilosFacade
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
 
-    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
+    protected const array FEATURES = [HilosFeature::SETTINGS, HilosFeature::CHANGE_LOG];
+
+    protected const string SETTINGS_CATALOG = ChangeLogSettingsCatalog::class;
+
+    public static function checkArchiveDirectory(): void
+    {
+        static::refuseChangeLogWithoutArchiveDirectory();
+    }
 
     /** @return HilosDbContext Unused context required by the facade contract */
     protected static function createDb(): HilosDbContext
     {
         return new ChangeLogFeatureTestDbContext();
+    }
+
+    protected static function createFs(): FsContext
+    {
+        return new ChangeLogFeatureFsContext();
+    }
+}
+
+final class ChangeLogFeatureFsContext extends FsContext
+{
+    public function configure(): void
+    {
+        $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, '/srv/shared/change_log_archive', DirectoryScope::CLUSTER);
     }
 }
 
@@ -267,6 +371,10 @@ final class ChangeLogFeatureTestDbContext extends HilosDbContext
     public function configure(): void
     {
     }
+}
+
+final class ChangeLogFeatureSettingsPage extends AbstractHilosSettingsPage
+{
 }
 
 final class ChangeLogFeatureDashboardPage extends AbstractHilosChangeLogDashboardPage
@@ -304,19 +412,65 @@ final class ChangeLogFeatureAgentDaemon extends AbstractAgentDaemon
     }
 }
 
+final class ChangeLogFeatureArchiverAgent extends AbstractHilosChangeLogArchiverAgent
+{
+}
+
+final class ChangeLogFeatureArchiverAgentDaemon extends AbstractAgentDaemon
+{
+    public const string AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER;
+
+    /** @return bool The archive owner runs in a dedicated worker */
+    public function requiresMonopolisticProcess(): bool
+    {
+        return true;
+    }
+}
+
 final class ChangeLogFeatureMissingAgentHilos extends ChangeLogFeatureCompleteHilos
 {
-    public const array AGENTS = [];
+    public const array AGENTS = [
+        ...ChangeLogFeatureSettingsHilos::AGENTS,
+        HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER => parent::AGENTS[HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER],
+    ];
+}
+
+final class ChangeLogFeatureMissingArchiverHilos extends ChangeLogFeatureCompleteHilos
+{
+    public const array AGENTS = [
+        ...ChangeLogFeatureSettingsHilos::AGENTS,
+        HilosAgentType::HILOS_CHANGE_LOG => parent::AGENTS[HilosAgentType::HILOS_CHANGE_LOG],
+    ];
+}
+
+final class ChangeLogFeatureMissingSettingsHilos extends ChangeLogFeatureCompleteHilos
+{
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
+}
+
+final class ChangeLogFeatureMissingRetentionHilos extends ChangeLogFeatureCompleteHilos
+{
+    protected const string SETTINGS_CATALOG = ChangeLogFeatureBareCatalog::class;
+}
+
+final class ChangeLogFeatureBareCatalog implements CatalogProviderInterface
+{
+    /** @return array{} A project catalog without the change log fragment */
+    public static function getCatalog(): array
+    {
+        return [];
+    }
 }
 
 final class ChangeLogFeatureUndeclaredHilos extends ChangeLogFeatureCompleteHilos
 {
-    protected const array FEATURES = [];
+    protected const array FEATURES = [HilosFeature::SETTINGS];
 }
 
 final class ChangeLogFeatureMissingDashboardHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
@@ -330,6 +484,7 @@ final class ChangeLogFeatureMissingDashboardHilos extends ChangeLogFeatureComple
 final class ChangeLogFeatureMissingFeedPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
@@ -343,6 +498,7 @@ final class ChangeLogFeatureMissingFeedPageHilos extends ChangeLogFeatureComplet
 final class ChangeLogFeatureMissingNoisyPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
@@ -356,6 +512,7 @@ final class ChangeLogFeatureMissingNoisyPageHilos extends ChangeLogFeatureComple
 final class ChangeLogFeatureMissingTablesPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
@@ -369,6 +526,7 @@ final class ChangeLogFeatureMissingTablesPageHilos extends ChangeLogFeatureCompl
 final class ChangeLogFeatureMissingTablePageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureTableColumnsPage::PAGE => ChangeLogFeatureTableColumnsPage::class,
         ChangeLogFeatureTableTriggersPage::PAGE => ChangeLogFeatureTableTriggersPage::class,
         ChangeLogFeatureTableHistoryPage::PAGE => ChangeLogFeatureTableHistoryPage::class,
@@ -382,6 +540,7 @@ final class ChangeLogFeatureMissingTablePageHilos extends ChangeLogFeatureComple
 final class ChangeLogFeatureMissingFeedHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
@@ -393,6 +552,7 @@ final class ChangeLogFeatureMissingFeedHilos extends ChangeLogFeatureCompleteHil
 final class ChangeLogFeatureMissingTablesHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
@@ -404,6 +564,7 @@ final class ChangeLogFeatureMissingTablesHilos extends ChangeLogFeatureCompleteH
 final class ChangeLogFeatureMissingHistoryHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
@@ -415,6 +576,7 @@ final class ChangeLogFeatureMissingHistoryHilos extends ChangeLogFeatureComplete
 final class ChangeLogFeatureMissingNoisyHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
@@ -426,6 +588,7 @@ final class ChangeLogFeatureMissingNoisyHilos extends ChangeLogFeatureCompleteHi
 final class ChangeLogFeatureMissingFeedBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
@@ -437,6 +600,7 @@ final class ChangeLogFeatureMissingFeedBindingHilos extends ChangeLogFeatureComp
 final class ChangeLogFeatureMissingNoisyBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
@@ -448,6 +612,7 @@ final class ChangeLogFeatureMissingNoisyBindingHilos extends ChangeLogFeatureCom
 final class ChangeLogFeatureMissingTablesBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
@@ -459,6 +624,7 @@ final class ChangeLogFeatureMissingTablesBindingHilos extends ChangeLogFeatureCo
 final class ChangeLogFeatureMissingHistoryBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
@@ -545,6 +711,7 @@ final class ChangeLogFeatureTableHistoryPage extends AbstractHilosChangeLogTable
 final class ChangeLogFeatureMissingTableColumnsPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
@@ -558,6 +725,7 @@ final class ChangeLogFeatureMissingTableColumnsPageHilos extends ChangeLogFeatur
 final class ChangeLogFeatureMissingTableColumnsTableHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
@@ -569,6 +737,7 @@ final class ChangeLogFeatureMissingTableColumnsTableHilos extends ChangeLogFeatu
 final class ChangeLogFeatureMissingTableColumnsBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
@@ -580,6 +749,7 @@ final class ChangeLogFeatureMissingTableColumnsBindingHilos extends ChangeLogFea
 final class ChangeLogFeatureMissingTableTriggersPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
@@ -593,6 +763,7 @@ final class ChangeLogFeatureMissingTableTriggersPageHilos extends ChangeLogFeatu
 final class ChangeLogFeatureMissingTableTriggersTableHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
         HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
@@ -604,6 +775,7 @@ final class ChangeLogFeatureMissingTableTriggersTableHilos extends ChangeLogFeat
 final class ChangeLogFeatureMissingTableTriggersBindingHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
@@ -615,6 +787,7 @@ final class ChangeLogFeatureMissingTableTriggersBindingHilos extends ChangeLogFe
 final class ChangeLogFeatureMissingTableHistoryPageHilos extends ChangeLogFeatureCompleteHilos
 {
     public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,

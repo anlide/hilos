@@ -31,6 +31,7 @@ use Hilos\Hilos;
  * @property-read FsDirectory $analytics_journal The node's analytics journal, where the project registers it
  * @property-read FsDirectory $status Shared public Status files, where the project registers it
  * @property-read FsDirectory $ip_country The cluster's IP-to-country directory, where an I18N project registers it
+ * @property-read FsDirectory $change_log_archive Archived journal months shared by the cluster, where a Change Log project registers it
  */
 abstract class FsContext
 {
@@ -99,6 +100,14 @@ abstract class FsContext
      * must be writable.
      */
     public const string IP_COUNTRY = 'ip_country';
+
+    /**
+     * Archived journal months. Only the archive owner writes here.
+     *
+     * A project declaring {@see HilosFeature::CHANGE_LOG} registers it in configure() as
+     * DirectoryScope::CLUSTER. Startup refuses a missing directory or one declared NODE.
+     */
+    public const string CHANGE_LOG_ARCHIVE = 'change_log_archive';
 
     /** Trailing characters a path is compared without: "/x" and "/x/" name one directory. */
     private const string PATH_SEPARATORS = '/\\';
@@ -236,8 +245,9 @@ abstract class FsContext
      * What the registrations declare wrong; every fault is collected, none stops the walk.
      *
      * Three rules. Tmp is the cluster's whatever features the project declares. The reserved
-     * files, data_export, legal_export, status and ip_country are the cluster's, so any declared
-     * NODE is a fault; the reserved analytics_journal is the node's, so it declared CLUSTER is one.
+     * files, data_export, legal_export, status, ip_country and change_log_archive are the cluster's,
+     * so any declared NODE is a fault. The reserved analytics_journal is the node's, so declaring
+     * it CLUSTER is a fault.
      * One path is one directory with one owner, so names registered on one path with different
      * owners are a fault, tmp counted under its reserved name. Paths are compared as written, less
      * trailing separators: a directory is created on first use and may not exist at start, so
@@ -251,7 +261,7 @@ abstract class FsContext
         if ($this->_tmp !== null && $this->_tmp->getScope() === DirectoryScope::NODE) {
             $errors[] = "FS tmp directory is the cluster's: set it with DirectoryScope::CLUSTER";
         }
-        foreach ([self::FILES, self::DATA_EXPORT, self::LEGAL_EXPORT, self::STATUS, self::IP_COUNTRY] as $reserved) {
+        foreach ([self::FILES, self::DATA_EXPORT, self::LEGAL_EXPORT, self::STATUS, self::IP_COUNTRY, self::CHANGE_LOG_ARCHIVE] as $reserved) {
             if ($this->hasDirectory($reserved) && $this->_directories[$reserved]->getScope() === DirectoryScope::NODE) {
                 $errors[] = "FS directory [{$reserved}] is the cluster's: register it with DirectoryScope::CLUSTER";
             }

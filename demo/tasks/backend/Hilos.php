@@ -239,7 +239,9 @@ use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserPhotoBrowserTable;
 use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -440,6 +442,10 @@ final class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         DataExportAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DataExportAgent::class,

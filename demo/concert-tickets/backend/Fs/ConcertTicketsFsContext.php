@@ -10,7 +10,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 
-/** Shared file and export directories and the node-local analytics journal. */
+/** Shared file, export and change log archive directories, plus the node-local analytics journal. */
 final class ConcertTicketsFsContext extends FsContext
 {
     /**
@@ -38,6 +38,11 @@ final class ConcertTicketsFsContext extends FsContext
         $this->registerDirectory(
             FsContext::DATA_EXPORT,
             dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/data_export',
+            DirectoryScope::CLUSTER,
+        );
+        $this->registerDirectory(
+            FsContext::CHANGE_LOG_ARCHIVE,
+            dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/change_log_archive',
             DirectoryScope::CLUSTER,
         );
     }

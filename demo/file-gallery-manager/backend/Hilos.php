@@ -9,6 +9,7 @@ use Demo\FileGalleryManager\Agents\Hilos\DataExportAgent;
 use Demo\FileGalleryManager\Agents\Hilos\DemoHilosAgent;
 use Demo\FileGalleryManager\Agents\Hilos\DemoHilosAnalyticsAgent;
 use Demo\FileGalleryManager\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\FileGalleryManager\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\FileGalleryManager\Agents\Hilos\DemoHilosDaemonAgent;
 use Demo\FileGalleryManager\Agents\Hilos\DemoHilosLogsAgent;
 use Demo\FileGalleryManager\Agents\Hilos\NotificationsLibraryAgent;
@@ -21,6 +22,7 @@ use Demo\FileGalleryManager\Core\Agent\Daemon\FileGalleryManagerAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosAnalyticsAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
+use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\FileGalleryManager\Core\Agent\Daemon\Hilos\NotificationsLibraryAgentDaemon;
@@ -292,6 +294,10 @@ class Hilos extends HilosFacade
         DemoHilosChangeLogAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosChangeLogAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosChangeLogAgentDaemon::class,
+        ],
+        DemoHilosChangeLogArchiverAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DemoHilosChangeLogArchiverAgent::class,
+            AgentRegistryKey::DAEMON => DemoHilosChangeLogArchiverAgentDaemon::class,
         ],
         AnalyticsJournalAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsJournalAgent::class,

@@ -154,6 +154,22 @@ final class SettingValueRulesTest extends TestCase
         SettingValueRules::assertValid(self::PLAIN_KEY, 'value');
     }
 
+    public function testWriteReportsTypeRefusalBeforeAMalformedCatalogRule(): void
+    {
+        SettingValueRulesTestCatalog::$catalog[self::INTEGER_KEY][SettingsCatalogConstants::CATALOG_ENTRY_RULE]
+            = 'Not\\A\\Rule';
+
+        try {
+            SettingValueRules::normalizeForWrite(self::INTEGER_KEY, SettingsCatalogConstants::TYPE_INTEGER, 'many');
+            self::fail('The type check must refuse the submitted value first');
+        } catch (SettingValueRefusedException $exception) {
+            self::assertStringContainsString('takes a whole number', $exception->getMessage());
+        }
+
+        $this->expectException(SettingInvalidValueException::class);
+        SettingValueRules::normalizeForWrite(self::INTEGER_KEY, SettingsCatalogConstants::TYPE_INTEGER, '6');
+    }
+
     public function testTypedIntegerAcceptsWholeNumbersAndNumericStrings(): void
     {
         $this->assertSame(0, SettingValueRules::typed(self::INTEGER_KEY, SettingsCatalogConstants::TYPE_INTEGER, 0));

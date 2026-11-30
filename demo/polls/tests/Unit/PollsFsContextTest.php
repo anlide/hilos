@@ -60,6 +60,7 @@ final class PollsFsContextTest extends TestCase
                 FsContext::LEGAL_EXPORT,
                 FsContext::STATUS,
                 FsContext::IP_COUNTRY,
+                FsContext::CHANGE_LOG_ARCHIVE,
             ], array_keys($context->getDirectories()));
             self::assertSame($publishedPath, $context->getDirectory(FsContext::FILES)->getPath());
             self::assertSame(dirname(__DIR__, 2) . '/data/files/tmp', $context->tmp->getPath());
@@ -70,6 +71,8 @@ final class PollsFsContextTest extends TestCase
             self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::LEGAL_EXPORT)->getScope());
             self::assertSame(dirname(__DIR__, 2) . '/data/ip_country', $context->getDirectory(FsContext::IP_COUNTRY)->getPath());
             self::assertSame(DirectoryScope::CLUSTER, $context->getDirectory(FsContext::IP_COUNTRY)->getScope());
+            self::assertSame(dirname(__DIR__, 2) . '/data/change_log_archive', $context->change_log_archive->getPath());
+            self::assertSame(DirectoryScope::CLUSTER, $context->change_log_archive->getScope());
             self::assertSame([], $context->declarationErrors());
         } finally {
             Hilos::$env = $previousEnv;

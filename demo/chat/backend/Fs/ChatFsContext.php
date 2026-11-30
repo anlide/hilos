@@ -14,7 +14,8 @@ use Hilos\Fs\FsTmpDirectory;
 
 /**
  * Chat-project filesystem context: tmp, the files registry's directory, data exports, the
- * administrators' exports of acceptance records, public Status files and the analytics journal.
+ * administrators' exports of acceptance records, public Status files, the change log archive
+ * and the analytics journal.
  *
  * Tmp is the cluster's: the uploads agent keeps a file's chunks there and the images agent draws
  * copies there, both for the files library, which may live on another node. The files directory
@@ -81,5 +82,10 @@ final class ChatFsContext extends FsContext
             DirectoryScope::CLUSTER,
         );
         $this->registerIpCountryDirectory(dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/ip_country');
+        $this->registerDirectory(
+            FsContext::CHANGE_LOG_ARCHIVE,
+            dirname(__DIR__, 2) . '/' . Hilos::DATA_DIR . '/change_log_archive',
+            DirectoryScope::CLUSTER,
+        );
     }
 }

@@ -41,6 +41,7 @@ use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Exception\SqlRuntime\TableNotFoundException;
 use Hilos\Database\Exception\UnboundedCollectionReadException;
@@ -420,11 +421,17 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
                 index: ChangeLogDatabase::CONNECTION_INDEX,
             )->field('bytes');
             $this->assertGreaterThan(0, $other);
+            $batch = (int)Database::sql(
+                'SELECT DATA_LENGTH + INDEX_LENGTH AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+                [ChangeLogDatabase::configuredName(), ChangeLogBatch::_table],
+                index: ChangeLogDatabase::CONNECTION_INDEX,
+            )->field('bytes');
+            $this->assertGreaterThan(0, $batch);
             $all = (int)Database::sql(
                 'SELECT SUM(DATA_LENGTH + INDEX_LENGTH) AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?',
                 [ChangeLogDatabase::configuredName()], index: ChangeLogDatabase::CONNECTION_INDEX,
             )->field('bytes');
-            $this->assertSame($expected + $other, $all);
+            $this->assertSame($expected + $other + $batch, $all);
             $this->assertSame($index, Database::getCurrentIndex());
         }
     }

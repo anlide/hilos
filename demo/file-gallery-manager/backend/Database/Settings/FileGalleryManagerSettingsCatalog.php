@@ -18,6 +18,7 @@ use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
 use Hilos\Core\Feature\Definition\LogsFeature;
 use Hilos\Core\Feature\Definition\NotificationDeliveryFeature;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\Legal\LegalSettingsCatalog;
 use Hilos\Log\LogSettingsCatalog;
@@ -93,6 +94,7 @@ final class FileGalleryManagerSettingsCatalog implements CatalogProviderInterfac
             AccountDeletionSettingsCatalog::getCatalog(),
             VerificationSweepSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
+            ChangeLogSettingsCatalog::getCatalog(),
         );
     }
 }

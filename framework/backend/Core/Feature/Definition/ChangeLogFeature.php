@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Feature\FeatureDefinition;
 use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
@@ -34,7 +35,7 @@ final class ChangeLogFeature extends FeatureDefinition
         return HilosFeature::CHANGE_LOG;
     }
 
-    /** @return FeatureRequirements Eight pages and their six tables, the reader agent and trigger generator command */
+    /** @return FeatureRequirements Journal pages, tables, agents, Settings dependency, catalog fragment, command and schema unit */
     public function requirements(): FeatureRequirements
     {
         return new FeatureRequirements(
@@ -48,7 +49,7 @@ final class ChangeLogFeature extends FeatureDefinition
                 AbstractHilosChangeLogTableTriggersPage::class,
                 AbstractHilosChangeLogTableHistoryPage::class,
             ],
-            requiredAgents: [HilosAgentType::HILOS_CHANGE_LOG],
+            requiredAgents: [HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER],
             requiredTables: [
                 HilosChangeLogFeedTable::class,
                 HilosChangeLogTablesTable::class,
@@ -65,6 +66,8 @@ final class ChangeLogFeature extends FeatureDefinition
                 AbstractHilosChangeLogTableColumnsPage::class => HilosChangeLogTableColumnsTable::class,
                 AbstractHilosChangeLogTableTriggersPage::class => HilosChangeLogTableTriggersTable::class,
             ],
+            requires: [HilosFeature::SETTINGS],
+            requiredCatalogFragments: [ChangeLogSettingsCatalog::class],
             requiredCliCommands: [CliCommands::CHANGE_LOG_GENERATE],
             requiredSchemaUnits: [FrameworkSchemaCatalog::CHANGE_LOG],
         );

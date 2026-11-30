@@ -19,6 +19,7 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
+use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use ReflectionProperty;
@@ -68,7 +69,7 @@ final class PiiRegistryTest extends TestCase
         parent::tearDown();
     }
 
-    public function testJournalMountIsTheOnlySourceOfItsOriginalVerdictsOnSchemaOne(): void
+    public function testJournalMountIsTheOnlySourceOfItsVerdictsOnSchemaOne(): void
     {
         $previous = [];
         foreach (['configurations', 'databaseBindings'] as $property) {
@@ -89,7 +90,7 @@ final class PiiRegistryTest extends TestCase
                 self::assertSame(1, $entityClass::getDatabase()->schemaIndex);
                 self::assertSame(0, $entityClass::getDatabase()->connectionIndex);
             }
-            self::assertCount(6, array_intersect(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $registry->declaredTables(1)));
+            self::assertCount(7, array_intersect(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $registry->declaredTables(1)));
             self::assertFalse(Database::isConnected(0));
             self::assertFalse(Database::isConnected(1));
         } finally {
@@ -99,7 +100,7 @@ final class PiiRegistryTest extends TestCase
         }
     }
 
-    /** @return iterable<string, array{class-string<Entity>, array<string, AnonymizationStrategy>, list<string>}> Original journal verdicts */
+    /** @return iterable<string, array{class-string<Entity>, array<string, AnonymizationStrategy>, list<string>}> Change-log database verdicts */
     public static function journalVerdicts(): iterable
     {
         yield 'Table' => [ChangeLogTable::class, [], [
@@ -153,6 +154,9 @@ final class PiiRegistryTest extends TestCase
             'id',
             'created_at',
             'change_id',
+        ]];
+        yield 'Batch' => [ChangeLogBatch::class, [], [
+            'month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes',
         ]];
     }
 

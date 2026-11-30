@@ -72,7 +72,7 @@ final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCas
 {
     private const array TABLES = ['hilos_user', 'hilos_user_merge', 'hilos_account_deletion', 'hilos_moderation_rule'];
     private const array JOURNAL_TABLES = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
     private const string ACCEPT = 'rule-admin';

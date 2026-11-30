@@ -78,8 +78,7 @@ class SettingsActions extends DbActions
         $entry = $catalog[$key];
         $type = $entry[SettingsCatalogConstants::CATALOG_ENTRY_TYPE] ?? SettingsCatalogConstants::TYPE_STRING;
 
-        $value = SettingValueRules::typed($key, $type, $value);
-        SettingValueRules::assertValid($key, $value);
+        $value = SettingValueRules::normalizeForWrite($key, $type, $value);
 
         $objectClass = $this->objectCollection::OBJECT_CLASS;
         $setting = $objectClass::create();

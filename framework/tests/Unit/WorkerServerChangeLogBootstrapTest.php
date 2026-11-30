@@ -45,6 +45,7 @@ use ReflectionProperty;
 final class WorkerServerChangeLogBootstrapTest extends TestCase
 {
     private const int WORKER_INDEX = 17;
+    private const int ARCHIVER_WORKER_INDEX = 18;
 
     /** @var class-string<Hilos> Project facade to restore */
     private string $boundAppClass;
@@ -89,31 +90,50 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
             $this->installLeadership($leadership);
         }
         [$server, $manager] = $this->buildServer();
-        $worker = $server->addWorker(self::WORKER_INDEX, true);
+        $server->addWorker(self::WORKER_INDEX, true);
+        $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
 
         $server->onBecameSingletonHost();
 
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
         $agent = $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG);
         $this->assertNotNull($agent);
         $this->assertTrue($agent->requiresMonopolisticProcess());
-        $this->assertSame($worker, $agent->getWorkerClient());
-        $this->assertSame(-self::WORKER_INDEX, $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG));
+        $worker = $agent->getWorkerClient();
+        $this->assertInstanceOf(ChangeLogBootstrapTestWorkerClient::class, $worker);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
+        $this->assertSame(-$worker->getWorkerIndex(), $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG));
         $this->assertFalse($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG));
-        $this->assertCount(1, $manager->getAgents());
-        $this->assertCount(1, $worker->frames(), 'The direct start sends only agent_start.');
+        $archiver = $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER);
+        $this->assertNotNull($archiver);
+        $this->assertTrue($archiver->requiresMonopolisticProcess());
+        $archiveWorker = $archiver->getWorkerClient();
+        $this->assertInstanceOf(ChangeLogBootstrapTestWorkerClient::class, $archiveWorker);
+        $this->assertNotSame($worker, $archiveWorker);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
+        $this->assertSame(-$archiveWorker->getWorkerIndex(), $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
+        $this->assertFalse($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
+        $this->assertCount(2, $manager->getAgents());
+        $this->assertCount(1, $worker->frames(), 'The direct start sends only agent_start to the section worker.');
+        $this->assertCount(1, $archiveWorker->frames(), 'The direct start sends only agent_start to the archive worker.');
         $this->assertSame([], $server->orderedWorkers);
         $this->assertInitialSignal();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
 
         $server->onBecameSingletonHost();
         $worker->report(new WorkerAgentStartedDTO(HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG));
+        $archiveWorker->report(new WorkerAgentStartedDTO(
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+        ));
         $server->onBecameSingletonHost();
 
         $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
         $this->assertSame($agent, $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertSame($archiver, $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
         $this->assertTrue($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG));
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $manager->requestedTypes);
+        $this->assertTrue($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $manager->requestedTypes);
     }
 
     /** A pending monopolistic worker is ordered once, including when project bootstrap overlaps. */
@@ -125,22 +145,27 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $daemon->registerServer($server);
 
         $server->onBecameSingletonHost();
-        $this->assertSame([true], $server->orderedWorkers);
+        $this->assertSame([true, true], $server->orderedWorkers);
         $this->assertTrue($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertTrue($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
         $this->assertTrue($manager->hasAgent(HilosAgentType::HILOS_CHANGE_LOG));
         $this->assertFalse($manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG)->hasWorkerClient());
         $this->assertFalse($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG));
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $server->agentsStillStarting());
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $server->agentsStillStarting());
 
         new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($daemon);
         $server->onBecameSingletonHost();
-        $this->assertSame([true], $server->orderedWorkers);
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $manager->requestedTypes);
+        $this->assertSame([true, true], $server->orderedWorkers);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $manager->requestedTypes);
 
         $worker = $server->addWorker(self::WORKER_INDEX, true);
         $server->advanceWaitingPublic();
+        $archiveWorker = $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
+        $server->advanceWaitingPublic();
         $this->assertFalse($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertFalse($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
         $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
         $this->assertSame(-self::WORKER_INDEX, $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG));
         $this->assertFalse($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG));
         $worker->report(new WorkerAgentStartedDTO(HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG));
@@ -148,8 +173,8 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
 
         $this->assertTrue($manager->isAgentStarted(HilosAgentType::HILOS_CHANGE_LOG));
         $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
-        $this->assertSame([true], $server->orderedWorkers);
-        $this->assertCount(1, $manager->getAgents());
+        $this->assertSame([true, true], $server->orderedWorkers);
+        $this->assertCount(2, $manager->getAgents());
         $messages = array_values(array_filter(
             $worker->frames(),
             static fn(WorkerDTO $frame): bool => $frame instanceof DaemonAgentMessageDTO,
@@ -190,20 +215,46 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $this->assertInitialSignal();
     }
 
-    /** NODE declarations retain the existing per-node lift path without a direct singleton start. */
-    public function testNodeScopeIsLeftToThePerNodePath(): void
+    /** @return iterable<string, array{class-string<Hilos>, string, string}> NODE and leader peers for each placement */
+    public static function nodePlacements(): iterable
     {
-        $this->bindApp(ChangeLogBootstrapNodeHilos::class);
+        yield 'section on each node' => [
+            ChangeLogBootstrapSectionNodeHilos::class,
+            HilosAgentType::HILOS_CHANGE_LOG,
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+        ];
+        yield 'archiver on each node' => [
+            ChangeLogBootstrapNodeHilos::class,
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+            HilosAgentType::HILOS_CHANGE_LOG,
+        ];
+    }
+
+    /**
+     * NODE declarations retain the per-node lift path.
+     *
+     * @param class-string<Hilos> $facade Project with one NODE and one LEADER Change Log agent
+     * @param string $nodeType Agent started on the per-node path
+     * @param string $leaderType Agent started on the singleton host
+     */
+    #[DataProvider('nodePlacements')]
+    public function testNodeScopeIsLeftToThePerNodePath(string $facade, string $nodeType, string $leaderType): void
+    {
+        $this->bindApp($facade);
         [$server, $manager] = $this->buildServer();
-        $worker = $server->addWorker(self::WORKER_INDEX, true);
+        $leaderWorker = $server->addWorker(self::WORKER_INDEX, true);
 
         $server->onBecameSingletonHost();
-        $this->assertSame([], $manager->requestedTypes);
-        $this->assertSame([], $worker->frames());
+        $this->assertSame([$leaderType], $manager->requestedTypes);
+        $this->assertSame([$leaderType], $leaderWorker->startIds());
+        $this->assertFalse($manager->hasAgent($nodeType));
+        $nodeWorker = $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
+        $this->assertSame([], $nodeWorker->frames());
         $server->liftPublic();
 
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $manager->requestedTypes);
+        $this->assertSame([$leaderType], $leaderWorker->startIds());
+        $this->assertSame([$nodeType], $nodeWorker->startIds());
+        $this->assertSame([$leaderType, $nodeType], $manager->requestedTypes);
         $this->assertSame([], $server->orderedWorkers);
     }
 
@@ -217,9 +268,9 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $server->onBecameSingletonHost();
         $server->liftPublic();
 
-        $this->assertSame([], $manager->requestedTypes);
-        $this->assertSame([], $manager->getAgents());
-        $this->assertSame([], $worker->frames());
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $manager->requestedTypes);
+        $this->assertFalse($manager->hasAgent(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $worker->startIds());
         $this->assertSame([], $server->orderedWorkers);
     }
 
@@ -256,17 +307,27 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $this->assertSame([], $manager->getAgents());
         $this->assertSame([], $server->orderedWorkers);
         $this->assertFalse($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertFalse($server->isAgentAwaitingWorker(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
         $this->assertSame([], $server->getProtectedModeStoppedAgents());
         $this->assertFalse($server->awaitsProtectedModeResume(HilosAgentType::HILOS_CHANGE_LOG, null));
+        $this->assertFalse($server->awaitsProtectedModeResume(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER, null));
 
-        $worker = $server->addWorker(self::WORKER_INDEX, true);
+        $server->addWorker(self::WORKER_INDEX, true);
+        $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
         $this->freeze($open);
         $server->resumeAgentsForProtectedMode();
         $server->rosterStepPublic();
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
         $journal = $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG);
         $this->assertNotNull($journal);
-        $this->assertSame($worker, $journal->getWorkerClient());
+        $worker = $journal->getWorkerClient();
+        $this->assertInstanceOf(ChangeLogBootstrapTestWorkerClient::class, $worker);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
+        $archiver = $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER);
+        $this->assertNotNull($archiver);
+        $archiveWorker = $archiver->getWorkerClient();
+        $this->assertInstanceOf(ChangeLogBootstrapTestWorkerClient::class, $archiveWorker);
+        $this->assertNotSame($worker, $archiveWorker);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
 
         $server->liftPublic();
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
@@ -274,9 +335,12 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $server->rosterStepPublic();
 
         $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $worker->startIds());
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
         $this->assertSame($journal, $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG));
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG], $manager->requestedTypes);
-        $this->assertSame(-self::WORKER_INDEX, $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertSame($archiver, $manager->getAgent(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $manager->requestedTypes);
+        $this->assertSame(-$worker->getWorkerIndex(), $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG));
+        $this->assertSame(-$archiveWorker->getWorkerIndex(), $manager->getAgentWorkerId(HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER));
         $this->assertSame([], $server->orderedWorkers);
     }
 
@@ -286,37 +350,59 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
         $this->bindApp(ChangeLogBootstrapNeighborsHilos::class);
         [$server, $manager] = $this->buildServer();
         $worker = $server->addWorker(self::WORKER_INDEX, false);
+        $archiveWorker = $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
         $sink = new ChangeLogBootstrapTestFailureSink();
         $server->setContainedFailureSink($sink);
-        $manager->refuseJournal = true;
+        $manager->refusedType = HilosAgentType::HILOS_CHANGE_LOG;
 
         $server->onBecameSingletonHost();
 
-        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG, ChangeLogBootstrapNeighborsHilos::STATUS], $manager->requestedTypes);
+        $this->assertSame(
+            [HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER, ChangeLogBootstrapNeighborsHilos::STATUS],
+            $manager->requestedTypes,
+        );
         $this->assertSame([ChangeLogBootstrapNeighborsHilos::STATUS], $worker->startIds());
-        $this->assertJournalFailure($manager, $sink);
+        $this->assertSame([HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], $archiveWorker->startIds());
+        $this->assertJournalFailure($manager, $sink, HilosAgentType::HILOS_CHANGE_LOG);
         $this->assertInitialSignal();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
-    /** The lift still starts NODE and Status neighbors when the journal factory fails. */
-    public function testJournalFailureOnLiftPreservesPerNodeAndStatusStarts(): void
+    /** @return iterable<string, array{string, string}> Refused and surviving Change Log agents */
+    public static function liftFactoryFailures(): iterable
+    {
+        yield 'section refused' => [HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER];
+        yield 'archiver refused' => [HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER, HilosAgentType::HILOS_CHANGE_LOG];
+    }
+
+    /**
+     * The lift still starts the other Change Log agent, NODE and Status when one factory fails.
+     *
+     * @param string $refusedType Change Log agent whose factory fails
+     * @param string $startedType Change Log agent that still starts
+     */
+    #[DataProvider('liftFactoryFailures')]
+    public function testJournalFailureOnLiftPreservesOtherStarts(string $refusedType, string $startedType): void
     {
         $this->bindApp(ChangeLogBootstrapNeighborsHilos::class);
         [$server, $manager] = $this->buildServer();
         $worker = $server->addWorker(self::WORKER_INDEX, false);
+        $journalWorker = $server->addWorker(self::ARCHIVER_WORKER_INDEX, true);
         $sink = new ChangeLogBootstrapTestFailureSink();
         $server->setContainedFailureSink($sink);
-        $manager->refuseJournal = true;
+        $manager->refusedType = $refusedType;
 
         $server->liftPublic();
 
-        $this->assertSame(
-            [ChangeLogBootstrapNeighborsHilos::NODE, HilosAgentType::HILOS_CHANGE_LOG, ChangeLogBootstrapNeighborsHilos::STATUS],
-            $manager->requestedTypes,
-        );
+        $this->assertSame([
+            ChangeLogBootstrapNeighborsHilos::NODE,
+            HilosAgentType::HILOS_CHANGE_LOG,
+            HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+            ChangeLogBootstrapNeighborsHilos::STATUS,
+        ], $manager->requestedTypes);
         $this->assertSame([ChangeLogBootstrapNeighborsHilos::NODE, ChangeLogBootstrapNeighborsHilos::STATUS], $worker->startIds());
-        $this->assertJournalFailure($manager, $sink);
+        $this->assertSame([$startedType], $journalWorker->startIds());
+        $this->assertJournalFailure($manager, $sink, $refusedType);
     }
 
     /**
@@ -349,13 +435,17 @@ final class WorkerServerChangeLogBootstrapTest extends TestCase
     /**
      * @param ChangeLogBootstrapTestAgentManager $manager Roster after the refused factory call
      * @param ChangeLogBootstrapTestFailureSink $sink Contained start failure cards
+     * @param string $agentType Change Log agent whose start failed
      */
-    private function assertJournalFailure(ChangeLogBootstrapTestAgentManager $manager, ChangeLogBootstrapTestFailureSink $sink): void
-    {
-        $this->assertFalse($manager->hasAgent(HilosAgentType::HILOS_CHANGE_LOG));
+    private function assertJournalFailure(
+        ChangeLogBootstrapTestAgentManager $manager,
+        ChangeLogBootstrapTestFailureSink $sink,
+        string $agentType,
+    ): void {
+        $this->assertFalse($manager->hasAgent($agentType));
         $this->assertCount(1, $sink->reported);
         $this->assertSame(MasterFailureUnit::AGENT_START, $sink->reported[0]->unit);
-        $this->assertSame(HilosAgentType::HILOS_CHANGE_LOG, $sink->reported[0]->address);
+        $this->assertSame($agentType, $sink->reported[0]->address);
         $this->assertInstanceOf(AgentDaemonCreationFailedException::class, $sink->reported[0]->failure);
     }
 
@@ -480,8 +570,8 @@ final class ChangeLogBootstrapTestAgentManager extends AgentManagerDaemon
     /** @var list<string> Factory requests past the start gates */
     public array $requestedTypes = [];
 
-    /** Whether the journal factory should refuse this attempt. */
-    public bool $refuseJournal = false;
+    /** Which Change Log agent the factory should refuse, if any. */
+    public ?string $refusedType = null;
 
     /**
      * @param string $agentType Requested agent type
@@ -491,7 +581,7 @@ final class ChangeLogBootstrapTestAgentManager extends AgentManagerDaemon
     protected function createAgentDaemon(string $agentType, ?string $agentIndex): AgentDaemonInterface
     {
         $this->requestedTypes[] = $agentType;
-        if ($this->refuseJournal && $agentType === HilosAgentType::HILOS_CHANGE_LOG) {
+        if ($agentType === $this->refusedType) {
             throw new AgentDaemonCreationFailedException($agentType, $agentIndex);
         }
 
@@ -516,7 +606,7 @@ final class ChangeLogBootstrapTestAgentDaemon extends AbstractAgentDaemon
     /** @return bool True for the dedicated journal, false for its regular neighbors */
     public function requiresMonopolisticProcess(): bool
     {
-        return $this->type === HilosAgentType::HILOS_CHANGE_LOG;
+        return in_array($this->type, [HilosAgentType::HILOS_CHANGE_LOG, HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER], true);
     }
 }
 
@@ -576,6 +666,7 @@ abstract class ChangeLogBootstrapTestHilos extends Hilos
             AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
             AgentRegistryKey::PLACEMENT => AgentPlacement::LEADER,
         ],
+        HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER => [],
         'unrelated' => [],
     ];
 
@@ -592,6 +683,16 @@ abstract class ChangeLogBootstrapDisabledHilos extends ChangeLogBootstrapTestHil
 abstract class ChangeLogBootstrapNodeHilos extends ChangeLogBootstrapTestHilos
 {
     public const array AGENTS = [
+        ...parent::AGENTS,
+        HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER => [AgentRegistryKey::SCOPE => AgentScope::NODE],
+    ];
+}
+
+/** The section can also use the per-node lifecycle while the archiver stays on the leader. */
+abstract class ChangeLogBootstrapSectionNodeHilos extends ChangeLogBootstrapTestHilos
+{
+    public const array AGENTS = [
+        ...parent::AGENTS,
         HilosAgentType::HILOS_CHANGE_LOG => [AgentRegistryKey::SCOPE => AgentScope::NODE],
     ];
 }
@@ -600,6 +701,7 @@ abstract class ChangeLogBootstrapNodeHilos extends ChangeLogBootstrapTestHilos
 abstract class ChangeLogBootstrapPolicyHilos extends ChangeLogBootstrapTestHilos
 {
     public const array AGENTS = [
+        ...parent::AGENTS,
         HilosAgentType::HILOS_CHANGE_LOG => [
             AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,

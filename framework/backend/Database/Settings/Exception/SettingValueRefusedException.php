@@ -20,7 +20,7 @@ use Hilos\Database\Settings\Validation\SettingValueRules;
  * installation rather than an answer to what was typed, and reading them would tell an
  * administrator about the backend's insides instead of about their own input.
  *
- * @see SettingValueRules::assertValid() The one place a rule refuses
+ * @see SettingValueRules The shared type and catalog rule checks
  */
 class SettingValueRefusedException extends ValidationException
 {

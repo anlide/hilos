@@ -43,6 +43,7 @@ final class AgentType
 
     /** Change Log section agent type. */
     public const string HILOS_CHANGE_LOG = HilosAgentType::HILOS_CHANGE_LOG;
+    public const string HILOS_CHANGE_LOG_ARCHIVER = HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER;
 
     /** @var string Hilos logs overview agent type */
     public const string HILOS_LOGS = HilosAgentType::HILOS_LOGS;

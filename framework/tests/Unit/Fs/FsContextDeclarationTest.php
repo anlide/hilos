@@ -127,6 +127,27 @@ final class FsContextDeclarationTest extends TestCase
         );
     }
 
+    public function testTheChangeLogArchiveDeclaredNodeIsNamed(): void
+    {
+        $context = (new DeclaringFsContext())
+            ->declareDirectory(FsContext::CHANGE_LOG_ARCHIVE, '/srv/node/change_log_archive', DirectoryScope::NODE);
+
+        self::assertSame(
+            ["FS directory [change_log_archive] is the cluster's: register it with DirectoryScope::CLUSTER"],
+            $context->declarationErrors(),
+        );
+
+        $previousFs = Hilos::$fs;
+        Hilos::$fs = $context;
+        try {
+            $this->expectException(InvalidTopologyException::class);
+            $this->expectExceptionMessage("FS directory [change_log_archive] is the cluster's");
+            DirectoryOwnersHilos::checkDirectories();
+        } finally {
+            Hilos::$fs = $previousFs;
+        }
+    }
+
     /**
      * @return iterable<string, array{string, string}> Directory variable value and the registered path
      */

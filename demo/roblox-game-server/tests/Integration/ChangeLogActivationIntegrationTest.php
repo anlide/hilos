@@ -34,6 +34,11 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
 {
     private const string KEY_PREFIX = 'journal.activation.hil1453.';
 
+    private const array JOURNAL_SCHEMA_TABLES = [
+        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_change', 'hilos_change_log_field',
+        'hilos_change_log_receipt', 'hilos_change_log_table', 'hilos_change_log_value',
+    ];
+
     private const array JOURNAL_CLEANUP_ORDER = [
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
@@ -106,9 +111,7 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
         }
         Database::sql('SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
             [$journal->database]);
-        $expected = self::JOURNAL_CLEANUP_ORDER;
-        sort($expected, SORT_STRING);
-        self::assertSame($expected, array_column(Database::rows(), 'TABLE_NAME'));
+        self::assertSame(self::JOURNAL_SCHEMA_TABLES, array_column(Database::rows(), 'TABLE_NAME'));
 
         $month = new DateTimeImmutable('first day of this month 00:00:00', new DateTimeZone('UTC'));
         foreach (ChangeLogPartitions::TABLES as $table) {

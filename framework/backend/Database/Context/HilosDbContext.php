@@ -15,6 +15,7 @@ use Hilos\Database\View\Collection\ChangeLogReceipts as DbCollectionChangeLogRec
 use Hilos\Database\View\Collection\ChangeLogEntries as DbCollectionChangeLogEntries;
 use Hilos\Database\View\Collection\ChangeLogChanges as DbCollectionChangeLogChanges;
 use Hilos\Database\View\Collection\ChangeLogValues as DbCollectionChangeLogValues;
+use Hilos\Database\View\Collection\ChangeLogBatches as DbCollectionChangeLogBatches;
 use Hilos\Database\Exception\UnknownLazyStrategyException;
 use Hilos\Database\Exception\UnboundedCollectionReadException;
 use Hilos\Database\Exception\View\ObjectCollectionNotFoundException;
@@ -230,6 +231,7 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionChangeLogEntries $changeLogEntries
  * @property-read DbCollectionChangeLogChanges $changeLogChanges
  * @property-read DbCollectionChangeLogValues $changeLogValues
+ * @property-read DbCollectionChangeLogBatches $changeLogBatches
  * @property-read DbCollectionStatusIncidents $statusIncidents Status candidates and durable history, mounted only for STATUS
  * @property-read DbCollectionStatusIncidentUpdates $statusIncidentUpdates Immutable Status timeline, mounted only for STATUS
  * @property-read DbCollectionStatusSubscribers $statusSubscribers Independent Status email subscriptions, mounted only for STATUS
@@ -247,6 +249,7 @@ abstract class HilosDbContext extends DbContext
     public const string changeLogEntries = 'changeLogEntries';
     public const string changeLogChanges = 'changeLogChanges';
     public const string changeLogValues = 'changeLogValues';
+    public const string changeLogBatches = 'changeLogBatches';
 
     public const string settings = 'settings';
     public const string setting = 'setting';
@@ -733,6 +736,7 @@ abstract class HilosDbContext extends DbContext
             $this->mountFramework(self::changeLogEntries, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogEntries::class);
             $this->mountFramework(self::changeLogChanges, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogChanges::class);
             $this->mountFramework(self::changeLogValues, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogValues::class);
+            $this->mountFramework(self::changeLogBatches, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogBatches::class);
         }
 
         if (Hilos::hasFeature(HilosFeature::STATUS)) {
