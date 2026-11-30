@@ -4,19 +4,25 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Actions\Collection;
 
+use DateTimeImmutable;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\TruthSource\Exception\CreateNotAllowedException;
 use Hilos\Core\TruthSource\Exception\ExternalWriterException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Actions\Exception\CallbackNotSetException;
+use Hilos\Database\ChangeLog\ChangeLogAgedReceipt;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\View\Collection\ChangeLogReceipts as DbCollectionChangeLogReceipts;
 use Hilos\Database\View\Item\ChangeLogReceipt;
+use Hilos\Environment\NonProductionGate;
+use Hilos\HilosException;
 
 /**
  * Writes one journal receipt through the owning object collection.
@@ -63,5 +69,30 @@ class ChangeLogReceiptsActions extends DbActions
     {
         $this->ensureCanWrite(TruthSourceOperation::Update);
         $this->objectCollection->recordWriter($receiptId, $writerAgentId);
+    }
+
+    /**
+     * Moves closed test receipts into a month the caller already chose.
+     *
+     * An empty id list writes nothing. The same id is shifted once, at its first occurrence.
+     *
+     * @param list<int> $receiptIds Receipt ids in request order
+     * @param DateTimeImmutable $month First instant of the target month, UTC
+     * @param bool $split Whether the receipt lands on the last millisecond of the month
+     * @return list<ChangeLogAgedReceipt> One result per distinct id, in request order
+     * @throws ValidationException When the environment is not admitted for test writes, or a receipt is missing or still open
+     * @throws WriteNotAllowedException When no truth source in this process may update receipts
+     * @throws DatabaseException When the binding, the read, or the shift fails, or a foreign transaction forbids the write
+     * @throws NestedTransactionRefusedException When a transaction is already open on the journal connection
+     * @throws HilosException When a failed shift is rolled back
+     */
+    public function ageForTest(array $receiptIds, DateTimeImmutable $month, bool $split): array
+    {
+        if (!NonProductionGate::admitted()) {
+            throw new ValidationException('Journal aging is test-only');
+        }
+        $this->ensureCanWrite(TruthSourceOperation::Update);
+
+        return $this->objectCollection->ageForTest($receiptIds, $month, $split)->toArray();
     }
 }

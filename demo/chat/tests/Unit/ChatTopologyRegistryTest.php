@@ -19,6 +19,7 @@ use Hilos\Auth\AccountOperation\DTO\AccountOperationAnswerSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
+use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
 use Hilos\Moderation\ModerationCommandConstants;
 use Hilos\Moderation\DTO\ModerationObserveCommandData;
 
@@ -2457,6 +2458,7 @@ final class ChatTopologyRegistryTest extends TestCase
             CliCommands::MAINTENANCE_DISABLE => AgentType::HILOS_INDEX,
             CliCommands::MAINTENANCE_PASS => AgentType::HILOS_INDEX,
             AnalyticsCommandConstants::TEST_BROWSER_SESSION => AgentType::HILOS_ANALYTICS,
+            CliCommands::CHANGE_LOG_TEST_AGE => HilosAgentType::HILOS_CHANGE_LOG,
             CliCommands::BACKUP_TEST_AGE => AgentType::HILOS_BACKUP,
             BackupConstants::PRUNE_COMMAND => AgentType::HILOS_BACKUP,
             BackupConstants::SHIP_COMMAND => AgentType::HILOS_BACKUP,
@@ -2486,6 +2488,7 @@ final class ChatTopologyRegistryTest extends TestCase
             ChatCommandConstants::BOT_TEST_ANSWER_NOW => BotAnswerNowCommandData::class,
             ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => BotExtrasCreateCommandData::class,
             ChatCommandConstants::BOT_TEST_EXTRAS_DELETE => BotExtrasDeleteCommandData::class,
+            CliCommands::CHANGE_LOG_TEST_AGE => ChangeLogAgeCommandData::class,
         ], Hilos::getCommandDtoRoutes());
     }
 

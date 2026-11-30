@@ -124,6 +124,9 @@ final class CliCommands
     /** @var string Command: Generate service trigger files for the change log */
     public const string CHANGE_LOG_GENERATE = 'db:change-log:generate';
 
+    /** @var string Command: Age change-log receipts into an earlier month (test-only) */
+    public const string CHANGE_LOG_TEST_AGE = 'test:change-log:age';
+
     /** @var string Command: Pull missing framework migration sources into project tracks */
     public const string DB_FRAMEWORK_PULL = 'db:framework:pull';
 

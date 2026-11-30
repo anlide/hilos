@@ -757,8 +757,9 @@ history, as do copy time, restore time, and temporary space.
 ### In Tests
 
 - Age the journal by test command so an e2e can move a month without waiting for
-  the night or shortening a timer (not in the code yet — HIL-2396).
-  On request, age a receipt into one month and its changes into the next (not in the code yet — HIL-2396).
+  the night or shortening a timer.
+  On request, age a receipt into one month and its changes into the next
+  ([commands](../cli/commands.md#change-log-aging-command)).
 - Fire the nightly rule with the existing [`test:cron:fire`](../cli/commands.md#daemon-node-report-and-cron-firing-commands).
   Follow [Time — a command brings the moment to now](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
 - For the reset that empties the archive, see [Where The Journal Lives](#where-the-journal-lives).

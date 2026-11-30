@@ -581,6 +581,35 @@ changes neither the expression nor run history. Reports keep the ordinary expres
 `lastRunAt`; `nextRunAt` is recalculated from the expression at each report and may advance as
 time passes without a run.
 
+### Change log aging command
+
+| Command | Site | Description |
+|---|---|---|
+| `test:change-log:age` | `daemon` | Move named journal receipts with all their changes into a past UTC month; with --split, a receipt into one month and its changes into the next |
+
+```text
+test:change-log:age <receiptId> [<receiptId> ...] --months-ago=<N> [--split]
+```
+
+The journal section agent answers. Month M is the current UTC month minus N, and N is an
+integer of at least 1. Without `--split` the receipt is placed at 12:00:00.000 UTC on the
+15th of month M, and a change at moment t moves to R' + (t - R), where R is the receipt's
+moment before the move and R' is its new moment. With `--split` the receipt is the start of
+month M+1 minus 1 ms, and each change is the start of month M+1 plus max(0, t - R). Success
+prints one line per receipt:
+`Aged receipt <id> into <month> at <ISO-8601 UTC with ms>; its <entries> entries into <changesMonth>`.
+A parse error prints
+`Usage: test:change-log:age <receiptId> [<receiptId> ...] --months-ago=<N> [--split]`
+and exits 2: no receipt ids, an id that is not an integer greater than 0, or `--months-ago`
+missing or not an integer of at least 1. The action refuses with `No journal receipt <id>`,
+`Journal receipt <id> is still open` and `Journal aging is test-only`. A foreign command name
+answers `Unknown command: <name>`. A request of another type, an instant that could not be
+read, or a nested transaction answers `Change log age did not receive an age request`,
+`Change log age could not read the current instant`, or that transaction's own text.
+Aged rows land in the journal's first partition, which takes every moment before its upper
+bound; the command runs no DDL, and ChangeLogPartitions::ensure() accepts the shape unchanged.
+nothing is announced: no journal screen has a live source.
+
 ### Time-based features: no universal clock
 
 There is deliberately **no injectable clock, `now()` override, or global time-mock** in the
@@ -610,6 +639,8 @@ writes beside them: see
 [Status moment and settings write commands](#status-moment-and-settings-write-commands). A
 Daemon node report and a cron rule's run have theirs in
 [Daemon node report and cron firing commands](#daemon-node-report-and-cron-firing-commands).
+The change log journal's months have theirs in
+[Change log aging command](#change-log-aging-command).
 Running a rule once is not a time machine: `test:cron:fire` serves every cron rule, yet it runs
 the one rule now by its ordinary path without changing its expression. A reported `nextRunAt`
 is calculated from that expression at the report time and may advance as time passes without a

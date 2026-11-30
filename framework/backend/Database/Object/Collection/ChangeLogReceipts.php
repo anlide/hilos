@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Source\SourceChange;
@@ -19,6 +20,8 @@ use Hilos\Core\TruthSource\DbWriteGuard;
 use Hilos\Core\TruthSource\Exception\CreateNotAllowedException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\ChangeLogAgedReceipt;
+use Hilos\Database\ChangeLog\ChangeLogAgedReceipts;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedAnchor;
@@ -36,15 +39,18 @@ use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseSql;
+use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Entity\Collection\ChangeLogReceipts as EntityChangeLogReceipts;
 use Hilos\Database\Entity\Item\ChangeLogChange as EntityChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogTable as EntityChangeLogTable;
+use Hilos\Database\Entity\Item\ChangeLogValue as EntityChangeLogValue;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\ChangeLogReceipt as ObjectChangeLogReceipt;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\Utils\Helpers\TimeHelper;
 
 /**
@@ -63,6 +69,18 @@ class ChangeLogReceipts extends Objects
     public const bool CACHE_ROWS = false;
 
     private const string DATABASE_REQUIRED_MESSAGE = 'Journal section reads require a database-backed collection';
+
+    /** @var int Days from the first instant of the month to midnight on the 15th */
+    private const int MID_MONTH_DAY_OFFSET = 14;
+
+    /** @var int Hours from midnight on the 15th to noon */
+    private const int MID_MONTH_HOUR_OFFSET = 12;
+
+    /** @var int Milliseconds the split receipt sits before the next month */
+    private const int SPLIT_BOUNDARY_LEAD_MS = 1;
+
+    /** @var string Result column for the count of journal rows on one receipt */
+    private const string ENTRY_COUNT_COLUMN = 'entry_count';
 
     /**
      * UNION, full-key navigation and summaries cannot be expressed by scalar key/page reads.
@@ -426,6 +444,99 @@ class ChangeLogReceipts extends Objects
     }
 
     /**
+     * Shifts closed receipts into a month the caller already chose, and announces nothing.
+     *
+     * Entries, field rows, and long values are external writers, so the shift is one
+     * SQL transaction on the journal connection rather than an item update. An empty
+     * id list writes nothing. A repeated id is shifted once, at its first occurrence.
+     *
+     * @param list<int> $receiptIds Receipt ids in request order
+     * @param DateTimeImmutable $month First instant of the target month, UTC
+     * @param bool $split Whether the receipt lands on the last millisecond of the month
+     * @return ChangeLogAgedReceipts One result per distinct id, in request order
+     * @throws ValidationException When a receipt is missing or still open
+     * @throws WriteNotAllowedException When no truth source in this process may update receipts
+     * @throws DatabaseException When the binding, the read, or the shift fails, or a foreign transaction forbids the write
+     * @throws NestedTransactionRefusedException When a transaction is already open on the journal connection
+     * @throws HilosException When a failed shift is rolled back
+     */
+    public function ageForTest(array $receiptIds, DateTimeImmutable $month, bool $split): ChangeLogAgedReceipts
+    {
+        $binding = $this->getDatabase() ?? throw new DatabaseException(
+            'Journal receipt aging requires a database-backed collection',
+        );
+        $index = $binding->connectionIndex;
+        Database::assertCanWrite($index);
+        DbWriteGuard::guardCollectionWrite(static::COLLECTION_KEY, TruthSourceOperation::Update);
+
+        $receiptEntity = static::entityClass();
+        $receipts = $binding->getSqlTableName($receiptEntity::_table);
+        $entries = $binding->getSqlTableName(EntityChangeLogEntry::_table);
+        $changes = $binding->getSqlTableName(EntityChangeLogChange::_table);
+        $values = $binding->getSqlTableName(EntityChangeLogValue::_table);
+        $orderedIds = self::firstOccurrenceIds($receiptIds);
+        if ($orderedIds === []) {
+            return ChangeLogAgedReceipts::fromArray([]);
+        }
+
+        $createdAtById = [];
+        $openHandoversById = [];
+        foreach ($this->receiptRows($receipts, $receiptEntity, $orderedIds, $index) as $row) {
+            $receiptId = (int)$row[$receiptEntity::id];
+            $createdAtById[$receiptId] = (int)$row[$receiptEntity::created_at];
+            $openHandoversById[$receiptId] = (int)$row[$receiptEntity::open_handovers];
+        }
+        foreach ($orderedIds as $receiptId) {
+            if (!isset($createdAtById[$receiptId])) {
+                throw new ValidationException('No journal receipt ' . $receiptId);
+            }
+            if ($openHandoversById[$receiptId] > 0) {
+                throw new ValidationException('Journal receipt ' . $receiptId . ' is still open');
+            }
+        }
+
+        if ($split) {
+            $shiftBaseMs = self::epochMs($month->modify('+1 month'));
+            $receiptCreatedAtMs = $shiftBaseMs - self::SPLIT_BOUNDARY_LEAD_MS;
+        } else {
+            $receiptCreatedAtMs = self::epochMs($month) + self::midMonthOffsetMs();
+            $shiftBaseMs = $receiptCreatedAtMs;
+        }
+
+        Database::transactionStart($index);
+        try {
+            $entryCounts = $this->entryCounts($entries, $orderedIds, $index);
+            $aged = [];
+            foreach ($orderedIds as $receiptId) {
+                $this->shiftReceipt(
+                    $values,
+                    $changes,
+                    $entries,
+                    $receipts,
+                    $receiptEntity,
+                    $receiptId,
+                    $createdAtById[$receiptId],
+                    $shiftBaseMs,
+                    $receiptCreatedAtMs,
+                    $split,
+                    $index,
+                );
+                $aged[] = new ChangeLogAgedReceipt(
+                    $receiptId,
+                    $receiptCreatedAtMs,
+                    $entryCounts[$receiptId] ?? 0,
+                );
+            }
+            Database::transactionCommit($index);
+        } catch (HilosException $failure) {
+            Database::transactionRollback($index);
+            throw $failure;
+        }
+
+        return ChangeLogAgedReceipts::fromArray($aged);
+    }
+
+    /**
      * An occupied slot can still hold a dead connection. A link lost before the insert leaves no
      * ambiguous write because nothing has been sent; only this read may reconnect.
      *
@@ -679,5 +790,217 @@ class ChangeLogReceipts extends Objects
         }
         unset($part);
         return $decoded;
+    }
+
+    /**
+     * @param list<int> $receiptIds Receipt ids in request order, repeats included
+     * @return list<int> Distinct ids, each kept at its first occurrence
+     */
+    private static function firstOccurrenceIds(array $receiptIds): array
+    {
+        $orderedIds = [];
+        foreach ($receiptIds as $receiptId) {
+            if (isset($orderedIds[$receiptId])) {
+                continue;
+            }
+            $orderedIds[$receiptId] = $receiptId;
+        }
+
+        return array_values($orderedIds);
+    }
+
+    /**
+     * @param DateTimeImmutable $moment Instant whose epoch milliseconds are required
+     * @return int Epoch milliseconds, including a fractional second on the instant
+     */
+    private static function epochMs(DateTimeImmutable $moment): int
+    {
+        return $moment->getTimestamp() * TimeConstants::MS_PER_SECOND + (int)$moment->format('v');
+    }
+
+    /**
+     * @return int Milliseconds from the first instant of a month to noon on the 15th
+     */
+    private static function midMonthOffsetMs(): int
+    {
+        return (self::MID_MONTH_DAY_OFFSET * TimeConstants::SECONDS_PER_DAY
+                + self::MID_MONTH_HOUR_OFFSET * TimeConstants::SECONDS_PER_HOUR)
+            * TimeConstants::MS_PER_SECOND;
+    }
+
+    /**
+     * @param int $count Placeholder count, one per bound id
+     * @return string Comma-separated `?` placeholders
+     */
+    private static function inClause(int $count): string
+    {
+        return implode(', ', array_fill(0, $count, '?'));
+    }
+
+    /**
+     * @param string $table Quoted receipt table
+     * @param string $entityClass Receipt entity class
+     * @param list<int> $receiptIds Distinct receipt ids
+     * @param int $index Journal connection
+     * @return list<array<string, mixed>> Stored id, created_at, and open_handovers
+     */
+    private function receiptRows(string $table, string $entityClass, array $receiptIds, int $index): array
+    {
+        $idColumn = $entityClass::id;
+        $createdAtColumn = $entityClass::created_at;
+        $openColumn = $entityClass::open_handovers;
+
+        return Database::sql(
+            'SELECT `' . $idColumn . '`, `' . $createdAtColumn . '`, `' . $openColumn . '`'
+            . " FROM {$table} WHERE `" . $idColumn . '` IN (' . self::inClause(count($receiptIds)) . ')',
+            $receiptIds,
+            tryReconnect: false,
+            index: $index,
+        )->rows();
+    }
+
+    /**
+     * @param string $entries Quoted journal-entry table
+     * @param list<int> $receiptIds Distinct receipt ids
+     * @param int $index Journal connection
+     * @return array<int, int> Journal-row counts keyed by receipt id; a missing id has none
+     */
+    private function entryCounts(string $entries, array $receiptIds, int $index): array
+    {
+        $receiptColumn = EntityChangeLogEntry::receipt_id;
+        $rows = Database::sql(
+            'SELECT `' . $receiptColumn . '`, COUNT(*) AS `' . self::ENTRY_COUNT_COLUMN . '`'
+            . " FROM {$entries} WHERE `" . $receiptColumn . '` IN (' . self::inClause(count($receiptIds)) . ')'
+            . ' GROUP BY `' . $receiptColumn . '`',
+            $receiptIds,
+            tryReconnect: false,
+            index: $index,
+        )->rows();
+        $counts = [];
+        foreach ($rows as $row) {
+            $counts[(int)$row[$receiptColumn]] = (int)$row[self::ENTRY_COUNT_COLUMN];
+        }
+
+        return $counts;
+    }
+
+    /**
+     * Values, then changes, then entries, then the receipt. created_at is the partition
+     * key, so each child moves while the join can still see the old time.
+     *
+     * @param string $values Quoted long-value table
+     * @param string $changes Quoted field-change table
+     * @param string $entries Quoted journal-entry table
+     * @param string $receipts Quoted receipt table
+     * @param string $receiptEntity Receipt entity class
+     * @param int $receiptId Receipt row id
+     * @param int $oldCreatedAt Receipt time before the shift, epoch milliseconds
+     * @param int $shiftBaseMs Base added to a journal row's offset from the old receipt
+     * @param int $receiptCreatedAtMs New receipt time, epoch milliseconds
+     * @param bool $split Whether a row is clamped forward to the next month
+     * @param int $index Journal connection
+     */
+    private function shiftReceipt(
+        string $values,
+        string $changes,
+        string $entries,
+        string $receipts,
+        string $receiptEntity,
+        int $receiptId,
+        int $oldCreatedAt,
+        int $shiftBaseMs,
+        int $receiptCreatedAtMs,
+        bool $split,
+        int $index,
+    ): void {
+        $params = [$shiftBaseMs, $oldCreatedAt, $receiptId];
+        $this->shiftColumn(
+            $values,
+            EntityChangeLogValue::created_at,
+            self::valueWhere($changes, $entries),
+            $params,
+            $split,
+            $index,
+        );
+        $this->shiftColumn(
+            $changes,
+            EntityChangeLogChange::created_at,
+            self::changeWhere($entries),
+            $params,
+            $split,
+            $index,
+        );
+        $this->shiftColumn(
+            $entries,
+            EntityChangeLogEntry::created_at,
+            '`' . EntityChangeLogEntry::receipt_id . '` = ?',
+            $params,
+            $split,
+            $index,
+        );
+        Database::sql(
+            "UPDATE {$receipts} SET `" . $receiptEntity::created_at . '` = ?'
+            . ' WHERE `' . $receiptEntity::id . '` = ? AND `' . $receiptEntity::created_at . '` = ?',
+            [$receiptCreatedAtMs, $receiptId, $oldCreatedAt],
+            tryReconnect: false,
+            index: $index,
+        );
+    }
+
+    /**
+     * @param string $table Quoted table whose created_at moves
+     * @param string $column Created-at column of that table
+     * @param string $where Predicate with one receipt-id placeholder after the shift placeholders
+     * @param list<int> $params Shift base, old receipt time, and receipt id
+     * @param bool $split Whether a row is clamped forward to the next month
+     * @param int $index Journal connection
+     */
+    private static function shiftColumn(
+        string $table,
+        string $column,
+        string $where,
+        array $params,
+        bool $split,
+        int $index,
+    ): void {
+        $quoted = '`' . $column . '`';
+        $assignment = $split
+            ? $quoted . ' = ? + GREATEST(0, ' . $quoted . ' - ?)'
+            : $quoted . ' = ' . $quoted . ' + (? - ?)';
+        Database::sql(
+            "UPDATE {$table} SET {$assignment} WHERE {$where}",
+            $params,
+            tryReconnect: false,
+            index: $index,
+        );
+    }
+
+    /**
+     * @param string $entries Quoted journal-entry table
+     * @return string Predicate matching field rows of one receipt by the old entry time
+     */
+    private static function changeWhere(string $entries): string
+    {
+        return '(`' . EntityChangeLogChange::log_id . '`, `' . EntityChangeLogChange::created_at . '`)'
+            . ' IN (SELECT `' . EntityChangeLogEntry::id . '`, `' . EntityChangeLogEntry::created_at . '`'
+            . " FROM {$entries} WHERE `" . EntityChangeLogEntry::receipt_id . '` = ?)';
+    }
+
+    /**
+     * Long values join their field row on the unique (change_id, created_at) key.
+     *
+     * @param string $changes Quoted field-change table
+     * @param string $entries Quoted journal-entry table
+     * @return string Predicate matching long values of one receipt by the old field time
+     */
+    private static function valueWhere(string $changes, string $entries): string
+    {
+        return '(`' . EntityChangeLogValue::change_id . '`, `' . EntityChangeLogValue::created_at . '`)'
+            . ' IN (SELECT ch.`' . EntityChangeLogChange::id . '`, ch.`' . EntityChangeLogChange::created_at . '`'
+            . " FROM {$changes} ch"
+            . " INNER JOIN {$entries} l"
+            . ' ON ch.`' . EntityChangeLogChange::log_id . '` = l.`' . EntityChangeLogEntry::id . '`'
+            . ' AND ch.`' . EntityChangeLogChange::created_at . '` = l.`' . EntityChangeLogEntry::created_at . '`'
+            . ' WHERE l.`' . EntityChangeLogEntry::receipt_id . '` = ?)';
     }
 }

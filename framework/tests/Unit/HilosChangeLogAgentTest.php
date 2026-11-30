@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use DateTimeImmutable;
+use DateTimeZone;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -14,6 +20,9 @@ use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
+use Hilos\Database\ChangeLog\ChangeLogAgedReceipt;
+use Hilos\Database\ChangeLog\ChangeLogAgedReceipts;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\View\Collection\ChangeLogReceipts as DbChangeLogReceipts;
 use Hilos\Core\Agent\AbstractAgent;
@@ -25,7 +34,11 @@ use Hilos\Database\Object\Collection\Settings as ObjectSettings;
 use Hilos\Database\Object\Collection\Users as ObjectUsers;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\TestCase;
 
 /** The journal reader's interest follows mounted metadata without reading persisted rows. */
@@ -41,12 +54,21 @@ final class HilosChangeLogAgentTest extends TestCase
 
     private ?HilosDbContext $previousDb;
 
-    /** Saves the facade without initializing it. */
+    private ?EnvAccessor $previousEnv = null;
+
+    /** @var string|false APP_ENV the suite runs under, put back so this file does not decide what the next one reads */
+    private string|false $previousAppEnv = false;
+
+    /** Saves the facade without initializing it, under a non-production APP_ENV the aging gate admits. */
     protected function setUp(): void
     {
         parent::setUp();
         $this->previousDb = Hilos::$db;
         Hilos::$db = null;
+        $this->previousAppEnv = getenv('APP_ENV');
+        $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
+        putenv('APP_ENV=test');
+        Hilos::$env = new EnvAccessor();
     }
 
     /** Restores the process's original context. */
@@ -55,6 +77,10 @@ final class HilosChangeLogAgentTest extends TestCase
         TruthSourceRegistry::unregisterAgent(ChangeLogReceiverAgent::AGENT_TYPE);
         SourceInterestRegistry::releaseConsumer(SourceConsumer::agent(ChangeLogReceiverAgent::AGENT_TYPE));
         Hilos::$db = $this->previousDb;
+        if ($this->previousEnv !== null) {
+            Hilos::$env = $this->previousEnv;
+        }
+        $this->previousAppEnv === false ? putenv('APP_ENV') : putenv('APP_ENV=' . $this->previousAppEnv);
         parent::tearDown();
     }
 
@@ -162,6 +188,147 @@ final class HilosChangeLogAgentTest extends TestCase
             'project_journaled',
         ], ChangeLogReadExtendedJournalAgent::readDbCollections());
     }
+
+    public function testTheRequestReachesAgeForTestAndTheReplyCarriesTheReceipts(): void
+    {
+        $monthsAgo = 2;
+        $expected = $this->targetMonth($monthsAgo);
+        $aged = [
+            new ChangeLogAgedReceipt(11, 1789473600123, 4),
+            new ChangeLogAgedReceipt(7, 1789473600000, 2),
+        ];
+        [$agent, $objects] = $this->age(new ChangeLogAgeCommandData([11, 7], $monthsAgo, false), $aged);
+
+        $this->assertSame([[11, 7]], $objects->agedIds);
+        $this->assertEquals([$expected], $objects->agedMonths);
+        $this->assertSame([false], $objects->agedSplits);
+        $this->assertCount(1, $agent->replies);
+        $this->assertSame(CommandConstants::STATUS_OK, $agent->replies[0]->status);
+        $this->assertSame('cid', $agent->replies[0]->correlationId);
+        $month = $expected->format('Y-m');
+        $this->assertSame([
+            ChangeLogAgeCommandData::month => $month,
+            ChangeLogAgeCommandData::changesMonth => $month,
+            ChangeLogAgeCommandData::receipts => [
+                [
+                    ChangeLogAgeCommandData::id => 11,
+                    ChangeLogAgeCommandData::createdAt => 1789473600123,
+                    ChangeLogAgeCommandData::entries => 4,
+                ],
+                [
+                    ChangeLogAgeCommandData::id => 7,
+                    ChangeLogAgeCommandData::createdAt => 1789473600000,
+                    ChangeLogAgeCommandData::entries => 2,
+                ],
+            ],
+        ], $agent->replies[0]->payload);
+    }
+
+    public function testSplitPutsTheChangesInTheNextMonth(): void
+    {
+        $monthsAgo = 3;
+        $expected = $this->targetMonth($monthsAgo);
+        [$agent, $objects] = $this->age(
+            new ChangeLogAgeCommandData([7], $monthsAgo, true),
+            [new ChangeLogAgedReceipt(7, 1789473600000, 1)],
+        );
+
+        $this->assertSame([true], $objects->agedSplits);
+        $this->assertEquals([$expected], $objects->agedMonths);
+        $this->assertSame(CommandConstants::STATUS_OK, $agent->replies[0]->status);
+        $this->assertSame($expected->format('Y-m'), $agent->replies[0]->payload[ChangeLogAgeCommandData::month]);
+        $this->assertSame(
+            $expected->modify('+1 month')->format('Y-m'),
+            $agent->replies[0]->payload[ChangeLogAgeCommandData::changesMonth],
+        );
+    }
+
+    public function testAValidationExceptionIsTheErrorReply(): void
+    {
+        [$agent, $objects] = $this->age(
+            new ChangeLogAgeCommandData([7], 1, false),
+            failure: new ValidationException('No journal receipt 7'),
+        );
+
+        $this->assertSame([[7]], $objects->agedIds);
+        $this->assertCount(1, $agent->replies);
+        $this->assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        $this->assertSame('No journal receipt 7', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    public function testAnUnknownCommandIsAnError(): void
+    {
+        [$agent, $objects] = $this->receiver();
+        $this->command($agent, new CommandRequestDTO('cid', CliCommands::BACKUP_TEST_AGE));
+
+        $this->assertSame([], $objects->agedIds);
+        $this->assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        $this->assertSame(
+            'Unknown command: ' . CliCommands::BACKUP_TEST_AGE,
+            $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE],
+        );
+    }
+
+    public function testAPayloadThatIsNotAnAgeRequestIsAnError(): void
+    {
+        [$agent, $objects] = $this->receiver();
+        $this->command($agent, new CommandRequestDTO('cid', CliCommands::CHANGE_LOG_TEST_AGE));
+
+        $this->assertSame([], $objects->agedIds);
+        $this->assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        $this->assertSame(
+            'Change log age did not receive an age request',
+            $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE],
+        );
+    }
+
+    /**
+     * @param list<ChangeLogAgedReceipt> $aged Rows the recording door returns
+     * @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Agent and the door it called
+     */
+    private function age(ChangeLogAgeCommandData $request, array $aged = [], ?ValidationException $failure = null): array
+    {
+        [$agent, $objects] = $this->receiver();
+        $objects->agedResult = $aged;
+        $objects->ageFailure = $failure;
+        $this->command($agent, new CommandRequestDTO(
+            'cid',
+            CliCommands::CHANGE_LOG_TEST_AGE,
+            $request->toArray(),
+            parsedPayload: $request,
+        ));
+
+        return [$agent, $objects];
+    }
+
+    /** Sends one command inside the agent's own execution frame. */
+    private function command(ChangeLogReceiverAgent $agent, CommandRequestDTO $request): void
+    {
+        ExecutionContext::run(new ExecutionFrame($agent->getId()), static function () use ($agent, $request): void {
+            $agent->onSignalCommand($request, 'source', $request->command);
+        });
+    }
+
+    /** First instant of the UTC month that is $monthsAgo months before the current one. */
+    private function targetMonth(int $monthsAgo): DateTimeImmutable
+    {
+        $nowMs = TimeHelper::nowMs();
+        $instant = DateTimeImmutable::createFromFormat(
+            'U.v',
+            sprintf(
+                '%d.%03d',
+                intdiv($nowMs, TimeConstants::MS_PER_SECOND),
+                $nowMs % TimeConstants::MS_PER_SECOND,
+            ),
+        );
+        $this->assertInstanceOf(DateTimeImmutable::class, $instant);
+
+        return $instant->setTimezone(new DateTimeZone(TimeConstants::UTC_TIME_ZONE))
+            ->modify('first day of this month')
+            ->setTime(0, 0)
+            ->modify('-' . $monthsAgo . ' months');
+    }
+
     /** @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Real agent and recording ORM door */
     private function receiver(): array
     {
@@ -249,6 +416,15 @@ final class ChangeLogReceiverAgent extends AbstractHilosChangeLogAgent
     /** @var list<string> Failures contained by the attribution boundary */
     public array $errors = [];
 
+    /** @var list<CommandReplyDTO> Replies the command handler sent */
+    public array $replies = [];
+
+    /** @param CommandReplyDTO $reply Reply the handler built */
+    public function replyToCommand(CommandReplyDTO $reply): void
+    {
+        $this->replies[] = $reply;
+    }
+
     /** @param string $message Attribution diagnostic */
     protected function logAgentError(string $message): void
     {
@@ -264,6 +440,20 @@ final class ChangeLogReceiverObjects extends ObjectChangeLogReceipts
 
     public ?DatabaseException $failure = null;
 
+    /** @var list<list<int>> Receipt ids each ageForTest call received */
+    public array $agedIds = [];
+
+    /** @var list<DateTimeImmutable> Target month each ageForTest call received */
+    public array $agedMonths = [];
+
+    /** @var list<bool> Split flag each ageForTest call received */
+    public array $agedSplits = [];
+
+    /** @var list<ChangeLogAgedReceipt> Rows the next successful call returns */
+    public array $agedResult = [];
+
+    public ?ValidationException $ageFailure = null;
+
     /**
      * @param int $receiptId Receipt carried by the fact
      * @param string $writerAgentId Writer carried by the fact
@@ -274,5 +464,23 @@ final class ChangeLogReceiverObjects extends ObjectChangeLogReceipts
         if ($this->failure !== null) {
             throw $this->failure;
         }
+    }
+
+    /**
+     * @param array<mixed> $receiptIds Receipt ids in request order
+     * @param DateTimeImmutable $month First instant of the target month
+     * @param bool $split Split flag from the command
+     * @return ChangeLogAgedReceipts Canned rows, in the order the test stored
+     */
+    public function ageForTest(array $receiptIds, DateTimeImmutable $month, bool $split): ChangeLogAgedReceipts
+    {
+        $this->agedIds[] = $receiptIds;
+        $this->agedMonths[] = $month;
+        $this->agedSplits[] = $split;
+        if ($this->ageFailure !== null) {
+            throw $this->ageFailure;
+        }
+
+        return ChangeLogAgedReceipts::fromArray($this->agedResult);
     }
 }

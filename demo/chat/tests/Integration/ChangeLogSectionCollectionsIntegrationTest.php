@@ -9,10 +9,17 @@ use DateTimeZone;
 use Hilos\Utils\Helpers\TimeHelper;
 use Demo\Chat\Database\Database;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Source\Interest\SourceConsumer;
+use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Core\TruthSource\OwnershipDeclaration;
+use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
@@ -41,6 +48,9 @@ use Hilos\Hilos;
 final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCase
 {
     private const string KEY_PREFIX = 'journal.section.hil1452.';
+
+    /** Runner id that holds the receipt Update grant for one aging case. */
+    private const string AGING_OWNER = 'journal-section-aging';
 
     private const array JOURNAL_CLEANUP_ORDER = [
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
@@ -716,6 +726,148 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         }
     }
 
+    public function testUnsplitAgingKeepsEntryDistanceInsideTheTargetMonth(): void
+    {
+        $this->withReceiptGrant(function (): void {
+            $month = $this->targetMonth(2);
+            $nextMonth = $month->modify('+1 month');
+            $fixture = $this->closedSettingReceipt('aging-plain');
+            $receiptId = $fixture['receiptId'];
+            $receiptBefore = $this->receiptCreatedAt($receiptId);
+            $entriesBefore = $this->entryCreatedAtById($receiptId);
+            $composition = $this->receiptComposition($receiptId);
+
+            $aged = Hilos::$db->changeLogReceipts->actions->ageForTest([$receiptId], $month, false);
+
+            $landedMs = $this->epochMs($month->modify('+14 days +12 hours'));
+            $this->assertCount(1, $aged);
+            $this->assertSame($receiptId, $aged[0]->id);
+            $this->assertSame(2, $aged[0]->entries);
+            $this->assertSame($landedMs, $aged[0]->createdAt);
+            $this->assertSame($landedMs, $this->receiptCreatedAt($receiptId));
+            $entriesAfter = $this->entryCreatedAtById($receiptId);
+            foreach ($entriesBefore as $entryId => $createdAt) {
+                $this->assertArrayHasKey($entryId, $entriesAfter);
+                $this->assertSame($landedMs + ($createdAt - $receiptBefore), $entriesAfter[$entryId]);
+            }
+            $this->assertSame($composition, $this->receiptComposition($receiptId));
+            $this->assertContains($receiptId, $this->feedReceiptIds($month, $nextMonth));
+            $this->assertNotContains($receiptId, $this->feedReceiptIds($this->targetMonth(0), $nextMonth));
+            $historyIds = $this->historyEntryIds($month, $nextMonth);
+            foreach ($fixture['entryIds'] as $entryId) {
+                $this->assertContains($entryId, $historyIds);
+            }
+        });
+    }
+
+    public function testSplitAgingParksTheReceiptOnTheLastMillisecond(): void
+    {
+        $this->withReceiptGrant(function (): void {
+            $month = $this->targetMonth(1);
+            $nextMonth = $month->modify('+1 month');
+            $followingMonth = $nextMonth->modify('+1 month');
+            $fixture = $this->closedSettingReceipt('aging-split');
+            $receiptId = $fixture['receiptId'];
+            $receiptBefore = $this->receiptCreatedAt($receiptId);
+            $entriesBefore = $this->entryCreatedAtById($receiptId);
+
+            $aged = Hilos::$db->changeLogReceipts->actions->ageForTest([$receiptId], $month, true);
+
+            $nextMs = $this->epochMs($nextMonth);
+            $this->assertCount(1, $aged);
+            $this->assertSame($receiptId, $aged[0]->id);
+            $this->assertSame(2, $aged[0]->entries);
+            $this->assertSame($nextMs - 1, $aged[0]->createdAt);
+            $this->assertSame($nextMs - 1, $this->receiptCreatedAt($receiptId));
+            $entriesAfter = $this->entryCreatedAtById($receiptId);
+            foreach ($entriesBefore as $entryId => $createdAt) {
+                $landed = $nextMs + max(0, $createdAt - $receiptBefore);
+                $this->assertArrayHasKey($entryId, $entriesAfter);
+                $this->assertGreaterThanOrEqual($nextMs, $entriesAfter[$entryId]);
+                $this->assertSame($landed, $entriesAfter[$entryId]);
+            }
+            $this->assertLongValueSharesEntryTime($receiptId);
+            $this->assertContains($receiptId, $this->feedReceiptIds($month, $nextMonth));
+            $historyIds = $this->historyEntryIds($nextMonth, $followingMonth);
+            foreach ($fixture['entryIds'] as $entryId) {
+                $this->assertContains($entryId, $historyIds);
+            }
+        });
+    }
+
+    public function testAgingRefusesAMissingReceiptAndAnOpenOne(): void
+    {
+        $this->withReceiptGrant(function (): void {
+            $key = self::KEY_PREFIX . 'aging-known';
+            $knownId = JournalReceiptScope::run(
+                JournalReceiptData::web(11, null, 31, 'setting.create', 'section-test'),
+                static function () use ($key): ?int {
+                    Database::sqlRun(
+                        'INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                        [$key, 'string', 'kept'],
+                    );
+
+                    return JournalReceiptScope::currentId();
+                },
+            );
+            $this->assertNotNull($knownId);
+            $knownCreatedAt = $this->receiptCreatedAt($knownId);
+            Database::sql(
+                'SELECT COALESCE(MAX(`id`), 0) AS `id` FROM ' . $this->journalTable('hilos_change_log_receipt'),
+            );
+            $unknownId = (int)Database::field('id') + 1;
+
+            try {
+                Hilos::$db->changeLogReceipts->actions->ageForTest(
+                    [$knownId, $unknownId],
+                    $this->targetMonth(2),
+                    false,
+                );
+                $this->fail('ageForTest accepted a missing receipt');
+            } catch (ValidationException $failure) {
+                $this->assertSame('No journal receipt ' . $unknownId, $failure->getMessage());
+                $this->assertSame($knownCreatedAt, $this->receiptCreatedAt($knownId));
+            }
+
+            $openId = JournalReceiptScope::start(
+                JournalReceiptData::web(11, null, 31, 'setting.update', 'section-test'),
+            );
+            $this->assertNotNull($openId);
+            try {
+                $openCreatedAt = $this->receiptCreatedAt($openId);
+                try {
+                    Hilos::$db->changeLogReceipts->actions->ageForTest([$openId], $this->targetMonth(1), false);
+                    $this->fail('ageForTest accepted an open receipt');
+                } catch (ValidationException $failure) {
+                    $this->assertSame('Journal receipt ' . $openId . ' is still open', $failure->getMessage());
+                    $this->assertSame($openCreatedAt, $this->receiptCreatedAt($openId));
+                }
+            } finally {
+                JournalReceiptScope::finish($openId);
+            }
+            Database::sql(
+                'SELECT `id` FROM ' . $this->journalTable('hilos_change_log_receipt') . ' WHERE `id` = ?',
+                [$openId],
+            );
+            $this->assertSame([], Database::rows());
+        });
+    }
+
+    public function testJournalPartitionsStayTheSameAfterAging(): void
+    {
+        $this->withReceiptGrant(function (): void {
+            $before = $this->journalPartitionSnapshot();
+            $fixture = $this->closedSettingReceipt('aging-partitions');
+            Hilos::$db->changeLogReceipts->actions->ageForTest(
+                [$fixture['receiptId']],
+                $this->targetMonth(2),
+                false,
+            );
+            $this->assertSame($before, $this->journalPartitionSnapshot());
+            ChangeLogPartitions::ensure();
+        });
+    }
+
     /**
      * @param string $name Fixture person name
      * @return int Newly created person id
@@ -727,6 +879,315 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         $id = (int)Database::field('id');
         $this->userIds[] = $id;
         return $id;
+    }
+
+    /** Holds the receipt grant for one case and releases it before the case returns. */
+    private function withReceiptGrant(callable $case): void
+    {
+        OwnershipDeclaration::claimDb(JournalReceiptScope::class, self::AGING_OWNER);
+        try {
+            $case();
+        } finally {
+            TruthSourceRegistry::unregisterAgent(self::AGING_OWNER);
+            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent(self::AGING_OWNER));
+        }
+    }
+
+    /**
+     * First instant of the UTC month that is $monthsAgo months before the current one.
+     *
+     * The current month is the first instant of the month that contains {@see TimeHelper::nowMs()}.
+     */
+    private function targetMonth(int $monthsAgo): DateTimeImmutable
+    {
+        $nowMs = TimeHelper::nowMs();
+        $instant = DateTimeImmutable::createFromFormat(
+            'U.v',
+            sprintf(
+                '%d.%03d',
+                intdiv($nowMs, TimeConstants::MS_PER_SECOND),
+                $nowMs % TimeConstants::MS_PER_SECOND,
+            ),
+        );
+        $this->assertInstanceOf(DateTimeImmutable::class, $instant);
+
+        return $instant->setTimezone(new DateTimeZone(TimeConstants::UTC_TIME_ZONE))
+            ->modify('first day of this month')
+            ->setTime(0, 0)
+            ->modify('-' . $monthsAgo . ' months');
+    }
+
+    /** Epoch milliseconds of an absolute instant, including its fractional second. */
+    private function epochMs(DateTimeImmutable $moment): int
+    {
+        return $moment->getTimestamp() * TimeConstants::MS_PER_SECOND + (int)$moment->format('v');
+    }
+
+    /** Quoted journal table on the primary connection. */
+    private function journalTable(string $table): string
+    {
+        return ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName()) . '.`' . $table . '`';
+    }
+
+    /** Stored receipt time, epoch milliseconds. */
+    private function receiptCreatedAt(int $receiptId): int
+    {
+        Database::sql(
+            'SELECT `created_at` FROM ' . $this->journalTable('hilos_change_log_receipt') . ' WHERE `id` = ?',
+            [$receiptId],
+        );
+
+        return (int)Database::field('created_at');
+    }
+
+    /**
+     * @return array<int, int> Journal entry id to its stored time, oldest id first
+     */
+    private function entryCreatedAtById(int $receiptId): array
+    {
+        Database::sql(
+            'SELECT `id`, `created_at` FROM ' . $this->journalTable('hilos_change_log')
+            . ' WHERE `receipt_id` = ? ORDER BY `id`',
+            [$receiptId],
+        );
+        $createdAtById = [];
+        foreach (Database::rows() as $row) {
+            $createdAtById[(int)$row['id']] = (int)$row['created_at'];
+        }
+
+        return $createdAtById;
+    }
+
+    /**
+     * Update and delete of one setting under a closed receipt, plus one long value on the update.
+     *
+     * @return array{receiptId: int, entryIds: list<int>}
+     */
+    private function closedSettingReceipt(string $keySuffix): array
+    {
+        $key = self::KEY_PREFIX . $keySuffix;
+        Database::sqlRun(
+            'INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [$key, 'string', 'first'],
+        );
+        $receiptId = JournalReceiptScope::run(
+            JournalReceiptData::web(11, null, 31, 'setting.update', 'section-test'),
+            static function () use ($key): ?int {
+                Database::sqlRun(
+                    'UPDATE `hilos_setting` SET `type` = ?, `value` = ? WHERE `key` = ?',
+                    ['boolean', '1', $key],
+                );
+                Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
+
+                return JournalReceiptScope::currentId();
+            },
+        );
+        $this->assertNotNull($receiptId);
+        $createdAtById = $this->entryCreatedAtById($receiptId);
+        $entryIds = [];
+        foreach ($createdAtById as $entryId => $createdAt) {
+            $entryIds[] = $entryId;
+        }
+        $this->assertCount(2, $entryIds);
+        $this->attachLongValue($entryIds[0], $createdAtById[$entryIds[0]], 'aging_' . str_replace('-', '_', $keySuffix));
+
+        return ['receiptId' => $receiptId, 'entryIds' => $entryIds];
+    }
+
+    /** One long field row and its value, stamped with the entry time they belong to. */
+    private function attachLongValue(int $entryId, int $createdAt, string $fieldName): void
+    {
+        Database::sql(
+            'SELECT `id` FROM ' . $this->journalTable('hilos_change_log_table') . ' WHERE `name` = ?',
+            ['hilos_setting'],
+        );
+        $tableId = (int)Database::field('id');
+        Database::sql(
+            'INSERT INTO ' . $this->journalTable('hilos_change_log_field') . ' (`table_id`, `name`) VALUES (?, ?)',
+            [$tableId, $fieldName],
+        );
+        Database::sql(
+            'SELECT `id` FROM ' . $this->journalTable('hilos_change_log_field')
+            . ' WHERE `table_id` = ? AND `name` = ?',
+            [$tableId, $fieldName],
+        );
+        $fieldId = (int)Database::field('id');
+        Database::sql(
+            'INSERT INTO ' . $this->journalTable('hilos_change_log_change')
+            . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`)'
+            . " VALUES (?, ?, ?, 'long', 1, 1)",
+            [$createdAt, $entryId, $fieldId],
+        );
+        Database::sql(
+            'SELECT `id` FROM ' . $this->journalTable('hilos_change_log_change')
+            . ' WHERE `log_id` = ? AND `field_id` = ?',
+            [$entryId, $fieldId],
+        );
+        $changeId = (int)Database::field('id');
+        Database::sql(
+            'INSERT INTO ' . $this->journalTable('hilos_change_log_value')
+            . ' (`created_at`, `change_id`, `old_value`, `new_value`) VALUES (?, ?, ?, ?)',
+            [$createdAt, $changeId, str_repeat('old', 100), str_repeat('new', 100)],
+        );
+    }
+
+    /** Field row and long value keep the entry time after a split shift. */
+    private function assertLongValueSharesEntryTime(int $receiptId): void
+    {
+        Database::sql(
+            'SELECT l.`created_at` AS `entry_at`, c.`created_at` AS `change_at`, v.`created_at` AS `value_at`'
+            . ' FROM ' . $this->journalTable('hilos_change_log') . ' l'
+            . ' JOIN ' . $this->journalTable('hilos_change_log_change') . ' c ON c.`log_id` = l.`id`'
+            . ' JOIN ' . $this->journalTable('hilos_change_log_value') . ' v ON v.`change_id` = c.`id`'
+            . " WHERE l.`receipt_id` = ? AND c.`kind` = 'long'",
+            [$receiptId],
+        );
+        $rows = Database::rows();
+        $this->assertCount(1, $rows);
+        $this->assertSame((int)$rows[0]['entry_at'], (int)$rows[0]['change_at']);
+        $this->assertSame((int)$rows[0]['entry_at'], (int)$rows[0]['value_at']);
+    }
+
+    /**
+     * Tables, entries and values of one receipt, without source times.
+     *
+     * @return array<string, mixed>
+     */
+    private function receiptComposition(int $receiptId): array
+    {
+        $receipt = Hilos::$db->changeLogReceipts->sectionReceipt($receiptId);
+        $this->assertNotNull($receipt);
+        $entries = [];
+        foreach (Hilos::$db->changeLogEntries->receiptEntries(
+            $receiptId,
+            null,
+            ChangeLogEntries::MAX_WINDOW_ROWS,
+        )->toArray() as $listed) {
+            $entry = Hilos::$db->changeLogEntries->sectionEntry($listed->id);
+            $this->assertNotNull($entry);
+            $changes = [];
+            foreach ($entry->changes as $change) {
+                $changes[] = [
+                    'field' => $change->field,
+                    'kind' => $change->kind,
+                    'oldPresent' => $change->oldPresent,
+                    'newPresent' => $change->newPresent,
+                    'oldValue' => $change->oldValue,
+                    'newValue' => $change->newValue,
+                    'bodyOmitted' => $change->bodyOmitted,
+                ];
+            }
+            $entries[] = [
+                'id' => $entry->id,
+                'receiptId' => $entry->receiptId,
+                'table' => $entry->table,
+                'recordKey' => $entry->recordKey,
+                'mutation' => $entry->mutation,
+                'changes' => $changes,
+            ];
+        }
+        $touched = [];
+        foreach ($receipt->touched as $table) {
+            $touched[] = [
+                'table' => $table->table,
+                'records' => $table->records,
+                'recordKey' => $table->single?->recordKey,
+                'mutation' => $table->single?->mutation,
+                'changedFields' => $table->single?->changedFields,
+            ];
+        }
+
+        return [
+            'id' => $receipt->id,
+            'actorId' => $receipt->actor?->userId,
+            'actorLabel' => $receipt->actor?->label,
+            'actorDeleted' => $receipt->actor?->deleted,
+            'subjectId' => $receipt->subject?->userId,
+            'subjectLabel' => $receipt->subject?->label,
+            'subjectDeleted' => $receipt->subject?->deleted,
+            'sessionId' => $receipt->sessionId,
+            'channel' => $receipt->channel,
+            'action' => $receipt->action,
+            'agent' => $receipt->agent,
+            'source' => $receipt->source,
+            'entryCount' => $receipt->entryCount,
+            'touched' => $touched,
+            'entries' => $entries,
+        ];
+    }
+
+    /** @return list<int> Receipt ids in one feed period, newest page only */
+    private function feedReceiptIds(DateTimeImmutable $since, DateTimeImmutable $until): array
+    {
+        $ids = [];
+        foreach (Hilos::$db->changeLogReceipts->feedWindow(
+            new ChangeLogFeedFilter(since: $since, until: $until),
+            null,
+            TableAnchorDirection::After,
+            ChangeLogEntries::MAX_WINDOW_ROWS,
+        )->toArray() as $item) {
+            if ($item->kind === ChangeLogFeedItemKind::RECEIPT) {
+                $ids[] = $item->receipt->id;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Every hilos_setting entry in the period, walking full pages until the window ends.
+     *
+     * @return list<int>
+     */
+    private function historyEntryIds(DateTimeImmutable $since, DateTimeImmutable $until): array
+    {
+        $filter = new ChangeLogHistoryFilter(since: $since, until: $until);
+        $ids = [];
+        $seen = [];
+        $anchor = null;
+        do {
+            $page = Hilos::$db->changeLogEntries->historyWindow(
+                'hilos_setting',
+                $filter,
+                true,
+                $anchor,
+                TableAnchorDirection::After,
+                ChangeLogEntries::MAX_WINDOW_ROWS,
+            )->toArray();
+            $fresh = false;
+            foreach ($page as $row) {
+                if (isset($seen[$row->entry->id])) {
+                    continue;
+                }
+                $seen[$row->entry->id] = true;
+                $ids[] = $row->entry->id;
+                $fresh = true;
+            }
+            if (!$fresh || count($page) < ChangeLogEntries::MAX_WINDOW_ROWS) {
+                break;
+            }
+            $last = $page[array_key_last($page)]->entry;
+            $anchor = new ChangeLogHistoryAnchor($last->createdAt, $last->id);
+        } while (true);
+
+        return $ids;
+    }
+
+    /** @return array<string, list<array<string, mixed>>> Partition name and boundary by journal table */
+    private function journalPartitionSnapshot(): array
+    {
+        $snapshot = [];
+        foreach (ChangeLogPartitions::TABLES as $table) {
+            Database::sql(
+                'SELECT PARTITION_NAME AS `name`, PARTITION_DESCRIPTION AS `boundary`'
+                . ' FROM INFORMATION_SCHEMA.PARTITIONS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?'
+                . ' ORDER BY PARTITION_ORDINAL_POSITION',
+                [ChangeLogDatabase::configuredName(), $table],
+            );
+            $snapshot[$table] = Database::rows();
+        }
+
+        return $snapshot;
     }
 
     /** @return list<array<string, mixed>> Primary schema trigger definitions */
