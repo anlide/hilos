@@ -28,7 +28,7 @@ use ReflectionException;
  * Skips the socket and env wiring of the real client so tests can drive the
  * handshake and the shared AbstractClient header parsing with raw wire bytes.
  */
-final class WebSocketClientTestProbe extends WebSocketClient
+class WebSocketClientTestProbe extends WebSocketClient
 {
     /** @var array<string, string> Headers captured from onHandshake() */
     public array $capturedHeaders = [];
@@ -65,13 +65,13 @@ final class WebSocketClientTestProbe extends WebSocketClient
      * header parsing and handshake tests need neither, so the probe is
      * instantiated without running any constructor.
      *
-     * @return self Socketless probe instance
+     * @return static Socketless probe instance
      * @throws InvalidStateException When reflection cannot instantiate the probe
      */
-    public static function createSocketless(): self
+    public static function createSocketless(): static
     {
         try {
-            return new ReflectionClass(self::class)->newInstanceWithoutConstructor();
+            return new ReflectionClass(static::class)->newInstanceWithoutConstructor();
         } catch (ReflectionException $exception) {
             throw new InvalidStateException('Cannot instantiate the socketless probe', 0, $exception);
         }
@@ -95,6 +95,12 @@ final class WebSocketClientTestProbe extends WebSocketClient
     {
         $this->readBuffer .= $bytes;
         $this->processReadBuffer();
+    }
+
+    /** @param string $json Complete text message passed to the real inbound JSON handler */
+    public function acceptJson(string $json): void
+    {
+        $this->onFrame($json);
     }
 
     /**

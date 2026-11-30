@@ -4,10 +4,20 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Socket;
 
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\SocketConstants;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Hilos;
 use Hilos\Socket\AbstractSocket;
 use Hilos\Socket\Exception\Base\MessageTooLongException;
 use Hilos\Socket\SocketException;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -108,6 +118,58 @@ JSON;
         $this->assertSame($message, $socket->extract($buffer));
         $this->assertSame('tail', $buffer);
         $this->assertFalse($socket->markedForClose);
+    }
+
+    /** A 98-level action fits the framer on either transport after both envelope levels are added. */
+    public function testBrowserActionAtDepthBoundaryFitsWorkerAndPeerEnvelopes(): void
+    {
+        $client = WebSocketClientTestProbe::createSocketless();
+        $client->acceptKey = 'depth-client';
+        $client->acceptedActions = ['test_action'];
+        $data = ['leaf' => '{}[]'];
+        for ($level = 2; $level < 98; ++$level) {
+            $data = $level % 2 === 0 ? [$data] : ['child' => $data];
+        }
+        $previousRouter = Hilos::$sr;
+        Hilos::$sr = new SignalRouter();
+        try {
+            $client->acceptJson(json_encode([
+                SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::ACTION,
+                SignalPayloadConstants::FIELD_ACTION => 'test_action',
+                SignalPayloadConstants::FIELD_REQUEST_ID => 'depth-check',
+                SignalPayloadConstants::FIELD_DATA => $data,
+            ], JSON_THROW_ON_ERROR));
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($signal);
+            self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
+
+        $socket = new AbstractSocketJsonFramingTestProbe();
+        $workerBuffer = new DaemonAgentMessageDTO('owner', $signal)->toJson() . "\n";
+        $workerJson = $socket->extract($workerBuffer);
+        self::assertNotNull($workerJson);
+        self::assertSame('', $workerBuffer);
+        $worker = WorkerDTO::factoryWorkerDTO($workerJson);
+        self::assertInstanceOf(DaemonAgentMessageDTO::class, $worker);
+
+        $peerBuffer = new PeerSignalDTO('socket', 'remote', 'owner', null, $signal)->toJson() . "\n";
+        $peerJson = $socket->extract($peerBuffer);
+        self::assertNotNull($peerJson);
+        self::assertSame('', $peerBuffer);
+        $peer = PeerDTO::fromWire($peerJson);
+        self::assertInstanceOf(PeerSignalDTO::class, $peer);
+        self::assertFalse($socket->markedForClose);
+
+        foreach ([$worker->signal, $peer->signal] as $restored) {
+            self::assertSame(SignalTypeConstants::ACTION, $restored->signalType->getType());
+            self::assertInstanceOf(WebSocketActionSignalDTO::class, $restored->data);
+            self::assertSame('test_action', $restored->data->action);
+            self::assertSame($client->acceptKey, $restored->data->acceptKey);
+            self::assertSame('depth-check', $restored->data->requestId);
+            self::assertSame($data, $restored->data->data);
+        }
     }
 
     /**

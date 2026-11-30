@@ -392,6 +392,42 @@ outcome belongs in the feature's own durable record (a history row, a status fie
 which is also where a human who arrives later reads it. Do not broadcast an
 unattended failure to whoever happens to be connected.
 
+### Inbound message limits
+
+The master accepts a complete WebSocket message from a tab up to
+[`WebSocketClient::MAX_INBOUND_MESSAGE_BYTES`](../../../framework/backend/Socket/Client/WebSocketClient.php),
+1.5 MiB (1,572,864 bytes) by default. The protected constant can be overridden
+by a project's `WebSocketClient` subclass. The limit counts the full message,
+including continuation frames; text is measured in its original UTF-8 bytes.
+Ordinary binary messages use this common limit.
+
+A project can override the protected
+`WebSocketClient::INBOUND_ACTION_MESSAGE_BYTES` map to set byte limits by action
+name; it is empty by default. The socket read ceiling is the greater of the
+common limit and the largest configured action limit. After reading, each action
+is checked against its named limit, or the common limit when no entry exists.
+An action over its limit receives a correlated `action_error` with
+`errorCode: 'message_too_large'`, `outcome: 'fail'`, and the reason
+"The action is too large to accept." The rejection leaves the connection open.
+Signed uploads that pass current admission use their own accounting path; see
+[File upload via frame_binary](#file-upload-via-frame_binary).
+
+Inbound JSON accepts at most 98 structural levels, including the root. The
+framer allows 100 through
+[`SocketConstants::MAX_JSON_DEPTH`](../../../framework/backend/Constants/SocketConstants.php);
+`SignalDTO` and the outer worker or peer envelope use two of those levels, so a
+project cannot raise the browser-message limit independently. A known action
+that exceeds the limit receives a correlated `action_error` with
+`errorCode: 'data_too_deep'`, `outcome: 'fail'`, and the reason
+"The action data is nested too deeply." A too-deep message of another type is
+rejected as an invalid frame. For both addressed action refusals, if present,
+the original `requestId` is echoed in the error data and envelope, and the
+action is not admitted to the queue or analytics.
+
+An inbound frame or accumulated message that exceeds its byte limit closes the
+socket with code 1009. The tab reconnects, but pending actions settle as
+`disconnected` and are not sent again automatically.
+
 ## Signals (BE→FE)
 
 Signals are backend-pushed messages: action replies (`::success` / `::fail`),

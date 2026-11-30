@@ -5,19 +5,24 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
+use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidStateException;
 use Hilos\Core\Exception\UnsupportedOperationException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /** Page analytics follows raw connection frames before the master's signal queue is drained. */
@@ -29,6 +34,29 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
     private ?SignalRouter $previousSignalRouter = null;
     private ?EnvAccessor $previousEnv = null;
     private ?AnalyticsCollector $previousCollector = null;
+
+    /** @return iterable<string, array{string, int}> Actions at their custom limits */
+    public static function actionsAtCustomLimits(): iterable
+    {
+        yield 'custom limit' => ['large_action', 96];
+        yield 'largest declared limit' => ['largest_action', 100];
+    }
+
+    /**
+     * @return iterable<string, array{string, int, ?string}> Actions within the text ceiling but above their limits
+     */
+    public static function oversizedActions(): iterable
+    {
+        yield 'default limit' => ['probe_action', 96, 'size-check'];
+        yield 'custom limit' => ['large_action', 97, null];
+    }
+
+    /** @return iterable<string, array{string}> Frame headers that exceed the limit for their opcode */
+    public static function headersAboveCeilings(): iterable
+    {
+        yield 'text above largest action limit' => ["\x81\x65"];
+        yield 'binary above default limit' => ["\x82\x51"];
+    }
 
     /** Installs the collector before the handshake opens its connection. */
     protected function setUp(): void
@@ -150,15 +178,126 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
     }
 
     /**
+     * @param string $action Action with its own limit
+     * @param int $messageBytes Complete fragmented message size
+     */
+    #[DataProvider('actionsAtCustomLimits')]
+    public function testFragmentedActionUsesItsCustomByteLimit(string $action, int $messageBytes): void
+    {
+        $probe = $this->actionLimitProbe();
+        $payload = $this->actionPayload($action, $messageBytes);
+        $probe->feed("\x01\x30" . substr($payload, 0, 48));
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+        $continuation = substr($payload, 48);
+        $probe->feed("\x80" . chr(strlen($continuation)) . $continuation);
+
+        $queued = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($queued);
+        self::assertSame(SignalTypeConstants::ACTION, $queued->signalType->getType());
+        self::assertSame($action, $queued->signalName->getName());
+        self::assertSame([$action], $probe->validatedActions);
+        self::assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION], array_column($this->records(), AnalyticsJournalRecord::KEY_TYPE));
+    }
+
+    /**
+     * @param string $action Action whose byte limit is exceeded
+     * @param int $messageBytes Complete text message size
+     * @param ?string $requestId Optional client correlation
+     */
+    #[DataProvider('oversizedActions')]
+    public function testActionSizeRefusalIsPrivateAndLeavesTheConnectionOpen(string $action, int $messageBytes, ?string $requestId): void
+    {
+        $probe = $this->actionLimitProbe();
+        $probe->feed($this->textFrame($this->actionPayload($action, $messageBytes, $requestId)));
+
+        $reply = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($reply);
+        self::assertSame(SignalTypeConstants::WS_USER, $reply->signalType->getType());
+        self::assertInstanceOf(WebSocketSignalData::class, $reply->data);
+        self::assertSame($probe->acceptKey, $reply->data->targetAcceptKey);
+        self::assertSame([], $probe->validatedActions);
+        Hilos::$ac->flush();
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+
+        $daemon = $this->getMockBuilder(DaemonManager::class)
+            ->onlyMethods(['createSignalRouter', 'createAgentManagerDaemon'])
+            ->disableOriginalConstructor()
+            ->getMock();
+        $frame = $daemon->prepareSignalFrame($reply);
+        self::assertNotNull($frame);
+        $expected = [
+            'type' => SignalConstants::ACTION_ERROR,
+            'data' => [
+                'action' => $action,
+                'reason' => 'The action is too large to accept.',
+                ...($requestId !== null ? ['requestId' => $requestId] : []),
+                'errorCode' => 'message_too_large',
+            ],
+            'outcome' => 'fail',
+            ...($requestId !== null ? ['requestId' => $requestId] : []),
+        ];
+        self::assertSame($expected, json_decode($frame->json, true, flags: JSON_THROW_ON_ERROR));
+
+        $probe->feed($this->textFrame($this->actionPayload('probe_action', 80)));
+        $accepted = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($accepted);
+        self::assertSame(SignalTypeConstants::ACTION, $accepted->signalType->getType());
+        self::assertSame('probe_action', $accepted->signalName->getName());
+        self::assertSame(['probe_action'], $probe->validatedActions);
+        self::assertSame([AnalyticsJournalRecord::TYPE_USER_ACTION], array_column($this->records(), AnalyticsJournalRecord::KEY_TYPE));
+    }
+
+    /** @param string $header Data frame header that exceeds its opcode's byte limit */
+    #[DataProvider('headersAboveCeilings')]
+    public function testFrameHeaderMustFitTheCeilingForItsOpcode(string $header): void
+    {
+        $probe = $this->actionLimitProbe();
+        $handshake = $probe->outboundBytes();
+        $probe->feed($header);
+
+        self::assertSame($handshake . "\x88\x02\x03\xf1", $probe->outboundBytes());
+        self::assertSame('', $probe->inputBytes());
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+    }
+
+    /** @return ActionMessageLimitTestClient Handshaken probe with an empty analytics journal */
+    private function actionLimitProbe(): ActionMessageLimitTestClient
+    {
+        $probe = ActionMessageLimitTestClient::createSocketless();
+        $this->handshakenProbe($probe);
+        array_push($probe->acceptedActions, 'large_action', 'largest_action');
+        $this->records();
+
+        return $probe;
+    }
+
+    /**
+     * @param string $action Accepted action name
+     * @param int $messageBytes Complete text message size including JSON whitespace
+     * @param ?string $requestId Optional client correlation
+     * @return string Action message padded to the given byte boundary
+     */
+    private function actionPayload(string $action, int $messageBytes, ?string $requestId = null): string
+    {
+        return str_pad(json_encode([
+            SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::ACTION,
+            SignalPayloadConstants::FIELD_ACTION => $action,
+            SignalPayloadConstants::FIELD_DATA => 'é',
+            ...($requestId !== null ? [SignalPayloadConstants::FIELD_REQUEST_ID => $requestId] : []),
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), $messageBytes);
+    }
+
+    /**
+     * @param ?WebSocketClientTestProbe $probe Optional probe with custom limits
      * @return WebSocketClientTestProbe Handshaken connection accepting the probe action
      * @throws InvalidStateException When the socketless probe cannot be created
      * @throws SocketException When the handshake bytes are invalid
      * @throws AgentUnknownActionException When a frame names an unaccepted action
      * @throws UnsupportedOperationException When a frame reaches an unsupported signal branch
      */
-    private function handshakenProbe(): WebSocketClientTestProbe
+    private function handshakenProbe(?WebSocketClientTestProbe $probe = null): WebSocketClientTestProbe
     {
-        $probe = WebSocketClientTestProbe::createSocketless();
+        $probe ??= WebSocketClientTestProbe::createSocketless();
         $probe->acceptedActions = ['probe_action'];
         $key = base64_encode('0123456789abcdef');
         $probe->feed(
@@ -208,5 +347,24 @@ final class WebSocketClientPageAnalyticsTest extends TestCase
         }
 
         return $records;
+    }
+}
+
+/** Socketless project client with distinct limits for the default action and two opt-ins. */
+final class ActionMessageLimitTestClient extends WebSocketClientTestProbe
+{
+    protected const int MAX_INBOUND_MESSAGE_BYTES = 80;
+    protected const array INBOUND_ACTION_MESSAGE_BYTES = ['large_action' => 96, 'largest_action' => 100];
+
+    /** @var list<string> Actions that reached the project data validator */
+    public array $validatedActions = [];
+
+    /**
+     * @param string $actionName Action name accepted by the project
+     * @param mixed $actionData Decoded action data
+     */
+    protected function validateInboundActionData(string $actionName, mixed $actionData): void
+    {
+        $this->validatedActions[] = $actionName;
     }
 }

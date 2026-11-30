@@ -66,4 +66,12 @@ final class SignalConstants
      *   which never crosses the wire (docs/agents/frontend/wire-protocol.md)
      */
     public const string ACTION_FAILED_REASON = 'The action could not be completed.';
+
+    public const string ACTION_DATA_TOO_DEEP_REASON = 'The action data is nested too deeply.';
+
+    public const string ACTION_DATA_TOO_DEEP_CODE = 'data_too_deep';
+
+    public const string ACTION_MESSAGE_TOO_LARGE_REASON = 'The action is too large to accept.';
+
+    public const string ACTION_MESSAGE_TOO_LARGE_CODE = 'message_too_large';
 }

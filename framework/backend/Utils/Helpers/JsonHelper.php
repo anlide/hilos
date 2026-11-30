@@ -42,18 +42,22 @@ class JsonHelper
      * Try to decode JSON payload into associative array.
      *
      * @param string $payload Raw JSON string
-     * @return ?array<string, mixed> Decoded payload or null if invalid JSON
+     * @param int $depth Maximum depth passed to the PHP decoder
+     * @param ?bool $depthExceeded Set to true only when decoding fails on depth
+     * @return ?array<array-key, mixed> Decoded array or null if decoding yields no array
      */
-    public static function tryDecode(string $payload): ?array
+    public static function tryDecode(string $payload, int $depth = 512, ?bool &$depthExceeded = null): ?array
     {
+        $depthExceeded = false;
         $payload = trim($payload);
         if ($payload === '') {
             return null;
         }
 
         try {
-            $decoded = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
+            $decoded = json_decode($payload, true, $depth, JSON_THROW_ON_ERROR);
+        } catch (JsonException $failure) {
+            $depthExceeded = $failure->getCode() === JSON_ERROR_DEPTH;
             return null;
         }
 

@@ -15,6 +15,9 @@ final class WebSocketConstants
     /** @var string Required Sec-WebSocket-Version value (RFC 6455) */
     public const string PROTOCOL_VERSION = '13';
 
+    /** WebSocket close status for an inbound message that exceeds its byte limit. */
+    public const int CLOSE_MESSAGE_TOO_BIG = 1009;
+
     /**
      * Text-frame keepalive payload from the frontend SDK.
      *

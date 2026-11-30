@@ -148,16 +148,22 @@ final class WebSocketLiveness
             return $nowMs;
         }
 
-        $deadline = min(
-            $this->lastReceivedAtMs + $this->config->closeTimeoutMs,
-            $this->nextPingAtMs,
-            $this->nextReconcileAtMs,
-        );
+        $deadline = min($this->closeDueAt(), $this->nextPingAtMs, $this->nextReconcileAtMs);
         if (!$this->probablyOffline) {
             $deadline = min($deadline, $this->lastReceivedAtMs + $this->config->probablyOfflineMs);
         }
 
         return max($nowMs, $deadline);
+    }
+
+    /** @return int Absolute monotonic deadline for closing, including during a terminal drain */
+    public function closeDueAt(): int
+    {
+        if ($this->lastReceivedAtMs > PHP_INT_MAX - $this->config->closeTimeoutMs) {
+            return PHP_INT_MAX;
+        }
+
+        return $this->lastReceivedAtMs + $this->config->closeTimeoutMs;
     }
 
     /**

@@ -20,6 +20,7 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\SocketConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\WebSocketConstants;
 use Hilos\Core\EventLoop\EventLoop;
@@ -91,6 +92,7 @@ use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\WebSocket\WebSocketFrameDTO;
+use Hilos\Utils\ClientReadFailureLog;
 use Hilos\Utils\Helpers\HttpHeaderHelper;
 use Hilos\Utils\Helpers\JsonHelper;
 use Hilos\Utils\Helpers\RandomHelper;
@@ -111,6 +113,20 @@ use Hilos\Runtime\View\Collection\HilosSessionRotations;
  */
 abstract class WebSocketClient extends AbstractClient implements WebSocketClientInterface
 {
+    /** Default byte limit for inbound text messages and the byte limit for ordinary binary messages. */
+    protected const int MAX_INBOUND_MESSAGE_BYTES = 1_572_864;
+
+    /** @var array<string, int> Action name to byte limit for the complete inbound text message */
+    protected const array INBOUND_ACTION_MESSAGE_BYTES = [];
+
+    /** Maximum payload of one WebSocket control frame. */
+    private const int MAX_CONTROL_FRAME_PAYLOAD = 125;
+
+    /** A signal DTO and one physical worker or peer envelope wrap the forwarded message. */
+    private const int FORWARD_ENVELOPE_DEPTH = 2;
+
+    /** Inclusive object and array nesting limit for a browser message, counting the root. */
+    private const int MAX_INBOUND_JSON_DEPTH = SocketConstants::MAX_JSON_DEPTH - self::FORWARD_ENVELOPE_DEPTH;
 
     /** @var string Daemon-minted connection identifier, assigned at handshake (not the RFC Sec-WebSocket-Accept value) */
     public string $acceptKey {
@@ -189,8 +205,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** @var int Byte length of the minted connection identifier (128-bit) */
     private const int ACCEPT_KEY_RANDOM_BYTES = 16;
 
-    /** Length byte plus the longest upload id; file bytes never need copying for early admission. */
-    private const int UPLOAD_SIGNATURE_PREFIX_BYTES = 1 + UploadFrame::MAX_ID_LENGTH;
+    /** One length byte followed by the upload id. */
+    private const int UPLOAD_ID_LENGTH_BYTES = 1;
+    private const int UPLOAD_SIGNATURE_PREFIX_BYTES = self::UPLOAD_ID_LENGTH_BYTES + UploadFrame::MAX_ID_LENGTH;
 
     /**
      * Replacement for the rotation ticket in the burn refusal log line. The ticket is still live
@@ -250,6 +267,12 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** Graceful close keeps advancing an already admitted packet before closing its transport. */
     private bool $forceDeliveryDrain = false;
+
+    /** Terminal frame to append after previously queued deliveries have been framed. */
+    private ?string $terminalCloseFrame = null;
+
+    /** Size of the terminal frame once appended as the final bytes in the transport buffer. */
+    private int $queuedTerminalCloseBytes = 0;
 
     /** @var ?SplQueue<string> Binary/control frames written after the current packet was admitted */
     private ?SplQueue $afterPacking = null;
@@ -488,9 +511,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * Handle WebSocket frame based on opcode.
      *
      * @param WebSocketFrameDTO $frame Parsed frame data
-     * @throws UnknownOpcodeException When opcode is unknown
-     * @throws ReservedOpcodeException When opcode is reserved
-     * @throws InvalidFrameSequenceException When frame sequence is invalid
      * @throws InvalidFrameException When text/binary payload is invalid
      * @throws AgentUnknownActionException When action name is not allowed
      * @throws UnsupportedOperationException When an internal signal branch is unreachable
@@ -503,10 +523,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         switch ($opcode) {
             case self::OPCODE_CONTINUATION:
                 // Continuation frame - part of fragmented message
-                if (!$this->isReceivingFragmented) {
-                    throw new InvalidFrameSequenceException("Continuation frame received without initial fragmented frame");
-                }
-
                 $this->fragmentedPayload .= $frame->payload;
 
                 if ($frame->fin) {
@@ -570,23 +586,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 // Pong frame - acknowledgment of ping; its arrival is the whole proof of life,
                 // recorded with every other whole frame in processReadBuffer()
                 break;
-
-            case 0x3:
-            case 0x4:
-            case 0x5:
-            case 0x6:
-            case 0x7:
-            case 0xB:
-            case 0xC:
-            case 0xD:
-            case 0xE:
-            case 0xF:
-                // Reserved opcodes - throw exception
-                throw new ReservedOpcodeException($opcode);
-
-            default:
-                // Unknown opcode - should not happen
-                throw new UnknownOpcodeException($opcode);
         }
     }
 
@@ -857,13 +856,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 return;
             }
             $this->drainDelivery($this->forceDeliveryDrain);
-            $closingQueue = $this->closingDeliveryQueue;
-            if ($this->forceDeliveryDrain && $this->afterPacking === null
-                && !($closingQueue?->hasPendingPacking() ?? false)
-                && ($closingQueue === null || $closingQueue->isHeld() || !$closingQueue->hasFrames())) {
-                $this->forceDeliveryDrain = false;
-                parent::closeOnceWritten();
-            }
+            $this->finishDeliveryDrain();
             parent::write();
 
             if ($this->pendingRotationDrops !== [] && !$this->hasPendingWrite()) {
@@ -883,12 +876,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /**
      * A drain moves bytes from the queue into the transport buffer, so they count once.
+     * Only the terminal suffix is exempt. Partial writes can leave less than the original suffix.
      *
-     * @return int Transport bytes plus what the delivery queue holds, a held subscription included
+     * @return int Capped transport and delivery bytes, a held subscription included
      */
     protected function outboundBackpressureBytes(): int
     {
-        return parent::outboundBackpressureBytes() + $this->afterPackingBytes
+        return max(0, parent::outboundBackpressureBytes() - $this->queuedTerminalCloseBytes) + $this->afterPackingBytes
             + ($this->deliveryQueue?->getPendingBytes() ?? 0) + ($this->closingDeliveryQueue?->getPendingBytes() ?? 0);
     }
 
@@ -900,16 +894,33 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     public function closeOnceWritten(): void
     {
+        if ($this->terminalCloseFrame !== null && ($this->queuedTerminalCloseBytes > 0 || $this->shouldClose)) {
+            return;
+        }
         if (!$this->forceDeliveryDrain && $this->closingDeliveryQueue === null) {
             $this->closingDeliveryQueue = $this->deliveryQueue;
             $this->deliveryQueue = null;
         }
         $this->forceDeliveryDrain = true;
         $this->drainDelivery(force: true);
+        $this->finishDeliveryDrain();
+    }
+
+    /**
+     * Append a terminal control frame only after the last runnable application or transport frame.
+     *
+     * @throws EventLoopException When the next protocol deadline cannot be armed
+     */
+    private function finishDeliveryDrain(): void
+    {
         $closingQueue = $this->closingDeliveryQueue;
-        if ($this->afterPacking === null && !($closingQueue?->hasPendingPacking() ?? false)
+        if ($this->forceDeliveryDrain && $this->afterPacking === null && !($closingQueue?->hasPendingPacking() ?? false)
             && ($closingQueue === null || $closingQueue->isHeld() || !$closingQueue->hasFrames())) {
             $this->forceDeliveryDrain = false;
+            if ($this->terminalCloseFrame !== null) {
+                $this->queuedTerminalCloseBytes = strlen($this->terminalCloseFrame);
+                $this->queueWrite($this->terminalCloseFrame);
+            }
             parent::closeOnceWritten();
         }
     }
@@ -923,6 +934,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     {
         $this->detachEventLoop();
         $this->forceDeliveryDrain = false;
+        if ($this->terminalCloseFrame !== null) {
+            $this->writeBuffer = '';
+        }
         $this->cancelDeliveries();
         $this->deliveryQueue?->close();
         $this->closingDeliveryQueue?->close();
@@ -1014,10 +1028,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->markReady();
             $deliveryAt = null;
         }
-        $livenessAt = $this->liveness?->nextDueAt($nowMs);
+        $livenessAt = $this->terminalCloseFrame === null ? $this->liveness?->nextDueAt($nowMs) : $this->liveness?->closeDueAt();
         $deadline = $deliveryAt === null ? $livenessAt
             : ($livenessAt === null ? $deliveryAt : min($deliveryAt, $livenessAt));
-        if ($this->remotePageHandoffAt !== null) {
+        if ($this->terminalCloseFrame === null && $this->remotePageHandoffAt !== null) {
             $deadline = $deadline === null ? $this->remotePageHandoffAt : min($deadline, $this->remotePageHandoffAt);
         }
         $this->socketWorkTimer->armAt($deadline === null ? null : $deadline / TimeConstants::MS_PER_SECOND);
@@ -1501,9 +1515,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * Parse one whole frame, retaining the original bytes when this portion is exhausted.
      *
      * @param bool $defer Whether a complete frame belongs to the next owner portion
-     * @return ?WebSocketFrameDTO Frame data or null when incomplete or deferred
-     * @throws InvalidFrameException When a signed physical frame exceeds its raw-byte permission
+     * @return ?WebSocketFrameDTO Frame data, or null when incomplete, deferred or closing with 1009
+     * @throws InvalidFrameException When control length or signed upload permission is invalid
+     * @throws InvalidFrameSequenceException When data frames break fragmentation order
+     * @throws ReservedOpcodeException When a reserved opcode is received
+     * @throws UnknownOpcodeException When an unknown opcode is received
      * @throws LogicException When the pool identity sequence is exhausted
+     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     private function parseFrame(bool $defer = false): ?WebSocketFrameDTO
     {
@@ -1535,6 +1553,25 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $headerLen = self::HEADER_LEN_64BIT;
         }
 
+        if ($payloadLen < 0) {
+            $this->rejectInboundMessage();
+            return null;
+        }
+        $this->validateFrameMetadata($opcode, $payloadLen);
+        $previousBytes = $opcode === self::OPCODE_CONTINUATION ? strlen($this->fragmentedPayload) : 0;
+        $messageOpcode = $opcode === self::OPCODE_CONTINUATION ? $this->fragmentedOpcode : $opcode;
+        $uploadSink = $messageOpcode === self::OPCODE_BINARY ? $this->uploadMemoryPoolSink : null;
+        $messageByteLimit = $messageOpcode === self::OPCODE_TEXT && static::INBOUND_ACTION_MESSAGE_BYTES !== []
+            ? max(static::MAX_INBOUND_MESSAGE_BYTES, max(static::INBOUND_ACTION_MESSAGE_BYTES))
+            : static::MAX_INBOUND_MESSAGE_BYTES;
+        if ($payloadLen > PHP_INT_MAX - $previousBytes
+            || ($uploadSink === null && ($messageOpcode === self::OPCODE_TEXT || $messageOpcode === self::OPCODE_BINARY)
+                && $payloadLen > $messageByteLimit - $previousBytes)
+        ) {
+            $this->rejectInboundMessage();
+            return null;
+        }
+
         // Masking key (4 bytes)
         $maskLen = $masked ? self::MASK_KEY_LENGTH : 0;
         if ($masked && strlen($this->readBuffer) < $headerLen + $maskLen) {
@@ -1546,8 +1583,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
         // Payload
         $payloadStart = $headerLen + $maskLen;
-        $this->admitUploadInput($opcode, $payloadStart, $payloadLen, $maskKey);
-        if (strlen($this->readBuffer) < $payloadStart + $payloadLen) {
+        if ($uploadSink !== null) {
+            $this->admitUploadInput($uploadSink, $fin !== 0, $previousBytes, $payloadStart, $payloadLen, $maskKey);
+            if ($this->terminalCloseFrame !== null) {
+                return null;
+            }
+        }
+        if ($payloadLen > strlen($this->readBuffer) - $payloadStart) {
             return null; // Incomplete frame
         }
 
@@ -1576,28 +1618,78 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
-     * Inspect a small unmasked prefix before retaining an incomplete frame or another fragment.
-     * A physical frame is admitted at its full declared raw length exactly once; repeated reads
-     * of its tail keep the same pending obligation, including after an asynchronous cancel.
+     * Reject invalid frame metadata before retaining or decoding payload bytes.
      *
-     * @param int $opcode Physical frame opcode
-     * @param int $payloadStart Offset of the wire payload after header and optional mask
+     * @param int $opcode Wire opcode
+     * @param int $payloadLen Declared payload bytes
+     * @throws InvalidFrameException When a control payload exceeds its limit
+     * @throws InvalidFrameSequenceException When data frames break fragmentation order
+     * @throws ReservedOpcodeException When a reserved opcode is received
+     * @throws UnknownOpcodeException When an unknown opcode is received
+     */
+    private function validateFrameMetadata(int $opcode, int $payloadLen): void
+    {
+        switch ($opcode) {
+            case self::OPCODE_CONTINUATION:
+                if (!$this->isReceivingFragmented) {
+                    throw new InvalidFrameSequenceException('Continuation frame received without initial fragmented frame');
+                }
+                return;
+
+            case self::OPCODE_TEXT:
+            case self::OPCODE_BINARY:
+                if ($this->isReceivingFragmented) {
+                    throw new InvalidFrameSequenceException('Data frame received before the fragmented message ended');
+                }
+                return;
+
+            case self::OPCODE_CLOSE:
+            case self::OPCODE_PING:
+            case self::OPCODE_PONG:
+                if ($payloadLen > self::MAX_CONTROL_FRAME_PAYLOAD) {
+                    throw new InvalidFrameException('Control frame payload exceeds the byte limit');
+                }
+                return;
+
+            case 0x3:
+            case 0x4:
+            case 0x5:
+            case 0x6:
+            case 0x7:
+            case 0xB:
+            case 0xC:
+            case 0xD:
+            case 0xE:
+            case 0xF:
+                throw new ReservedOpcodeException($opcode);
+
+            default:
+                throw new UnknownOpcodeException($opcode);
+        }
+    }
+
+    /**
+     * Classify a binary message from its bounded prefix. A complete signature goes through the
+     * existing receipt ledger, and an impossible signature is subject to the ordinary byte cap.
+     *
+     * @param UploadMemoryPoolSink $sink Owner of published upload permission
+     * @param bool $fin Whether this frame ends the logical message
+     * @param int $previousBytes Payload bytes in earlier fragments
+     * @param int $payloadStart Offset of the payload after header and mask
      * @param int $payloadLen Declared physical payload length
      * @param string $maskKey Optional physical-frame mask
      * @throws InvalidFrameException When the signed input exceeds current permission
      * @throws LogicException When the pool identity sequence is exhausted
+     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
-    private function admitUploadInput(int $opcode, int $payloadStart, int $payloadLen, string $maskKey): void
-    {
-        if ($this->uploadMemoryPoolSink === null) {
-            return;
-        }
-        $continuation = $opcode === self::OPCODE_CONTINUATION
-            && $this->isReceivingFragmented && $this->fragmentedOpcode === self::OPCODE_BINARY;
-        if ($opcode !== self::OPCODE_BINARY && !$continuation) {
-            return;
-        }
-        $previousBytes = $continuation ? strlen($this->fragmentedPayload) : 0;
+    private function admitUploadInput(
+        UploadMemoryPoolSink $sink,
+        bool $fin,
+        int $previousBytes,
+        int $payloadStart,
+        int $payloadLen,
+        string $maskKey,
+    ): void {
         $previousPrefix = substr($this->fragmentedPayload, 0, min($previousBytes, self::UPLOAD_SIGNATURE_PREFIX_BYTES));
         $prefixBytes = min(
             self::UPLOAD_SIGNATURE_PREFIX_BYTES - strlen($previousPrefix),
@@ -1608,8 +1700,52 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($maskKey !== '' && $prefixBytes > 0) {
             $prefix ^= str_repeat($maskKey, intdiv($prefixBytes + self::MASK_KEY_LENGTH - 1, self::MASK_KEY_LENGTH));
         }
-        $this->uploadMemoryInput ??= $this->uploadMemoryPoolSink->getUploadInput($this->acceptKey);
-        $this->uploadMemoryInput->observe($previousPrefix . $prefix, $previousBytes + $payloadLen);
+        $prefix = $previousPrefix . $prefix;
+        $messageBytes = $previousBytes + $payloadLen;
+
+        if ($prefix === '') {
+            if (!$fin || $messageBytes > self::UPLOAD_ID_LENGTH_BYTES) {
+                return; // The first signature byte has not arrived yet.
+            }
+        } else {
+            $idLength = ord($prefix[0]);
+            if ($idLength > 0 && $idLength <= UploadFrame::MAX_ID_LENGTH) {
+                $id = substr($prefix, self::UPLOAD_ID_LENGTH_BYTES, $idLength);
+                if ($id === '' || UploadFrame::isValidId($id)) {
+                    if (strlen($id) === $idLength) {
+                        $this->uploadMemoryInput ??= $sink->getUploadInput($this->acceptKey);
+                        $this->uploadMemoryInput->observe($prefix, $messageBytes);
+                        return;
+                    }
+                    if (!$fin || $messageBytes >= self::UPLOAD_ID_LENGTH_BYTES + $idLength) {
+                        return; // Only the remaining signature bytes can decide the admission.
+                    }
+                }
+            }
+        }
+
+        if ($messageBytes > static::MAX_INBOUND_MESSAGE_BYTES) {
+            $this->rejectInboundMessage();
+        }
+    }
+
+    /**
+     * Refuse oversized input without unwinding the read and losing the queued close frame.
+     *
+     * @throws EventLoopException When the next protocol deadline cannot be armed
+     */
+    private function rejectInboundMessage(): void
+    {
+        $this->discardUploadInput();
+        $this->writeTransportFrame(self::OPCODE_CLOSE, pack(self::PACK_FORMAT_16BIT, WebSocketConstants::CLOSE_MESSAGE_TOO_BIG));
+        $this->stopReading();
+        $this->closeOnceWritten();
+        ClientReadFailureLog::write(
+            'WebSocket Server',
+            'WebSocket frame parser',
+            new InvalidFrameException('Inbound message exceeds its byte limit'),
+            hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND,
+        );
     }
 
     /** Delete raw input before its metadata obligation, including after a rejected continuation. */
@@ -1769,8 +1905,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if (!$this->handshakeCompleted) {
             throw new InvalidStateException("Cannot send frame: WebSocket handshake not completed");
         }
+        if ($this->shouldClose || $this->terminalCloseFrame !== null) {
+            return;
+        }
         $authority = $frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope();
-        if ($this->shouldClose || ($frame->pageDeliveryId !== null && $frame->pageDeliveryId !== $authority)) {
+        if ($frame->pageDeliveryId !== null && $frame->pageDeliveryId !== $authority) {
             return;
         }
 
@@ -2114,18 +2253,22 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
-     * Append a frame straight to the transport buffer, past the delivery queue, and hold it to the
-     * outbound cap. A socket already to close takes nothing more.
+     * Queue control output past the delivery queue. CLOSE takes the terminal position after the
+     * graceful drain, and no further output is admitted once it has been requested.
      *
      * @param int $opcode Frame opcode
      * @param string $payload Payload data
      */
     private function writeTransportFrame(int $opcode, string $payload): void
     {
-        if ($this->shouldClose) {
+        if ($this->shouldClose || $this->terminalCloseFrame !== null) {
             return;
         }
         $frame = $this->buildFrameHeader(strlen($payload), $opcode) . $payload;
+        if ($opcode === self::OPCODE_CLOSE) {
+            $this->terminalCloseFrame = $frame;
+            return;
+        }
         if ($this->afterPacking !== null || (($this->closingDeliveryQueue ?? $this->deliveryQueue)?->hasPendingPacking() ?? false)) {
             $this->afterPacking ??= new SplQueue();
             $this->afterPacking->enqueue($frame);
@@ -2202,12 +2345,20 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     protected function onFrame(string $payload): void
     {
         $acceptKey = $this->acceptKey;
-        $decoded = JsonHelper::tryDecode($payload);
+        // PHP's depth parameter is exclusive. The structural protocol limit is inclusive.
+        $decoded = JsonHelper::tryDecode($payload, self::MAX_INBOUND_JSON_DEPTH + 1, $depthExceeded);
+        if ($depthExceeded) {
+            // The text byte limit already holds. Recover the action address and correlation for a refusal.
+            $decoded = JsonHelper::tryDecode($payload);
+        }
         if (!is_array($decoded)) {
             throw new InvalidFrameException('Invalid JSON payload');
         }
 
         $type = $decoded[SignalPayloadConstants::FIELD_TYPE] ?? null;
+        if ($depthExceeded && $type !== SignalTypeConstants::ACTION) {
+            throw new InvalidFrameException('Invalid JSON payload');
+        }
         if (!is_string($type)) {
             throw new InvalidFrameException('Message type is required');
         }
@@ -2247,25 +2398,41 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
                 $this->onActionValidated($actionName);
 
-                $actionData = $decoded[SignalPayloadConstants::FIELD_DATA] ?? null;
                 $requestId = isset($decoded[SignalPayloadConstants::FIELD_REQUEST_ID])
                     && is_string($decoded[SignalPayloadConstants::FIELD_REQUEST_ID])
                     && $decoded[SignalPayloadConstants::FIELD_REQUEST_ID] !== ''
                     ? $decoded[SignalPayloadConstants::FIELD_REQUEST_ID]
                     : null;
 
+                if ($depthExceeded) {
+                    $this->queueInboundActionError($acceptKey, new PageActionErrorSignalData(
+                        $actionName,
+                        SignalConstants::ACTION_DATA_TOO_DEEP_REASON,
+                        $requestId,
+                        SignalConstants::ACTION_DATA_TOO_DEEP_CODE,
+                    ));
+                    break;
+                }
+
+                if (strlen($payload) > (static::INBOUND_ACTION_MESSAGE_BYTES[$actionName] ?? static::MAX_INBOUND_MESSAGE_BYTES)) {
+                    $this->queueInboundActionError($acceptKey, new PageActionErrorSignalData(
+                        $actionName,
+                        SignalConstants::ACTION_MESSAGE_TOO_LARGE_REASON,
+                        $requestId,
+                        SignalConstants::ACTION_MESSAGE_TOO_LARGE_CODE,
+                    ));
+                    break;
+                }
+
+                $actionData = $decoded[SignalPayloadConstants::FIELD_DATA] ?? null;
                 try {
                     $this->validateInboundActionData($actionName, $actionData);
                 } catch (InvalidFormatException) {
-                    Hilos::$sr->queueSignal(
-                        new SignalSource(SignalSource::DAEMON),
-                        new SignalType(SignalTypeConstants::WS_USER),
-                        new SignalName(SignalConstants::ACTION_ERROR),
-                        new WebSocketSignalData(
-                            data: new PageActionErrorSignalData($actionName, SignalConstants::ACTION_FAILED_REASON, $requestId),
-                            targetAcceptKey: $acceptKey,
-                        ),
-                    );
+                    $this->queueInboundActionError($acceptKey, new PageActionErrorSignalData(
+                        $actionName,
+                        SignalConstants::ACTION_FAILED_REASON,
+                        $requestId,
+                    ));
                     break;
                 }
 
@@ -2818,10 +2985,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * owner's row when the check is due and pings the browser when a ping is due.
      *
      * The decisions are {@see WebSocketLiveness}'s; this side only hands it the moment and
-     * carries them out. Runs from the completed handshake to the decision to close, and not
-     * outside it. The close does not wait for the outbound bytes, as closeOnceWritten() would:
-     * a browser silent this long does not read them, so the socket is marked for the server's
-     * ordinary drop on this very tick. The ping is an RFC control frame written straight to the
+     * carries them out. During terminal drain only the original silence deadline applies.
+     * When it expires, the server drops the socket on this tick, even with outbound bytes pending.
+     * The ping is an RFC control frame written straight to the
      * transport buffer, as the pong is: it leaves the delivery queue, its window and any held
      * subscription as they were, and does not count as the browser speaking.
      *
@@ -2842,13 +3008,18 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 return;
             }
             $nowMs = $this->deliveryNowMs();
-            $this->expireDuePageHandoff();
+            if ($this->terminalCloseFrame === null) {
+                $this->expireDuePageHandoff();
+            }
 
             if ($this->liveness === null) {
                 return;
             }
             if ($this->liveness->isCloseDue($nowMs)) {
                 $this->markShouldClose();
+                return;
+            }
+            if ($this->terminalCloseFrame !== null) {
                 return;
             }
             $transitionDue = $this->liveness->isProbablyOfflineTransitionDue($nowMs);
@@ -2942,6 +3113,21 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             new SignalType(SignalTypeConstants::CONNECTION_CLOSE),
             new SignalName(SignalTypeConstants::CONNECTION_CLOSE),
             $closeDto,
+        );
+    }
+
+    /**
+     * @param string $acceptKey Connection that sent the refused action
+     * @param PageActionErrorSignalData $error Action refusal to deliver
+     * @throws InvalidArgumentException When the refusal signal cannot be named
+     */
+    private function queueInboundActionError(string $acceptKey, PageActionErrorSignalData $error): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::ACTION_ERROR),
+            new WebSocketSignalData(data: $error, targetAcceptKey: $acceptKey),
         );
     }
 
