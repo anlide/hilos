@@ -9,6 +9,7 @@ use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\UnplacedJournalColumnException;
 use Hilos\Database\Schema\JournalColumnMode;
+use Hilos\Database\Schema\JournalColumnPlacement;
 
 /** Classifies live SQL types without using the ORM's incomplete length metadata. */
 final readonly class JournalTriggerColumnTypes
@@ -64,12 +65,13 @@ final readonly class JournalTriggerColumnTypes
     /**
      * @param LiveTableSchema $schema Live table with DATA_TYPE for each column
      * @param string $column Column to classify
-     * @param JournalColumnMode $mode Journal placement
+     * @param JournalColumnPlacement $placement Journal placement with TRIG classified by its stored mode
      * @return string inline, long, fact, or ignored
      * @throws UnplacedJournalColumnException When the SQL type cannot be represented safely
      */
-    public function kindFor(LiveTableSchema $schema, string $column, JournalColumnMode $mode): string
+    public function kindFor(LiveTableSchema $schema, string $column, JournalColumnPlacement $placement): string
     {
+        $mode = $placement->storedAs ?? $placement->mode;
         $schemaType = $schema->typeOf($column);
         $label = "{$schema->table}.{$column}";
         if ($schemaType === null) {

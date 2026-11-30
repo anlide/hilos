@@ -379,7 +379,7 @@ mode keeps a node from starting, including DB-only columns.
 
 For a personal column a custom trigger writes, use the special journal mode and
 record only the fact that it changed, as described in
-[The Journal Sees What It Writes](../architecture/change-log.md#the-journal-sees-what-it-writes) (not in the code yet — HIL-2419).
+[The Journal Sees What It Writes](../architecture/change-log.md#the-journal-sees-what-it-writes).
 
 For a column a project's own trigger writes — its journal mode and who may
 write it — see [Custom Project Triggers](../architecture/change-log.md#custom-project-triggers).

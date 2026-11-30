@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Closure;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\Entity;
-use Hilos\Database\Exception\UnplacedJournalColumnException;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\EntityDatabaseStartupGuard;
 use Hilos\Database\Schema\EntitySchemaAudit;
@@ -30,9 +30,25 @@ final class JournalTriggerGenerator
      * The caller can inspect this complete plan without writing files or applying SQL.
      *
      * @return list<JournalTriggerFile> Canonical files and tombstones in table-name order
-     * @throws HilosException When migration, schema, placement, or files cannot be read safely
+     * @throws HilosException When migrations, schema, file preflight, or journal placement refuses the plan
      */
     public static function plan(): array
+    {
+        [$plan] = self::planWithCustomFiles(
+            static fn(int $migrationIndex): array => CustomTriggerFiles::readAll($migrationIndex, forGeneration: true),
+        );
+        return $plan;
+    }
+
+    /**
+     * Calculates placements and reads the custom files before rendering the service plan.
+     *
+     * @internal
+     * @param Closure(int, array<string, true>): list<CustomTriggerFile> $readCustomFiles Reader given the applied level and exact primary table names
+     * @return array{list<JournalTriggerFile>, list<CustomTriggerFile>, int} Service plan, checked custom files and applied migration level
+     * @throws HilosException When migration, schema, placement, or file preflight fails
+     */
+    public static function planWithCustomFiles(Closure $readCustomFiles): array
     {
         EntityDatabaseStartupGuard::assertMountedBindings();
         $originalIndex = Database::getCurrentIndex();
@@ -42,7 +58,7 @@ final class JournalTriggerGenerator
             if ($status['failed_migrations'] !== [] || $status['pending_count'] !== 0) {
                 throw new DatabaseException('Journal trigger generation requires all migrations applied and none failed');
             }
-            $migrationIndex = Migration::getCurrentIndex();
+            $migrationIndex = $status['current_index'];
             self::assertJournalDatabase();
 
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -61,10 +77,16 @@ final class JournalTriggerGenerator
             ksort($entities);
             self::assertEntitySchema(array_values($entities));
 
-            $files = [];
+            $placements = [];
             foreach ($entities as $table => $entityClass) {
-                $placements = JournalColumnPolicy::forTable($entityClass, $schemas[$table], $pii);
-                array_push($files, ...JournalTriggerRenderer::render($schemas[$table], $placements, $types, $migrationIndex));
+                $placements[$table] = JournalColumnPolicy::forTable($entityClass, $schemas[$table], $pii);
+            }
+            $customFiles = $readCustomFiles($migrationIndex, $liveTables);
+            $placements = CustomTriggerJournal::place($customFiles, $placements, $liveTables);
+
+            $files = [];
+            foreach (array_keys($entities) as $table) {
+                array_push($files, ...JournalTriggerRenderer::render($schemas[$table], $placements[$table], $types, $migrationIndex));
             }
             foreach (JournalTriggerFiles::existingTables() as $table) {
                 if (!isset($entities[$table])) {
@@ -73,7 +95,7 @@ final class JournalTriggerGenerator
             }
 
             usort($files, static fn(JournalTriggerFile $a, JournalTriggerFile $b): int => strcmp($a->name, $b->name));
-            return $files;
+            return [$files, $customFiles, $migrationIndex];
         } finally {
             Database::useConnection($originalIndex);
         }

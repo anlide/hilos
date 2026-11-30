@@ -37,7 +37,7 @@ final class JournalTriggerRenderer
             if ($placement === null) {
                 throw new UnplacedJournalColumnException(["{$schema->table}.{$column}: no journal placement"]);
             }
-            $kinds[$column] = $types->kindFor($schema, $column, $placement->mode);
+            $kinds[$column] = $types->kindFor($schema, $column, $placement);
         }
         if ($schema->primaryKey === []) {
             throw new UnplacedJournalColumnException(["{$schema->table}._primary: no live primary key"]);

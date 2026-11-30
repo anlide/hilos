@@ -150,6 +150,36 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ]);
     }
 
+    public function testCustomWritesKeepTheEntireServicePlanByteIdentical(): void
+    {
+        $beforeBody = <<<'SQL'
+            BEGIN
+                UPDATE `bot` SET `name` = 'Fixture bot' WHERE `id` = 0;
+            END
+            SQL;
+        $afterBody = <<<'SQL'
+            BEGIN
+                UPDATE `hilos_user` SET `name` = 'Fixture user' WHERE `id` = 0;
+            END
+            SQL;
+        $this->writeCustomTrigger('name_bot', 'BEFORE', $beforeBody, ['-- writes bot: name']);
+        $this->writeCustomTrigger('name_user', 'AFTER', $afterBody, ['-- writes hilos_user: name']);
+
+        $plan = JournalTriggerGenerator::plan();
+        $content = static fn(JournalTriggerFile $file): string => $file->content();
+        $this->assertSame(array_map($content, $this->plan), array_map($content, $plan));
+        $this->assertSame([], JournalTriggerFiles::write($plan));
+
+        JournalTriggerInstaller::apply();
+        $before = self::ddlCounts();
+        JournalTriggerInstaller::apply();
+        $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
+        $this->assertCanonical([
+            'name_bot' => ['timing' => 'BEFORE', 'body' => $beforeBody],
+            'name_user' => ['timing' => 'AFTER', 'body' => $afterBody],
+        ]);
+    }
+
     /**
      * @param string $sqlMode Session mode used to install the file
      * @param string $body Compound trigger body as stored in the catalog
@@ -301,6 +331,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
      * @param string $reason Expected reason in the refusal
      * @param ?string $clientCharset Client character set for a file containing multibyte characters
      * @param ?string $sqlMode Primary session mode for a mode-dependent refusal
+     * @param bool $checkPlan Whether to compare the exact journal refusal with generation
      */
     #[DataProvider('customFileRefusals')]
     public function testInvalidCustomFilesRefuseBeforeAnyDdl(
@@ -309,6 +340,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         string $reason,
         ?string $clientCharset = null,
         ?string $sqlMode = null,
+        bool $checkPlan = false,
     ): void {
         JournalTriggerInstaller::apply();
         Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
@@ -331,6 +363,9 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             $this->assertStringStartsWith('Trigger preflight failed: ', $e->getMessage());
             $this->assertStringContainsString($filename . ': ', $e->getMessage());
             $this->assertStringContainsString($reason, $e->getMessage());
+            if ($checkPlan) {
+                $this->assertSame("Trigger preflight failed: Custom trigger writes refused: {$filename}: {$reason}", $e->getMessage());
+            }
         } finally {
             if ($clientCharset !== null) {
                 Database::sql('SET SESSION character_set_client = ?', [$originalCharset]);
@@ -341,9 +376,15 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         }
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
+
+        if ($checkPlan) {
+            $this->expectException(DatabaseException::class);
+            $this->expectExceptionMessageMatches('/\A' . preg_quote("Custom trigger writes refused: {$filename}: {$reason}", '/') . '\z/');
+            JournalTriggerGenerator::plan();
+        }
     }
 
-    /** @return iterable<string, array{string, string, string, 3?: ?string, 4?: string}> File, refusal and optional session overrides */
+    /** @return iterable<string, array{string, string, string, 3?: ?string, 4?: ?string, 5?: bool}> Files and expected refusals */
     public static function customFileRefusals(): iterable
     {
         $valid = <<<'SQL'
@@ -434,6 +475,109 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         yield 'future migration' => [
             'custom_probe.sql', str_replace('migration #0', 'migration #999999', $valid), 'exceeds applied level',
         ];
+
+        $trigger = <<<'SQL'
+            -- valid from migration #0
+            -- %s
+            CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting`
+            FOR EACH ROW BEGIN
+                %s
+            END;
+            SQL;
+        yield 'updates to an unjournaled table' => [
+            'custom_probe.sql',
+            sprintf($trigger, 'writes event_message: message', "UPDATE `event_message` SET `message` = 'Fixture message' WHERE `event_id` = 0;"),
+            'writes event_message, which is not under the change log; a table a custom trigger writes needs an Entity with _journaled',
+            null,
+            null,
+            true,
+        ];
+        yield 'inserts into an unjournaled table' => [
+            'custom_probe.sql',
+            sprintf($trigger, 'inserts into event_message', "INSERT INTO `event_message` (`event_id`, `message`) VALUES (1, 'Fixture message');"),
+            'inserts into event_message, which is not under the change log; a table a custom trigger writes needs an Entity with _journaled',
+        ];
+        yield 'writes to a noisy column' => [
+            'custom_probe.sql',
+            sprintf($trigger, 'writes hilos_user: last_activity', 'UPDATE `hilos_user` SET `last_activity` = CURRENT_TIMESTAMP WHERE `id` = 0;'),
+            'writes hilos_user.last_activity, which _journalNoise excludes from the change log; a column a custom trigger writes cannot be excluded',
+        ];
+        yield 'writes to a secret column' => [
+            'custom_probe.sql',
+            sprintf($trigger, 'writes hilos_identity: secret', 'UPDATE `hilos_identity` SET `secret` = NULL WHERE `id` = 0;'),
+            'writes hilos_identity.secret, which _journalSecrets excludes from the change log; a column a custom trigger writes cannot be excluded',
+        ];
+        yield 'writes to the record key' => [
+            'custom_probe.sql',
+            sprintf($trigger, 'writes bot: id', 'UPDATE `bot` SET `id` = 1 WHERE `id` = 0;'),
+            'writes bot.id, the record key of bot; a custom trigger cannot write a record key',
+        ];
+    }
+
+    public function testReservedCustomNameIsRefusedBeforeCheckingJournalTargets(): void
+    {
+        JournalTriggerInstaller::apply();
+        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+
+        $this->writeCustomTrigger('Hilos_probe', 'BEFORE', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        $this->writeCustomTrigger(
+            'message_probe',
+            'AFTER',
+            "BEGIN\n    UPDATE `event_message` SET `message` = 'Fixture message' WHERE `event_id` = 0;\nEND",
+            ['-- writes event_message: message'],
+        );
+        $problem = "Custom trigger files refused: Hilos_probe.sql: a custom trigger name must not start with hilos, in any letter case; "
+            . "the prefix is the framework's";
+
+        try {
+            JournalTriggerInstaller::apply();
+            $this->fail('Installation must refuse the file name before checking journal targets');
+        } catch (DatabaseException $e) {
+            $this->assertSame('Trigger preflight failed: ' . $problem, $e->getMessage());
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessageMatches('/\A' . preg_quote($problem, '/') . '\z/');
+        JournalTriggerGenerator::plan();
+    }
+
+    public function testGenerationReportsMissingJournalTargetsWithExactNames(): void
+    {
+        $body = <<<'SQL'
+            BEGIN
+                UPDATE `missing_table` SET `name` = 'Fixture name' WHERE `id` = 0;
+                UPDATE `bot` SET `missing_column` = 'Fixture name' WHERE `id` = 0;
+            END
+            SQL;
+        $this->writeCustomTrigger('custom_probe', 'AFTER', $body, ['-- writes missing_table: name', '-- writes bot: missing_column']);
+
+        $problem = 'Custom trigger writes refused: custom_probe.sql: writes missing_table, which is not a table of the primary schema; '
+            . 'custom_probe.sql: writes bot.missing_column, which bot does not have; spell the column as the schema does';
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessageMatches('/\A' . preg_quote($problem, '/') . '\z/');
+        JournalTriggerGenerator::plan();
+    }
+
+    public function testGenerationAllowsAnAbsentTriggerDirectory(): void
+    {
+        JournalTriggerFiles::setPath($this->path . '/missing/Triggers');
+
+        $this->assertEquals($this->plan, JournalTriggerGenerator::plan());
+    }
+
+    public function testGenerationRefusesAVisibleDirectoryEntryWithAnUnavailableTarget(): void
+    {
+        $directory = $this->path . '/Triggers';
+        symlink($this->path . '/unavailable/Triggers', $directory);
+        JournalTriggerFiles::setPath($directory);
+
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessage('Journal trigger directory ' . $directory);
+        JournalTriggerGenerator::plan();
     }
 
     public function testCollectsServerAndFileDiagnosticsBeforeChangingTheCatalog(): void
@@ -839,17 +983,23 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Writes an INSERT trigger on the journaled settings table without any declared row writes.
+     * Writes an INSERT trigger on the journaled settings table.
      *
      * @param string $name Trigger name and file stem
      * @param string $timing Trigger timing
      * @param string $body Compound SQL body without the statement terminator
+     * @param list<string> $declarations Header lines declaring the trigger's writes
      */
-    private function writeCustomTrigger(string $name, string $timing, string $body): void
+    private function writeCustomTrigger(string $name, string $timing, string $body, array $declarations = []): void
     {
         file_put_contents(
             $this->path . '/' . $name . '.sql',
-            "-- valid from migration #0\nCREATE TRIGGER `{$name}` {$timing} INSERT ON `hilos_setting`\nFOR EACH ROW {$body};\n",
+            implode("\n", [
+                '-- valid from migration #0',
+                ...$declarations,
+                "CREATE TRIGGER `{$name}` {$timing} INSERT ON `hilos_setting`",
+                "FOR EACH ROW {$body};\n",
+            ]),
         );
     }
 

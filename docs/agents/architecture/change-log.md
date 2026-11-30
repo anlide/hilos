@@ -67,7 +67,7 @@ Each live column of a journaled table has exactly one mode:
 | Secret — hashes, keys, codes | Nothing, neither value nor fact | `_journalSecrets` |
 | Noisy — last activity, sign-in time, counters, the `updated_at` stamp | Nothing; an update touching only noisy columns is not written at all | `_journalNoise`, with a reason for each column |
 | Binary | Only the fact | SQL `binary`, `varbinary`, `blob` or `bit` family, after a non-personal verdict |
-| Written by a custom trigger | Old → new, with only the fact for a personal column | The header of the custom trigger that writes it (not in the code yet — HIL-2419) |
+| Written by a custom trigger | Old → new; only the fact for a personal or binary column | The header of the custom trigger that writes it |
 | Record key | The row's identity in the journal, not a field of it | The live primary key |
 
 A column left without a mode keeps the node from starting, naming the table and
@@ -1105,10 +1105,15 @@ Startup then follows these steps:
 3. Run the project's `postMigration` hook to prepare journal partitions through
    `ChangeLogPartitions::ensureUnderClaim()`, without taking the claim again.
 4. Initialize Hilos so the generator reads the project's mounted Entities.
-5. Validate the service trigger files against `JournalTriggerGenerator::plan()`.
-   Check custom trigger files under [Custom Project Triggers](#custom-project-triggers).
+5. Read the [custom trigger files](#custom-project-triggers) and check their statements
+   on the installation session. Apply the journal rule to that same set of files,
+   render the service trigger plan, and validate the service trigger files against it.
 6. Read every trigger in the primary database, reconcile it and verify the result.
 7. Release the claim, including on failure, then start the daemon watchdog loop.
+
+`JournalTriggerGenerator::plan()` is the standalone generation entry point.
+It reads the custom files' shape and headers and applies the same journal rule
+before rendering the service trigger plan.
 
 `Migration::migrateUp(afterRollout: ...)` holds that one claim through steps 3–6
 even with no pending migrations. Callers without the hook keep their existing
@@ -1279,16 +1284,25 @@ END;
 ### The Journal Sees What It Writes
 
 - By the owner's decision of 2026-11-22, journal every table a custom trigger
-  writes into and let the table it hangs on be untracked (not in the code yet — HIL-2419).
-  Require the journal for a custom trigger because it needs a journaled
-  target (not in the code yet — HIL-2419).
+  writes into and let the table it hangs on be untracked.
+  Require the journal for a custom trigger because it needs a journaled target.
+- Hold a table a custom trigger inserts into or deletes from to the same rule
+  as one it writes.
 - Refuse startup and name the reason when a trigger writes into a table without
-  the journal label or into a secret or noisy column (not in the code yet — HIL-2419).
+  the journal label or into a secret or noisy column.
+- Name tables and columns in the header exactly as the primary schema spells
+  them. Refuse a table the schema lacks or a column the table lacks.
+- Refuse a custom trigger that writes a record key because the journal identifies
+  the row by it.
 - Use the mode *written by a custom trigger* in
   [What An Entity Declares](#what-an-entity-declares) for each column it writes,
-  including a counter that would otherwise be noisy (not in the code yet — HIL-2419).
+  including a counter that would otherwise be noisy.
   By the owner's decision of 2026-11-29, admit a personal column a custom
-  trigger writes and journal only the fact of its change (not in the code yet — HIL-2419).
+  trigger writes and journal only the fact of its change.
+- Use the same journal rule for generation, startup, and restore. Installation
+  reports file and statement errors before checking the journal targets.
+- Store a column in the mode *written by a custom trigger* as its Entity would
+  without the trigger, so the service trigger files do not change.
 - The custom trigger's write fires the target table's service trigger inside
   the same statement, so the journal row carries the receipt of the write that
   fired the custom trigger (not in the code yet — HIL-2422).

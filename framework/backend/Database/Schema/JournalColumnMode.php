@@ -12,5 +12,6 @@ enum JournalColumnMode: string
     case SECRET = 'secret';
     case NOISE = 'noise';
     case BINARY = 'binary';
+    case TRIG = 'trig';
     case RECORD_KEY = 'record_key';
 }

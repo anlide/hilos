@@ -214,7 +214,7 @@ class ChangeLogTables extends Objects
             $columns = [];
             foreach (array_keys($schema->columns) as $column) {
                 $placement = $placements[$column] ?? null;
-                $kind = $placement === null ? null : $types->kindFor($schema, $column, $placement->mode);
+                $kind = $placement === null ? null : $types->kindFor($schema, $column, $placement);
                 $columns[] = new ChangeLogColumn(
                     $column,
                     (string)$schema->typeOf($column),

@@ -14,7 +14,6 @@ use Hilos\Fs\FsPath;
 final class CustomTriggerFiles
 {
     private const string FILE_SUFFIX = '.sql';
-    private const string SERVICE_FILE_PATTERN = '/\Ahilos_cl_[A-Za-z_][A-Za-z0-9_]*_after_(insert|update|delete)\.sql\z/D';
     private const string CREATE_PATTERN = '/\ACREATE TRIGGER `(?<name>[A-Za-z_][A-Za-z0-9_]*)` (?<timing>BEFORE|AFTER)'
         . ' (?<event>INSERT|UPDATE|DELETE) ON `(?<table>[A-Za-z_][A-Za-z0-9_]*)`\nFOR EACH ROW (?<body>BEGIN\n.*\nEND;)\z/sD';
     private const string WRITES_PATTERN = '/\A-- writes ([A-Za-z_][A-Za-z0-9_]*): ([A-Za-z_][A-Za-z0-9_]*(?:, [A-Za-z_][A-Za-z0-9_]*)*)\z/';
@@ -23,12 +22,13 @@ final class CustomTriggerFiles
      * Reads the files' shape and headers. Only the installer proves on its own session that a file holds one statement.
      *
      * @param int $migrationIndex Highest applied migration
+     * @param bool $forGeneration Whether to allow an absent directory and check for misnamed custom files
      * @return list<CustomTriggerFile> Structurally valid custom files in filename order
      * @throws DatabaseException When the directory cannot be listed or contains invalid custom trigger files
      */
-    public static function readAll(int $migrationIndex): array
+    public static function readAll(int $migrationIndex, bool $forGeneration = false): array
     {
-        return self::read($migrationIndex);
+        return self::read($migrationIndex, forGeneration: $forGeneration);
     }
 
     /**
@@ -53,7 +53,7 @@ final class CustomTriggerFiles
     {
         $custom = [];
         foreach (self::entries(JournalTriggerFiles::path(), allowAbsent: true) as $entry) {
-            if (str_ends_with(strtolower($entry), self::FILE_SUFFIX) && preg_match(self::SERVICE_FILE_PATTERN, $entry) !== 1) {
+            if (str_ends_with(strtolower($entry), self::FILE_SUFFIX) && preg_match(JournalTriggerFiles::SERVICE_FILE_PATTERN, $entry) !== 1) {
                 $custom[] = $entry;
             }
         }
@@ -65,16 +65,24 @@ final class CustomTriggerFiles
     /**
      * @param int $migrationIndex Highest applied migration
      * @param (Closure(CustomTriggerFile, string): ?string)|null $checkCreate Optional installation-session check for a CREATE
+     * @param bool $forGeneration Whether to allow an absent directory and check for misnamed custom files
      * @return list<CustomTriggerFile> Validated custom files in filename order
      * @throws DatabaseException When the directory, a file or the session fails preflight
      */
-    private static function read(int $migrationIndex, ?Closure $checkCreate = null): array
+    private static function read(int $migrationIndex, ?Closure $checkCreate = null, bool $forGeneration = false): array
     {
         $path = JournalTriggerFiles::path();
         $problems = [];
         $parsed = [];
-        foreach (self::entries($path) as $entry) {
-            if (!str_ends_with(strtolower($entry), self::FILE_SUFFIX) || stripos($entry, 'hilos') === 0) {
+        $checkReservedNames = $forGeneration || $checkCreate !== null;
+        foreach (self::entries($path, allowAbsent: $forGeneration) as $entry) {
+            if (!str_ends_with(strtolower($entry), self::FILE_SUFFIX)) {
+                continue;
+            }
+            if (stripos($entry, 'hilos') === 0) {
+                if ($checkReservedNames && preg_match(JournalTriggerFiles::SERVICE_FILE_PATTERN, $entry) !== 1) {
+                    $problems[] = "{$entry}: " . JournalTriggerFiles::RESERVED_PREFIX_PROBLEM;
+                }
                 continue;
             }
             $source = self::readFile($path, $entry, $migrationIndex, $problems);

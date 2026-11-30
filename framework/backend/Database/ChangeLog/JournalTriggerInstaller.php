@@ -7,9 +7,7 @@ namespace Hilos\Database\ChangeLog;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Migration;
 use Hilos\Database\MysqlClientErrorCode;
-use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\HilosException;
 
 /** Reconciles service and custom triggers under the caller's schema rollout claim. */
@@ -30,28 +28,30 @@ final class JournalTriggerInstaller
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
             try {
-                $plan = JournalTriggerGenerator::plan();
-                $migrationIndex = Migration::getCurrentIndex();
                 $session = null;
-                $baseTables = [];
+                [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
+                    static function (int $migrationIndex, array $liveTables) use (&$session): array {
+                        $baseTables = $liveTables;
+                        return CustomTriggerFiles::readForInstallation(
+                            $migrationIndex,
+                            static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
+                                if ($session === null) {
+                                    // The schema has been read. Pin the session before the first body check.
+                                    $session = self::customTriggerSession(tryReconnect: true);
+                                    if ($session[self::SESSION_FOLDS_TABLE_NAMES]) {
+                                        $baseTables = array_change_key_case($baseTables);
+                                    }
+                                }
+                                [, $sqlMode, $clientCharset, $foldTableNames] = $session;
+                                return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
+                                    ?? self::checkCustomCreate($file, $baseTables, $foldTableNames);
+                            },
+                        );
+                    },
+                );
                 $files = array_column([
                     ...JournalTriggerFiles::readAll($plan, $migrationIndex),
-                    ...CustomTriggerFiles::readForInstallation(
-                        $migrationIndex,
-                        static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
-                            if ($session === null) {
-                                // This schema read can reconnect, so take the session snapshot after it.
-                                $baseTables = array_fill_keys(EntitySchemaAudit::liveTables(), true);
-                                $session = self::customTriggerSession(tryReconnect: true);
-                                if ($session[self::SESSION_FOLDS_TABLE_NAMES]) {
-                                    $baseTables = array_change_key_case($baseTables);
-                                }
-                            }
-                            [, $sqlMode, $clientCharset, $foldTableNames] = $session;
-                            return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
-                                ?? self::checkCustomCreate($file, $baseTables, $foldTableNames);
-                        },
-                    ),
+                    ...$customFiles,
                 ], null, 'name');
                 $database = ChangeLogDatabase::configuredName();
             } catch (HilosException $e) {

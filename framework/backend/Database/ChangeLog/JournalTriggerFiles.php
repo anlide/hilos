@@ -18,8 +18,14 @@ use Hilos\Fs\FsPath;
 /** Reads and writes service trigger files. Custom trigger files are read by CustomTriggerFiles. */
 final class JournalTriggerFiles
 {
+    /** @internal */
+    public const string SERVICE_FILE_PATTERN = '/\Ahilos_cl_([A-Za-z_][A-Za-z0-9_]*)_after_(insert|update|delete)\.sql\z/D';
+
+    /** @internal */
+    public const string RESERVED_PREFIX_PROBLEM = 'a custom trigger name must not start with hilos, in any letter case; '
+        . "the prefix is the framework's";
+
     private const string FILE_SUFFIX = '.sql';
-    private const string SERVICE_FILE_PATTERN = '/\Ahilos_cl_([A-Za-z_][A-Za-z0-9_]*)_after_(insert|update|delete)\.sql\z/D';
     private static ?string $path = null;
 
     /**
@@ -126,7 +132,7 @@ final class JournalTriggerFiles
             if (!isset($expected[$entry])) {
                 $problems[] = preg_match(self::SERVICE_FILE_PATTERN, $entry) === 1
                     ? "{$entry}: not in the journal trigger generator plan"
-                    : "{$entry}: a custom trigger name must not start with hilos, in any letter case; the prefix is the framework's";
+                    : "{$entry}: " . self::RESERVED_PREFIX_PROBLEM;
                 continue;
             }
             try {

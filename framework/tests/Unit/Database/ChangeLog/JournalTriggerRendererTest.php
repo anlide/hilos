@@ -31,6 +31,15 @@ final class JournalTriggerRendererTest extends TestCase
         }
     }
 
+    /** The comparison covers inline and long values as well as personal and binary facts. */
+    public function testCustomTriggerPlacementsPreserveServiceTriggerBodies(): void
+    {
+        $files = self::render();
+        $filesWithTriggerPlacements = self::render(['short', 'long_text', 'personal', 'binary_data']);
+
+        $this->assertSame(array_column($files, 'body'), array_column($filesWithTriggerPlacements, 'body'));
+    }
+
     /** Every mutation branch keeps both dictionary lookups fully qualified. */
     public function testDictionaryLookupsUseAliasedScalarAssignmentsInEveryBranch(): void
     {
@@ -178,9 +187,10 @@ final class JournalTriggerRendererTest extends TestCase
     }
 
     /**
+     * @param list<string> $triggerColumns Fixture columns written by a custom trigger
      * @return list<JournalTriggerFile> Rendered fixtures
      */
-    private static function render(): array
+    private static function render(array $triggerColumns = []): array
     {
         $schema = self::schema([
             'id' => 'int', 'part' => 'varchar', 'short' => 'varchar', 'long_text' => 'text',
@@ -196,6 +206,9 @@ final class JournalTriggerRendererTest extends TestCase
             'secret' => JournalColumnMode::SECRET,
             'noise' => JournalColumnMode::NOISE,
         ]);
+        foreach ($triggerColumns as $column) {
+            $placements[$column] = new JournalColumnPlacement(JournalColumnMode::TRIG, storedAs: $placements[$column]->mode);
+        }
         $types = new JournalTriggerColumnTypes(['sample' => ['part' => 64, 'short' => 1024]]);
         return JournalTriggerRenderer::render($schema, $placements, $types, 85);
     }
