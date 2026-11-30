@@ -1,5 +1,9 @@
 import { expectBreadcrumbLabels } from './breadcrumb.js'
 import type { Expect, Locator, Page } from '@playwright/test'
+import {
+  AUTH_ACTION_COMPLETE_REGISTRATION,
+  AUTH_ACTION_DISMISS_SESSION_ACK,
+} from '../core/src/auth/authProtocol.js'
 import { resolveHilosPath } from '../core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../core/src/routing/hilosPages.js'
 import { deliveryObject, type DeliveryFrameLog } from './deliveryFrames.js'
@@ -164,6 +168,9 @@ type SendCommand = Parameters<typeof readAnalyticsBrowserSession>[0]
 
 /**
  * Wait on the real journal writer for a session and, when given, its action.
+ * When expecting registration completion, the snapshot must contain that action
+ * and a later session acknowledgment dismissal sent by Continue.
+ *
  * It rotates the journal of every named node before each probe, so the writer
  * loads what the node holds now instead of what the next rotation would bring.
  *
@@ -182,6 +189,17 @@ export async function waitAnalyticsBrowserSession(
   expectedAction?: string,
   journals: readonly SendCommand[] = [sendCommand],
 ): Promise<AnalyticsBrowserSession> {
+  const hasExpectedActions = (actionNames: readonly string[]): boolean => {
+    if (expectedAction === undefined) return true
+
+    const actionIndex = actionNames.indexOf(expectedAction)
+    return (
+      actionIndex !== -1 &&
+      (expectedAction !== AUTH_ACTION_COMPLETE_REGISTRATION ||
+        actionNames.includes(AUTH_ACTION_DISMISS_SESSION_ACK, actionIndex + 1))
+    )
+  }
+
   await expect
     .poll(async () => {
       await Promise.all(
@@ -190,15 +208,17 @@ export async function waitAnalyticsBrowserSession(
       const session = await readAnalyticsBrowserSession(sendCommand, userId)
       return (
         session.browserSessionId !== null &&
-        (expectedAction === undefined ||
-          session.actionNames.includes(expectedAction))
+        hasExpectedActions(session.actionNames)
       )
     })
     .toBe(true)
   const session = await readAnalyticsBrowserSession(sendCommand, userId)
   expect(session.browserSessionId).not.toBeNull()
   if (expectedAction !== undefined) {
-    expect(session.actionNames).toContain(expectedAction)
+    expect(
+      hasExpectedActions(session.actionNames),
+      `Expected action sequence for ${expectedAction} in [${session.actionNames.join(', ')}]`,
+    ).toBe(true)
   }
   return session
 }
