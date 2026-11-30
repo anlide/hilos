@@ -15,10 +15,11 @@ use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
 
-/** The project-owned directory of generated service trigger files. */
+/** Reads and writes service trigger files. Custom trigger files are read by CustomTriggerFiles. */
 final class JournalTriggerFiles
 {
     private const string FILE_SUFFIX = '.sql';
+    private const string SERVICE_FILE_PATTERN = '/\Ahilos_cl_([A-Za-z_][A-Za-z0-9_]*)_after_(insert|update|delete)\.sql\z/D';
     private static ?string $path = null;
 
     /**
@@ -27,6 +28,18 @@ final class JournalTriggerFiles
     public static function setPath(string $path): void
     {
         self::$path = rtrim($path, '/\\');
+    }
+
+    /**
+     * @return string Configured project trigger directory
+     * @throws DatabaseException When no project path is configured
+     */
+    public static function path(): string
+    {
+        if (self::$path === null || self::$path === '') {
+            throw new DatabaseException('Journal trigger file path is not configured');
+        }
+        return self::$path;
     }
 
     /**
@@ -44,7 +57,7 @@ final class JournalTriggerFiles
 
         $tables = [];
         foreach (FsPath::entries($path) as $entry) {
-            if (preg_match('/\Ahilos_cl_([A-Za-z_][A-Za-z0-9_]*)_after_(insert|update|delete)\.sql\z/D', $entry, $matches)) {
+            if (preg_match(self::SERVICE_FILE_PATTERN, $entry, $matches) === 1) {
                 $tables[$matches[1]] = true;
             }
         }
@@ -63,7 +76,7 @@ final class JournalTriggerFiles
     public static function validFrom(string $triggerName): int
     {
         $name = $triggerName . self::FILE_SUFFIX;
-        if (preg_match('/\Ahilos_cl_[A-Za-z_][A-Za-z0-9_]*_after_(insert|update|delete)\.sql\z/D', $name) !== 1) {
+        if (preg_match(self::SERVICE_FILE_PATTERN, $name) !== 1) {
             throw new DatabaseException("Invalid journal trigger filename {$name}");
         }
         try {
@@ -82,7 +95,8 @@ final class JournalTriggerFiles
     }
 
     /**
-     * Reads and validates the entire directory against the generator before any SQL is applied.
+     * Validates service trigger files against the generator before any SQL is applied.
+     * Custom trigger files are read by CustomTriggerFiles.
      * The migration header may be older than the current plan when the body is unchanged.
      *
      * @param list<JournalTriggerFile> $plan Complete canonical generator output
@@ -106,11 +120,13 @@ final class JournalTriggerFiles
         $problems = [];
         $files = [];
         foreach ($entries as $entry) {
-            if (!str_ends_with(strtolower($entry), self::FILE_SUFFIX)) {
+            if (!str_ends_with(strtolower($entry), self::FILE_SUFFIX) || stripos($entry, 'hilos') !== 0) {
                 continue;
             }
             if (!isset($expected[$entry])) {
-                $problems[] = "{$entry}: not in the journal trigger generator plan";
+                $problems[] = preg_match(self::SERVICE_FILE_PATTERN, $entry) === 1
+                    ? "{$entry}: not in the journal trigger generator plan"
+                    : "{$entry}: a custom trigger name must not start with hilos, in any letter case; the prefix is the framework's";
                 continue;
             }
             try {
@@ -168,7 +184,7 @@ final class JournalTriggerFiles
         $pending = [];
         foreach ($files as $file) {
             $name = $file->name . self::FILE_SUFFIX;
-            if (preg_match('/\Ahilos_cl_[A-Za-z_][A-Za-z0-9_]*_after_(insert|update|delete)\.sql\z/D', $name) !== 1) {
+            if (preg_match(self::SERVICE_FILE_PATTERN, $name) !== 1) {
                 throw new DatabaseException("Invalid journal trigger filename {$name}");
             }
             $target = $path . '/' . $name;
@@ -200,17 +216,5 @@ final class JournalTriggerFiles
         }
 
         return array_keys($pending);
-    }
-
-    /**
-     * @return string Configured project trigger directory
-     * @throws DatabaseException When the CLI did not configure its path
-     */
-    private static function path(): string
-    {
-        if (self::$path === null || self::$path === '') {
-            throw new DatabaseException('Journal trigger file path is not configured');
-        }
-        return self::$path;
     }
 }

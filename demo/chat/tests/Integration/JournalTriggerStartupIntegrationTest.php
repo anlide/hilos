@@ -6,6 +6,7 @@ namespace Demo\Chat\Tests\Integration;
 
 use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalTriggerFile;
@@ -122,6 +123,399 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
         $this->assertCanonical();
+    }
+
+    /** Installs both custom timings beside the service triggers and preserves the file body byte for byte. */
+    public function testInstallsCustomTriggersAndRepeatsWithoutDdl(): void
+    {
+        $beforeBody = <<<'SQL'
+            BEGIN
+                -- This comment and the spacing are part of the installed body.
+                /* /*! and ? are part of this ordinary comment. */
+                SET  @custom_before_setting_insert   = '/*! /*M! ?';
+            END
+            SQL;
+        $afterBody = "BEGIN\n    SET @custom_after_setting_insert = 1;\nEND";
+        $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $beforeBody);
+        $this->writeCustomTrigger('custom_after_setting_insert', 'AFTER', $afterBody);
+
+        JournalTriggerInstaller::apply();
+        $before = self::ddlCounts();
+        JournalTriggerInstaller::apply();
+
+        $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
+        $this->assertCanonical([
+            'custom_before_setting_insert' => ['timing' => 'BEFORE', 'body' => $beforeBody],
+            'custom_after_setting_insert' => ['timing' => 'AFTER', 'body' => $afterBody],
+        ]);
+    }
+
+    /**
+     * @param string $sqlMode Session mode used to install the file
+     * @param string $body Compound trigger body as stored in the catalog
+     */
+    #[DataProvider('customBodies')]
+    public function testInstallsCustomBodyInThePrimarySessionMode(string $sqlMode, string $body): void
+    {
+        $mode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
+        $table = self::PROBE_TABLE;
+        $name = 'custom_mode_probe';
+        Database::sql("CREATE TABLE `{$table}` (`mod` INT, `marker; END; tail` INT, `marker\\` INT)");
+        $statement = "CREATE TRIGGER `{$name}` AFTER INSERT ON `{$table}`\nFOR EACH ROW {$body};";
+        file_put_contents(
+            $this->path . '/' . $name . '.sql',
+            "-- valid from migration #0\n{$statement}\n",
+        );
+
+        try {
+            Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
+            [$file] = CustomTriggerFiles::readAll(Migration::getCurrentIndex());
+            $this->assertSame($statement, $file->statement);
+            $this->assertSame($table, $file->table);
+            JournalTriggerInstaller::apply();
+            $before = self::ddlCounts();
+            JournalTriggerInstaller::apply();
+
+            $rows = array_column(self::catalog(), null, 'TRIGGER_NAME');
+            $this->assertSame($body, $rows[$name]['ACTION_STATEMENT']);
+            $this->assertSame($before, self::ddlCounts());
+        } finally {
+            Database::sql('SET SESSION sql_mode = ?', [$mode]);
+        }
+    }
+
+    /** @return iterable<string, array{string, string}> Session mode and valid compound body */
+    public static function customBodies(): iterable
+    {
+        yield 'qualified column in CASE' => ['', <<<'SQL'
+            BEGIN
+                DECLARE marker INT;
+                IF CASE WHEN NEW.`mod` IS NULL THEN 0 ELSE NEW.mod END > 0 THEN
+                    BEGIN
+                        SET marker = 1;
+                    END;
+                END IF;
+            END
+            SQL];
+        yield 'MSSQL identifier' => ['MSSQL', <<<'SQL'
+            BEGIN
+                DECLARE marker INT;
+                SET marker = NEW.[marker; END; tail];
+            END
+            SQL];
+        yield 'ANSI identifier with trailing backslash' => ['ANSI_QUOTES', <<<'SQL'
+            BEGIN
+                DECLARE marker INT;
+                SET marker = NEW."marker\";
+            END
+            SQL];
+        yield 'double-quoted string with a backslash escape' => ['', <<<'SQL'
+            BEGIN
+                DECLARE marker TEXT;
+                SET marker = "marker\t?; END; tail"; -- ? is part of the comment.
+            END
+            SQL];
+        yield 'literal without backslash escapes' => ['NO_BACKSLASH_ESCAPES', <<<'SQL'
+            BEGIN
+                DECLARE marker TEXT;
+                SET marker = 'marker\';
+            END
+            SQL];
+        yield 'literal backslash pairs' => ['NO_BACKSLASH_ESCAPES', <<<'SQL'
+            BEGIN
+                DO 'a\\b';
+                DO "a\\b";
+            END
+            SQL];
+    }
+
+    /** Changes only whitespace in one custom body and verifies the exact catalog change. */
+    public function testRecreatesOnlyTheCustomTriggerWhoseFileChanged(): void
+    {
+        $body = "BEGIN\n    SET @custom_probe = \"a\"\"b\";\nEND";
+        $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $body);
+        $this->writeCustomTrigger('custom_after_setting_insert', 'AFTER', "BEGIN\n    SET @custom_probe = 2;\nEND");
+        JournalTriggerInstaller::apply();
+        $catalog = array_column(self::catalog(), null, 'TRIGGER_NAME');
+        $before = self::ddlCounts();
+        JournalTriggerInstaller::apply();
+        $this->assertSame($before, self::ddlCounts());
+
+        $updatedBody = str_replace('SET ', 'SET  ', $body);
+        $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $updatedBody);
+        JournalTriggerInstaller::apply();
+
+        $this->assertSame([
+            'Com_create_trigger' => $before['Com_create_trigger'] + 1,
+            'Com_drop_trigger' => $before['Com_drop_trigger'] + 1,
+        ], self::ddlCounts());
+        $catalog['custom_before_setting_insert']['ACTION_STATEMENT'] = $updatedBody;
+        $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
+    }
+
+    /** Drops the live custom trigger once and leaves the reconciled catalog stable on a repeat. */
+    public function testCustomTombstoneDropsItsTriggerOnlyOnce(): void
+    {
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        JournalTriggerInstaller::apply();
+        $this->assertContains('custom_probe', array_column(self::catalog(), 'TRIGGER_NAME'));
+        $before = self::ddlCounts();
+
+        file_put_contents($this->path . '/custom_probe.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `custom_probe`;\n");
+        JournalTriggerInstaller::apply();
+        $after = self::ddlCounts();
+        $this->assertSame([
+            'Com_create_trigger' => $before['Com_create_trigger'],
+            'Com_drop_trigger' => $before['Com_drop_trigger'] + 1,
+        ], $after);
+
+        JournalTriggerInstaller::apply();
+        $this->assertSame($after, self::ddlCounts());
+        $this->assertCanonical();
+    }
+
+    /** Refuses to reconcile a live custom trigger when its source file disappears. */
+    public function testRemovingACustomFileWithoutATombstoneRefusesBeforeDdl(): void
+    {
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        JournalTriggerInstaller::apply();
+        unlink($this->path . '/custom_probe.sql');
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+
+        try {
+            JournalTriggerInstaller::apply();
+            $this->fail('A live custom trigger must still have a file');
+        } catch (DatabaseException $e) {
+            $this->assertSame('Triggers without files: custom_probe', $e->getMessage());
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    /**
+     * Rejects an invalid custom file before even repairing a missing service trigger.
+     *
+     * @param string $filename Invalid trigger filename
+     * @param string $content Trigger file with a single preflight error
+     * @param string $reason Expected reason in the refusal
+     * @param ?string $clientCharset Client character set for a file containing multibyte characters
+     * @param ?string $sqlMode Primary session mode for a mode-dependent refusal
+     */
+    #[DataProvider('customFileRefusals')]
+    public function testInvalidCustomFilesRefuseBeforeAnyDdl(
+        string $filename,
+        string $content,
+        string $reason,
+        ?string $clientCharset = null,
+        ?string $sqlMode = null,
+    ): void {
+        JournalTriggerInstaller::apply();
+        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
+        file_put_contents($this->path . '/' . $filename, $content . "\n");
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+        $originalCharset = Database::sql('SELECT @@SESSION.character_set_client AS charset')->field('charset');
+        $originalMode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
+
+        try {
+            if ($clientCharset !== null) {
+                Database::sql('SET SESSION character_set_client = ?', [$clientCharset]);
+            }
+            if ($sqlMode !== null) {
+                Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
+            }
+            JournalTriggerInstaller::apply();
+            $this->fail('An invalid custom file must refuse before the first DROP or CREATE');
+        } catch (DatabaseException $e) {
+            $this->assertStringStartsWith('Trigger preflight failed: ', $e->getMessage());
+            $this->assertStringContainsString($filename . ': ', $e->getMessage());
+            $this->assertStringContainsString($reason, $e->getMessage());
+        } finally {
+            if ($clientCharset !== null) {
+                Database::sql('SET SESSION character_set_client = ?', [$originalCharset]);
+            }
+            if ($sqlMode !== null) {
+                Database::sql('SET SESSION sql_mode = ?', [$originalMode]);
+            }
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    /** @return iterable<string, array{string, string, string, 3?: ?string, 4?: string}> File, refusal and optional session overrides */
+    public static function customFileRefusals(): iterable
+    {
+        $valid = <<<'SQL'
+            -- valid from migration #0
+            CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting`
+            FOR EACH ROW BEGIN
+                SET @custom_probe = 1;
+            END;
+            SQL;
+        yield 'reserved prefix' => [
+            'Hilos_probe.sql', str_replace('`custom_probe`', '`Hilos_probe`', $valid), 'must not start with hilos',
+        ];
+        yield 'unknown header' => [
+            'custom_probe.sql', str_replace('CREATE TRIGGER', "-- unknown declaration\nCREATE TRIGGER", $valid), 'unknown header line',
+        ];
+        yield 'name mismatch' => ['other_probe.sql', $valid, 'the statement names trigger custom_probe'];
+        yield 'wrong statement form' => [
+            'custom_probe.sql', str_replace('CREATE TRIGGER', 'CREATE OR REPLACE TRIGGER', $valid), 'expected one statement CREATE TRIGGER',
+        ];
+        yield 'single block with invalid SQL syntax' => [
+            'custom_probe.sql', str_replace('= 1;', '= ;', $valid), 'MariaDB did not accept the statement',
+        ];
+        yield 'additional inert statement' => [
+            'custom_probe.sql', $valid . "\nDO 0;\nEND;", 'MariaDB did not accept the statement',
+        ];
+        yield 'extra content before a second END' => [
+            'custom_probe.sql', $valid . "\n/* extra content */\nEND;", 'MariaDB did not accept the statement',
+        ];
+        yield 'extra content after a bracket-quoted identifier' => [
+            'custom_probe.sql',
+            str_replace('= 1;', '= NEW.[key];', $valid) . "\n/* extra content */\nEND;",
+            'MariaDB did not accept the statement',
+            null,
+            'MSSQL',
+        ];
+        yield 'END inside an unclosed comment' => [
+            'custom_probe.sql', substr($valid, 0, -4) . "/*\nEND;", 'MariaDB did not accept the statement',
+        ];
+        $modeDependentFile = <<<'SQL'
+            -- valid from migration #0
+            CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting`
+            FOR EACH ROW BEGIN
+                SET @marker = 'inert\'; END;
+            BEGIN NOT ATOMIC
+                -- ';
+                SET @marker = 1;
+            END;
+            SQL;
+        yield 'escaped apostrophe with backslash escapes' => [
+            'custom_probe.sql', $modeDependentFile, 'the MariaDB catalog rewrites this string literal', null, '',
+        ];
+        yield 'statement boundary with literal backslashes' => [
+            'custom_probe.sql', $modeDependentFile, 'MariaDB did not accept the statement', null, 'NO_BACKSLASH_ESCAPES',
+        ];
+        $commentProblem = 'executable comments /*! … */ and /*M! … */ are not allowed in a custom trigger; write the code as plain SQL';
+        yield 'executable comment' => [
+            'custom_probe.sql', str_replace('SET @custom_probe = 1;', '/*!100500 SET @custom_probe = 1 */;', $valid), $commentProblem,
+        ];
+        yield 'MariaDB executable comment' => [
+            'custom_probe.sql', str_replace('SET @custom_probe = 1;', '/*M!100500 SET @custom_probe = 1 */;', $valid), $commentProblem,
+        ];
+        yield 'unbound parameter' => [
+            'custom_probe.sql', str_replace('= 1;', '= ?;', $valid), 'parameter markers',
+        ];
+        yield 'parameter after a multibyte character ending in a backslash byte' => [
+            'custom_probe.sql',
+            str_replace('= 1;', "= '\x83\x5c';\n    DO ?;\n    -- '", $valid),
+            'parameter markers',
+            'sjis',
+        ];
+        yield 'escaped double quote' => [
+            'custom_probe.sql', str_replace('= 1;', '= "a\"b";', $valid), 'catalog rewrites backslash-escaped double quotes',
+        ];
+        yield 'double quote escaped in a single-quoted string' => [
+            'custom_probe.sql', str_replace('= 1;', "= 'a\\\"b';", $valid), 'catalog rewrites backslash-escaped double quotes',
+        ];
+        yield 'backslash pair in a single-quoted string' => [
+            'custom_probe.sql', str_replace('= 1;', "= 'a\\\\b';", $valid), 'catalog rewrites escaped backslash pairs in string literals',
+        ];
+        yield 'backslash pair in a double-quoted string' => [
+            'custom_probe.sql', str_replace('= 1;', '= "a\\\\\\\\b";', $valid), 'catalog rewrites escaped backslash pairs in string literals',
+        ];
+        yield 'missing subject table' => [
+            'custom_probe.sql',
+            str_replace('ON `hilos_setting`', 'ON `missing_subject`', $valid),
+            'missing_subject is not a primary-schema base table',
+        ];
+        yield 'future migration' => [
+            'custom_probe.sql', str_replace('migration #0', 'migration #999999', $valid), 'exceeds applied level',
+        ];
+    }
+
+    public function testCollectsServerAndFileDiagnosticsBeforeChangingTheCatalog(): void
+    {
+        $this->writeCustomTrigger('a_custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        JournalTriggerInstaller::apply();
+        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+
+        $this->writeCustomTrigger('a_custom_probe', 'AFTER', "BEGIN\n    DO OLD.id;\nEND");
+        $this->writeCustomTrigger('b_custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 2;\nEND");
+        file_put_contents($this->path . '/z_custom_probe.sql', "invalid header\n");
+
+        try {
+            JournalTriggerInstaller::apply();
+            $this->fail('All invalid files must be reported before the first trigger DDL');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString(
+                'a_custom_probe.sql: MariaDB did not accept the statement: There is no OLD row',
+                $e->getMessage(),
+            );
+            $this->assertStringContainsString(
+                'b_custom_probe.sql: a_custom_probe.sql already fires AFTER INSERT on hilos_setting; '
+                . 'keep one custom trigger per table, time and event',
+                $e->getMessage(),
+            );
+            $this->assertStringContainsString('z_custom_probe.sql: invalid migration header or file format', $e->getMessage());
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    public function testAViewCannotBeTheSubjectOfACustomTrigger(): void
+    {
+        $view = 'custom_trigger_subject_view';
+        Database::sql("CREATE VIEW `{$view}` AS SELECT 1 AS id");
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+        file_put_contents(
+            $this->path . '/custom_probe.sql',
+            "-- valid from migration #0\nCREATE TRIGGER `custom_probe` AFTER INSERT ON `{$view}`\nFOR EACH ROW BEGIN\n    DO 1;\nEND;\n",
+        );
+
+        try {
+            JournalTriggerInstaller::apply();
+            $this->fail('The view must be rejected before the service triggers are created');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString("custom_probe.sql: the ON table {$view} is not a primary-schema base table", $e->getMessage());
+        } finally {
+            Database::sql("DROP VIEW `{$view}`");
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    public function testUnavailablePrepareRefusesWithoutChangingTheCatalog(): void
+    {
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND");
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+        $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $control = new mysqli($config->host, 'root', $this->rootPassword(), 'information_schema', $config->port, $config->socket);
+        $limit = (int)$control->query('SELECT @@GLOBAL.max_prepared_stmt_count')->fetch_row()[0];
+
+        try {
+            $control->query('SET GLOBAL max_prepared_stmt_count = 0');
+            JournalTriggerInstaller::apply();
+            $this->fail('A disabled PREPARE must stop the installation');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString(
+                'custom_probe.sql: MariaDB did not accept the statement',
+                $e->getMessage(),
+            );
+            $this->assertStringContainsString('max_prepared_stmt_count', $e->getMessage());
+            $this->assertStringContainsString('(error 1461)', $e->getMessage());
+        } finally {
+            $control->query('SET GLOBAL max_prepared_stmt_count = ' . $limit);
+            $control->close();
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
     }
 
     public function testStartupCompletionKeepsOneClaimThroughPartitionsAndTriggerInstallation(): void
@@ -241,6 +635,54 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $before = self::ddlCounts();
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts());
+    }
+
+    public function testCustomPreflightPreventsReplayingServiceDdlOnAReplacementSession(): void
+    {
+        $body = "BEGIN\n    DO 1;\nEND";
+        $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
+        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
+        $observer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
+        $connectionId = (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+        $blockerId = $blocker->thread_id;
+        $catalog = self::catalog();
+
+        try {
+            $blocker->query('LOCK TABLES `bot` READ');
+            $observer->query('SET SESSION max_statement_time = 5');
+            // Wait for MariaDB to report the CREATE at the lock, then cut its connection before releasing the lock.
+            $observer->query(<<<SQL
+                BEGIN NOT ATOMIC
+                    DECLARE waiting BOOLEAN DEFAULT TRUE;
+                    WHILE waiting DO
+                        SELECT NOT EXISTS (
+                            SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST
+                            WHERE ID = {$connectionId} AND STATE = 'Waiting for table metadata lock' AND INFO LIKE 'CREATE TRIGGER %'
+                        ) INTO waiting;
+                    END WHILE;
+                    KILL CONNECTION {$connectionId};
+                    KILL CONNECTION {$blockerId};
+                END
+                SQL, MYSQLI_ASYNC);
+            try {
+                JournalTriggerInstaller::apply();
+                $this->fail('A service CREATE must not be replayed after the preflight connection is cut');
+            } catch (DatabaseException $e) {
+                $this->assertStringStartsWith('Journal trigger hilos_cl_bot_after_delete: ', $e->getMessage());
+                $this->assertInstanceOf(DatabaseException::class, $e->getPrevious());
+            } finally {
+                $observer->reap_async_query();
+            }
+        } finally {
+            $observer->close();
+            $blocker->close();
+        }
+        $this->assertSame($catalog, self::catalog());
+        $this->assertNotSame($connectionId, (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
+
+        JournalTriggerInstaller::apply();
+        $this->assertCanonical(['custom_probe' => ['timing' => 'AFTER', 'body' => $body]]);
     }
 
     public function testSqlFailureAfterSomeCreatesLeavesASetThatTheNextStartCompletes(): void
@@ -391,12 +833,35 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath($this->path);
     }
 
-    private function assertCanonical(): void
+    /**
+     * Writes an INSERT trigger on the journaled settings table without any declared row writes.
+     *
+     * @param string $name Trigger name and file stem
+     * @param string $timing Trigger timing
+     * @param string $body Compound SQL body without the statement terminator
+     */
+    private function writeCustomTrigger(string $name, string $timing, string $body): void
+    {
+        file_put_contents(
+            $this->path . '/' . $name . '.sql',
+            "-- valid from migration #0\nCREATE TRIGGER `{$name}` {$timing} INSERT ON `hilos_setting`\nFOR EACH ROW {$body};\n",
+        );
+    }
+
+    /** @param array<string, array{timing: string, body: string}> $customTriggers Expected custom triggers by name */
+    private function assertCanonical(array $customTriggers = []): void
     {
         $rows = array_column(self::catalog(), null, 'TRIGGER_NAME');
-        $this->assertCount(count($this->plan), $rows);
+        $this->assertCount(count($this->plan) + count($customTriggers), $rows);
         foreach ($this->plan as $file) {
             $this->assertTrue($file->matches($rows[$file->name], ChangeLogDatabase::configuredName()), $file->name);
+        }
+        foreach ($customTriggers as $name => $trigger) {
+            $this->assertArrayHasKey($name, $rows);
+            $this->assertSame('hilos_setting', $rows[$name]['EVENT_OBJECT_TABLE']);
+            $this->assertSame('INSERT', $rows[$name]['EVENT_MANIPULATION']);
+            $this->assertSame($trigger['timing'], $rows[$name]['ACTION_TIMING']);
+            $this->assertSame($trigger['body'], $rows[$name]['ACTION_STATEMENT']);
         }
     }
 

@@ -14,6 +14,9 @@ enum MysqlClientErrorCode: int
     case SERVER_GONE = 2006;
     case SERVER_LOST = 2013;
 
+    private const int CLIENT_ERROR_CODE_MIN = 2000;
+    private const int CLIENT_ERROR_CODE_MAX = 2999;
+
     /**
      * @return list<int>
      */
@@ -49,6 +52,15 @@ enum MysqlClientErrorCode: int
     public static function isConnectionLost(int $errno): bool
     {
         return in_array($errno, self::connectionLostValues(), true);
+    }
+
+    /**
+     * @param int $code MySQL client error code
+     * @return bool Whether the code belongs to the MySQL client library
+     */
+    public static function isClientError(int $code): bool
+    {
+        return $code >= self::CLIENT_ERROR_CODE_MIN && $code <= self::CLIENT_ERROR_CODE_MAX;
     }
 
     public static function isTemporaryConnectFailure(int $errno): bool

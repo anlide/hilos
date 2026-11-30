@@ -18,8 +18,8 @@ not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
-same markers. Custom project triggers are being built by HIL-2417 through
-HIL-2433 and carry the same markers.
+same markers. Work on custom project triggers continues from HIL-2418 through
+HIL-2433, with the same markers.
 
 Four shared names are contracts here: the receipt variable, the journal database
 name, the trigger file format and the channel values. The owning leaf's interview
@@ -1104,14 +1104,15 @@ Startup then follows these steps:
 3. Run the project's `postMigration` hook to prepare journal partitions through
    `ChangeLogPartitions::ensureUnderClaim()`, without taking the claim again.
 4. Initialize Hilos so the generator reads the project's mounted Entities.
-5. Validate the service trigger files against `JournalTriggerGenerator::plan()`. Check custom trigger files under [Custom Project Triggers](#custom-project-triggers) (not in the code yet — HIL-2417).
+5. Validate the service trigger files against `JournalTriggerGenerator::plan()`.
+   Check custom trigger files under [Custom Project Triggers](#custom-project-triggers).
 6. Read every trigger in the primary database, reconcile it and verify the result.
 7. Release the claim, including on failure, then start the daemon watchdog loop.
 
 `Migration::migrateUp(afterRollout: ...)` holds that one claim through steps 3–6
 even with no pending migrations. Callers without the hook keep their existing
-no-pending fast path. Projects without the journal connection keep their former
-startup sequence. The claim is described in
+no-pending fast path. Projects without the journal connection check for custom
+trigger files before migrations. The claim is described in
 [Nodes that start together](../orm/migrations.md#nodes-that-start-together-hil-1228).
 
 Before any trigger DDL, the installer checks all files. For service trigger
@@ -1124,15 +1125,28 @@ body that differs from the generator's plan, or any live primary-database
 trigger without a file. It names the offending files or triggers.
 
 Admit a custom trigger's file under
-[The File And Its Header](#the-file-and-its-header) (not in the code yet — HIL-2417).
+[The File And Its Header](#the-file-and-its-header).
+Before trigger DDL, resolve its `ON` table against the primary schema's base
+tables using the server's table-name case rules. Only the primary session's
+`PREPARE` determines whether the file holds one `CREATE TRIGGER` statement.
+The installer reports any error MariaDB returns for that `PREPARE` as a problem
+of the file, in MariaDB's own message with its error code, beside the file's
+other problems. Only a client-side failure of the session during prepare or
+release aborts preflight.
+The installer releases each prepared statement without executing it and sends the
+original statement with zero parameters.
+After reading the initial trigger catalog, confirm that session and keep it
+through all trigger DDL and the final catalog read. A new installation attempt
+preflights the files and reads the actual catalog again.
 Check its header against its body under
 [The Header Is Checked Against The Body](#the-header-is-checked-against-the-body) (not in the code yet — HIL-2418).
 
 A matching live trigger stays untouched. An absent trigger is created, a changed
 one is dropped and recreated, and a tombstone removes its old trigger if present.
-The comparison reads table, event, AFTER timing and the statement body from
-`INFORMATION_SCHEMA.TRIGGERS`; server-added DEFINER and SHOW CREATE formatting
-are not drift. For a custom trigger it reads BEFORE timing as well (not in the code yet — HIL-2417).
+The comparison reads the name, table, event, timing and verbatim `BEGIN` … `END`
+body from `INFORMATION_SCHEMA.TRIGGERS`. Service triggers use AFTER timing.
+Custom triggers use BEFORE or AFTER timing. The comparison ignores server-added
+DEFINER and SHOW CREATE formatting.
 A final catalog read must match the active files exactly and contain none of the
 tombstones. MariaDB does not roll back trigger DDL: a failure names the trigger
 and refuses startup; the next start safely completes the set.
@@ -1165,24 +1179,87 @@ warehouses (not in the code yet — HIL-2423).
 ### The File And Its Header
 
 - Write each custom trigger by hand in its own file in the project's
-  `backend/Database/Migration/Triggers`, beside the service triggers (not in the code yet — HIL-2417).
+  `backend/Database/Migration/Triggers`, beside the service triggers.
   `db:change-log:generate` writes only service trigger files, named
   `hilos_cl_<table>_after_<event>.sql`.
-- Name custom triggers for the project. By the owner's decision of 2026-11-29,
-  reserve the `hilos` prefix for the framework and refuse a custom trigger name
-  that starts with it (not in the code yet — HIL-2417).
-- Declare in the header the tables and columns the trigger writes, whether it
-  inserts or deletes rows, and the migration from which its body is valid (not in the code yet — HIL-2417).
-- Admit both BEFORE and AFTER triggers (not in the code yet — HIL-2417).
-- When removing a custom trigger, keep its tombstone with the same file and
-  header and `DROP TRIGGER IF EXISTS`, as for a service trigger (not in the code yet — HIL-2417).
+- Name the file `<name>.sql` with the trigger's exact name and a lowercase
+  suffix. The name matches `[A-Za-z_][A-Za-z0-9_]{0,63}`. Reserve the `hilos`
+  prefix in any letter case for the framework, by the owner's decision of
+  2026-11-29.
+- Keep one custom trigger per table, timing and event. A tombstone does not
+  count. The reader compares table names without regard to case for this rule.
+- The installer refuses executable comments `/*! … */` and `/*M! … */`.
+  Lowercase `/*m! … */` is an ordinary block comment.
+- The installer refuses parameter markers, including numeric and named
+  markers in Oracle mode. Oracle references to `NEW` and `OLD` fields follow
+  MariaDB's field-reference grammar.
+- Use LF line endings and end the file with one newline. The first line gives
+  the migration from which the body is valid. Write `N` as a nonnegative
+  decimal integer without leading zeros, no later than the applied migration
+  level.
+- Write declaration lines in any order, one line per table for each declaration
+  kind. List each column once in its `writes` line. Use table and column names
+  without backticks or a database name. The declarations refer to the primary
+  schema. With no declaration lines, the header declares that the trigger
+  writes nothing. The first line without a `--` prefix starts the statement.
+  Every `--` line before the statement must match one of the header forms below.
+- Keep the file as a tombstone when removing a custom trigger. Keep only the
+  migration line in its header and use ``DROP TRIGGER IF EXISTS `<name>`;`` as
+  its statement.
+- Read the files' shape and headers through `CustomTriggerFiles::readAll()`.
+  Only the installer parses the body and proves on its own session that the
+  file holds one statement.
+- When the session interprets backslashes as string escapes, preflight refuses
+  literal spellings that the MariaDB catalog rewrites, including escaped quotes
+  and escaped backslash pairs. The catalog drops the backslash before a quote
+  and doubles the quote when it matches the string delimiter. It collapses
+  escaped backslash pairs.
+- Preflight also refuses supplementary Unicode characters in string literals
+  whose bytes MariaDB decodes as UTF-8 on the path to `ACTION_STATEMENT`.
+  This covers unintroduced text and national string literals on a `utf8mb4`
+  client, and ordinary text tokens MariaDB reads with a `_utf8`, `_utf8mb3` or
+  `_utf8mb4` introducer. MariaDB replaces these characters when rendering the
+  catalog body as `utf8mb3`.
+- Ordinary text decoded as `latin1`, from the client charset or a `_latin1`
+  introducer, must fit the catalog's `utf8mb3` buffer. MariaDB sets the limit to
+  twice the unescaped input byte length and counts any output quote and control
+  escapes against it. Preflight refuses text that would be truncated. The
+  installer compares admitted bodies byte for byte.
+
+```sql
+-- valid from migration #<N>
+-- writes <table>: <column>[, <column>...]
+-- inserts into <table>
+-- deletes from <table>
+CREATE TRIGGER `<name>` BEFORE|AFTER INSERT|UPDATE|DELETE ON `<table>`
+FOR EACH ROW BEGIN
+    ...
+END;
+```
+
+```sql
+-- valid from migration #179
+-- writes bot: message_count
+CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `event_message`
+FOR EACH ROW BEGIN
+    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`bot_id`;
+END;
+```
 
 ### Installing
 
 - Install custom triggers with the service ones through the same installer at
   [startup after migrations](#triggers-are-files) and at the restore's
   [`installing-triggers` step](#backup-and-restore), keeping an unchanged trigger,
-  recreating a changed one and dropping one with a tombstone (not in the code yet — HIL-2417).
+  recreating a changed one and dropping one with a tombstone. The installer
+  applies service triggers in generator order, then custom triggers in filename order.
+- MariaDB fires triggers of one table, timing and event in creation order and
+  moves a recreated trigger to the end. With one custom trigger per group, a
+  custom AFTER trigger beside the service trigger can neither change the row
+  nor write its own table.
+- A node without the change log refuses to start while its `Triggers` directory
+  holds a custom trigger file.
+- Between migrations the old body stays live, as a service trigger's does.
 - `JournalTriggerInstaller` keeps the node from starting when a live trigger
   has no file.
 
@@ -1306,11 +1383,10 @@ code knows.
 
 After anonymization and the settlement of restored pending deliveries, the
 engine announces `RestorePhase::INSTALLING_TRIGGERS` (`installing-triggers`).
-It takes the primary schema rollout claim again, installs the journal triggers
-from the project's files through `JournalTriggerInstaller`, and releases the
-claim on success or failure, restoring the caller's connection. In the same
-step, install the project's custom triggers from their files so they do not
-fire on the restore's writes either (not in the code yet — HIL-2417).
+It takes the primary schema rollout claim again, installs the service and custom
+triggers from the project's files through `JournalTriggerInstaller`, and releases
+the claim on success or failure, restoring the caller's connection. Installing
+the custom triggers at this step prevents them from firing on the restore's writes.
 The step's position after every restore write keeps those writes out of the
 journal. Trigger installation failure names the offending trigger or file and
 reports that the database has already been touched. The hot restore then

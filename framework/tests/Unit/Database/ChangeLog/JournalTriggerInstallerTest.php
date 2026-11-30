@@ -61,14 +61,30 @@ final class JournalTriggerInstallerTest extends TestCase
     public function testMissingAndUnrecognizedFilesAreReportedTogether(): void
     {
         unlink($this->filePath($this->plan[0]));
-        file_put_contents($this->path . '/custom.sql', 'SELECT 1;');
+        file_put_contents($this->path . '/hilos_custom.sql', 'SELECT 1;');
+        file_put_contents($this->path . '/hilos_cl_other_after_insert.sql', 'SELECT 1;');
         try {
             JournalTriggerFiles::readAll($this->plan, 85);
             $this->fail('The entire file set must be checked');
         } catch (DatabaseException $e) {
             $this->assertStringContainsString($this->plan[0]->name, $e->getMessage());
-            $this->assertStringContainsString('custom.sql', $e->getMessage());
+            $this->assertStringContainsString('hilos_custom.sql', $e->getMessage());
+            $this->assertStringContainsString('hilos_cl_other_after_insert.sql: not in the journal trigger generator plan', $e->getMessage());
         }
+    }
+
+    public function testPreflightRejectsReservedPrefixInAnyLetterCase(): void
+    {
+        file_put_contents($this->path . '/Hilos_x.sql', 'SELECT 1;');
+        file_put_contents($this->path . '/HILOS_X.sql', 'SELECT 1;');
+        file_put_contents($this->path . '/custom.sql', 'SELECT 1;');
+
+        $reason = "a custom trigger name must not start with hilos, in any letter case; the prefix is the framework's";
+        $this->expectException(DatabaseException::class);
+        $this->expectExceptionMessageMatches(
+            '/\A' . preg_quote("Journal trigger files refused: HILOS_X.sql: {$reason}; Hilos_x.sql: {$reason}", '/') . '\z/',
+        );
+        JournalTriggerFiles::readAll($this->plan, 85);
     }
 
     #[DataProvider('invalidFiles')]

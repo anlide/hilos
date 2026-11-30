@@ -23,6 +23,7 @@ use Hilos\Backup\RestorePhase;
 use Hilos\Constants\AppEnv;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerFile;
@@ -34,6 +35,7 @@ use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\Schema;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Closure;
@@ -119,98 +121,127 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
 
     /**
      * The journal rolls back with the data, without recording the anonymizer's writes.
+     * Restore reinstalls the project trigger from its file alongside the service triggers.
      *
      * @throws HilosException When a dump, restore or database query fails
      */
     public function testFullRestoreAnonymizesBeforeInstallingTriggers(): void
     {
         $this->assertInstalledTriggersMatchFiles();
-        $userId = JournalReceiptScope::run(JournalReceiptData::cli('test:change-log:restore', null), static function (): int {
-            Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Archive person']);
-            $id = Database::lastInsertId();
-            Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Archived name', $id]);
-            return $id;
-        });
-        $this->seedEveryJournalField();
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`, `file_bytes`) VALUES (?, ?, ?)",
-            [self::BATCH_MONTH, ChangeLogBatchState::Archived->value, 8192]);
-        $registry = PiiRegistry::collect();
-        foreach (self::LEGACY_PII as $table => $strategies) {
-            $this->assertSame($strategies, $registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table), $table);
-            $this->assertSame(self::LEGACY_NOT_PERSONAL[$table], $registry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table));
-            $this->assertNull($registry->strategiesFor(DatabaseConnectionDefaults::PRIMARY_INDEX, $table), $table);
-        }
-        $archivedRows = $this->journalRows();
-        new BackupCreator()->create(self::ARCHIVE_ID, BackupScope::FULL);
-        $archivedCounts = $this->journalCounts();
-        $this->assertGreaterThan(0, $archivedCounts['hilos_change_log']);
-        $this->assertGreaterThan(0, $archivedCounts['hilos_change_log_change']);
-        $this->assertGreaterThan(0, $archivedCounts['hilos_change_log_receipt']);
-        $this->assertArchiveHasNoTriggers(BackupScope::FULL);
+        $previousTriggerPath = JournalTriggerFiles::path();
+        $triggerPath = $this->storeRoot . '/triggers';
+        $customTriggerName = 'custom_restore_probe';
 
-        Database::sql('UPDATE `hilos_user` SET `name` = ?, `admin` = 1 WHERE `id` = ?', ['Written after archive', $userId]);
-        Database::sql("UPDATE {$journal}.`hilos_change_log_batch` SET `state` = ?, `file_bytes` = NULL WHERE `month` = ?",
-            [ChangeLogBatchState::Returned->value, self::BATCH_MONTH]);
-        $this->assertSame($archivedCounts['hilos_change_log'] + 1, $this->journalCounts()['hilos_change_log']);
-        $phases = [];
-        new BackupRestorer()->restore(
-            self::ARCHIVE_ID,
-            BackupScope::FULL,
-            RestoreEnvDecision::REQUIRE_ANONYMIZATION,
-            null,
-            static function (RestorePhase $phase) use (&$phases): void {
-                $phases[] = $phase;
-            },
-        );
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-
-        $this->assertSame($archivedCounts, $this->journalCounts());
-        $batch = Hilos::$db->changeLogBatches[self::BATCH_MONTH];
-        $this->assertSame(self::BATCH_MONTH, $batch->getIdString());
-        $this->assertSame(ChangeLogBatchState::Archived->value, $batch->state);
-        $this->assertSame(8192, $batch->file_bytes);
-        $restoredRows = $this->journalRows();
-        foreach ($archivedRows as $table => $rows) {
-            $this->assertNotEmpty($rows, $table . ' must exercise real restore rows');
-            foreach ($rows as $position => $row) {
-                $expected = $row;
-                foreach (self::LEGACY_PII[$table] as $column => $strategy) {
-                    $expected[$column] = $strategy === AnonymizationStrategy::NULLIFY || $row[$column] === null
-                        ? null : BackupConstants::ANONYMIZATION_MASK;
-                }
-                // Full row equality also pins every non-personal field, id and relationship.
-                $this->assertSame($expected, $restoredRows[$table][$position], $table . ' row ' . $row['id']);
+        try {
+            FsPath::ensureDirectory($triggerPath, 0700);
+            foreach (FsPath::entries($previousTriggerPath) as $file) {
+                FsPath::copy($previousTriggerPath . '/' . $file, $triggerPath . '/' . $file);
             }
-        }
-        $restoredRegistry = PiiRegistry::collect();
-        foreach (self::LEGACY_PII as $table => $strategies) {
-            $this->assertSame($strategies, $restoredRegistry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table));
-            $this->assertSame(self::LEGACY_NOT_PERSONAL[$table], $restoredRegistry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table));
-        }
-        Database::sql('SELECT `name`, `admin` FROM `hilos_user` WHERE `id` = ?', [$userId]);
-        $person = Database::row();
-        $this->assertNotNull($person);
-        $this->assertSame('User ' . $userId, $person['name']);
-        $this->assertSame(0, (int)$person['admin']);
-        $this->assertSame([
-            RestorePhase::VERIFYING,
-            RestorePhase::EXTRACTING,
-            RestorePhase::IMPORTING,
-            RestorePhase::MIGRATING,
-            RestorePhase::ANONYMIZING,
-            RestorePhase::INSTALLING_TRIGGERS,
-        ], $phases);
-        $this->assertSame(self::JOURNAL_TABLES, $this->tableNames(ChangeLogDatabase::configuredName()));
-        $this->assertInstalledTriggersMatchFiles();
+            FsPath::write($triggerPath . '/' . $customTriggerName . '.sql', <<<SQL
+                -- valid from migration #0
+                CREATE TRIGGER `{$customTriggerName}` AFTER UPDATE ON `hilos_user`
+                FOR EACH ROW BEGIN
+                    DO 0;
+                END;
 
-        Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after restore', $userId]);
-        $this->assertSame($archivedCounts['hilos_change_log'] + 1, $this->journalCounts()['hilos_change_log']);
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("SELECT l.`mutation_type`, t.`name` FROM {$journal}.`hilos_change_log` l"
-            . " JOIN {$journal}.`hilos_change_log_table` t ON t.`id` = l.`table_id`"
-            . ' WHERE l.`record_key` = JSON_ARRAY(?) ORDER BY l.`id` DESC LIMIT 1', [$userId]);
-        $this->assertSame(['mutation_type' => 'update', 'name' => 'hilos_user'], Database::row());
+                SQL);
+            JournalTriggerFiles::setPath($triggerPath);
+            JournalTriggerInstaller::apply();
+            $this->assertInstalledTriggersMatchFiles($customTriggerName);
+
+            $userId = JournalReceiptScope::run(JournalReceiptData::cli('test:change-log:restore', null), static function (): int {
+                Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Archive person']);
+                $id = Database::lastInsertId();
+                Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Archived name', $id]);
+                return $id;
+            });
+            $this->seedEveryJournalField();
+            $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+            Database::sql("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`, `file_bytes`) VALUES (?, ?, ?)",
+                [self::BATCH_MONTH, ChangeLogBatchState::Archived->value, 8192]);
+            $registry = PiiRegistry::collect();
+            foreach (self::LEGACY_PII as $table => $strategies) {
+                $this->assertSame($strategies, $registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table), $table);
+                $this->assertSame(self::LEGACY_NOT_PERSONAL[$table], $registry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table));
+                $this->assertNull($registry->strategiesFor(DatabaseConnectionDefaults::PRIMARY_INDEX, $table), $table);
+            }
+            $archivedRows = $this->journalRows();
+            new BackupCreator()->create(self::ARCHIVE_ID, BackupScope::FULL);
+            $archivedCounts = $this->journalCounts();
+            $this->assertGreaterThan(0, $archivedCounts['hilos_change_log']);
+            $this->assertGreaterThan(0, $archivedCounts['hilos_change_log_change']);
+            $this->assertGreaterThan(0, $archivedCounts['hilos_change_log_receipt']);
+            $this->assertArchiveHasNoTriggers(BackupScope::FULL);
+
+            Database::sql('UPDATE `hilos_user` SET `name` = ?, `admin` = 1 WHERE `id` = ?', ['Written after archive', $userId]);
+            Database::sql("UPDATE {$journal}.`hilos_change_log_batch` SET `state` = ?, `file_bytes` = NULL WHERE `month` = ?",
+                [ChangeLogBatchState::Returned->value, self::BATCH_MONTH]);
+            $this->assertSame($archivedCounts['hilos_change_log'] + 1, $this->journalCounts()['hilos_change_log']);
+            $phases = [];
+            new BackupRestorer()->restore(
+                self::ARCHIVE_ID,
+                BackupScope::FULL,
+                RestoreEnvDecision::REQUIRE_ANONYMIZATION,
+                null,
+                static function (RestorePhase $phase) use (&$phases): void {
+                    $phases[] = $phase;
+                },
+            );
+            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+
+            $this->assertSame($archivedCounts, $this->journalCounts());
+            $batch = Hilos::$db->changeLogBatches[self::BATCH_MONTH];
+            $this->assertSame(self::BATCH_MONTH, $batch->getIdString());
+            $this->assertSame(ChangeLogBatchState::Archived->value, $batch->state);
+            $this->assertSame(8192, $batch->file_bytes);
+            $restoredRows = $this->journalRows();
+            foreach ($archivedRows as $table => $rows) {
+                $this->assertNotEmpty($rows, $table . ' must exercise real restore rows');
+                foreach ($rows as $position => $row) {
+                    $expected = $row;
+                    foreach (self::LEGACY_PII[$table] as $column => $strategy) {
+                        $expected[$column] = $strategy === AnonymizationStrategy::NULLIFY || $row[$column] === null
+                            ? null : BackupConstants::ANONYMIZATION_MASK;
+                    }
+                    // Full row equality also pins every non-personal field, id and relationship.
+                    $this->assertSame($expected, $restoredRows[$table][$position], $table . ' row ' . $row['id']);
+                }
+            }
+            $restoredRegistry = PiiRegistry::collect();
+            foreach (self::LEGACY_PII as $table => $strategies) {
+                $this->assertSame($strategies, $restoredRegistry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table));
+                $this->assertSame(
+                    self::LEGACY_NOT_PERSONAL[$table],
+                    $restoredRegistry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table),
+                );
+            }
+            Database::sql('SELECT `name`, `admin` FROM `hilos_user` WHERE `id` = ?', [$userId]);
+            $person = Database::row();
+            $this->assertNotNull($person);
+            $this->assertSame('User ' . $userId, $person['name']);
+            $this->assertSame(0, (int)$person['admin']);
+            $this->assertSame([
+                RestorePhase::VERIFYING,
+                RestorePhase::EXTRACTING,
+                RestorePhase::IMPORTING,
+                RestorePhase::MIGRATING,
+                RestorePhase::ANONYMIZING,
+                RestorePhase::INSTALLING_TRIGGERS,
+            ], $phases);
+            $this->assertSame(self::JOURNAL_TABLES, $this->tableNames(ChangeLogDatabase::configuredName()));
+            $this->assertInstalledTriggersMatchFiles($customTriggerName);
+
+            Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after restore', $userId]);
+            $this->assertSame($archivedCounts['hilos_change_log'] + 1, $this->journalCounts()['hilos_change_log']);
+            $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+            Database::sql("SELECT l.`mutation_type`, t.`name` FROM {$journal}.`hilos_change_log` l"
+                . " JOIN {$journal}.`hilos_change_log_table` t ON t.`id` = l.`table_id`"
+                . ' WHERE l.`record_key` = JSON_ARRAY(?) ORDER BY l.`id` DESC LIMIT 1', [$userId]);
+            $this->assertSame(['mutation_type' => 'update', 'name' => 'hilos_user'], Database::row());
+        } finally {
+            JournalTriggerFiles::setPath($previousTriggerPath);
+            $this->removeTree($triggerPath);
+        }
     }
 
     /** A production archive predating retirement passes preflight and migrates before anonymization. */
@@ -827,16 +858,28 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         return $contents;
     }
 
-    private function assertInstalledTriggersMatchFiles(): void
+    /** @param ?string $customTriggerName Expected project trigger when the scenario adds one */
+    private function assertInstalledTriggersMatchFiles(?string $customTriggerName = null): void
     {
-        $files = JournalTriggerFiles::readAll(JournalTriggerGenerator::plan(), Migration::getCurrentIndex());
+        $migrationIndex = Migration::getCurrentIndex();
+        $files = JournalTriggerFiles::readAll(JournalTriggerGenerator::plan(), $migrationIndex);
         $live = self::triggerCatalog();
         $names = array_map(static fn (JournalTriggerFile $file): string => $file->name, $files);
-        sort($names);
         $this->assertCount(18, $names);
+        $customFiles = [];
+        if ($customTriggerName !== null) {
+            $customFiles = CustomTriggerFiles::readAll($migrationIndex);
+            $this->assertSame([$customTriggerName], array_column($customFiles, 'name'));
+            $names[] = $customTriggerName;
+        }
+
+        sort($names);
         $this->assertSame($names, array_keys($live));
         foreach ($files as $file) {
             $this->assertTrue($file->matches($live[$file->name], ChangeLogDatabase::configuredName()), $file->name);
+        }
+        foreach ($customFiles as $file) {
+            $this->assertTrue($file->matches($live[$file->name]), $file->name);
         }
     }
 

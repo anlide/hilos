@@ -654,7 +654,7 @@ final class BackupRestorer
     }
 
     /**
-     * Installs service triggers after all restore writes under the primary schema rollout claim.
+     * Installs service and custom triggers after all restore writes under the primary schema rollout claim.
      * The caller's active connection is restored on success and failure.
      *
      * @throws RestoreFailedException When the claim, trigger installation or connection restoration fails

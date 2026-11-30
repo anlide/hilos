@@ -12,6 +12,7 @@ use Hilos\Core\Exception\Process\CouldNotStartException;
 use Hilos\Core\Exception\Process\FailedToGetStatusException;
 use Hilos\Core\Exception\Process\FailedToSetNonBlockingException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database;
@@ -42,6 +43,7 @@ use Throwable;
  * non-blocking-mode or migration failure exits PERMISSION_DENIED, any other failure exits
  * ERROR. A log directory another daemon owns exits ERROR too, with the refusal as one line and
  * no trace. On a clean return the process exits SUCCESS.
+ * A node without the change log refuses to start when its trigger directory holds a custom trigger file.
  */
 final class DockerApplication
 {
@@ -74,14 +76,18 @@ final class DockerApplication
                 // run before Hilos accesses any table, and the daemon reads the schema after the rollout.
                 $databaseInit();
 
+                $journalActive = in_array(ChangeLogDatabase::CONNECTION_INDEX, Database::getConfiguredIndices(), true);
+                JournalTriggerFiles::setPath($bootstrapDir . '/../Database/Migration/Triggers');
+                if (!$journalActive) {
+                    CustomTriggerFiles::refuseWithoutJournal();
+                }
+
                 // Run migrations once on startup (creates tables before Hilos accesses them), under
                 // the rollout claim in the database: of the nodes starting together on one database
                 // one rolls the schema out and the rest wait for it (HIL-1228).
                 Migration::initialize();
-                $journalActive = in_array(ChangeLogDatabase::CONNECTION_INDEX, Database::getConfiguredIndices(), true);
                 $afterRollout = null;
                 if ($journalActive) {
-                    JournalTriggerFiles::setPath($bootstrapDir . '/../Database/Migration/Triggers');
                     $afterRollout = static function () use ($postMigration, $hilosClass): void {
                         if ($postMigration !== null) {
                             $postMigration();
