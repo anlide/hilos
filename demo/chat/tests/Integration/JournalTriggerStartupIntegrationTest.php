@@ -652,6 +652,8 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             $blocker->query('LOCK TABLES `bot` READ');
             $observer->query('SET SESSION max_statement_time = 5');
             // Wait for MariaDB to report the CREATE at the lock, then cut its connection before releasing the lock.
+            // KILL only flags the waiting session: the lock is released once that session is gone,
+            // or a busy server may grant it to the CREATE before the session notices the kill.
             $observer->query(<<<SQL
                 BEGIN NOT ATOMIC
                     DECLARE waiting BOOLEAN DEFAULT TRUE;
@@ -662,6 +664,9 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                         ) INTO waiting;
                     END WHILE;
                     KILL CONNECTION {$connectionId};
+                    WHILE EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = {$connectionId}) DO
+                        DO SLEEP(0.001);
+                    END WHILE;
                     KILL CONNECTION {$blockerId};
                 END
                 SQL, MYSQLI_ASYNC);
