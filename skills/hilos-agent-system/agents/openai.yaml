@@ -1,4 +1,4 @@
 interface:
   display_name: "Hilos Agent System"
   short_description: "Agent lifecycle, onTick, and idle-wait rules"
-  default_prompt: "Use $hilos-agent-system to create or change a Hilos agent, review onTick work, or audit an explicit idle-wait allowance."
+  default_prompt: "Use $hilos-agent-system to create or change a Hilos agent, review onTick work, or audit an explicit idle-wait allowance. When learning how a signal the agent sent ended, or declaring a long operation so the worker is not replaced for silence, read docs/agents/architecture/transport.md#what-an-agents-code-sees and docs/agents/architecture/transport.md#the-master-worker-channel."

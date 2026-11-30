@@ -1,6 +1,6 @@
 ---
 name: hilos-architecture
-description: Work with Hilos daemon, worker, agent lifecycle, event loop, cron, startup, shutdown, server registration, sockets, I/O, and blocking behavior. Use when modifying process boundaries, lifecycle hooks, event-loop code, worker forking, daemon registration, cron handling, or cross-process behavior in a Hilos project, and when deciding how many nodes of a cluster run a given agent and which of them holds an entity, and when registering a `$fs` directory or passing a file to an agent that may run on another node. Use it too when setting process or database UTC at startup, choosing the project time zone, calculating cron and calendar retention boundaries, or planning moment storage or its migration and separating it from UTC and project/reader zones, and when designing the basis, invalidation, reset or rebuilding of a calculated result that depends on settings or environment values.
+description: Work with Hilos daemon, worker, agent lifecycle, event loop, cron, startup, shutdown, server registration, sockets, I/O, and blocking behavior. Use when modifying process boundaries, lifecycle hooks, event-loop code, worker forking, daemon registration, cron handling, or cross-process behavior in a Hilos project, and when deciding how many nodes of a cluster run a given agent and which of them holds an entity, and when registering a `$fs` directory or passing a file to an agent that may run on another node. Use it too when setting process or database UTC at startup, choosing the project time zone, calculating cron and calendar retention boundaries, or planning moment storage or its migration and separating it from UTC and project/reader zones, and when designing the basis, invalidation, reset or rebuilding of a calculated result that depends on settings or environment values. Use it when adding or changing a frame between nodes or a message between master and worker, waiting on an answer from another process, or reacting to a cut link or a lost node.
 ---
 
 # Hilos Architecture
@@ -22,6 +22,11 @@ Use this skill only inside a Hilos repository. Start by reading `agents.md`, the
 - Worker processes, forking, worker message handling: `docs/agents/architecture/worker-lifecycle.md`
 - Agent creation, lifecycle hooks, signal sending: `docs/agents/architecture/agent-lifecycle.md`
 - Sockets, event loop, I/O, blocking operations: `docs/agents/architecture/event-loop.md`
+- A frame between nodes or a message between master and worker — its delivery
+  class, lane and the node session it rides — waiting on an answer from another
+  process, or reacting to a cut link or a lost node:
+  `docs/agents/architecture/transport.md`; the class of each type is in
+  `docs/agents/architecture/transport.md#delivery-class-of-every-message`
 - Freezing a node for a destructive operation, or closing it to visitors by hand (manual maintenance): `docs/agents/architecture/protected-mode.md`
 - Guarding an expensive auth action against brute force, and why there is no
   captcha: `docs/agents/architecture/auth-throttle.md`

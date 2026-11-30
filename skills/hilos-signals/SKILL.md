@@ -1,6 +1,6 @@
 ---
 name: hilos-signals
-description: Work with Hilos signal routing, SignalRouter declarations, page subscription topology, signal payload DTOs, page subscriptions, group subscriptions, sendToUser, sendToGroup, sendToAgent, client-server actions, server-client signals, and signal delivery debugging. Use when adding, changing, or tracing Hilos signal flow, when a page must be served by the agent of one particular entity rather than by an agent of a type, and when a page needs one more piece of data to render and you are deciding which frame carries it. Use it too when writing, carrying or reading the words of a server refusal, when adding or reading an absolute moment in a payload and choosing its wire representation or time zone, or when a migrated moment enters or leaves DB_SYNC in row or previous and crosses from storage to wire.
+description: Work with Hilos signal routing, SignalRouter declarations, page subscription topology, signal payload DTOs, page subscriptions, group subscriptions, sendToUser, sendToGroup, sendToAgent, client-server actions, server-client signals, and signal delivery debugging. Use when adding, changing, or tracing Hilos signal flow, when a page must be served by the agent of one particular entity rather than by an agent of a type, and when a page needs one more piece of data to render and you are deciding which frame carries it. Use it too when writing, carrying or reading the words of a server refusal, when adding or reading an absolute moment in a payload and choosing its wire representation or time zone, or when a migrated moment enters or leaves DB_SYNC in row or previous and crosses from storage to wire. Use it when declaring a signal type's delivery — confirmed or unconfirmed — or handling how a sent signal ended.
 ---
 
 # Hilos Signals
@@ -13,6 +13,10 @@ Use this skill for every change that affects signal shape, route, subscription, 
   delete/recreate review: `docs/agents/orm/entity-references.md`.
 
 - Routing rules and tracing signal paths: `docs/agents/signals/routing.md`
+- Declaring a signal type's delivery — confirmed or unconfirmed — or handling
+  how a sent signal ended, its outcome and the closed list of refusal reasons:
+  `docs/agents/architecture/transport.md#what-an-agents-code-sees` and
+  `docs/agents/architecture/transport.md#the-outcome-a-sender-is-owed`
 - A page served by the agent of ONE entity, and what that changes about the
   subscription's whole life: `docs/agents/signals/routing.md`
   (section "Per-instance page subscriptions")

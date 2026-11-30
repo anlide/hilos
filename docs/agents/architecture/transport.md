@@ -1,0 +1,968 @@
+# Transport: Delivery Classes, The Node Session And The Outcome A Sender Is Owed
+
+Read this before sending anything across a process boundary — a frame between
+two nodes, a message between a master and its worker, a signal from one agent
+to another that travels through either — before adding a frame, message or
+signal type, before writing code that waits for another process to answer, and
+before deciding what a sender does when no answer comes. The code it governs is
+`framework/backend/Cluster/Peer/` (the link between two nodes),
+`framework/backend/Runtime/Stream/` (the RT stream),
+`framework/backend/Socket/Worker/` and `framework/backend/Socket/Client/` (the
+channel between a master and its workers).
+
+## What This Page Decides
+
+Delivery across a process boundary is best-effort today, and the code and the
+docs say so in those words. Two nodes share one TCP connection, a frame is a
+line of JSON, and nothing stands above the connection: a link that closes
+discards what it had not written and what it had not read, a send tells its
+caller at most whether a link took the frame, and every subsystem that cannot
+afford a loss repairs it with code of its own.
+
+This page replaces "best-effort" with one rule, in three parts:
+
+- Every message that crosses a process boundary — node to node, master to
+  worker, an agent's signal through both — belongs to a delivery class declared
+  on its type:
+  - a frame between nodes on its peer frame type, and a message between a
+    master and its worker on its message type
+    (not in the code yet — HIL-2352);
+  - an agent's signal by the delivery its signal type declares
+    (not in the code yet — HIL-2364).
+- A sender whose class owes it an outcome gets exactly one outcome:
+  - a node that sends a request to another node
+    (not in the code yet — HIL-2359);
+  - a master that hands a confirmed signal to its worker, by the report of the
+    handler, or `unknown` when the worker dies
+    (not in the code yet — HIL-2361);
+  - a master whose worker no longer has the agent a signal names, by a
+    refusal with a reason
+    (not in the code yet — HIL-2362);
+  - a master that orders its worker to start or stop an agent, by the worker's
+    report or by a refusal with a reason
+    (not in the code yet — HIL-2362);
+  - an agent that sends a signal
+    (not in the code yet — HIL-2364).
+- The framework repeats nothing on a sender's behalf, and whether to send again
+  is the sender's decision, made from the outcome it was told:
+  - the resends a subsystem makes after a replaced link are gone
+    (not in the code yet — HIL-2370);
+  - a leader no longer asks again on its own clock: the sixteen-second
+    acknowledgment deadline and its one follow-up question go away
+    (not in the code yet — HIL-2372);
+  - an agent's signal is sent again only by the agent, from its outcome
+    (not in the code yet — HIL-2364).
+
+A signal type declares its delivery the same way, as
+[What An Agent's Code Sees](#what-an-agents-code-sees) says
+(not in the code yet — HIL-2364). The class of every message type of the
+master-worker channel is listed in
+[Delivery Class Of Every Message](#delivery-class-of-every-message).
+
+Read it when you add a type to either channel, when you write code that acts on
+what came back from another process, and when you build a leaf of the two
+epics this page specifies: HIL-2348 (the session under every peer frame and the
+outcome for every sender) and HIL-2387 (an outcome for every control exchange
+and one rule for state).
+
+The page is written ahead of that code, and it says which of its sentences are
+true already:
+
+- A sentence without a marker states what the code does today.
+- A sentence that ends with `(not in the code yet — HIL-<n>)` states what the
+  leaf `HIL-<n>` builds. One marker names one leaf.
+- The leaf that lands the behavior clears its markers in the same commit, found
+  by its key over the whole `docs/` tree; a leaf that lands part of a sentence
+  splits it and re-aims the rest. The procedure is
+  [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
+- A leaf that changes what the norm says — a new refusal reason, another class
+  for a type, a timer — changes this page in the same commit.
+
+## Vocabulary
+
+These names are fixed here, so that the leaves that build the transport do not
+coin their own. Write them on the wire and in the code exactly as they stand
+here.
+
+- **Delivery class** — one of four, declared on a type: `unguaranteed` (without
+  guarantees), `reliable` (a reliable frame), `request` (a request with an
+  outcome), `state` (a state topic)
+  (not in the code yet — HIL-2352).
+- **Lane** — `control` or `data`, declared on a type next to its class
+  (not in the code yet — HIL-2352).
+- **Outcome** — what a sender is told, exactly once: `done`, `refused`,
+  `not_delivered`, `unknown`, `expired`
+  (not in the code yet — HIL-2359).
+- **Refusal reason** — what comes with `refused` when a node cannot hand a
+  message to its agent: `no_agent`, `agent_stopped`, `start_refused`,
+  `hold_full`, and `busy` with the moment `until`
+  (not in the code yet — HIL-2362).
+- **Refusal reason `handler_failed`** — what comes with `refused` when the
+  recipient's handler threw
+  (not in the code yet — HIL-2361).
+- **Mark `after`** — a field of a control frame: the number of the last
+  operation the RT stream took before the frame
+  (not in the code yet — HIL-2383).
+- **Order group** — `agent` or `placement`, declared on a type next to its
+  mark: the later frames a held frame holds behind itself
+  (not in the code yet — HIL-2352).
+- **Signal delivery** — what a signal type declares: `confirmed`, the default,
+  or `unconfirmed`
+  (not in the code yet — HIL-2364).
+
+Two plain words carry the rest of the page. A **link** is one TCP connection
+between two nodes. A **session** is what two nodes keep above their links, so
+that a link may be cut and dialed again without either node losing a frame or
+taking the other for gone; [The Node Session](#the-node-session) defines it.
+
+## Delivered
+
+The word *delivered* has one meaning on this page: the recipient's handler
+returned without throwing. Not that a link took the bytes, not that the
+receiving master read the frame, not that a worker was handed it. This is the
+most expensive meaning to report and the only one a sender can act on: every
+earlier point leaves open whether the work was done.
+
+- For a signal to an agent the handler is the agent's, and the worker that ran
+  it reports to its master how it ended
+  (not in the code yet — HIL-2361).
+- For a frame a master handles itself the handler is the master's own, and its
+  return is what the outcome `done` reports
+  (not in the code yet — HIL-2359).
+
+Today no sender learns it. A master hands a signal to a worker and forgets it,
+and a handler that throws leaves a line in the worker's log.
+
+## Four Delivery Classes
+
+A type has exactly one class, and a frame that only carries a signal has the
+class of the signal it carries. Choose it by what the sender needs to know, not
+by how much the message matters.
+
+**Without guarantees (`unguaranteed`).** The sign is that the next message of
+the type replaces a lost one — including a message a person is looking at, such
+as quotes on a chart. If losing one message leaves something wrong until
+somebody notices, the type is not of this class.
+
+- Such a frame carries no number, is never sent again and owes its sender
+  nothing; it may vanish in silence
+  (not in the code yet — HIL-2354).
+
+**Reliable frame (`reliable`).** The sender needs the frame to arrive and has
+nothing to do with an answer.
+
+- The session numbers the frame, and the receiving master acknowledges it
+  (not in the code yet — HIL-2353).
+- A link that was cut and dialed again carries what was not acknowledged, so
+  the frame arrives once and in order within the session
+  (not in the code yet — HIL-2354).
+- The sender hears nothing on success; it hears only the failure, when the
+  session ends
+  (not in the code yet — HIL-2355).
+
+**Request with an outcome (`request`).** The sender acts on how it ended.
+
+- The sender gets exactly one of the five outcomes of
+  [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed)
+  (not in the code yet — HIL-2359).
+- A request has a deadline: 30 seconds by default, and a type declares its own
+  (not in the code yet — HIL-2359).
+
+**State topic (`state`).** The message is not an event but the current state of
+a fact that has one owner.
+
+- A topic is a picture with a version, kept by the owner of the fact: on a new
+  session it travels whole, inside a session its changes travel in order, and
+  the receiver always knows whether its copy is true as of version N or stale
+  (not in the code yet — HIL-2374).
+- A topic is kept by every node that has a session with its owner, because any
+  master may become the leader and needs the picture at once, and a slave needs
+  to know its leader
+  (not in the code yet — HIL-2374).
+
+**An obligation that must outlive a session is part of a topic, not an event.**
+An event that was sent once is lost for a node that had no session at that
+moment, and nothing sends it again. Today three such obligations are sent once
+over the links that are up: closing the tabs of a browser session that was
+replaced goes to every linked master (`PeerServer::broadcastConnectionDrop()`),
+and taking a connection out of its groups and re-deciding its access to pages go
+to every linked node. A node out of reach at that moment never learns of them.
+
+- The index of browser connections is a state topic
+  (not in the code yet — HIL-2376).
+- Those three obligations travel as part of that topic, and a node carries all
+  three out when it gets the picture on its next session
+  (not in the code yet — HIL-2385).
+
+When you add an obligation of that kind, put it into the state its owner hands
+over; do not send it as a `reliable` frame and hope the session holds.
+
+## The Node Session
+
+Two nodes keep one link today, and the link is the whole of what they share.
+When it closes, `PeerLink::onClose()` empties its read buffer and discards its
+outbound frames; and when the link that closed was the working one and no
+replacement became active, `PeerServer::onLinkClosed()` marks the node offline
+at once — the election and the failover follow from that. The session is what
+takes those two consequences away from the link.
+
+**The start number.**
+
+- A master names its start in the handshake: a number that is new every time
+  the process starts
+  (not in the code yet — HIL-2351).
+- A peer that meets a new start number ends its previous session with that node
+  at once, whether or not it had noticed the old link die
+  (not in the code yet — HIL-2351).
+
+Today the handshake carries no such number, so a node that restarted faster
+than its peers noticed the silence arrives as a replaced link.
+
+**Numbers and acknowledgments.**
+
+- The session numbers every reliable control frame, the receiving master
+  acknowledges what it took, and the acknowledgment rides on the frames going
+  the other way
+  (not in the code yet — HIL-2353).
+- An acknowledgment means "the receiving master accepted the frame into the
+  session" and nothing else: it is not *delivered*, it changes no outcome, and
+  its only effect is to free the sender's resend buffer
+  (not in the code yet — HIL-2353).
+
+**A cut link.**
+
+- A link dialed after a cut resumes the session: what was not acknowledged is
+  sent again, what was already seen is dropped, and every reliable frame
+  arrives once and in order
+  (not in the code yet — HIL-2354).
+- A frame sent while no link is up waits in the session, and its sender is
+  refused only when the session has ended
+  (not in the code yet — HIL-2355).
+
+Today `PeerServer::sendToNode()` answers false when no link is active, and the
+broadcasts skip a node without one in silence.
+
+**The end of a session.** A session ends for one of five causes, and for no
+other:
+
+| Cause | Status |
+|---|---|
+| nothing was heard from the node for 5 seconds on any link | (not in the code yet — HIL-2358) |
+| the node came back with a new start number | (not in the code yet — HIL-2351) |
+| the resend buffer overflowed: the node leaves and enters anew | (not in the code yet — HIL-2353) |
+| the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
+| the node left by itself | (not in the code yet — HIL-2358) |
+
+- A cut link by itself starts nothing: a node is marked offline, an election
+  starts and agents are moved only when the session ends
+  (not in the code yet — HIL-2358).
+
+Do not hang a new consequence on a link closing: every one added today is one
+more for HIL-2358 to move to the end of the session.
+
+**A duplicate link.** Two nodes that dial each other at once end up with two
+links. Today a separate exchange settles which one works — `peer_ready`,
+`peer_ready_ack` and the drain marker `peer_drain`, with the successor held
+until the old link's inbound ends.
+
+- A duplicate link closes without an exchange of its own, the working link is
+  picked by a rule, and `peer_ready`, `peer_ready_ack` and `peer_drain` leave
+  the protocol together
+  (not in the code yet — HIL-2357).
+- The rule itself is the building leaf's to choose, and it must keep this: one
+  working link per session, and both ends picking the same link without a third
+  round of frames
+  (not in the code yet — HIL-2357).
+
+What the choice depends on cannot be seen by reading the code: both ends
+dialing at the same moment.
+
+- A unit test scripts that case — a second link opened at a chosen moment — and
+  gets the same result on every run
+  (not in the code yet — HIL-2350).
+
+## Lanes And The After-Write Mark
+
+There is one link per pair of nodes, and it stays one. Today it is also one
+queue: data and control wait in the same line.
+
+**Two lanes.** The RT stream — operations and snapshots — already has positions
+of its own and answers every operation `applied`, `refused` or `gap`
+(`RtSyncStreamChannel`). Today it belongs to one link: its id is minted per
+channel instance, and a replaced link is a new epoch.
+
+- Reliable control frames are numbered by the session
+  (not in the code yet — HIL-2353).
+- Control frames travel in a lane of their own, so that a large RT write holds
+  back no order, verdict or release
+  (not in the code yet — HIL-2382).
+- The data lane is the RT stream with the positions and answers it has, and it
+  gets no second row of session numbers
+  (not in the code yet — HIL-2382).
+- The stream belongs to the session and goes on from the same place when the
+  link changes
+  (not in the code yet — HIL-2356).
+- The upload family — `peer_upload_reserve`, `peer_upload_granted`,
+  `peer_upload_accepted`, `peer_upload_release` and the portion of
+  `peer_signal` that carries `uploadReservation` — is one ordered stream in the
+  data lane, and an upload outlives a change of link
+  (not in the code yet — HIL-2382).
+
+Today an upload's window is counted on the link instance that carries it.
+
+- The writer of a link sends `unguaranteed` frames first, then control, then
+  data, and hands data to the link only when its write buffer is empty
+  (not in the code yet — HIL-2382).
+
+**What a type declares.**
+
+- Together with its class a type declares its lane, whether it is read after
+  the writes sent before it, and its order group; the guard checks all three
+  (not in the code yet — HIL-2352).
+
+**The mark.** Some control frames are read against the receiver's copy of RT:
+a signal an agent sent right after its write must not be handled before that
+write is applied. Today a hand-written list decides which frames wait —
+`PeerLink::readsBehindRtWrites()`, twelve types — and they wait in the link's
+one queue behind the write itself.
+
+- A frame that must be read after a write carries `after`: the number of the
+  last operation the RT stream *took* before the frame, and the transport sets
+  it, not the caller
+  (not in the code yet — HIL-2383).
+- The receiver hands the frame to its handler once operation N is applied,
+  refused or skipped
+  (not in the code yet — HIL-2383).
+- The stream carries the number an operation was taken under
+  (not in the code yet — HIL-2356).
+- The stream says an explicit "skipped" on the wire for an operation dropped
+  before its first part
+  (not in the code yet — HIL-2356).
+- An operation the stream skipped lifts the mark like one applied or refused
+  (not in the code yet — HIL-2383).
+- A held frame holds the later frames of its order group and nothing else:
+  `agent` is the frames that name the same agent, `placement` is the placement
+  frames of the same sender — a release or a query does not overtake a held
+  place or stop of the same leader
+  (not in the code yet — HIL-2383).
+- The hold is bounded, and its overflow ends the session; a held request whose
+  deadline passed is declared `expired` by the receiver
+  (not in the code yet — HIL-2383).
+- The hand-written list and the per-agent counters of waiting frames are gone
+  (not in the code yet — HIL-2383).
+
+Which types carry the mark is decided here, from today's list of twelve:
+
+- Nine types of today's list carry the mark: `peer_signal` (not its upload
+  portion), `peer_command_reply`, `peer_page_access_reassess`,
+  `peer_rt_claims`, `peer_source_interest_answered`, `peer_place_agent`,
+  `peer_agent_status`, `peer_placement_report` and `peer_rt_claim_refused` —
+  the last one harmlessly, since no read of RT was found behind it
+  (not in the code yet — HIL-2383).
+- The other three go without the mark and rely on the order of the control lane
+  alone: `peer_placement_query`, `peer_placement_release` and
+  `peer_placement_verdict`
+  (not in the code yet — HIL-2383).
+
+The mark and the group of every type are in the table of
+[Delivery Class Of Every Message](#delivery-class-of-every-message).
+
+**What the mark does not do.** Two things stand next to it and are not it.
+
+An agent that moves between nodes is not kept in order by the mark. The fact
+that the old instance stopped leaves its node only after every active link to
+a peer answered the RT writes handed to it before (HIL-2108): `ClusterPlacement`
+wraps the stop's fact, and `afterRtWritesAnswered()` releases it. That stays as
+it is.
+
+One known defect is cured only in part, and the norm says so. Today the word by
+which a leader releases a node waits behind RT writes like any frame of the
+list, so a slave cut off from its leader works longer than it should (recorded
+as P-1298).
+
+- With lanes the release no longer waits behind a large write
+  (not in the code yet — HIL-2382).
+- It may still stand behind a held place or stop of the same leader, because
+  all three belong to the group `placement`
+  (not in the code yet — HIL-2383).
+
+**Two decisions left to the building leaf.** Each has a default and a line it
+must hold.
+
+- The start of a placed agent begins after operation N is read on the receiver
+  (not in the code yet — HIL-2383).
+- It must keep this: the handler of a marked frame, and what follows from it at
+  the worker, never runs ahead of the reading of operation N in the receiving
+  master's queue
+  (not in the code yet — HIL-2383).
+
+Whether an agent's start reaches the worker later than the write is read — a
+synchronous handler against the master's queue — is not settled by reading the
+code.
+
+- `peer_rt_replica_offer` takes either the mark or a place in the data lane
+  (not in the code yet — HIL-2383).
+- It must keep this: an offer of rows is not judged at the receiver before the
+  snapshots handed over before it
+  (not in the code yet — HIL-2383).
+
+Whether an offer that overtakes the stream breaks the stream's logic is not
+checked.
+
+## The Outcome A Sender Is Owed
+
+A sender of a request gets one of five outcomes, exactly once, and each of them
+lets it conclude something different:
+
+| Outcome | What the sender may conclude | Status |
+|---|---|---|
+| `done` | the recipient's handler returned without throwing | (not in the code yet — HIL-2359) |
+| `refused` | the recipient's side said no and named a reason from the closed list below | (not in the code yet — HIL-2359) |
+| `not_delivered` | the recipient certainly never saw the message; sending it again cannot run it twice | (not in the code yet — HIL-2359) |
+| `unknown` | the message may have been seen, and may have been carried out; nobody can say | (not in the code yet — HIL-2359) |
+| `expired` | the recipient did not carry it out before its deadline and will not | (not in the code yet — HIL-2359) |
+
+`unknown` is the honest outcome, not a failure of the transport: after it only
+the sender knows whether its operation may run twice, and so only the sender
+decides whether to send again.
+
+**The deadline.**
+
+- `expired` is declared only by the recipient and only about what it did not
+  carry out; the sender's own clock can give it nothing but `unknown`
+  (not in the code yet — HIL-2359).
+- The deadline of a request travels as a moment of the sender's clock, and the
+  recipient judges by it
+  (not in the code yet — HIL-2359).
+- That form is the building leaf's to choose, and it must keep this: the
+  recipient does not carry out a request after its sender's deadline, even
+  when the frame waited to be sent again
+  (not in the code yet — HIL-2359).
+
+The choice depends on how far the clocks of two nodes stand apart on a stand;
+`framework/backend/Cluster/Clock/ClusterClock.php` is what measures it today.
+
+**When a session ends.** What the session did with a message decides the
+outcome:
+
+| What happened to the message | Outcome | Status |
+|---|---|---|
+| it was never handed to any link | `not_delivered` | (not in the code yet — HIL-2355) |
+| it was handed to a link at least once, acknowledged or not, and the recipient gave no outcome | `unknown` | (not in the code yet — HIL-2355) |
+| the recipient accepted it and held it for its mark | `unknown` | (not in the code yet — HIL-2383) |
+| the recipient carried it out and the answer was lost with the session | `unknown`, though the fact is `done` | (not in the code yet — HIL-2359) |
+
+The sign in the first row is sticky. It is "never handed to a link", not "was
+waiting when the session ended": a frame that went out once and was queued
+again is in the second row.
+
+- The request mechanism turns the end of a session into the outcome of every
+  request still open in it
+  (not in the code yet — HIL-2359).
+- A signal to an agent on another node ends in one outcome at its sender by the
+  same table
+  (not in the code yet — HIL-2363).
+- The outcomes of a past session are not reconciled in the next one, even when
+  the start number is the same
+  (not in the code yet — HIL-2359).
+
+One widening of `not_delivered` is left to the leaves that build the session.
+
+- The session may count as never handed over a frame of which no byte was
+  passed to the transport
+  (not in the code yet — HIL-2353).
+- Under live links that count is taken from what the link actually wrote
+  (not in the code yet — HIL-2354).
+- Either way it must keep this — `not_delivered` is given only where the
+  recipient certainly never saw the frame:
+  - when the count is taken from what was passed to the transport
+    (not in the code yet — HIL-2353);
+  - when it is taken from what the link actually wrote
+    (not in the code yet — HIL-2354).
+
+Whether the widening is worth building depends on real traffic: in five seconds
+of silence a small frame has usually left for the kernel's buffer already, and
+only a test that cuts a link after a chosen frame shows how often it has not.
+
+**Refusal reasons.** The list is the framework's and it is closed:
+
+| Reason | When | Status |
+|---|---|---|
+| `no_agent` | there is no agent to hand the message to: no route leads to it, or it was not placed | (not in the code yet — HIL-2362) |
+| `agent_stopped` | the agent has stopped | (not in the code yet — HIL-2362) |
+| `start_refused` | the agent had to be started for the message, and its start was refused or failed | (not in the code yet — HIL-2362) |
+| `hold_full` | the bounded hold the master keeps for a starting agent is full | (not in the code yet — HIL-2362) |
+| `busy`, with `until` | the agent declared a long operation that ends after the message's deadline | (not in the code yet — HIL-2362) |
+| `handler_failed` | the handler threw | (not in the code yet — HIL-2361) |
+
+- When a handler throws, the outcome is `refused` with `handler_failed`, and
+  what the handler wrote before the exception stays written
+  (not in the code yet — HIL-2361).
+
+A project's own reason to say no is not on this list and does not belong
+there: the recipient answers with a signal of its own. A leaf that introduces a
+reason of the framework adds its row here in the same commit.
+
+## What An Agent's Code Sees
+
+Today `AbstractAgent::sendToAgent()` and the other sends return nothing, and an
+agent cannot learn whether its signal was handled.
+
+- A signal type declares its delivery: `confirmed` unless it says otherwise,
+  `unconfirmed` by declaration
+  (not in the code yet — HIL-2364).
+- A signal to a browser — to a user or to a group — declares its class, and the
+  agent gets no outcome for it
+  (not in the code yet — HIL-2364).
+- An agent learns of a success only when it declared a handler for it; it
+  learns of a failure always, and without a handler the failure is a log line
+  in the sender's name
+  (not in the code yet — HIL-2364).
+- Every demo runs on `confirmed` signals, and its chatty signal types are
+  declared `unconfirmed`
+  (not in the code yet — HIL-2365).
+
+Declare a type `unconfirmed` only by the sign of the class without guarantees:
+the next signal replaces a lost one. Log lines and progress are the usual case.
+
+A browser action that nobody can be handed is not refused today: the tab waits
+30 seconds and shows "The action timed out".
+
+- Such an action is refused at once, with a reason the server words
+  (not in the code yet — HIL-2384).
+- On `unknown` the tab is not told that the action was refused
+  (not in the code yet — HIL-2384).
+
+## The Master-Worker Channel
+
+The contract of this page is one for both channels: the same classes, the same
+outcomes, the same reasons. What differs between a master and its workers is
+that there is no session. The connection is the worker's life and is never
+dialed again, so the place of "the session ended" is taken by "the worker
+died".
+
+**Order.** `WorkerClient::sendInTurn()` writes a frame in its turn behind the RT
+writes streamed to the worker before it, and holds a later frame that names the
+same agent behind it. That stays as it is: the mark `after` is not brought to
+this channel.
+
+**The pulse and the allowance.** Today the channel has a pulse in neither
+direction, and a worker that hangs is not noticed.
+
+- The channel has a pulse both ways, and a worker silent for 60 seconds is sent
+  SIGTERM, then SIGKILL 5 seconds later, and is replaced
+  (not in the code yet — HIL-2360).
+- An agent that is about to be silent longer declares the long operation and
+  the moment it ends; inside that time its silence is not counted, and after
+  the declared moment the same 60 seconds run
+  (not in the code yet — HIL-2360).
+- The declaration is explicit, in one place in the code, and open to a
+  monopolistic agent and an ordinary one alike; nothing extends it, because any
+  renewed exchange resets the timer
+  (not in the code yet — HIL-2360).
+
+The numbers are the ones the container watchdog already holds the master to:
+`MasterHeartbeat::STALE_SECONDS` and `MasterHeartbeat::STOP_GRACE_SECONDS`.
+
+**A busy agent.**
+
+- A signal to an agent that is busy under a declaration is held by the master
+  when the declaration ends before the signal's deadline, and is refused at
+  once with `busy` and `until` when it ends later
+  (not in the code yet — HIL-2362).
+
+**A dead worker.**
+
+- A worker reports to its master how each confirmed signal ended in its
+  handler, so the master knows which signals a worker had taken
+  (not in the code yet — HIL-2361).
+- When a worker dies, the signals it had taken end in `unknown`, and those not
+  yet handed to it go to the new instance while their deadline holds
+  (not in the code yet — HIL-2361).
+- Nothing addressed to an agent is dropped in silence on its node: every
+  refusal reaches the sender with its reason
+  (not in the code yet — HIL-2362).
+- The hold a master keeps for a starting agent is bounded, and once it is full
+  a new signal is refused with `hold_full`
+  (not in the code yet — HIL-2362).
+
+That hold ends on a fact — the agent started, or its start failed — and not on
+a clock (HIL-1040). That stays. The death of the worker the start ran on is one
+of those facts: a frame held for that start is answered as a host that went
+down and is not among the frames that go to the new instance, because a start
+that killed one worker would kill the next (HIL-1040).
+
+## A Node And Its Leader
+
+A master does not block —
+[heavy work in the master](../antipatterns/heavy-work-in-master.md) is that
+rule — and no allowance for silence exists for it: its pulse is strict. What
+follows is what a leader may conclude about a node.
+
+- The only verdict on a node is the end of its session: no missing report and
+  no late answer makes a node gone
+  (not in the code yet — HIL-2358).
+- An order to place, stop or restart an agent is a request with an outcome, and
+  the single question the leader asks after sixteen seconds goes away
+  (not in the code yet — HIL-2372).
+- What a node hosts is a state topic, kept by every master that has a session
+  with the node, so a newly elected leader has the picture at once
+  (not in the code yet — HIL-2375).
+- A node that stays silent about what it hosts while its session lives keeps
+  its work: the leader does not place that work a second time
+  (not in the code yet — HIL-2375).
+
+Today a new leader rebuilds the placement picture from the nodes' reports and
+places nothing new until the rebuild ends, and its wait for a linked node's
+report has no deadline. By the owner's decision of 2026-11-29 the leaf that
+was to give that wait a deadline, HIL-2373, is closed as absorbed by HIL-2375:
+with the topic there is no rebuild to wait for.
+
+## Timer Ladder
+
+The timers are read as one ladder: their order, not any single value, is the
+guarantee that the old copy of an agent has stopped before a new one starts.
+
+| Timer | Value | Where it is set | Status |
+|---|---|---|---|
+| link keepalive | 1 s | `CLUSTER_LINK_KEEPALIVE_INTERVAL_MS` | today |
+| silence that closes a link | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
+| end of a session: nothing heard on any link | 5 s | — | (not in the code yet — HIL-2358) |
+| slave self-fence | 6 s | `CLUSTER_SLAVE_WORK_GRACE_MS` | today |
+| failover grace | 8 s | `CLUSTER_FAILOVER_GRACE_MS` | today |
+| agents moved: end of the session plus the failover grace | 13 s | — | (not in the code yet — HIL-2358) |
+| election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
+| leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
+| deadline of a request, by default | 30 s | — | (not in the code yet — HIL-2359) |
+| worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | — | (not in the code yet — HIL-2360) |
+| placement acknowledgment | 16 s | `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` | today |
+
+The values are the defaults of `framework/backend/Environment/EnvCatalogStub.php`;
+the names are documented in `framework/backend/Constants/EnvConstants.php`.
+
+- The order the ladder keeps: a session ends at 5 s, before a slave fences
+  itself at 6 s, before the leader moves the node's agents at 13 s
+  (not in the code yet — HIL-2358).
+- The placement acknowledgment leaves the ladder when a placement order
+  becomes a request
+  (not in the code yet — HIL-2372).
+
+A timer added to the transport takes its row in this table, and a value that
+changes is checked against its neighbors.
+
+## What The Transport Does Not Promise
+
+Do not build on any of the following; no leaf of the two epics builds it.
+
+- **No exactly-once from end to end.** A recipient that died after it took a
+  message leaves `unknown`, and a sender that sends again after `unknown` may
+  run the work twice.
+- **Nothing survives the sender's restart.** A session lives in the memory of
+  a process. An obligation that must outlive a restart of its sender is stored
+  in the database by its owner.
+- **Order holds only inside one session and one lane.** Two frames in
+  different lanes, or on the two sides of a session's end, arrive in no
+  promised order.
+- **A browser action carried out with its answer lost** still shows "timed
+  out" in the tab.
+- **The order of writes to one database row from two nodes** is outside both
+  epics.
+- **A frame has no ceiling below its receiver's 1 GiB read buffer.** A heavy
+  control frame — an HTTP reply, a fan-out to clients, a snapshot of
+  connections, a DB sync — delays the frames behind it in its lane, as it does
+  today; [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) keeps it open.
+
+## Delivery Class Of Every Message
+
+Two tables give every message type its class: one for the channel between
+nodes, one for the channel between a master and its workers. A new type gets
+its row in the same commit that adds it.
+
+The table of the channel between nodes has a row per frame type, and
+`peer_signal` has two — the ordinary signal and the portion of an upload. Its
+columns:
+
+- **Type** — the name on the wire, the type's `MESSAGE_TYPE`.
+- **Today** — what happens to a lost frame of the type in today's code, in one
+  phrase.
+- **Class** — its delivery class.
+- **Lane** — `control` or `data`.
+- **`after`** — whether the frame carries the mark.
+- **Order group** — `agent`, `placement` or none.
+- **Built by** — the leaf that gives the type its class in the code.
+
+How a row is read:
+
+- A row whose **Built by** says *today* names a class the code already keeps
+  for the type. A row with a marker states what the named leaf builds, and a
+  row with two markers has two builders.
+- The class, lane, mark and group of a row are declared on the type itself
+  (not in the code yet — HIL-2352).
+- The **Lane** column holds once control has a lane of its own
+  (not in the code yet — HIL-2382).
+- The **`after`** and **Order group** columns hold once the mark replaces
+  today's list; a type that names a group and carries no mark is never held by
+  itself, it waits behind a held frame of its group
+  (not in the code yet — HIL-2383).
+- `peer_signal`, `peer_client_signal` and `peer_client_fanout` only carry a
+  signal and have the class of the signal they carry
+  (not in the code yet — HIL-2364).
+- The handshake and the keepalive of a link stay below the session, which
+  numbers none of their frames and carries none of them over to another link
+  (not in the code yet — HIL-2354).
+
+Today the order behind RT writes is two lists in `PeerLink`:
+`readsBehindRtWrites()` names the twelve types that wait — the nine of the
+**`after`** column and `peer_placement_query`, `peer_placement_release`,
+`peer_placement_verdict` — and `agentIdOf()` names the seven whose frames about
+one agent keep their order: the ordinary `peer_signal`, `peer_agent_status`,
+`peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
+`peer_rt_claim_refused` and `peer_placement_verdict`. A stop also follows the
+queries and releases that still wait.
+
+| Type | Today | Class | Lane | `after` | Order group | Built by |
+|---|---|---|---|---|---|---|
+| **Link** | | | | | | |
+| `peer_hello` | the handshake stalls, 5 s of silence closes the link, and it is dialed again | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_welcome` | as `peer_hello` | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_ready` | as `peer_hello`, and the old link stays the working one | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
+| `peer_ready_ack` | the acceptor may have switched links already; if the new link then dies, the node is marked offline and dialed again | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
+| `peer_drain` | the held successor is released when the old link closes, within 5 s; what the old link had not written is discarded | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
+| **Election** | | | | | | |
+| `peer_request_vote` | the candidate campaigns again after its timeout of 1.5–3 s | `unguaranteed` | `control` | no | — | today |
+| `peer_vote_reply` | as `peer_request_vote` | `unguaranteed` | `control` | no | — | today |
+| `peer_heartbeat` | the next heartbeat follows 0.5 s later | `unguaranteed` | `control` | no | — | today |
+| **Clock** | | | | | | |
+| `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
+| `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
+| **Membership** | | | | | | |
+| `peer_roster` | sent again by the next handshake of the pair | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
+| `peer_announce` | never sent again; the roster of the next handshake carries the same facts | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
+| `peer_node_leaving` | the close of the link marks the node offline anyway; only the quick hand-over to the named successor is lost | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
+| `peer_placement_release` | lost with a replaced link, the node keeps answering to a leader that leads no more until a new leader queries it | `state` — membership and leader | `control` | no | `placement` | (not in the code yet — HIL-2374) |
+| **Placement** | | | | | | |
+| `peer_place_agent` | the leader asks the node once after 16 s what it hosts, and places the agent again | `request` | `control` | yes | `agent`, `placement` | (not in the code yet — HIL-2372) |
+| `peer_stop_agent` | the leader sends the stop once more after 16 s, and again when the node rejoins | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
+| `peer_agent_restart` | the caller's wait runs out, the restart may or may not have happened, and the operator runs it again | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
+| `peer_agent_status` | an answer to an order is found by the leader's one question after 16 s; a report that an agent stopped by itself is not, and the leader keeps it as started | `request` — the outcome of an order; an agent's own stop moves into the topic of what a node hosts | `control` | yes | `agent` | the outcome (not in the code yet — HIL-2372); the topic (not in the code yet — HIL-2375) |
+| `peer_placement_query` | asked again only when the node rejoins or the leader changes; on a live link nothing repeats it | `request`, until it leaves | `control` | no | `placement` | leaves with the topic of what a node hosts (not in the code yet — HIL-2375) |
+| `peer_placement_report` | as `peer_placement_query`: the leader's wait for it has no deadline | `state` — what a node hosts | `control` | yes | — | (not in the code yet — HIL-2375) |
+| `peer_placement_view` | the node routes by a stale picture until the picture changes again or the link is dialed anew | `state` — the placement picture | `control` | no | — | (not in the code yet — HIL-2375) |
+| `peer_placement_request` | asked again after 5 s while a signal is held for the agent | `request`, by a mechanism of its own | `control` | no | `agent` | today |
+| `peer_placement_verdict` | as `peer_placement_request`: the asker asks again | `request`, by a mechanism of its own | `control` | no | `agent` | today |
+| **Signals, replies, connections and uploads** | | | | | | |
+| `peer_signal` | the handler never runs and the sender is not told; a browser action shows "The action timed out" after 30 s | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | the outcome across nodes (not in the code yet — HIL-2363); the signal's delivery (not in the code yet — HIL-2364) |
+| `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_client_signal` | the browser never gets it: the answer to an action shows as a timeout though the action ran, a push is gone | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
+| `peer_client_fanout` | the browsers on that node miss the broadcast for good | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
+| `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | (not in the code yet — HIL-2355) |
+| `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | (not in the code yet — HIL-2355) |
+| `peer_connections_snapshot` | the receiver lacks the node's connections until the next handshake | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
+| `peer_connections_delta` | as `peer_connections_snapshot` | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
+| `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
+| `peer_group_leave_all` | that node keeps the connection in the previous person's groups and keeps sending it their fan-outs | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
+| `peer_page_access_reassess` | pages on that node keep showing what the person may no longer see until something else re-decides them | `state` — part of browser connections | `control` | yes | — | (not in the code yet — HIL-2385) |
+| `peer_upload_reserve` | lost only with its link: the upload is interrupted and the browser is told | `request`, correlated by the upload itself | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_upload_granted` | the sender waits with no clock until the link closes, and the upload is then interrupted | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_upload_accepted` | the transfer is settled anyway when the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_upload_release` | the receiver holds the capacity until the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| **RT** | | | | | | |
+| `peer_rt_sync_stream` | an operation lost with its link is not replayed: the receiver marks the origin's rows stale, and the next handshake hands snapshots over | `reliable`, by the stream's own positions and answers | `data` | no | — | (not in the code yet — HIL-2356) |
+| `peer_rt_snapshot_query` | rows of unowned collections stay missing until the next handshake | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
+| `peer_rt_snapshot_request` | the collection is not asked again on this link; its hold and its stale mark stay | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
+| `peer_rt_replica_offer` | the rows stay missing until the next query | `state` — what a node reads | `control`, or `data` | yes in `control` | — | (not in the code yet — HIL-2377); the choice of mark or data lane (not in the code yet — HIL-2383) |
+| `peer_rt_claims` | the leader's map of claims is stale for that node until its next report | `state` — claims to RT state | `control` | yes | — | (not in the code yet — HIL-2376) |
+| `peer_rt_claims_query` | a new leader's map lacks that node until its next report | `state` — claims to RT state | `control` | no | — | (not in the code yet — HIL-2376) |
+| `peer_rt_claim_refused` | the agent that lost keeps writing as a second owner until its next report | `state` — claims to RT state | `control` | yes | `agent` | (not in the code yet — HIL-2376) |
+| **Source interest** | | | | | | |
+| `peer_source_interest` | peers send this node no changes of the new collections, and its copy waits, until the link closes or is replaced | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
+| `peer_source_interest_answered` | the copy stays awaited, and its workers get no first snapshot while the link lives | `state` — what a node reads | `control` | yes | — | (not in the code yet — HIL-2377) |
+| **DB** | | | | | | |
+| `peer_db_sync` | the cached row stays stale until the next handshake, a re-hydrate, or a later change of the same row | `reliable`; a new session re-reads the copies | `control` | no | — | (not in the code yet — HIL-2355); the re-read at the start of a session (not in the code yet — HIL-2378) |
+| `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
+| `peer_db_rehydrated` | as `peer_db_rehydrate` | `request`, with a deadline of its own | `control` | no | — | today |
+| **Freeze** | | | | | | |
+| `peer_protected_mode_enable` | no freeze starts, and the initiator gives up at its own deadline | `request` | `control` | no | — | (not in the code yet — HIL-2381) |
+| `peer_protected_mode_disable` | the freeze stays until the watchdog's alert, 600 s later, brings a person | `request` | `control` | no | — | (not in the code yet — HIL-2381) |
+| `peer_protected_mode_ready` | the operation never starts, and the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
+| `peer_protected_mode_refused` | the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
+| `peer_protected_mode_quiesce` | the round never closes; only the initiator's deadline ends it | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_window` | the round stays open | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_quiesced` | as `peer_protected_mode_quiesce` | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_settled` | the follower stays in its activating phase, still frozen | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_lift` | a follower master stays frozen and nothing reports it; a slave is repaired when it reconnects | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_sync` | the slave stays on its old target; an alert after 30 s, a repair when it reconnects | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_synced` | as `peer_protected_mode_sync` | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
+| `peer_protected_mode_verify` | the follower stays stopped, and the round that closes the window never closes on it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_progress` | the next mark of progress replaces it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_admit` | the verifier is not admitted on that node | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_circle` | that node does not know the circle of verifiers | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_refreeze` | the window never closes, and the operator's command times out | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_node_report` | the next report follows within 5 s | `unguaranteed` | `control` | no | — | today |
+
+Why a row stands as it does, where the row itself does not say:
+
+- **The mark follows a read of RT at the receiver.** A signal is handled by an
+  agent that reads what the sender wrote before it. Told that an agent
+  stopped, or that a node hosts less, the leader places the agent anew — so
+  `peer_agent_status` and `peer_placement_report` are not read ahead of that
+  node's writes. `peer_place_agent` starts an instance that reads and writes
+  the rows its predecessor wrote on the sending node. The leader drops a claim
+  a node no longer reports, so `peer_rt_claims` is read behind the node's
+  writes. The caller of a command acts on `peer_command_reply`, so what the
+  answering agent wrote before it is applied first. Workers
+  re-decide `peer_page_access_reassess` against their RT copy, where who is
+  behind a connection is a row. A node takes `peer_source_interest_answered`
+  as the word that every snapshot it is owed is already ahead of it.
+- **Three types of today's list read no RT.** `peer_placement_query` and
+  `peer_placement_release` need their place among the orders of the same
+  leader, not among writes: absence in a report judges an order only when the
+  query follows that order, and a release that overtook an earlier order would
+  see that order restore the authority it ended. `peer_placement_verdict`
+  writes a routing hint or refuses the signals
+  held for an agent, and needs its place among the frames that name that
+  agent.
+- **A stop and a restart carry no mark and name both groups.** Neither is read
+  against a write, and neither may overtake a frame that names the same agent
+  or an earlier order of the same leader.
+- **`peer_placement_report` and `peer_rt_claims` name no group.** They travel
+  from a node to its leader; the group `placement` orders what a leader sends.
+- **`peer_command_reply` names no group**: it answers a console's caller, not
+  an agent.
+- **`peer_agent_status` has two builders** because it does two things today:
+  it answers an order, and it reports a stop nobody ordered. The first becomes
+  the outcome of the request; the second cannot be a request's outcome and
+  becomes part of what the node hosts.
+- **`peer_rt_sync_stream` and the upload family are `reliable` without session
+  numbers**: each is an ordered stream that keeps a count of its own.
+- **`peer_db_sync` is `reliable`, not a topic**: the base of a cached row is
+  the database, and a node that may have missed a change reads the row again.
+- **`peer_placement_request` with `peer_placement_verdict`, and
+  `peer_db_rehydrate` with `peer_db_rehydrated`**, keep the request mechanisms
+  they have; [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) lists them.
+
+The table of the master-worker channel has a row per message type of the
+factory in `framework/backend/Socket/Worker/WorkerDTO.php`, grouped by what the
+messages are for. Its columns are **Type**, **Today**, **Class** and
+**Built by**: the channel has one lane, and its order is
+`WorkerClient::sendInTurn()`.
+
+How a row is read:
+
+- A row whose **Built by** says *today* names a class the code already keeps
+  for the type, as in the table of the channel between nodes.
+- The class of a row is declared on the message type itself
+  (not in the code yet — HIL-2352).
+
+On the master-worker channel `reliable` means: in order, for as long as the
+worker lives. There is no session to resume, and the death of the worker ends
+in the outcomes of [The Master-Worker Channel](#the-master-worker-channel).
+
+A message of this channel is lost in two ways only: together with the worker's
+connection, or dropped by its receiver. **Today** says what follows.
+
+| Type | Today | Class | Built by |
+|---|---|---|---|
+| **Registration** | | | |
+| `worker_register` | a worker that has not registered within 10 s is closed and replaced | `unguaranteed` — the connection's own first exchange | today |
+| `worker_registered` | lost only with the connection; the worker keeps no deadline for it | `unguaranteed` — the connection's own first exchange | today |
+| **Lifecycle orders, master to worker** | | | |
+| `agent_start` | lost only with the worker; an order the worker ignores, because the agent is already there, leaves the master waiting for a report with no deadline | `request` — its outcome is `agent_started` or `agent_start_failed` | its deadline, through the pulse (not in the code yet — HIL-2360); its refusal with a reason (not in the code yet — HIL-2362) |
+| `agent_stop` | lost only with the worker, whose agents are gone with it; a stop for an agent the worker does not have gets no report | `request` — its outcome is `agent_stopped` | its deadline, through the pulse (not in the code yet — HIL-2360); its refusal with a reason (not in the code yet — HIL-2362) |
+| **Lifecycle outcomes, worker to master** | | | |
+| `agent_started` | lost with the worker: the agent is forgotten, and the frames held for it are refused | `request` — the outcome of `agent_start` | today |
+| `agent_start_failed` | as `agent_started` | `request` — the outcome of `agent_start` | today |
+| `agent_stopped` | lost with the worker: the master records the agent as died with its worker, not as stopped | `request` — the outcome of `agent_stop` | today |
+| `rt_source_registered` | lost with the worker: the master releases the worker's RT sources by itself | `reliable` | today |
+| `rt_source_released` | as `rt_source_registered` | `reliable` | today |
+| **Signals to agents, master to worker** | | | |
+| `daemon_agent_message` | lost with the worker in silence; a message for an agent the worker no longer has leaves a line in the worker's log | of the signal: `request` when `confirmed`, ended by the handler's report; `unguaranteed` when `unconfirmed` | the handler's report (not in the code yet — HIL-2361); the signal's delivery (not in the code yet — HIL-2364) |
+| `protected_mode_ready` | the agent that asked for the freeze waits out its own deadline | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
+| `protected_mode_refused` | as `protected_mode_ready` | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
+| **Signals from agents, worker to master** | | | |
+| `agent_message` | lost with the worker process, and nobody is told: what its agents queued and the worker had not written is gone | `reliable`; the outcome of the signal it carries returns to the agent | the outcome (not in the code yet — HIL-2364) |
+| `group_join` | lost with the worker process | `reliable` | today |
+| `group_leave_all` | lost with the worker process; the master also sends it on to its other workers | `reliable` | today |
+| `page_access_reassess_user` | lost with the worker process; the master also sends it on to every worker | `reliable` | today |
+| `page_access_reassess_connections` | as `page_access_reassess_user` | `reliable` | today |
+| `worker_agent_restart_request` | lost with the worker process | `reliable` | today |
+| `worker_protected_mode_enable` | lost with the worker process; a master with no freeze switch ignores it | `request` | (not in the code yet — HIL-2381) |
+| `worker_protected_mode_disable` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2381) |
+| `worker_protected_mode_verify` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| `worker_protected_mode_progress` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| `worker_protected_mode_pass` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| `worker_protected_mode_circle` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| `worker_protected_mode_refreeze` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| **Fan-outs, master to every worker** | | | |
+| `daemon_worker_signal` | a worker that is not there does not get it | `reliable` | today |
+| `db_re_read` | a worker that is not there does not get it, and one that starts later reads the database afresh | `reliable` | today |
+| **RT stream** | | | |
+| `rt_sync_stream` | an operation refused on the worker is repaired by a snapshot; one refused on the master leaves the row held there until the worker is replaced | `reliable`, by the stream's own positions and answers | today |
+| `rt_staleness` | lost only with the worker; its replacement starts from whole snapshots | `reliable` | today |
+| `rt_snapshot_request` | lost only with the worker; one request per collection is outstanding at a time | `reliable` | today |
+| **DB sync** | | | |
+| `db_sync_created` | lost only with the worker; its replacement reads the database afresh | `reliable` | today |
+| `db_sync_updated` | as `db_sync_created` | `reliable` | today |
+| `db_sync_deleted` | as `db_sync_created` | `reliable` | today |
+| `db_sync_cleared` | as `db_sync_created` | `reliable` | today |
+| **Re-hydrate barrier** | | | |
+| `db_rehydrate` | a worker that left is dropped from the barrier, which closes after 30 s | `request`, with a deadline of its own | today |
+| `db_rehydrated` | as `db_rehydrate` | `request`, with a deadline of its own | today |
+| `db_rehydrate_complete` | a lost verdict leaves a line in the log, and the restore never finishes for that agent | `request`, with a deadline of its own | today |
+| **Source interest** | | | |
+| `source_interest` | lost only with the worker; the whole interest is sent again on every change and by every new worker | `request`, by a mechanism of its own | today |
+| `db_interest_ready` | what waits for it gives up after the worker's 5 s: an agent's start fails, or a page is judged without the state | `request`, by a mechanism of its own | today |
+| **Settings and receipts, worker to master** | | | |
+| `worker_log_write_level` | sent again at the next registration or change | `reliable` | today |
+| `worker_protected_mode_settings` | as `worker_log_write_level` | `reliable` | today |
+| `worker_delivery_settings` | as `worker_log_write_level` | `reliable` | today |
+| `worker_upload_settings` | as `worker_log_write_level` | `reliable` | today |
+| `worker_upload_consumed` | lost with the worker: the master releases the reservations once the process has exited | `reliable` | today |
+| **Test probes, outside production** | | | |
+| `test_orm_forget` | a worker that is gone has its waiters refused by the test's door | `request`, in tests only | today |
+| `test_orm_forgotten` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_cron_fire` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_cron_fired` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_cron_schedule` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_cron_schedule_result` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_account_operation_probe` | as `test_orm_forget` | `request`, in tests only | today |
+| `test_account_operation_probed` | as `test_orm_forget` | `request`, in tests only | today |
+
+## Gaps No Leaf Closes Yet
+
+Known, and addressed to no leaf. A leaf that takes one of these moves it out of
+this section and marks it.
+
+- **`peer_clock_probe` has no deadline.** A series of clock exchanges whose
+  reply was lost stands until the next thing that starts one — a leader's
+  election, a node joining, the daily run. It is a diagnostic, so nothing
+  breaks; the reading is simply missing until then.
+- **A heavy control frame holds back its lane.** A link queues a frame of any
+  size: what does not fit its 8 MiB write buffer
+  (`PeerLink::MAX_WRITE_BUFFER_BYTES`) waits and is handed over in portions.
+  The only ceiling is on the receiving side: a frame that grows the read buffer
+  past `SocketConstants::MAX_READ_BUFFER_SIZE` (1 GiB) closes the link
+  (`AbstractSocket::extractCompleteJsonMessage()`).
+- **Two exchanges keep request mechanisms of their own**, each with its
+  deadline: `peer_placement_request` with `peer_placement_verdict`, and
+  `peer_db_rehydrate` with `peer_db_rehydrated`. Both are candidates for the
+  simplification pass of HIL-2371, which proposes and does not promise.
+
+## Related
+
+- [daemon-lifecycle.md](daemon-lifecycle.md) — the cluster as the master runs
+  it: trust on the peer channel, the consensus coordinator, node health and
+  failover, the self-fence.
+- [event-loop.md](event-loop.md) — the loop that reads and writes every link,
+  its read budget and what blocks it.
+- [worker-lifecycle.md](worker-lifecycle.md) — the worker's side of the
+  master-worker channel and the messages it takes from the daemon.
+- [agent-lifecycle.md](agent-lifecycle.md) — how an agent sends a signal and
+  where its handlers are declared.
+- [truth-source.md](truth-source.md) — who owns a fact; a state topic carries
+  the owner's copy and nobody else's.
+- [rule-authoring.md](../rule-authoring.md) — the marker this page ends its
+  unbuilt sentences with, and who clears it.

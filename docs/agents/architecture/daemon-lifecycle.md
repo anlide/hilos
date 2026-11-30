@@ -381,6 +381,10 @@ failing `onBecameSingletonHost()` the same way and still marks the start done.
 
 ## Node lifecycle & role-based onTick
 
+The link two nodes share — the session every peer frame rides, when it ends, and
+what a leader may conclude about a node — is specified in
+[transport.md](transport.md#the-node-session).
+
 The daemon does not call a single `onTick()`. Each actual guarded pass resolves
 the local node's **lifecycle phase** and calls its hook once
 (`dispatchRoleTick()` → `runPhaseTick()`), regardless of what woke the pass:
@@ -675,7 +679,7 @@ serves both sides. The check stands before the link remembers the peer or tells 
 server about it; a mismatch drops the link through the same branch as an incompatible
 protocol version (`Peer link dropped: …`), and the registry is not touched. Addresses are
 not a basis for trust (they churn, HIL-343), and neither are pinned fingerprints (the
-membership is not known in advance, HIL-346). The role is not in the certificate: who may
+membership is not known in advance, HIL-1244). The role is not in the certificate: who may
 be a master is still `CLUSTER_MASTER_SET`, by name.
 
 **Two environment values**, both required when `CLUSTER_ENABLED` is true:
@@ -1258,7 +1262,7 @@ Placement is resource accounting, not a pick by labels and head count.
   checks complete replicas before leader death, inheritance through re-election and quorum
   loss, and automatic start when slots return. Both restore the original full stand.
 - **Not here.** Moving running agents when a node appears or capacity
-  frees — HIL-443; drain — HIL-444.
+  frees, and draining a node — HIL-1244.
 
 ## Why placed work does not run (HIL-447)
 
@@ -1409,6 +1413,11 @@ survivors keep working under the new leader.
   called off: leader '<new>' took over this node's placements from '<old>'`).
 
 ## Node health and failover (HIL-183)
+
+What a leader may conclude about a silent node, and the timers whose order keeps an
+old copy of an agent stopped before a new one starts, are specified in
+[transport.md](transport.md#a-node-and-its-leader) and its
+[timer ladder](transport.md#timer-ladder).
 
 Detection and failover for a node that goes down — including a hung-but-connected node the
 ordinary socket close never catches — built on the registry (HIL-177), peer transport

@@ -18,7 +18,9 @@ description: >
   everything that belongs to the one instance it answers for — and you are
   choosing the width of its claim. Use it when declaring or auditing
   MAX_IDLE_SLEEP_SECONDS and the inherited hooks, traits, timers, retries, or
-  queues that bound an agent's worker idle wait.
+  queues that bound an agent's worker idle wait. Use it too when learning how a
+  signal the agent sent ended, or declaring a long operation so the worker is
+  not replaced for silence.
 ---
 
 # Hilos Agent System
@@ -31,6 +33,10 @@ Use this skill for agent business logic and registration work. Start by reading 
 - Writing or reviewing `onTick()`, or auditing a longer worker idle wait:
   `docs/agents/agent-system/ontick-rule.md`
 - Truth sources, shared state, long operations: `docs/agents/agent-system/monopolistic-agent.md`
+- Learning how a signal the agent sent ended, or declaring a long operation so
+  the worker is not replaced for silence:
+  `docs/agents/architecture/transport.md#what-an-agents-code-sees` and
+  `docs/agents/architecture/transport.md#the-master-worker-channel`
 - Work spread over several ticks — what the screen sees meanwhile and what a new attempt does after a failure: `docs/agents/signals/work-in-portions.md`
 - Declaring what an agent owns and what it reads, the operations a claim
   carries, and its width — the whole collection, named keys, or one set of the

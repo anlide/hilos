@@ -352,9 +352,12 @@ statement about one library's set, not a database fact, and it is addressed to t
 one agent that owns that set. The signal is chosen because an agent signal already
 has a cross-node path: `SignalRouter::applyPlacement()` rewrites a destination that
 resolves to another node into a remote one, and `PeerServer::sendSignalToNode()`
-carries it. Delivery there is best-effort by construction — an unlinked node is
-dropped and logged — which is a property the implementing leaf inherits rather than
-one it may assume away.
+carries it. Today a signal for a node that is not linked is dropped and logged. The
+class of that signal is listed in
+[Delivery Class Of Every Message](transport.md#delivery-class-of-every-message). Its
+sender is owed one outcome across nodes, by the table in
+[The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
+(not in the code yet — HIL-2363).
 
 **Cross-node database sync exists as of HIL-670**, and it is a different mechanism
 answering a different question: the four DB sync facts a worker raises after a write
@@ -584,7 +587,7 @@ brought to the rule.
 | iteration without a declared complete set | `CollectionNotFullyLoadedException`, naming the collection |
 | no holder — quorum lost, or the library is between nodes | the list answers `SignalConstants::SUBSCRIPTION_PAGE_ERROR`; reads by key keep working, because they never needed the holder |
 | the holder's node dies | the existing failover re-places it (HIL-183); the new instance calls `preloadAll()` again |
-| rebalance | a library is not moved: a truth source is not relocatable (HIL-443) |
+| rebalance | a library is not moved: a truth source is not relocatable (HIL-1244) |
 
 **An empty list where the holder is missing is forbidden.** `[]` is a statement
 about the data — "there are no rows" — and a caller cannot tell it from "nobody
@@ -664,14 +667,20 @@ invisible until a second node exists. Three are now closed; the third is not.
    database, and a read fetches it. Which is exactly why a library's set, declared
    full by `preloadAll()`, is the copy that must take it.
 
-   **A missed frame.** Delivery is best-effort, so a node that could not be reached
-   simply did not get the fact. It does not work out what it missed: on every
-   completed peer handshake it stops believing its database rows altogether and
-   re-reads them — the master its own, the workers through `db_re_read`. A lazy
-   collection forgets and fetches on next access; an eager one, and one declared
-   full, reloads at once. The price is named and accepted: a burst of queries after
-   every reconnect, including a pointless one for a brand new node that missed
-   nothing.
+   **A missed frame.** Today a node that could not be reached simply did not get
+   the fact. It does not work out what it missed: on every completed peer
+   handshake it stops believing its database rows altogether and re-reads them —
+   the master its own, the workers through `db_re_read`. A lazy collection forgets
+   and fetches on next access; an eager one, and one declared full, reloads at
+   once. The price is named and accepted: a burst of queries after every
+   reconnect, including a pointless one for a brand new node that missed nothing.
+
+   - Inside one [node session](transport.md#the-node-session) the fact is not
+     lost: a link dialed after a cut carries what was not acknowledged
+     (not in the code yet — HIL-2354).
+   - The re-read happens when a session starts, not on every completed handshake,
+     so a link dialed again inside a live session costs no queries
+     (not in the code yet — HIL-2378).
 4. **An agent could not answer a client attached to another node — closed by
    HIL-668.** The one peer frame that carried a signal was addressed to an agent
    (`PeerServer::sendSignalToNode()`), while the reply to a browser was local, and
@@ -689,8 +698,13 @@ invisible until a second node exists. Three are now closed; the third is not.
    logged, exactly as a write to a socket that has already gone is. The one
    exception is a page subscription, where somebody is waiting on an answer: the
    client's node raises the ordinary `subscription_page_error` so the tab stops
-   spinning. Holding and retrying what was in flight to a node that fell over is
-   durable delivery and belongs to HIL-347.
+   spinning.
+
+   - A sender whose signal could not be carried is told one outcome of
+     [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
+     (not in the code yet — HIL-2363).
+   - The framework does not hold or retry what was in flight to a node that fell
+     over, and does not plan to: sending again is the sender's decision.
 
 All four are landed: HIL-667 for the first, HIL-668 for the second and the fourth,
 HIL-670 for the third. The third surfaced while this page was being written and had

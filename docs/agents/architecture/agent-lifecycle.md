@@ -154,8 +154,13 @@ own window. A frame that met an empty address waits on a placement verdict: the
 leader names a node, or it answers that it could not place the agent — a page
 with its subscription error, an operator with a refusal, a push with a log
 line. The wait becomes a start-under-way wait the moment the agent does turn up
-starting here. The hold lives in the master's memory and dies with it: delivery
-across a node that fell over is HIL-347.
+starting here. The hold lives in the master's memory and dies with it. The hold
+is bounded, and a frame that finds it full is refused with its reason, as
+[The Master-Worker Channel](transport.md#the-master-worker-channel) specifies
+(not in the code yet — HIL-2362).
+What the sender is told when the node holding its frame goes away is one outcome
+of [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
+(not in the code yet — HIL-2363).
 
 Having answered the held frames, the master reports the original loss cohort
 and reason on each declared gone channel. `hilos_agents_gone` is declared by the

@@ -140,10 +140,13 @@ host. The master that finishes the restart returns its result by the existing
 `peer_command_reply` path to the held connection. The restart frame requires
 peer protocol version 19; the reply frame keeps its existing shape.
 
-The frame is best effort. If the link to the asking node is gone, the answering node
-logs a WARNING and drops the reply; the caller waits out its own window.
-`peer_command_reply` was added in peer protocol version 14; older nodes are refused
-on handshake.
+Today, if the link to the asking node is gone, the answering node logs a WARNING and
+drops the reply; the caller waits out its own window. `peer_command_reply` was added
+in peer protocol version 14; older nodes are refused on handshake.
+
+`peer_command_reply` is a [reliable](transport.md#four-delivery-classes) frame: a
+reply sent while the link is cut waits in the [node session](transport.md#the-node-session)
+(not in the code yet — HIL-2355).
 
 ## Wiring a command
 

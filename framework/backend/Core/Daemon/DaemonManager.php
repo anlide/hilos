@@ -10380,9 +10380,9 @@ abstract class DaemonManager extends BaseManager implements
      * to be answered on behalf of, and inventing an error for it would put a failure on screen
      * for something the person never asked for.
      *
-     * TODO: signals recently sent to a node that fell over could be held and retried after
-     * failover instead of dropped. That is durable delivery and belongs to the cluster phase
-     * (HIL-347), not here.
+     * A signal that cannot be carried is to end in one outcome at its sender, and the framework
+     * does not send it again on the sender's behalf: docs/agents/architecture/transport.md,
+     * "The Outcome A Sender Is Owed"; HIL-2363 builds it.
      *
      * Protected rather than private so a subclass can observe what this node answers, the same
      * way {@see announceConnectionChanges()} is.
@@ -13478,8 +13478,10 @@ abstract class DaemonManager extends BaseManager implements
      * and an agent nobody can place is dropped with a line and no delivery attempt at all - not
      * even a local one, which is the defect that named {@see UnknownAgentDestination} (HIL-670).
      * The cross-node forward is best-effort: an offline node or a missing peer server drops and
-     * logs, matching the local path that skips when no worker hosts the agent. Durable delivery
-     * to a node that fell over is HIL-347.
+     * logs, matching the local path that skips when no worker hosts the agent. A signal that
+     * cannot be carried is to end in one outcome at its sender, and the framework does not send
+     * it again on the sender's behalf: docs/agents/architecture/transport.md, "The Outcome A
+     * Sender Is Owed"; HIL-2363 builds it.
      *
      * What it deliberately does NOT do is react. It answers no subscription and asks for no
      * placement, because the right reaction differs by caller: the walk owes an answer to a

@@ -21,6 +21,11 @@ rebuilt, including the backup index after placement moves to another node.
 
 ## Message types from daemon
 
+Every message below has its delivery class in
+[transport.md](transport.md#delivery-class-of-every-message), and what the channel
+owes a sender when a worker dies is in
+[The Master-Worker Channel](transport.md#the-master-worker-channel).
+
 | Message | Handler |
 |---|---|
 | `DaemonAgentMessageDTO` | Route signal to target agent |
