@@ -41,11 +41,13 @@ namespace Hilos\Cluster\Peer;
  *      receipts. RT claim refusals carry the deciding term, and peer_client_signal correlates
  *      terminal page recovery with its original delivery (HIL-2273).
  * 32 — hello/welcome carry the sender's start and a new start ends the node's old link as a departure (HIL-2351).
+ * 33 — hello/welcome carry the highest leader term the sender knows. A master takes a higher one, so masters that
+ *      all restarted elect above the term a surviving node took orders from (HIL-2368).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 32;
+    public const int VERSION = 33;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

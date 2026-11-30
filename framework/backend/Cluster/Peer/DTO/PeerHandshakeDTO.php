@@ -16,8 +16,10 @@ use Hilos\Core\Exception\InvalidFormatException;
  *
  * Both carry the sender's self-declared identity (id, name, role, capabilities,
  * advertised address), the protocol version, the sender's markers ({@see PeerMarkers}),
- * and the sender's start. The start has one value per master process so a peer can
- * tell a restart from a second link. The concrete classes supply the message type.
+ * the sender's start, and the highest leader term the sender knows. The start has one
+ * value per master process so a peer can tell a restart from a second link. The term lets
+ * masters that all restarted elect above the term a surviving node took orders from.
+ * The concrete classes supply the message type.
  */
 abstract class PeerHandshakeDTO extends PeerDTO
 {
@@ -45,6 +47,9 @@ abstract class PeerHandshakeDTO extends PeerDTO
     /** @var string Payload key: sender's master process start */
     public const string FIELD_START = 'start';
 
+    /** @var string Payload key: highest leader term known to the sender */
+    public const string FIELD_KNOWN_TERM = 'knownTerm';
+
     /**
      * @param int $protocolVersion Sender peer wire-protocol version
      * @param string $nodeId Sender self-declared node id
@@ -54,6 +59,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
      * @param string $start Sender's master process start
      * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
+     * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
      */
     public function __construct(
         public readonly int $protocolVersion,
@@ -64,6 +70,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
         public readonly array $markers,
         public readonly string $start,
         public readonly ?PeerAddress $address = null,
+        public readonly int $knownTerm = 0,
     ) {
     }
 
@@ -84,6 +91,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             self::FIELD_ADDRESS => $this->address?->toString(),
             self::FIELD_MARKERS => $this->markers,
             self::FIELD_START => $this->start,
+            self::FIELD_KNOWN_TERM => $this->knownTerm,
         ];
     }
 
@@ -94,14 +102,14 @@ abstract class PeerHandshakeDTO extends PeerDTO
      * re-thrown as the one exception this transport speaks - {@see PeerLink} drops
      * the link on it and on nothing else. What stays a check of its own is what the
      * helpers cannot answer: a blank id, name, or start, a role outside {@see NodeRole},
-     * and a marker whose kind or value is not a non-empty string. The advertised
+     * a negative known term, and a marker whose kind or value is not a non-empty string. The advertised
      * address is the only optional field. The writer uses null for an unadvertised
      * address and an empty map when the sender has no markers.
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored handshake frame
-     * @throws PeerTransportException When a field is missing, the node id, name, or start is blank, the role is invalid
-     *                                or a marker is malformed
+     * @throws PeerTransportException When a field is missing or mistyped, the node id, name, or start is blank,
+     *                                the role is invalid, the known term is negative, or a marker is malformed
      */
     public static function fromArray(array $data): static
     {
@@ -114,6 +122,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             $address = self::optionalString($data, self::FIELD_ADDRESS);
             $markers = self::requireArray($data, self::FIELD_MARKERS);
             $start = trim(self::requireString($data, self::FIELD_START));
+            $knownTerm = self::requireInt($data, self::FIELD_KNOWN_TERM);
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException('Peer handshake is malformed: ' . $exception->getMessage(), 0, $exception);
         }
@@ -126,6 +135,9 @@ abstract class PeerHandshakeDTO extends PeerDTO
         }
         if ($start === '') {
             throw new PeerTransportException('Peer handshake is missing the start');
+        }
+        if ($knownTerm < 0) {
+            throw new PeerTransportException('Peer handshake carries a negative known term');
         }
 
         $role = NodeRole::tryFrom($roleValue);
@@ -148,6 +160,7 @@ abstract class PeerHandshakeDTO extends PeerDTO
             markers: $markers,
             start: $start,
             address: $address === null ? null : PeerAddress::fromString($address),
+            knownTerm: $knownTerm,
         );
     }
 }

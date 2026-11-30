@@ -37,8 +37,13 @@ use Hilos\Utils\Logger;
  * that cannot see a quorum steps down (so an isolated minority never keeps leading).
  * What it drops: no replicated log or state machine, and no vote log-recency check.
  * Term is monotonic and in-memory only; on restart it resets and is re-learned from
- * the first heartbeat or request-vote the node sees. Candidacy is gated on a live
- * quorum, so an isolated minority never inflates the term.
+ * the first heartbeat or request-vote the node sees, or from the highest term a newly
+ * linked node names in its handshake ({@see noteTermSeen()}). A node that outlived every
+ * master keeps the next election above the term it took orders from (HIL-2368).
+ * Candidacy is gated on a live quorum, so an isolated minority never inflates the term.
+ * The last representable term ends candidacy. A node in that term can still follow
+ * a leader and grant votes. Advancing one term per election cannot reach this limit
+ * in practice. A corrupt term named by a peer can bring a node to the limit.
  */
 final class ClusterCoordinator implements Leadership, ConsensusInspection
 {
@@ -445,6 +450,23 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
+     * Raises the election term floor from a peer's handshake, including a slave's.
+     * The announced term only sets a floor and conveys no vote or leadership.
+     *
+     * @param int $term Highest term the peer knows
+     * @param string $fromNodeId Id of the peer reporting the term
+     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     */
+    public function noteTermSeen(int $term, string $fromNodeId): void
+    {
+        if ($term <= $this->currentTerm) {
+            return;
+        }
+
+        $this->stepDownToFollower($term, $fromNodeId);
+    }
+
+    /**
      * Fast-path leader-loss signal from the transport when a peer link drops.
      *
      * The membership registry marks a dropped peer offline instantly, well before
@@ -660,12 +682,25 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * A single-master set (quorum of one) elects the node immediately from its own
      * vote; otherwise it awaits replies. A reason left by a path that forced the
      * timer wins over the caller's own, and is spent here.
+     * At the last representable term (PHP_INT_MAX), the node logs the refusal,
+     * sets its role to follower in that term, keeps any vote it granted in that
+     * term, and starts a fresh election timeout.
      *
      * @param float $now Current process-clock seconds
      * @param string $reason Why this election starts when no forcing path left a reason of its own
      */
     private function startElection(float $now, string $reason): void
     {
+        if ($this->currentTerm === PHP_INT_MAX) {
+            Logger::error("Consensus: candidacy refused in term {$this->currentTerm}: no higher term exists");
+            $this->role = ConsensusRole::Follower;
+            $this->votesReceived = [];
+            $this->pendingElectionReason = null;
+            $this->electionDeadline = $now + $this->randomElectionTimeout();
+            $this->readinessWake?->__invoke();
+            return;
+        }
+
         $previousTerm = $this->currentTerm;
         $this->currentTerm++;
         Logger::info("Consensus: becoming candidate in term {$this->currentTerm} (was {$previousTerm}): "

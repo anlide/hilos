@@ -1668,6 +1668,25 @@ final class ClusterPlacementTest extends TestCase
         ], $this->selfFenceLines($logFile));
     }
 
+    public function testHighestKnownTermSurvivesAuthorityReleaseAndAdvancesOnPromotion(): void
+    {
+        $mesh = new FakePlacementMesh(['slave' => [self::SLOTS]], linked: ['leader']);
+        $executor = new FakePlacementExecutor(workerId: 5);
+        $placement = new ClusterPlacement('slave', $mesh, $executor);
+        $now = 1000.0;
+
+        $this->assertSame(0, $placement->highestKnownTerm());
+
+        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', '9', new PlacementId('leader', 5, 1)));
+        $this->assertSame(5, $placement->highestKnownTerm());
+
+        $placement->onPlacementRelease('leader', $now);
+        $this->assertSame(5, $placement->highestKnownTerm());
+
+        $placement->onBecameLeader($now, 7);
+        $this->assertSame(7, $placement->highestKnownTerm());
+    }
+
     /**
      * After a rebuild, only losing the new owner of the placement picture arms the fence.
      */

@@ -932,10 +932,20 @@ replicated log or state machine.
   candidate, requests votes, and leads on a majority. Candidacy is gated on a live
   quorum, so an isolated minority never inflates the term. A leader asserts its
   term with a one-way heartbeat every `CLUSTER_HEARTBEAT_INTERVAL_MS`; liveness for
-  quorum comes from the registry, so heartbeats need no ack. Re-election happens
-  only when the leader disappears — a dropped leader link marks it offline
-  instantly (fast path) ahead of the election timeout. Term is in-memory only; on
-  restart it is re-learned from the first heartbeat or request-vote seen.
+  quorum comes from the registry, so heartbeats need no ack. A follower with quorum
+  normally starts its next election after the randomized timeout; a dropped leader
+  link marks it offline instantly (fast path) and expires that timeout. Term is
+  in-memory only; on restart it is re-learned from the first heartbeat or request-vote
+  seen, or from the highest term a newly linked node names in its handshake
+  (`knownTerm`): a master takes a higher one and, leading below it, steps down.
+  A slave that outlived every master therefore keeps the next election above the
+  term it took orders from — it takes the new leader, and the leader adopts its
+  agents and its saved placement picture instead of skipping them as from a future
+  term (HIL-2368). The last representable term (`PHP_INT_MAX`) ends candidacy.
+  A node in that term can still follow a leader and grant votes. It logs an error
+  when it refuses to run. Advancing one term per election cannot reach this limit
+  in practice. A corrupt term named by a peer can bring a node to the limit, where
+  consensus continues operating.
 - **Driver.** The `PeerServer` builds the coordinator at start (master only),
   installs it via `ClusterContext::registerLeadership()`, and ticks it each
   `onTick` after servicing links. The coordinator only reads liveness and queues

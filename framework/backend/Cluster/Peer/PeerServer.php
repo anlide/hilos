@@ -615,6 +615,16 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Reads the term when forming a hello or welcome.
+     *
+     * @return int Highest term known to local consensus or placement, or zero when neither knows one
+     */
+    public function localKnownTerm(): int
+    {
+        return max($this->coordinator?->term() ?? 0, $this->placement?->highestKnownTerm() ?? 0);
+    }
+
+    /**
      * Services legacy link timers, then only ready consensus work; dials have their own cues.
      *
      * The coordinator dispatches after the links are serviced so any request-vote,
@@ -1302,15 +1312,17 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Records a freshly handshaked peer, bootstraps it with the local roster, and
-     * announces it to the other links.
+     * lets a master take a higher term before placement handles the peer. Then
+     * announces the peer to the other links.
      *
      * @param PeerLink $link Link that just completed its handshake
      * @param NodeIdentity $remote Remote node identity learned from the handshake
+     * @param bool $adoptKnownTerm False when restoring membership on a replacement link for the same start
      * @throws PeerTransportException When the placement snapshot metadata is invalid
      * @throws EnvException When the leadership configuration is invalid
-     * @throws HilosException When the observed membership changes quorum and its duties fail
+     * @throws HilosException When adopting a term or handling a quorum change fails
      */
-    public function onHandshakeComplete(PeerLink $link, NodeIdentity $remote): void
+    public function onHandshakeComplete(PeerLink $link, NodeIdentity $remote, bool $adoptKnownTerm = true): void
     {
         $this->activeLinks[$remote->nodeId] = $link;
         $this->wakeNodeDials($remote->nodeId);
@@ -1330,6 +1342,11 @@ final class PeerServer extends AbstractTlsServer implements
             $this->reconcilePeerDial(ClusterNode::fromIdentity($remote, true, $now));
         }
         $this->sendRoster($link, $registry);
+
+        // Take a higher term first so a leader below it steps down before it queries the peer (HIL-2368).
+        if ($adoptKnownTerm) {
+            $this->coordinator?->noteTermSeen($link->remoteKnownTerm(), $remote->nodeId);
+        }
 
         // Put the authority query in the peer turn before a join callback can send placement commands.
         $this->placement?->onPeerHandshaked($remote->nodeId);
@@ -1533,7 +1550,7 @@ final class PeerServer extends AbstractTlsServer implements
             Logger::info("Replaced duplicate peer link to {$remote->nodeId}");
             $registry = $this->registry();
             if ($registry !== null && $this->onlineNodeById($registry, $remote->nodeId) === null) {
-                $this->onHandshakeComplete($link, $remote);
+                $this->onHandshakeComplete($link, $remote, adoptKnownTerm: false);
                 return;
             }
             // The old transport's pending inbound report is canceled by its exact source guard.

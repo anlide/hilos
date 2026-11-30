@@ -206,7 +206,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
             $type = $dialer ? PeerWelcomeDTO::class : PeerHelloDTO::class;
             $this->deliver($far, new $type(
-                31,
+                32,
                 self::REMOTE_NODE,
                 'Remote node',
                 NodeRole::Master,
@@ -221,7 +221,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNull($link->remoteIdentity());
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         }
-        $this->assertSame(2, substr_count($this->log(), 'Incompatible peer protocol version 31, expected 32'));
+        $this->assertSame(2, substr_count($this->log(), 'Incompatible peer protocol version 32, expected 33'));
     }
 
     public function testAHelloNamingTheCertifiedNodeCompletesTheHandshake(): void

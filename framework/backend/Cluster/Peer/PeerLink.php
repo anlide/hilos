@@ -183,6 +183,9 @@ final class PeerLink extends AbstractClient
     /** @var ?string Remote start learned from this link's handshake */
     private ?string $remoteStart = null;
 
+    /** @var int Highest term the remote node named in this link's handshake */
+    private int $remoteKnownTerm = 0;
+
     /** @var bool Whether this dialer has sent ready and awaits its ack */
     private bool $readySent = false;
 
@@ -397,6 +400,7 @@ final class PeerLink extends AbstractClient
             $this->server->localMarkers()->values,
             $this->server->localStart(),
             $this->localIdentity->address,
+            knownTerm: $this->server->localKnownTerm(),
         ));
     }
 
@@ -650,6 +654,12 @@ final class PeerLink extends AbstractClient
     public function remoteStart(): ?string
     {
         return $this->remoteStart;
+    }
+
+    /** @return int Highest term the remote node named in this link's handshake */
+    public function remoteKnownTerm(): int
+    {
+        return $this->remoteKnownTerm;
     }
 
     /** @return ?string Name in the verified peer certificate, if TLS has completed */
@@ -1178,6 +1188,7 @@ final class PeerLink extends AbstractClient
             $this->server->localMarkers()->values,
             $this->server->localStart(),
             $this->localIdentity->address,
+            knownTerm: $this->server->localKnownTerm(),
         );
         try {
             $this->server->registerCandidate($this, $remote);
@@ -1190,6 +1201,7 @@ final class PeerLink extends AbstractClient
         }
         $this->candidateIdentity = $remote;
         $this->remoteStart = $hello->start;
+        $this->remoteKnownTerm = $hello->knownTerm;
         $this->sendFrame($welcome);
     }
 
@@ -1218,6 +1230,7 @@ final class PeerLink extends AbstractClient
         $this->server->registerCandidate($this, $remote);
         $this->candidateIdentity = $remote;
         $this->remoteStart = $welcome->start;
+        $this->remoteKnownTerm = $welcome->knownTerm;
         $hasActiveLink = $this->server->hasActiveLinkToNode($remote->nodeId);
         if ($hasActiveLink) {
             $this->server->allowOldLinkDrain($remote->nodeId);

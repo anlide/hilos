@@ -15,6 +15,7 @@ use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerMarkers;
+use Hilos\Cluster\Peer\PeerProtocol;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -93,6 +94,54 @@ final class PeerHandshakeDTOTest extends TestCase
         $this->assertSame(NodeRole::Slave, $parsed->role);
         $this->assertSame([], $parsed->capabilities);
         $this->assertSame($markers, $parsed->markers);
+    }
+
+    public function testHelloAndWelcomePreserveTheKnownTermThroughTheWire(): void
+    {
+        foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
+            $frame = new $type(
+                PeerProtocol::VERSION,
+                'node-a',
+                'Node A',
+                NodeRole::Master,
+                [],
+                [],
+                PeerTestStart::SAME,
+                knownTerm: 7,
+            );
+
+            $parsed = PeerDTO::fromWire($frame->toJson());
+
+            $this->assertInstanceOf($type, $parsed);
+            $this->assertSame(7, $parsed->knownTerm);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $termFields Invalid wire fields to merge into the handshake
+     * @param string $message Expected reason for refusing the term
+     */
+    #[DataProvider('invalidKnownTerms')]
+    public function testHelloAndWelcomeRejectInvalidKnownTerms(array $termFields, string $message): void
+    {
+        foreach ([PeerHelloDTO::class, PeerWelcomeDTO::class] as $type) {
+            $payload = new $type(PeerProtocol::VERSION, 'node-a', 'Node A', NodeRole::Master, [], [], PeerTestStart::SAME)->toArray();
+            unset($payload['knownTerm']);
+            try {
+                PeerDTO::fromWire(json_encode([...$payload, ...$termFields], JSON_THROW_ON_ERROR));
+                $this->fail('An invalid known term must refuse the handshake');
+            } catch (PeerTransportException $exception) {
+                $this->assertStringContainsString($message, $exception->getMessage());
+            }
+        }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> Invalid term fields and their refusal messages */
+    public static function invalidKnownTerms(): iterable
+    {
+        yield 'absent' => [[], 'Payload carries no integer under key knownTerm'];
+        yield 'negative' => [['knownTerm' => -1], 'Peer handshake carries a negative known term'];
+        yield 'string' => [['knownTerm' => '5'], 'Payload carries no integer under key knownTerm'];
     }
 
     /** A node carrying no markers preserves its empty map on the wire too. */
@@ -188,6 +237,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_PROTOCOL_VERSION => 1,
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -203,6 +253,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_CAPABILITIES => [],
             PeerHandshakeDTO::FIELD_MARKERS => PeerTestMarkers::onWire(),
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -223,6 +274,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -248,6 +300,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => ['master'],
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -266,6 +319,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_ADDRESS => null,
             PeerHandshakeDTO::FIELD_MARKERS => PeerTestMarkers::onWire(),
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
 
         $this->assertNull($hello->address);
@@ -287,6 +341,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_CAPABILITIES => [],
             PeerHandshakeDTO::FIELD_ADDRESS => ['10.0.0.1', 8095],
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -300,6 +355,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_NAME => 'Node A',
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -318,6 +374,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_ROLE => 'master',
             PeerHandshakeDTO::FIELD_NODE_CAPABILITIES => [],
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -338,6 +395,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_CAPABILITIES => [],
             PeerHandshakeDTO::FIELD_MARKERS => $markers,
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
     }
 
@@ -393,6 +451,7 @@ final class PeerHandshakeDTOTest extends TestCase
             PeerHandshakeDTO::FIELD_NODE_CAPABILITIES => ['gpu-local', '', 123, 'ssd'],
             PeerHandshakeDTO::FIELD_MARKERS => PeerTestMarkers::onWire(),
             PeerHandshakeDTO::FIELD_START => PeerTestStart::SAME,
+            PeerHandshakeDTO::FIELD_KNOWN_TERM => 0,
         ]);
 
         $this->assertSame(['gpu-local', 'ssd'], $hello->capabilities);

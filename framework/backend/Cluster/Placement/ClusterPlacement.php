@@ -2699,6 +2699,28 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * Peers announce the highest term known to placement so masters that all restarted
+     * can elect above the term a surviving node took orders from (HIL-2368).
+     *
+     * @return int Highest term recorded by this node's placement, or zero when it knows none
+     */
+    public function highestKnownTerm(): int
+    {
+        $term = max(
+            $this->leaderTerm,
+            $this->placingAuthorityTerm ?? 0,
+            $this->releasedAuthorityTerm ?? 0,
+            $this->retainedSnapshot?->term ?? 0,
+            $this->acceptedPlacementSnapshot?->term ?? 0,
+        );
+        foreach ($this->hosted as $record) {
+            $term = max($term, $record->placementId?->term ?? 0);
+        }
+
+        return $term;
+    }
+
+    /**
      * @param string $nodeId Sender claiming this term's existing authority
      * @param int $term Term carried by the incoming frame
      * @return bool Whether the sender already owns that term

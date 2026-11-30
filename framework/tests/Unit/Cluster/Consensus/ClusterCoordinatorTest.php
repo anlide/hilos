@@ -243,6 +243,123 @@ final class ClusterCoordinatorTest extends TestCase
         $this->assertSame(0, $observer->quorumLost, 'A leader change with a live majority does not stop survivors');
     }
 
+    public function testTermSeenFromASlaveRaisesTheNextElectionTerm(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $this->assertSame(0, $coordinator->term());
+
+        $coordinator->noteTermSeen(5, 's1');
+
+        $this->assertSame(5, $coordinator->term());
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertNull($coordinator->leaderId());
+        $coordinator->tick(0.0);
+        $this->assertSame([], $mesh->requestVotes());
+        $coordinator->tick(1.0);
+        $votes = $mesh->requestVotes();
+        $this->assertCount(1, $votes);
+        $this->assertSame(6, $votes[0]->term);
+    }
+
+    public function testLeaderStepsDownOnHigherTermSeenFromASlave(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $observer = new RecordingLeadershipObserver();
+        $coordinator = $this->electedLeader($mesh, $observer);
+
+        $coordinator->noteTermSeen(5, 's1');
+
+        $this->assertFalse($coordinator->amLeader());
+        $this->assertSame([1], $observer->lostLeadership);
+        $this->assertSame(5, $coordinator->term());
+        $this->assertNull($coordinator->leaderId());
+    }
+
+    public function testLeaderIgnoresEqualAndLowerTermsSeenFromASlave(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $observer = new RecordingLeadershipObserver();
+        $coordinator = $this->electedLeader($mesh, $observer);
+
+        $coordinator->noteTermSeen(1, 's1');
+        $coordinator->noteTermSeen(0, 's1');
+
+        $this->assertTrue($coordinator->amLeader());
+        $this->assertSame([], $observer->lostLeadership);
+        $this->assertSame(1, $coordinator->term());
+    }
+
+    /** Covers election timeouts with a live quorum after a slave reports the maximum term. */
+    public function testFollowerAtTheLastTermNeverCampaigns(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+        $readiness = 0;
+        $coordinator->setReadinessWake(static function () use (&$readiness): void {
+            ++$readiness;
+        });
+
+        $coordinator->noteTermSeen(PHP_INT_MAX, 's1');
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+        $readinessAfterRefusal = $readiness;
+
+        $coordinator->tick(1.5);
+        $this->assertSame($readinessAfterRefusal, $readiness, 'No new refusal before the fresh election timeout');
+
+        $coordinator->tick(2.0);
+        $this->assertSame($readinessAfterRefusal + 1, $readiness, 'One new refusal when the fresh election timeout expires');
+
+        $this->assertSame(PHP_INT_MAX, $coordinator->term());
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertSame([], $mesh->requestVotes());
+    }
+
+    /** Covers a campaign that times out in the maximum term while a quorum stays online. */
+    public function testCandidateAtTheLastTermGivesUpInsteadOfRetrying(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+
+        $coordinator->noteTermSeen(PHP_INT_MAX - 1, 's1');
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+
+        $votes = $mesh->requestVotes();
+        $this->assertCount(1, $votes);
+        $this->assertSame(PHP_INT_MAX, $votes[0]->term);
+        $this->assertSame(ConsensusRole::Candidate, $coordinator->consensusRole());
+
+        $coordinator->tick(2.0);
+
+        $this->assertSame(PHP_INT_MAX, $coordinator->term());
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertCount(1, $mesh->requestVotes());
+    }
+
+    /** Covers a vote granted before the election deadline expires in the maximum term. */
+    public function testFollowerAtTheLastTermKeepsTheVoteItGranted(): void
+    {
+        $mesh = $this->mesh(self::MASTER_SET);
+        $coordinator = new ClusterCoordinator($this->config(), $mesh, new RecordingLeadershipObserver());
+
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(PHP_INT_MAX, 'b'));
+        $this->assertSame('b', $mesh->lastUnicastNodeId());
+        $this->assertTrue($mesh->lastVoteReply()->voteGranted);
+
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+
+        $this->assertSame(PHP_INT_MAX, $coordinator->term());
+        $this->assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        $this->assertSame([], $mesh->requestVotes());
+
+        $coordinator->onRequestVote(new PeerRequestVoteDTO(PHP_INT_MAX, 'c'));
+        $this->assertSame('c', $mesh->lastUnicastNodeId());
+        $this->assertFalse($mesh->lastVoteReply()->voteGranted, 'The follower already voted in this term');
+    }
+
     public function testDesignatedSuccessorCampaignsWithoutWaitingTheTimeout(): void
     {
         $mesh = $this->mesh(self::MASTER_SET);
