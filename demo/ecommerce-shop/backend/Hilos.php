@@ -222,6 +222,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\ProtectedMode\HilosVerifierCircleTable;
@@ -603,6 +604,7 @@ final class Hilos extends HilosFacade
         EcommerceShopTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         EcommerceShopTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         EcommerceShopTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        EcommerceShopTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         EcommerceShopTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         EcommerceShopTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         EcommerceShopTableContext::hilosBackups => HilosBackupHistoryTable::class,

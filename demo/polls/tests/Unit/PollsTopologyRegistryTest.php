@@ -307,6 +307,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 
@@ -856,6 +857,7 @@ final class PollsTopologyRegistryTest extends TestCase
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([PollsTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogTables]);
@@ -1735,6 +1737,7 @@ final class PollsTopologyRegistryTest extends TestCase
             PollsTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
             PollsTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
             PollsTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+            PollsTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
             PollsTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
             PollsTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
             PollsTableContext::settings => HilosSettingsTable::class,

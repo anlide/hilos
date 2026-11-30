@@ -199,6 +199,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
@@ -488,6 +489,7 @@ final class Hilos extends HilosFacade
         OnlineTestingTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         OnlineTestingTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         OnlineTestingTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        OnlineTestingTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         OnlineTestingTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         OnlineTestingTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         OnlineTestingTableContext::settings => HilosSettingsTable::class,

@@ -56,6 +56,7 @@ final class DeclaredDbOwnershipTest extends TestCase
             HilosDbContext::changeLogEntries,
             HilosDbContext::changeLogChanges,
             HilosDbContext::changeLogValues,
+            HilosDbContext::changeLogBatches,
         ], AbstractHilosChangeLogAgent::READS_DB);
         self::assertSame([], AbstractAgent::READS_DB);
         self::assertArrayNotHasKey(HilosDbContext::changeLogReceipts,

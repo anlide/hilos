@@ -192,6 +192,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Auth\AccountDeletion\DTO\AccountDeletionCancelActionDTO;
@@ -988,6 +989,7 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[ChatTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[ChatTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([ChatTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
         self::assertSame([ChatTableContext::hilosChangeLogHistory => []], Hilos::PAGE_TABLES[ChangeLogTableHistoryPage::PAGE]);

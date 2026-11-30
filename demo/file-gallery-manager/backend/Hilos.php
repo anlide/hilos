@@ -153,6 +153,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
@@ -404,6 +405,7 @@ class Hilos extends HilosFacade
         FileGalleryManagerTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         FileGalleryManagerTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         FileGalleryManagerTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        FileGalleryManagerTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         FileGalleryManagerTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         FileGalleryManagerTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         FileGalleryManagerTableContext::settings => HilosSettingsTable::class,

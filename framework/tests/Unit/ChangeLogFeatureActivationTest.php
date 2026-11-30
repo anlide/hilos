@@ -55,6 +55,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableColumnsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTablesPage;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
@@ -237,6 +238,7 @@ final class ChangeLogFeatureActivationTest extends TestCase
             'feed page' => [ChangeLogFeatureMissingFeedPageHilos::class, AbstractHilosChangeLogFeedPage::class],
             'noisy page' => [ChangeLogFeatureMissingNoisyPageHilos::class, AbstractHilosChangeLogNoisyPage::class],
             'noisy table' => [ChangeLogFeatureMissingNoisyHilos::class, HilosChangeLogNoisyColumnsTable::class],
+            'batches table' => [ChangeLogFeatureMissingBatchesHilos::class, HilosChangeLogBatchesTable::class],
             'noisy binding' => [ChangeLogFeatureMissingNoisyBindingHilos::class, 'PAGE_TABLES'],
             'tables page' => [ChangeLogFeatureMissingTablesPageHilos::class, AbstractHilosChangeLogTablesPage::class],
             'table page' => [ChangeLogFeatureMissingTablePageHilos::class, AbstractHilosChangeLogTablePage::class],
@@ -324,6 +326,7 @@ class ChangeLogFeatureCompleteHilos extends ChangeLogFeatureSettingsHilos
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 
     public const array PAGE_TABLES = [
@@ -546,6 +549,7 @@ final class ChangeLogFeatureMissingFeedHilos extends ChangeLogFeatureCompleteHil
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 }
 
@@ -558,6 +562,7 @@ final class ChangeLogFeatureMissingTablesHilos extends ChangeLogFeatureCompleteH
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 }
 
@@ -570,6 +575,7 @@ final class ChangeLogFeatureMissingHistoryHilos extends ChangeLogFeatureComplete
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 }
 
@@ -582,6 +588,20 @@ final class ChangeLogFeatureMissingNoisyHilos extends ChangeLogFeatureCompleteHi
         HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
+    ];
+}
+
+final class ChangeLogFeatureMissingBatchesHilos extends ChangeLogFeatureCompleteHilos
+{
+    public const array TABLES = [
+        ...ChangeLogFeatureSettingsHilos::TABLES,
+        HilosChangeLogTableColumnsTable::TABLE => HilosChangeLogTableColumnsTable::class,
+        HilosChangeLogTableTriggersTable::TABLE => HilosChangeLogTableTriggersTable::class,
+        HilosChangeLogFeedTable::TABLE => HilosChangeLogFeedTable::class,
+        HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
+        HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
+        HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
     ];
 }
 
@@ -731,6 +751,7 @@ final class ChangeLogFeatureMissingTableColumnsTableHilos extends ChangeLogFeatu
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 }
 
@@ -769,6 +790,7 @@ final class ChangeLogFeatureMissingTableTriggersTableHilos extends ChangeLogFeat
         HilosChangeLogTablesTable::TABLE => HilosChangeLogTablesTable::class,
         HilosChangeLogHistoryTable::TABLE => HilosChangeLogHistoryTable::class,
         HilosChangeLogNoisyColumnsTable::TABLE => HilosChangeLogNoisyColumnsTable::class,
+        HilosChangeLogBatchesTable::TABLE => HilosChangeLogBatchesTable::class,
     ];
 }
 

@@ -181,6 +181,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
@@ -509,6 +510,7 @@ class Hilos extends HilosFacade
         BinanceBtcTrackerTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         BinanceBtcTrackerTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         BinanceBtcTrackerTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        BinanceBtcTrackerTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         BinanceBtcTrackerTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         BinanceBtcTrackerTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         BinanceBtcTrackerTableContext::hilosBackups => HilosBackupHistoryTable::class,

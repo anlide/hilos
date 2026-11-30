@@ -312,6 +312,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
@@ -808,6 +809,7 @@ final class TasksTopologyRegistryTest extends TestCase
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[TasksTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[TasksTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([TasksTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[TasksTableContext::hilosChangeLogTables]);
@@ -1780,6 +1782,7 @@ final class TasksTopologyRegistryTest extends TestCase
             TasksTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
             TasksTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
             TasksTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+            TasksTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
             TasksTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
             TasksTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
             TasksTableContext::settings => HilosSettingsTable::class,

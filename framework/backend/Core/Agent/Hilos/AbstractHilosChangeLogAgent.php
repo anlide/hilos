@@ -45,6 +45,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
         HilosDbContext::changeLogEntries,
         HilosDbContext::changeLogChanges,
         HilosDbContext::changeLogValues,
+        HilosDbContext::changeLogBatches,
     ];
 
     /** PHP format of a UTC month label: year and month. */

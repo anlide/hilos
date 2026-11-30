@@ -19,6 +19,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableColumnsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTablesPage;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
@@ -57,6 +58,7 @@ final class ChangeLogFeature extends FeatureDefinition
                 HilosChangeLogTableColumnsTable::class,
                 HilosChangeLogTableTriggersTable::class,
                 HilosChangeLogNoisyColumnsTable::class,
+                HilosChangeLogBatchesTable::class,
             ],
             requiredPageTables: [
                 AbstractHilosChangeLogFeedPage::class => HilosChangeLogFeedTable::class,

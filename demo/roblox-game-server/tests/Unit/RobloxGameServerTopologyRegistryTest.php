@@ -132,6 +132,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
@@ -459,6 +460,10 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
             self::assertSame($tableClass, Hilos::TABLES[$table]);
             self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
         }
+        self::assertSame(
+            HilosChangeLogBatchesTable::class,
+            Hilos::TABLES[RobloxGameServerTableContext::hilosChangeLogBatches],
+        );
         foreach ([
             ChangeLogTablePage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE,
             ChangeLogTableColumnsPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_COLUMNS,

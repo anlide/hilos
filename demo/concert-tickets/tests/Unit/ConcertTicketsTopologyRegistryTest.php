@@ -228,6 +228,7 @@ use Hilos\Runtime\View\Collection\HilosModerationChecks;
 use Hilos\Sms\Delivery\SmsRawSendAgent;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
@@ -977,6 +978,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ConcertTicketsTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
             ConcertTicketsTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
             ConcertTicketsTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+            ConcertTicketsTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
             ConcertTicketsTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
             ConcertTicketsTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
             ConcertTicketsTableContext::hilosLogKeys => HilosLogKeysTable::class,
@@ -1521,6 +1523,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([ConcertTicketsTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogTables]);

@@ -36,6 +36,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
@@ -124,6 +125,7 @@ use Hilos\Tables\Users\HilosMergeCandidatesTable;
  * @property-read HilosChangeLogHistoryTable $hilosChangeLogHistory
  * @property-read HilosChangeLogTableColumnsTable $hilosChangeLogTableColumns
  * @property-read HilosChangeLogTableTriggersTable $hilosChangeLogTableTriggers
+ * @property-read HilosChangeLogBatchesTable $hilosChangeLogBatches
  * @property-read HilosChangeLogNoisyColumnsTable $hilosChangeLogNoisyColumns
  * @property-read HilosChangeLogTablesTable $hilosChangeLogTables
  * @property-read HilosAnalyticsActionsTable $hilosAnalyticsActions
@@ -187,6 +189,7 @@ final class ChatTableContext extends TableContext
     public const string hilosChangeLogHistory = HilosChangeLogHistoryTable::TABLE;
     public const string hilosChangeLogTableColumns = HilosChangeLogTableColumnsTable::TABLE;
     public const string hilosChangeLogTableTriggers = HilosChangeLogTableTriggersTable::TABLE;
+    public const string hilosChangeLogBatches = HilosChangeLogBatchesTable::TABLE;
     public const string hilosChangeLogNoisyColumns = HilosChangeLogNoisyColumnsTable::TABLE;
     public const string hilosChangeLogTables = HilosChangeLogTablesTable::TABLE;
     public const string hilosAnalyticsActions = HilosAnalyticsActionsTable::TABLE;

@@ -158,6 +158,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
@@ -432,6 +433,7 @@ final class Hilos extends HilosFacade
         ConcertTicketsTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         ConcertTicketsTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         ConcertTicketsTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        ConcertTicketsTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         ConcertTicketsTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         ConcertTicketsTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         ConcertTicketsTableContext::hilosLogKeys => HilosLogKeysTable::class,

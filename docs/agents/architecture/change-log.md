@@ -668,8 +668,8 @@ through which channel.
   A full backup carries those rows in the journal database's SQL.
   See [In A Backup](#in-a-backup).
   For a returned batch's protection, see [Returning A Month](#returning-a-month).
-- The section agent serves the Archive tab and reads the batches
-  (not in the code yet — HIL-2401). The archive owner is their only writer.
+- The section agent reads the batches. It serves the Archive tab
+  (not in the code yet — HIL-2402). The archive owner is their only writer.
   Its `OWNS_DB` claim grants `Add` and `Update` and provides its reader interest.
 - Keep archived batches indefinitely, with no deletion through retention or a
   button.
@@ -722,11 +722,11 @@ through which channel.
 - In both Feed and table history, show a later change under an archived receipt
   at the change's own time, omit the receipt, and label the change separately
   with the archived receipt's month (not in the code yet — HIL-2391).
-- Use a standard Hilos table for the batches (not in the code yet — HIL-2401).
+- Use a standard Hilos table for the batches.
   Place it on the section's Archive tab and show an empty archive only when
   there are no batches, including when retention is forever (not in the code yet — HIL-2402).
 - In the batches table, put the database weight first and the archive file size
-  beside it (not in the code yet — HIL-2401).
+  beside it (not in the code yet — HIL-2402).
   Use the same two numbers in the Overview's “In archive” tile (not in the code yet — HIL-2403).
 - Give the Overview an “In archive” tile and the retention rule (not in the code yet — HIL-2403).
   In the retention modal, use the nightly transfer's own rule to count the
@@ -971,6 +971,23 @@ entity `id` or nested `rowKey`. All four fields are `WireField::notPersonal()`.
 The ordinary count, anchors and window apply; the view offers no search,
 filters or row actions. It draws `Column` (the qualified `table.column`) and
 `Why noisy`, and the existing page and table gates still apply.
+
+The `hilosChangeLogBatches` table reads every batch through
+`Hilos::$db->changeLogBatches->queryPageItems()` into windows of 25, ordered
+by month descending. Its row key is the UTC receipt month; the `batch` slot
+contains `{month, state, entries, databaseBytes, fileBytes, protectedFromNight,
+canReturn, canSendBack}`, with no nested `rowKey`. `month`, `state`,
+`entries`, `databaseBytes`, `fileBytes` and `protectedFromNight` are
+`WireField::column()` of `changeLogBatches`. `canReturn` and `canSendBack`
+are `WireField::notPersonal()`. `month`, `entries`, `databaseBytes` and
+`fileBytes` each sort by themselves, and a null file size stays last in
+either direction. Search matches a substring of the `YYYY-MM` month. The
+`returned` filter shows every batch when the key is absent or false, and
+only batches whose state is `returned` or `returning` when it is true.
+`canReturn` is true for `archived`; `canSendBack` is true for `returned`
+while night-transfer protection holds. Live mutations follow DB sync of
+`changeLogBatches` from the archive owner. The page binding is the Archive
+tab (not in the code yet — HIL-2402).
 
 The eight Change Log page routes are `/hilos/change-log`,
 `/hilos/change-log/feed`, `/hilos/change-log/tables` and

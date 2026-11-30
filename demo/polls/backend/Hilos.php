@@ -257,6 +257,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
@@ -600,6 +601,7 @@ final class Hilos extends HilosFacade
         PollsTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         PollsTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         PollsTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        PollsTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         PollsTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         PollsTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         PollsTableContext::settings => HilosSettingsTable::class,

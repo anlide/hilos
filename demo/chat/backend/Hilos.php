@@ -134,6 +134,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Demo\Chat\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
@@ -795,6 +796,7 @@ final class Hilos extends HilosFacade
         ChatTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         ChatTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         ChatTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        ChatTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         ChatTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         ChatTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         ChatTableContext::hilosAnalyticsActions => HilosAnalyticsActionsTable::class,

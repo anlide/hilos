@@ -172,6 +172,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
@@ -507,6 +508,7 @@ class Hilos extends HilosFacade
         RobloxGameServerTableContext::hilosChangeLogHistory => HilosChangeLogHistoryTable::class,
         RobloxGameServerTableContext::hilosChangeLogTableColumns => HilosChangeLogTableColumnsTable::class,
         RobloxGameServerTableContext::hilosChangeLogTableTriggers => HilosChangeLogTableTriggersTable::class,
+        RobloxGameServerTableContext::hilosChangeLogBatches => HilosChangeLogBatchesTable::class,
         RobloxGameServerTableContext::hilosChangeLogNoisyColumns => HilosChangeLogNoisyColumnsTable::class,
         RobloxGameServerTableContext::hilosChangeLogTables => HilosChangeLogTablesTable::class,
         RobloxGameServerTableContext::hilosBackups => HilosBackupHistoryTable::class,

@@ -50,6 +50,7 @@ final class HilosChangeLogAgentTest extends TestCase
         HilosDbContext::changeLogEntries,
         HilosDbContext::changeLogChanges,
         HilosDbContext::changeLogValues,
+        HilosDbContext::changeLogBatches,
     ];
 
     private ?HilosDbContext $previousDb;
