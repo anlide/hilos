@@ -32,6 +32,7 @@ use JsonException;
  * @property-read int $pictureFileId
  * @property-read string $slug
  * @property-read int $changedAt Moment of the last edit, epoch milliseconds
+ * @property-read int $createdAt Moment of creation, epoch milliseconds
  * @property-read ProductActions $actions Item-level write operations
  */
 final class Product extends DbItem
@@ -39,7 +40,7 @@ final class Product extends DbItem
     /**
      * Property getter (read-only access).
      *
-     * @param string $name Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt, actions)
+     * @param string $name Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt, createdAt, actions)
      * @return int|string|ProductKind|ProductActions|null Property value or actions
      * @throws PropertyNotFoundException If property does not exist
      * @throws ActionsClassException If item actions class is invalid or not configured
@@ -57,6 +58,7 @@ final class Product extends DbItem
             ObjectProduct::pictureFileId => $this->_object->pictureFileId,
             ObjectProduct::slug => $this->_object->slug,
             ObjectProduct::changedAt => $this->_object->changedAt,
+            ObjectProduct::createdAt => $this->_object->createdAt,
             default => parent::__get($name),
         };
     }
@@ -79,6 +81,7 @@ final class Product extends DbItem
             $this->_object->description,
             $this->_object->pictureFileId,
             $this->_object->changedAt,
+            $this->_object->createdAt,
         ], JSON_THROW_ON_ERROR));
     }
 }

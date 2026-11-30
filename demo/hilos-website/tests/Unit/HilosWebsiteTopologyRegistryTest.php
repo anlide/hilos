@@ -96,6 +96,7 @@ use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgent;
 use Hilos\Mail\Delivery\MailDeliveryChannelAgentDaemon;
@@ -811,6 +812,7 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
                 DeliveryLogSettingsCatalog::getCatalog(),
                 AnalyticsSettingsCatalog::getCatalog(),
                 AuthThrottleSettingsCatalog::getCatalog(),
+                CopyrightSettingsCatalog::entriesFor('Hilos'),
             ),
             HilosWebsiteSettingsCatalog::getCatalog(),
         );

@@ -45,10 +45,11 @@ trait CatalogFixtureRows
     protected static function product(ProductKind $kind, ?int $categoryId = null): int
     {
         $slug = 'product-' . RandomHelper::hex(8);
+        $changedAt = 1000;
         Database::sql(
-            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$slug, $categoryId ?? self::category(), $kind->value, 12_000, 'Product of the case', self::pictureFile(), $slug, 1000],
+            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
+            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$slug, $categoryId ?? self::category(), $kind->value, 12_000, 'Product of the case', self::pictureFile(), $slug, $changedAt, $changedAt],
         );
 
         return Database::lastInsertId();

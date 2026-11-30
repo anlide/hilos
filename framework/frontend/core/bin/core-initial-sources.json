@@ -154,6 +154,7 @@
   "src/routing/hilosPageInstanceName.ts",
   "src/routing/hilosPages.ts",
   "src/routing/hilosUnbuiltPages.ts",
+  "src/routing/pageCopyright.ts",
   "src/routing/pageError.ts",
   "src/routing/pageTitle.ts",
   "src/routing/pageView.ts",

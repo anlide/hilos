@@ -92,7 +92,10 @@ import {
 } from '../../test-support/layoutThemeCases.js'
 import { registerLayoutViewModeCases } from '../../test-support/layoutViewModeCases.js'
 import { registerLayoutAdminGearCases } from '../../test-support/layoutAdminGearCases.js'
-import { registerLayoutFooterCases } from '../../test-support/layoutFooterCases.js'
+import {
+  registerLayoutCopyrightCases,
+  registerLayoutFooterCases,
+} from '../../test-support/layoutFooterCases.js'
 import { registerLayoutBannerCases } from '../../test-support/layoutBannerCases.js'
 import { registerLayoutNavigationCases } from '../../test-support/layoutNavigationCases.js'
 import { registerLayoutLifetimeCases } from '../../test-support/layoutLifetimeCases.js'
@@ -1067,6 +1070,11 @@ registerLayoutNavigationCases(
 registerLayoutFooterCases(
   'Angular',
   { describe, it, expect, vi },
+  mountLayoutChrome,
+)
+registerLayoutCopyrightCases(
+  'Angular',
+  { describe, it, expect },
   mountLayoutChrome,
 )
 

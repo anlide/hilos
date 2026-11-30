@@ -14,6 +14,12 @@ import {
   type HilosPageIdentity,
 } from '../routing/hilosPageIdentity.js'
 import {
+  bindPageCopyright,
+  pageCopyright,
+  unbindPageCopyright,
+  type HilosPageCopyright,
+} from '../routing/pageCopyright.js'
+import {
   FIELD_PAGE,
   FIELD_PARAMS,
   FIELD_TABLE_WINDOWS,
@@ -223,6 +229,8 @@ export class PageSubscription {
     HilosDashboardSection[] | undefined
   >
 
+  private readonly copyrightSource: ReadonlySignal<HilosPageCopyright | null>
+
   constructor(
     private readonly connection: PageSubscriptionConnection,
     private readonly scopes: ScopeManager,
@@ -235,11 +243,11 @@ export class PageSubscription {
       PageResponseMatcher
     >,
   ) {
-    // Both selectors are derived once and held, not rebuilt per read: they are
-    // computed over the page-scope signal, so one instance already answers for
-    // every page this subscription will ever open.
+    // Each selector follows the page-scope signal across every page this
+    // subscription opens.
     this.pageIdentitySignal = pageIdentity(scopes)
     this.dashboardSectionsSignal = dashboardSections(scopes)
+    this.copyrightSource = pageCopyright(scopes)
     this.stopTransportListeners = [
       connection.on('state', (state) => {
         if (state !== 'connected') {
@@ -263,6 +271,7 @@ export class PageSubscription {
         this.sendSubscribe()
       }),
     ]
+    bindPageCopyright(this.copyrightSource)
   }
 
   [detachPageSubscription](): void {
@@ -274,6 +283,7 @@ export class PageSubscription {
     this.notifySubscriptionWaiters()
     this.moveListeners.clear()
     if (scope && this.scopes.page() === scope) this.scopes.dropPage()
+    unbindPageCopyright(this.copyrightSource)
   }
 
   /** The currently subscribed page key; `undefined` between subscriptions. */

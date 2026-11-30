@@ -1,10 +1,18 @@
 // One footer scenario text, registered by the three native Layout test entries.
 import {
   createPageViewState,
+  createSignal,
+  HILOS_CONNECTION_STATUS_TEXT_ID,
   HilosPages,
   PROTECTED_MODE_INACTIVE,
+  type HilosPageCopyright,
 } from '@hilos/core/base'
+import { getByRole, queryByRole } from '@testing-library/dom'
 import type * as Vitest from 'vitest'
+import {
+  bindPageCopyright,
+  unbindPageCopyright,
+} from '../core/src/routing/pageCopyright.js'
 import { bindReader } from '../core/test/format/readerFixture.js'
 import {
   FROZEN,
@@ -249,6 +257,177 @@ export function registerLayoutFooterCases(
           await view?.unmount()
         } finally {
           pageView.dispose()
+        }
+      }
+    })
+  })
+}
+
+/**
+ * Register the footer's copyright and About window behavior.
+ *
+ * @param sdk The native SDK under test.
+ * @param runner The local test functions.
+ * @param mount The native shell mount adapter.
+ */
+export function registerLayoutCopyrightCases(
+  sdk: string,
+  runner: Pick<LayoutFooterRunner, 'describe' | 'it' | 'expect'>,
+  mount: MountLayoutChrome,
+): void {
+  const { describe, it, expect } = runner
+
+  describe(`HilosLayout page copyright on ${sdk}`, () => {
+    it('F06 discloses current page copyright and closes About on removal, navigation and maintenance', async () => {
+      const copyright: HilosPageCopyright = {
+        holder: 'Project',
+        notice: 'date',
+        createdOn: '2019-03-14',
+        modifiedOn: '2026-07-28',
+      }
+      const pageCopyright = createSignal<HilosPageCopyright | null>(null)
+      const source = layoutChromeFeed()
+      const { router, route } = layoutChromeRouter()
+      const reader = bindReader()
+      bindPageCopyright(pageCopyright)
+      let view: LayoutChromeView | undefined
+      try {
+        reader.region({ date: 'DD.MM.YYYY' })
+        view = await mount({ connection: source.connection, router })
+        const { root } = view
+        const doc = root.ownerDocument
+        const findMark = () =>
+          root.querySelector('[data-id="footer-copyright"]')
+        const findAbout = () =>
+          doc.querySelector('[data-id="page-about-window"]')
+        expect(findMark()).toBeNull()
+        expect(findAbout()).toBeNull()
+
+        await view.flush(() => pageCopyright.set(copyright))
+        const trigger = findMark()
+        if (!(trigger instanceof HTMLButtonElement)) {
+          throw new Error('Missing the copyright button')
+        }
+        expect(trigger.type).toBe('button')
+        expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
+        const mark = '© 14.03.2019–28.07.2026 Project'
+        expect(trigger.getAttribute('aria-label')).toBe(mark)
+        expect(trigger.textContent).toContain(mark)
+        await view.flush(() => trigger.click())
+
+        const about = findAbout()
+        if (about === null)
+          throw new Error('Missing the About this page window')
+        const dialog = about.closest('[role="dialog"]')
+        expect(dialog?.getAttribute('aria-label')).toBe('About this page')
+        const value = (id: string) =>
+          about
+            .querySelector(`[data-id="page-about-${id}"]`)
+            ?.textContent?.trim()
+        expect(value('created')).toBe('14.03.2019')
+        expect(value('modified')).toBe('28.07.2026')
+        expect(value('holder')).toBe('Project')
+
+        await view.flush(() => reader.region({ date: 'MM/DD/YYYY' }))
+        expect(trigger.getAttribute('aria-label')).toBe(
+          '© 03/14/2019–07/28/2026 Project',
+        )
+        expect(value('created')).toBe('03/14/2019')
+        expect(value('modified')).toBe('07/28/2026')
+        await view.flush(() =>
+          pageCopyright.set({ ...copyright, modifiedOn: '2026-08-01' }),
+        )
+        expect(findAbout()).toBe(about)
+        expect(value('modified')).toBe('08/01/2026')
+
+        await view.flush(() => pageCopyright.set(null))
+        expect(findMark()).toBeNull()
+        expect(findAbout()).toBeNull()
+        const privacy = getByRole(root, 'link', { name: 'Privacy' })
+        privacy.focus()
+        await view.flush(() => pageCopyright.set(copyright))
+        const restoredTrigger = getByRole(root, 'button', {
+          name: '© 03/14/2019–07/28/2026 Project',
+        })
+        expect(findAbout()).toBeNull()
+        expect(doc.activeElement).toBe(privacy)
+
+        await view.flush(() => restoredTrigger.click())
+        expect(findAbout()).not.toBeNull()
+        await view.flush(() =>
+          route.set({ page: HilosPages.PRIVACY, params: {}, admin: false }),
+        )
+        expect(findAbout()).toBeNull()
+        await view.flush(() => restoredTrigger.click())
+        expect(findAbout()).not.toBeNull()
+        await view.flush(() => source.protectedMode(FROZEN))
+        expect(findMark()).toBeNull()
+        expect(findAbout()).toBeNull()
+        await view.flush(() => source.protectedMode(PROTECTED_MODE_INACTIVE))
+        expect(findMark()).not.toBeNull()
+        expect(findAbout()).toBeNull()
+      } finally {
+        try {
+          await view?.unmount()
+        } finally {
+          unbindPageCopyright(pageCopyright)
+          reader.region(null)
+          reader.release()
+        }
+      }
+    })
+
+    it('F06 closes About and disables the copyright button until the connection recovers', async () => {
+      const holder =
+        'The International Consortium for Public Copyright Research'
+      const pageCopyright = createSignal<HilosPageCopyright | null>({
+        holder,
+        notice: 'none',
+        createdOn: '2019-03-14',
+        modifiedOn: '2026-07-28',
+      })
+      const source = layoutChromeFeed()
+      const { router } = layoutChromeRouter()
+      bindPageCopyright(pageCopyright)
+      let view: LayoutChromeView | undefined
+      try {
+        view = await mount({ connection: source.connection, router })
+        const { root } = view
+        const doc = root.ownerDocument
+        const trigger = getByRole(root, 'button', { name: `© ${holder}` })
+        const findDialog = () =>
+          queryByRole(doc.body, 'dialog', { name: 'About this page' })
+
+        await view.flush(() => trigger.click())
+        expect(
+          findDialog()
+            ?.querySelector('[data-id="page-about-holder"]')
+            ?.textContent?.trim(),
+        ).toBe(holder)
+
+        await view.flush(() => source.state('reconnecting'))
+        expect(findDialog()).toBeNull()
+        expect(trigger.matches(':disabled')).toBe(true)
+        expect(trigger.getAttribute('aria-describedby')).toBe(
+          HILOS_CONNECTION_STATUS_TEXT_ID,
+        )
+        expect(
+          doc.getElementById(HILOS_CONNECTION_STATUS_TEXT_ID),
+        ).not.toBeNull()
+        await view.flush(() => trigger.click())
+        expect(findDialog()).toBeNull()
+
+        await view.flush(() => source.state('connected'))
+        expect(trigger.matches(':disabled')).toBe(false)
+        expect(trigger.hasAttribute('aria-describedby')).toBe(false)
+        expect(findDialog()).toBeNull()
+        await view.flush(() => trigger.click())
+        expect(findDialog()).not.toBeNull()
+      } finally {
+        try {
+          await view?.unmount()
+        } finally {
+          unbindPageCopyright(pageCopyright)
         }
       }
     })

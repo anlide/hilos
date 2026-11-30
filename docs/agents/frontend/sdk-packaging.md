@@ -542,7 +542,10 @@ Several tier-1 components are part of the contract, so pages never reinvent them
   so a page either scrolls inside it or fills it and scrolls an inner region;
   the framework defines the footer and Site map (`HILOS_FOOTER_PAGES` and
   `HILOS_SITE_MAP`): Privacy is a direct footer link, and the Site map dialog
-  lists mounted framework pages. Every project supplies each page's content:
+  lists mounted framework pages. On a content page, the © mark comes first and
+  opens an “About this page” dialog with that page's creation and modification
+  dates and copyright holder. The © and Site map buttons are disabled while
+  the connection blocks actions. Every project supplies each page's content:
   prose for About, Terms and Privacy, optional browser values for Privacy's
   erase, and the generated inventory used by both License pages; the License
   page reads only its project text;

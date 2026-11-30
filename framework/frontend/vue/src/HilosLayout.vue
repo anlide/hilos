@@ -22,9 +22,9 @@ admin route, HIL-1260), and the app-wide status strip a project fills (e.g. a
 trial notice) through the #banner slot — one live region for all, empty and
 zero-height while none is up — the routed page content in the default slot (inside
 HilosTakeoverScope, so in a takeover that only looks the page's controls stand
-disabled and the shell's do not), and a footer with the public framework pages
-and a Site map window (HILOS_SITE_MAP). The shell is a fixed-height viewport
-column (vh-100): the
+disabled and the shell's do not), and a footer with the content page's copyright
+mark and About this page window, the public framework pages, and a Site map
+window (HILOS_SITE_MAP). The shell is a fixed-height viewport column (vh-100): the
 nav, banner, and footer never scroll (flex-shrink-0) and the main region grows and
 scrolls its own overflow (overflow-auto), so a page either scrolls
 inside main or — like the chat page — fills it and scrolls an inner region rather
@@ -84,6 +84,9 @@ import {
   hilosDeletionStrip,
   hilosImpersonation,
   hilosBuildBadge,
+  hilosCopyrightMark,
+  hilosPageAboutView,
+  hilosPageCopyright,
   hilosRoutedPages,
   hilosSiteMapView,
   hilosSignedIn,
@@ -152,6 +155,7 @@ const props = defineProps<{
 const router = inject(hilosRouterKey, undefined)
 const currentRoute = router ? useSignal(router.currentRoute) : undefined
 const siteMapOpen = ref(false)
+const pageAboutOpen = ref(false)
 const routedPages = useSignal(hilosRoutedPages)
 const siteMap = computed(() => hilosSiteMapView(routedPages.value))
 // Only this file reader has local content before welcome and under a freeze.
@@ -177,7 +181,10 @@ const siteMapBlocked = useSignal(connectionInteraction.blocked)
 watch(
   siteMapBlocked,
   (blocked) => {
-    if (blocked) siteMapOpen.value = false
+    if (blocked) {
+      siteMapOpen.value = false
+      pageAboutOpen.value = false
+    }
   },
   { flush: 'sync' },
 )
@@ -255,6 +262,22 @@ const buildBadge = computed(() => {
   void readerDisplay.value
   return hilosBuildBadge(build.value)
 })
+const copyright = useSignal(hilosPageCopyright)
+watch(
+  copyright,
+  (value) => {
+    if (value === null) pageAboutOpen.value = false
+  },
+  { flush: 'sync' },
+)
+const copyrightMark = computed(() => {
+  void readerDisplay.value
+  return copyright.value === null ? null : hilosCopyrightMark(copyright.value)
+})
+const pageAbout = computed(() => {
+  void readerDisplay.value
+  return copyright.value === null ? null : hilosPageAboutView(copyright.value)
+})
 
 // While the backend holds the node in protected mode the shell shows the
 // maintenance surface instead of the routed page, and drops everything that leads
@@ -273,6 +296,16 @@ const siteMapModalOpen = computed({
     siteMapOpen.value && !underMaintenance.value && !siteMapBlocked.value,
   set: (open: boolean) => {
     siteMapOpen.value = open
+  },
+})
+const pageAboutModalOpen = computed({
+  get: () =>
+    pageAboutOpen.value &&
+    !underMaintenance.value &&
+    copyright.value !== null &&
+    !siteMapBlocked.value,
+  set: (open: boolean) => {
+    pageAboutOpen.value = open
   },
 })
 const footer = ref<HTMLElement>()
@@ -295,6 +328,17 @@ function openSiteMap(event: MouseEvent): void {
     return
   trigger.focus()
   siteMapOpen.value = true
+}
+function openPageAbout(event: MouseEvent): void {
+  const trigger = event.currentTarget
+  if (
+    !(trigger instanceof HTMLButtonElement) ||
+    connectionInteraction.blocked.get() ||
+    copyright.value === null
+  )
+    return
+  trigger.focus()
+  pageAboutOpen.value = true
 }
 
 // The opposite side of the same state: whoever the mode does NOT hold, while it
@@ -511,12 +555,14 @@ watch(
   () => {
     navOpen.value = false
     siteMapOpen.value = false
+    pageAboutOpen.value = false
   },
 )
 watch(underMaintenance, (held) => {
   navOpen.value = false
   if (held) {
     siteMapOpen.value = false
+    pageAboutOpen.value = false
     closeLanguageWindow()
   }
 })
@@ -998,6 +1044,24 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
       data-id="app-footer"
     >
       <div class="container d-flex align-items-center gap-3 small text-nowrap">
+        <button
+          v-if="copyrightMark !== null"
+          type="button"
+          class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+          aria-haspopup="dialog"
+          data-id="footer-copyright"
+          :aria-label="copyrightMark"
+          :disabled="siteMapBlocked"
+          :aria-describedby="
+            siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+          "
+          @click="openPageAbout"
+        >
+          <span class="d-sm-none" aria-hidden="true">©</span>
+          <span class="d-none d-sm-inline" aria-hidden="true">{{
+            copyrightMark
+          }}</span>
+        </button>
         <HilosLink
           v-for="link in HILOS_FOOTER_PAGES"
           :key="link.page"
@@ -1070,6 +1134,46 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
             </li>
           </ul>
         </section>
+      </div>
+    </HilosModal>
+    <HilosModal
+      v-model="pageAboutModalOpen"
+      :title="HILOS_LAYOUT_COPY.pageAbout"
+      initial-focus="dialog"
+    >
+      <div v-if="pageAbout !== null" data-id="page-about-window">
+        <dl class="mb-0">
+          <div class="d-flex justify-content-between gap-3 py-1 border-bottom">
+            <dt class="fw-normal text-body-secondary">
+              {{ HILOS_LAYOUT_COPY.pageCreated }}
+            </dt>
+            <dd class="mb-0" data-id="page-about-created">
+              {{ pageAbout.created }}
+            </dd>
+          </div>
+          <div class="d-flex justify-content-between gap-3 py-1 border-bottom">
+            <dt class="fw-normal text-body-secondary">
+              {{ HILOS_LAYOUT_COPY.pageModified }}
+            </dt>
+            <dd class="mb-0" data-id="page-about-modified">
+              {{ pageAbout.modified }}
+            </dd>
+          </div>
+          <div class="d-flex justify-content-between gap-3 py-1">
+            <dt class="fw-normal text-body-secondary">
+              {{ HILOS_LAYOUT_COPY.copyrightHolder }}
+            </dt>
+            <dd
+              class="mb-0 toast-body p-0 overflow-auto"
+              data-id="page-about-holder"
+            >
+              {{ pageAbout.holder }}
+            </dd>
+          </div>
+        </dl>
+        <p class="text-body-secondary small mt-3 mb-0">
+          {{ HILOS_LAYOUT_COPY.pageRights }}
+        </p>
       </div>
     </HilosModal>
     <!-- The "the terms have changed" window (HIL-500): over the page, never over

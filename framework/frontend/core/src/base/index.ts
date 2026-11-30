@@ -1288,6 +1288,14 @@ export {
   type HilosPageHeadOwner,
   type HilosDashboardSection,
 } from '../routing/hilosPageIdentity.js'
+export {
+  hilosPageCopyright,
+  hilosCopyrightMark,
+  hilosPageAboutView,
+  type HilosPageCopyright,
+  type HilosCopyrightNotice,
+  type HilosPageAboutView,
+} from '../routing/pageCopyright.js'
 export { bindPageInstanceName } from '../routing/hilosPageInstanceName.js'
 export { resolvePageTitle } from '../routing/pageTitle.js'
 export { assertNever } from '../protocol/assertNever.js'

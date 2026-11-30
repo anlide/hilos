@@ -7,6 +7,7 @@ namespace Demo\HilosWebsite\Database\Settings;
 use Demo\HilosWebsite\Notification\HilosWebsiteDeliveryChannelRegistry;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AnalyticsFeature;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
@@ -60,6 +61,7 @@ final class HilosWebsiteSettingsCatalog implements CatalogProviderInterface
             DeliveryLogSettingsCatalog::getCatalog(),
             AnalyticsSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
+            CopyrightSettingsCatalog::entriesFor('Hilos'),
         );
     }
 }

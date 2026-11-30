@@ -9,6 +9,7 @@ use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Auth\AccountDeletion\AccountDeletionSettings;
 use Hilos\Auth\StepUp\StepUpSettings;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
+use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
 use Hilos\Core\Feature\Definition\LogsFeature;
@@ -92,6 +93,7 @@ final class RobloxGameServerSettingsCatalog implements CatalogProviderInterface
             UploadsSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            CopyrightSettingsCatalog::entriesFor('Roblox Game Server'),
         );
     }
 }

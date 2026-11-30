@@ -15,6 +15,7 @@ use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Auth\Impersonation\ImpersonationSettingsCatalog;
+use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -103,6 +104,7 @@ final class TasksSettingsCatalog implements CatalogProviderInterface
                 SettingsCatalogConstants::CATALOG_ENTRY_ADMIN_VIEW_VISIBLE => true,
                 SettingsCatalogConstants::CATALOG_ENTRY_DEFAULT_VALUE => true,
             ]],
+            CopyrightSettingsCatalog::entriesFor('Hilos Tasks'),
         );
     }
 }

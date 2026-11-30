@@ -13,6 +13,7 @@ use Hilos\Auth\SecondFactor\SecondFactorSettingsCatalog;
 use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -78,6 +79,7 @@ final class ConcertTicketsSettingsCatalog implements CatalogProviderInterface
             UploadsSettingsCatalog::getCatalog(),
             ModerationSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            CopyrightSettingsCatalog::entriesFor('Hilos Concert Tickets'),
         );
     }
 }

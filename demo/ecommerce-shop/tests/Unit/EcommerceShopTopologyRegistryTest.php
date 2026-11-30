@@ -275,6 +275,7 @@ use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Copyright\CopyrightSettings;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
@@ -2912,6 +2913,8 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             FilesSettingsCatalog::MAX_TOTAL_BYTES_KEY,
             UploadsSettingsCatalog::MEMORY_POOL_BYTES_KEY,
             ChangeLogRetention::SETTING_KEY,
+            CopyrightSettings::HOLDER_KEY,
+            CopyrightSettings::NOTICE_KEY,
         ], array_keys($catalog));
         foreach (ThemeSettingsCatalog::KEYS as $key) {
             $this->assertSame(ThemeSettingsCatalog::getCatalog()[$key], $catalog[$key]);

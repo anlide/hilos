@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Legal;
 
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Page\DTO\PageDates;
 use Hilos\Database\View\Collection\LegalAcceptances;
 use Hilos\Database\View\Item\LegalAcceptance;
 use Hilos\Hilos;
@@ -124,6 +126,26 @@ final class LegalAgreementsProjector
     public static function privacy(?int $userId, string $today): ?array
     {
         return self::documentSection(LegalDocument::PRIVACY, $userId, $today);
+    }
+
+    /**
+     * @param LegalDocument $document Public document whose revision dates to read
+     * @return ?PageDates First publication and the publication of the currently shown revision
+     */
+    public static function pageDates(LegalDocument $document): ?PageDates
+    {
+        try {
+            if (!in_array($document, LegalCatalogResolver::documents(), true)) {
+                return null;
+            }
+
+            return new PageDates(
+                LegalCatalogResolver::revisions($document)[0]->publishedOn,
+                LegalCatalogResolver::latestRevision($document)->publishedOn,
+            );
+        } catch (LegalException | InvalidArgumentException) {
+            return null;
+        }
     }
 
     /**

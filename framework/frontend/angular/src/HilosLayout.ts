@@ -20,8 +20,9 @@
 // same way, HIL-945), its view-mode strip (a viewer of the admin view mode on an
 // admin route, HIL-1260), and the app-wide status strip a project fills (e.g. a
 // trial notice) through a projected [banner] node — one live region for all,
-// empty and zero-height while none is up — the content, and a footer with
-// Privacy, the Site map window for mounted public pages, and the build badge.
+// empty and zero-height while none is up — the content, and a footer with the
+// current page's copyright mark and About this page window, Privacy, the Site
+// map window for mounted public pages, and the build badge.
 // The shell is a fixed-height viewport column (vh-100):
 // the nav, banner, and footer never scroll (flex-shrink-0) and the main region
 // grows and scrolls its own overflow (overflow-auto), so a page
@@ -93,6 +94,7 @@ import {
   formatHilosDeletionStrip,
   formatHilosLegalReconsentBadge,
   hilosBuildBadge,
+  hilosCopyrightMark,
   HILOS_FOOTER_PAGES,
   HILOS_FROZEN_OPEN_PAGES,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -113,6 +115,8 @@ import {
   hilosLegalReconsentDue,
   hilosLegalReconsentOpen,
   hilosLegalReconsentPerson,
+  hilosPageAboutView,
+  hilosPageCopyright,
   hilosRoutedPages,
   hilosSiteMapView,
   LEGAL_RECONSENT_COPY,
@@ -569,6 +573,27 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
             <div
               class="container d-flex align-items-center gap-3 small text-nowrap"
             >
+              @let mark = copyrightMark();
+              @if (mark !== null) {
+                <button
+                  #pageAboutTrigger
+                  type="button"
+                  class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                  aria-haspopup="dialog"
+                  data-id="footer-copyright"
+                  [attr.aria-label]="mark"
+                  [disabled]="siteMapBlocked()"
+                  [attr.aria-describedby]="
+                    siteMapBlocked() ? connectionStatusTextId : null
+                  "
+                  (click)="openPageAbout(pageAboutTrigger)"
+                >
+                  <span class="d-sm-none" aria-hidden="true">©</span>
+                  <span class="d-none d-sm-inline" aria-hidden="true">{{
+                    mark
+                  }}</span>
+                </button>
+              }
               @for (link of footerPages; track link.page) {
                 <a
                   [hilosLink]="pageRoutes[link.page]"
@@ -638,6 +663,61 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
                   </section>
                 }
               </div>
+            </ng-template>
+          </hilos-modal>
+          <hilos-modal
+            [open]="
+              pageAboutOpen() &&
+              !underMaintenance() &&
+              copyright() !== null &&
+              !siteMapBlocked()
+            "
+            [title]="layoutCopy.pageAbout"
+            initialFocus="dialog"
+            (openChange)="pageAboutOpen.set($event)"
+          >
+            <ng-template #modalBody>
+              @let about = pageAbout();
+              @if (about !== null) {
+                <div data-id="page-about-window">
+                  <dl class="mb-0">
+                    <div
+                      class="d-flex justify-content-between gap-3 py-1 border-bottom"
+                    >
+                      <dt class="fw-normal text-body-secondary">
+                        {{ layoutCopy.pageCreated }}
+                      </dt>
+                      <dd class="mb-0" data-id="page-about-created">
+                        {{ about.created }}
+                      </dd>
+                    </div>
+                    <div
+                      class="d-flex justify-content-between gap-3 py-1 border-bottom"
+                    >
+                      <dt class="fw-normal text-body-secondary">
+                        {{ layoutCopy.pageModified }}
+                      </dt>
+                      <dd class="mb-0" data-id="page-about-modified">
+                        {{ about.modified }}
+                      </dd>
+                    </div>
+                    <div class="d-flex justify-content-between gap-3 py-1">
+                      <dt class="fw-normal text-body-secondary">
+                        {{ layoutCopy.copyrightHolder }}
+                      </dt>
+                      <dd
+                        class="mb-0 toast-body p-0 overflow-auto"
+                        data-id="page-about-holder"
+                      >
+                        {{ about.holder }}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p class="text-body-secondary small mt-3 mb-0">
+                    {{ layoutCopy.pageRights }}
+                  </p>
+                </div>
+              }
             </ng-template>
           </hilos-modal>
         }
@@ -734,6 +814,7 @@ export class HilosLayout {
   )
   // Disclosure state belongs only to this mounted view, beside its DOM handles.
   protected readonly siteMapOpen = signal(false)
+  protected readonly pageAboutOpen = signal(false)
   protected readonly siteMapBlocked = hilosSignal(this.interaction.blocked)
   private readonly footer = viewChild<ElementRef<HTMLElement>>('footer')
   protected readonly navOpen = signal(false)
@@ -807,6 +888,17 @@ export class HilosLayout {
   protected readonly buildBadge = computed(() => {
     this.readerDisplay()
     return hilosBuildBadge(this.build())
+  })
+  protected readonly copyright = hilosSignal(hilosPageCopyright)
+  protected readonly copyrightMark = computed(() => {
+    this.readerDisplay()
+    const copyright = this.copyright()
+    return copyright === null ? null : hilosCopyrightMark(copyright)
+  })
+  protected readonly pageAbout = computed(() => {
+    this.readerDisplay()
+    const copyright = this.copyright()
+    return copyright === null ? null : hilosPageAboutView(copyright)
   })
   private readonly deletionStanding = computed(
     () => this.deletionStrip() !== null,
@@ -985,7 +1077,15 @@ export class HilosLayout {
     })
     destroy.onDestroy(
       subscribeSignal(this.interaction.blocked, (blocked) => {
-        if (blocked) this.siteMapOpen.set(false)
+        if (blocked) {
+          this.siteMapOpen.set(false)
+          this.pageAboutOpen.set(false)
+        }
+      }),
+    )
+    destroy.onDestroy(
+      subscribeSignal(hilosPageCopyright, (value) => {
+        if (value === null) this.pageAboutOpen.set(false)
       }),
     )
     effect(() => {
@@ -1032,6 +1132,7 @@ export class HilosLayout {
       this.underMaintenance()
       this.navOpen.set(false)
       this.siteMapOpen.set(false)
+      this.pageAboutOpen.set(false)
     })
     effect(() => {
       if (this.underMaintenance()) {
@@ -1207,6 +1308,13 @@ export class HilosLayout {
     if (this.interaction.blocked.get()) return
     trigger.focus()
     this.siteMapOpen.set(true)
+  }
+
+  /** Open the About window with its button recorded as the focus target. */
+  protected openPageAbout(trigger: HTMLButtonElement): void {
+    if (this.interaction.blocked.get() || this.copyright() === null) return
+    trigger.focus()
+    this.pageAboutOpen.set(true)
   }
 
   /** First available project link; the CSS answers which entries are displayed. */

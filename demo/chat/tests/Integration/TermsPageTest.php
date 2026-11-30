@@ -10,6 +10,8 @@ use Demo\Chat\Pages\Hilos\TermsPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Copyright\CopyrightSettings;
+use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -20,6 +22,8 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Legal\LegalAgreementsProjector;
 use Hilos\Legal\LegalDocument;
@@ -63,7 +67,33 @@ final class TermsPageTest extends IntegrationTestCase
         self::assertSame(['2026-09-17', '2026-09-27', '2026-10-01'], array_column($terms['revisions'], 'revisionId'));
         self::assertSame(['first', 'project', 'project'], array_column($terms['revisions'], 'origin'));
         self::assertNull($terms['changes']);
+        self::assertSame([
+            'holder' => 'Hilos Chat',
+            'notice' => 'year',
+            'createdOn' => '2026-09-17',
+            'modifiedOn' => '2026-10-01',
+        ], $sections[PageCopyright::WIRE_KEY]);
         self::assertNull(Hilos::$sr->groupSubscriptionName(self::ACCEPT_KEY, LegalAgreementsGroup::NAME));
+    }
+
+    /** A configured empty holder clears the mark in the complete Terms answer. */
+    public function testAnEmptyCopyrightHolderIsSentAsNull(): void
+    {
+        Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, null);
+        TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), self::TEST_AGENT);
+        try {
+            $override = Hilos::$db->settings->actions->add(CopyrightSettings::HOLDER_KEY, '', Hilos::$setting->catalog());
+            try {
+                $sections = $this->subscribe();
+
+                self::assertArrayHasKey(PageCopyright::WIRE_KEY, $sections);
+                self::assertNull($sections[PageCopyright::WIRE_KEY]);
+            } finally {
+                $override->actions->delete();
+            }
+        } finally {
+            TruthSourceRegistry::unregisterAgent(self::TEST_AGENT);
+        }
     }
 
     public function testAReaderHoldingTheRevisionInForceHasNothingToCompare(): void

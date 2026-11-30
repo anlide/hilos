@@ -25,8 +25,9 @@
 // (e.g. a trial notice) through the banner prop — one live region for all,
 // empty and zero-height while none is up — the content (inside
 // HilosTakeoverViewOnlyContext, so in a takeover that only looks the page's
-// controls stand disabled and the shell's do not), and a footer with Privacy,
-// the Site map window for mounted public pages, and the build badge. The
+// controls stand disabled and the shell's do not), and a footer with the
+// current page's copyright mark and About this page window, Privacy, the Site
+// map window for mounted public pages, and the build badge. The
 // shell is a fixed-height viewport column (vh-100): the nav, banner, and footer
 // never scroll (flex-shrink-0) and the main region grows and scrolls its own
 // overflow (overflow-auto), so a page either scrolls inside main or —
@@ -74,6 +75,7 @@ import {
   formatHilosDeletionStrip,
   formatHilosLegalReconsentBadge,
   hilosBuildBadge,
+  hilosCopyrightMark,
   HILOS_FOOTER_PAGES,
   HILOS_FROZEN_OPEN_PAGES,
   HILOS_IMPERSONATION_STRIP_TEXT_ID,
@@ -91,6 +93,8 @@ import {
   hilosLegalReconsentDue,
   hilosLegalReconsentOpen,
   hilosLegalReconsentPerson,
+  hilosPageAboutView,
+  hilosPageCopyright,
   hilosReaderDisplay,
   hilosRoutedPages,
   hilosSiteMapView,
@@ -326,15 +330,35 @@ export function HilosLayout({
     () => hilosBuildBadge(build),
     [build, readerDisplay],
   )
+  const copyright = useSignal(hilosPageCopyright)
+  const copyrightMark = useMemo(() => {
+    void readerDisplay
+    return copyright === null ? null : hilosCopyrightMark(copyright)
+  }, [copyright, readerDisplay])
+  const pageAbout = useMemo(() => {
+    void readerDisplay
+    return copyright === null ? null : hilosPageAboutView(copyright)
+  }, [copyright, readerDisplay])
   const [siteMapOpen, setSiteMapOpen] = useState(false)
+  const [pageAboutOpen, setPageAboutOpen] = useState(false)
   const routedPages = useSignal(hilosRoutedPages)
   const siteMap = useMemo(() => hilosSiteMapView(routedPages), [routedPages])
   useLayoutEffect(
     () =>
       subscribeSignal(siteMapBlock, (blocked) => {
-        if (blocked) setSiteMapOpen(false)
+        if (blocked) {
+          setSiteMapOpen(false)
+          setPageAboutOpen(false)
+        }
       }),
     [siteMapBlock],
+  )
+  useLayoutEffect(
+    () =>
+      subscribeSignal(hilosPageCopyright, (value) => {
+        if (value === null) setPageAboutOpen(false)
+      }),
+    [],
   )
   const bindFooter = useCallback((root: HTMLElement | null) => {
     if (!root) return
@@ -359,6 +383,7 @@ export function HilosLayout({
     if (underMaintenance) {
       closeLanguageWindow()
       setSiteMapOpen(false)
+      setPageAboutOpen(false)
     }
   }, [underMaintenance])
 
@@ -546,6 +571,7 @@ export function HilosLayout({
   useEffect(() => {
     setNavOpen(false)
     setSiteMapOpen(false)
+    setPageAboutOpen(false)
   }, [currentRoute])
   useEffect(() => {
     if (navOpen) firstNavLink()?.focus()
@@ -1022,6 +1048,37 @@ export function HilosLayout({
               data-id="app-footer"
             >
               <div className="container d-flex align-items-center gap-3 small text-nowrap">
+                {copyrightMark !== null && (
+                  <button
+                    type="button"
+                    className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                    aria-haspopup="dialog"
+                    data-id="footer-copyright"
+                    aria-label={copyrightMark}
+                    disabled={siteMapBlocked}
+                    aria-describedby={
+                      siteMapBlocked
+                        ? HILOS_CONNECTION_STATUS_TEXT_ID
+                        : undefined
+                    }
+                    onClick={(event) => {
+                      if (
+                        siteMapBlock.get() ||
+                        hilosPageCopyright.get() === null
+                      )
+                        return
+                      event.currentTarget.focus()
+                      setPageAboutOpen(true)
+                    }}
+                  >
+                    <span className="d-sm-none" aria-hidden="true">
+                      ©
+                    </span>
+                    <span className="d-none d-sm-inline" aria-hidden="true">
+                      {copyrightMark}
+                    </span>
+                  </button>
+                )}
                 {HILOS_FOOTER_PAGES.map((link) => (
                   <HilosLink
                     key={link.page}
@@ -1097,6 +1154,54 @@ export function HilosLayout({
                 </section>
               ))}
             </div>
+          </HilosModal>
+          <HilosModal
+            open={
+              pageAboutOpen &&
+              !underMaintenance &&
+              copyright !== null &&
+              !siteMapBlocked
+            }
+            title={HILOS_LAYOUT_COPY.pageAbout}
+            initialFocus="dialog"
+            onClose={() => setPageAboutOpen(false)}
+          >
+            {pageAbout !== null && (
+              <div data-id="page-about-window">
+                <dl className="mb-0">
+                  <div className="d-flex justify-content-between gap-3 py-1 border-bottom">
+                    <dt className="fw-normal text-body-secondary">
+                      {HILOS_LAYOUT_COPY.pageCreated}
+                    </dt>
+                    <dd className="mb-0" data-id="page-about-created">
+                      {pageAbout.created}
+                    </dd>
+                  </div>
+                  <div className="d-flex justify-content-between gap-3 py-1 border-bottom">
+                    <dt className="fw-normal text-body-secondary">
+                      {HILOS_LAYOUT_COPY.pageModified}
+                    </dt>
+                    <dd className="mb-0" data-id="page-about-modified">
+                      {pageAbout.modified}
+                    </dd>
+                  </div>
+                  <div className="d-flex justify-content-between gap-3 py-1">
+                    <dt className="fw-normal text-body-secondary">
+                      {HILOS_LAYOUT_COPY.copyrightHolder}
+                    </dt>
+                    <dd
+                      className="mb-0 toast-body p-0 overflow-auto"
+                      data-id="page-about-holder"
+                    >
+                      {pageAbout.holder}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="text-body-secondary small mt-3 mb-0">
+                  {HILOS_LAYOUT_COPY.pageRights}
+                </p>
+              </div>
+            )}
           </HilosModal>
           {/* Transient notices float over the shell, so every page inside it
           can report an outcome without owning a notification surface of its

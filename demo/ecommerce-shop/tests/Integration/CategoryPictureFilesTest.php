@@ -227,10 +227,11 @@ final class CategoryPictureFilesTest extends IntegrationTestCase
     private function createProductIn(int $categoryId): void
     {
         $slug = 'product-' . RandomHelper::hex(8);
+        $changedAt = 1000;
         Database::sql(
-            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$slug, $categoryId, ProductKind::UNIQUE->value, 12_000, 'Product of the case', $this->pictureFile(), $slug, 1000],
+            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
+            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$slug, $categoryId, ProductKind::UNIQUE->value, 12_000, 'Product of the case', $this->pictureFile(), $slug, $changedAt, $changedAt],
         );
         $this->productIds[] = Database::lastInsertId();
     }

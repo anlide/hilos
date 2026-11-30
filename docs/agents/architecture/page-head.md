@@ -147,6 +147,30 @@ pair a Terms or Privacy tab and a Revision history tab, with addresses resolved
 by the app's router. The history views use `HilosStaticPage` too; they do not
 adopt the admin catalog, an admin page identity, or breadcrumbs.
 
+## Copyright mark
+
+A page that supplies its own dates declares `SUPPLIES_DATES` and puts
+`PageDates` in `PagePayload::dates`. Terms, Privacy and About declare it in the
+framework. Pages outside the page catalog can supply dates too. The copyright
+object holds `holder`, `notice`, `createdOn`, and `modifiedOn`.
+
+Terms and Privacy take their dates from the first published revision and the
+revision shown on the page. About takes them from the project page's
+`CREATED_ON` and `MODIFIED_ON` constants. License supplies no dates.
+`createdOn` and `modifiedOn` are calendar days in `YYYY-MM-DD` format.
+`PageDates::fromMoments()` finds those days in the project time zone.
+
+The project mounts `CopyrightSettingsCatalog::entriesFor('<holder>')` in its
+settings catalog. The framework reads the settings as it assembles each
+response. The complete answer of a page that declares `SUPPLIES_DATES` always
+carries `data.pageCopyright`. It sends the copyright object when it has dates
+and a configured holder. Otherwise it sends `null` to clear an earlier mark
+in the same scope, as when Terms loses the text of its revision. A page that
+does not declare `SUPPLIES_DATES` omits the key. Complete answers reach a scope
+only from the same page, and navigation opens a new scope. Dates from a page
+that does not declare `SUPPLIES_DATES` refuse the subscription. A data-only
+publication omits the key and leaves the mark as it is.
+
 ## Catalog And Breadcrumb
 
 Follow the catalog's parent tree from the root of the branch through the owner

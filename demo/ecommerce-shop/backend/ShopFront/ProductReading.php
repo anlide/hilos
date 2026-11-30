@@ -104,6 +104,8 @@ final readonly class ProductReading
             $this->product->price,
             $this->product->description,
             $this->product->pictureFileId,
+            $this->product->changedAt,
+            $this->product->createdAt,
             $this->units,
             $this->category->name,
             $this->category->slug,

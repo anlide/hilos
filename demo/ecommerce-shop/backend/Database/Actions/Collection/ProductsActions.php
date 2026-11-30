@@ -99,7 +99,9 @@ final class ProductsActions extends DbActions
                     $product->description = $description;
                     $product->pictureFileId = $pictureFileId;
                     $product->slug = $slug;
-                    $product->changedAt = TimeHelper::nowMs();
+                    $now = TimeHelper::nowMs();
+                    $product->changedAt = $now;
+                    $product->createdAt = $now;
                     $product->sync();
                     $this->addObjectToCollection($product);
 

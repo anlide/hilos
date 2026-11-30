@@ -14,7 +14,7 @@ use Hilos\Database\PhpType;
  *
  * An item of the shop's catalog: its name, the category it is in, its kind, its price in
  * kopecks, a text describing it, its picture in the files registry, the address it is reached
- * by and the moment it was last edited.
+ * by, and the moments it was last edited and created.
  *
  * @method static EntityProducts get(array|string $filters = [], array|string $filtersParam = [], array|string $orderBy = [])
  * @method static EntityProducts getAll()
@@ -31,6 +31,7 @@ final class Product extends Entity
     public const string picture_file_id = 'picture_file_id';
     public const string slug = 'slug';
     public const string changed_at = 'changed_at';
+    public const string created_at = 'created_at';
 
     // Table meta information
     public const string _table = 'product';
@@ -47,9 +48,10 @@ final class Product extends Entity
         self::picture_file_id,
         self::slug,
         self::changed_at,
+        self::created_at,
     ];
 
-    public const array _moments = [self::changed_at];
+    public const array _moments = [self::changed_at, self::created_at];
 
     // Column types
     public const array _types = [
@@ -62,6 +64,7 @@ final class Product extends Entity
         self::picture_file_id => PhpType::INTEGER->value,
         self::slug => PhpType::STRING->value,
         self::changed_at => PhpType::INTEGER->value,
+        self::created_at => PhpType::INTEGER->value,
     ];
 
     // No cascade on either: the database refuses to remove a category or a file a product still
@@ -97,6 +100,7 @@ final class Product extends Entity
         self::picture_file_id,
         self::slug,
         self::changed_at,
+        self::created_at,
     ];
 
     // Properties
@@ -109,4 +113,5 @@ final class Product extends Entity
     public int $picture_file_id;
     public string $slug;
     public int $changed_at;
+    public int $created_at;
 }

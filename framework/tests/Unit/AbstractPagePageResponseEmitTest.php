@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Copyright\CopyrightSettings;
+use Hilos\Copyright\CopyrightSettingsCatalog;
+use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Config\BrowserPageBindings;
 use Hilos\Core\Browser\Config\BrowserPageConfig;
@@ -17,6 +21,7 @@ use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\DTO\PageDates;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\PageBadRequestException;
@@ -45,6 +50,7 @@ use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableFacetTally;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
 use Hilos\Pages\AbstractHilosAnalyticsPage;
 use Hilos\Pages\AbstractHilosDashboardPage;
@@ -53,6 +59,7 @@ use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -63,10 +70,12 @@ use PHPUnit\Framework\TestCase;
 final class AbstractPagePageResponseEmitTest extends TestCase
 {
     private ?RtContext $previousRt = null;
+    private ?SettingsAccessor $previousSetting = null;
 
     protected function setUp(): void
     {
         $this->previousRt = Hilos::$rt;
+        $this->previousSetting = Hilos::$setting;
         Hilos::$sr = new AbstractPagePageResponseEmitTestRouter();
         // Binds the base facade, whose page catalog provider adds nothing, so the identity a page
         // gets here is the framework catalog and not whatever project fixture ran before. The
@@ -80,6 +89,7 @@ final class AbstractPagePageResponseEmitTest extends TestCase
         Hilos::$browser = null;
         Hilos::$table = null;
         Hilos::$rt = $this->previousRt;
+        Hilos::$setting = $this->previousSetting;
 
         parent::tearDown();
     }
@@ -107,6 +117,117 @@ final class AbstractPagePageResponseEmitTest extends TestCase
             ],
             $signal->data->data->toArray(),
         );
+    }
+
+    public function testCopyrightIsAssembledBesideTheCatalogIdentityWhenThePageSuppliesDates(): void
+    {
+        $this->mountCopyrightHolder();
+        $agent = new AbstractPagePageResponseEmitTestAgent();
+        new AbstractPagePageResponseEmitTestCatalogPage($agent)->onSubscribe('ak-1', new PageRouteParams([]));
+        new AbstractPagePageResponseEmitTestCopyrightPage($agent)->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(2, $answers);
+        [$undated, $dated] = $answers;
+        self::assertArrayNotHasKey(PageCopyright::WIRE_KEY, $undated[PageResponseSignalData::payload][PagePayload::data]);
+        $data = $dated[PageResponseSignalData::payload][PagePayload::data];
+        self::assertSame('By key', $data[PageCatalogConstants::WIRE_PAGE_LABEL]);
+        self::assertSame([
+            'holder' => 'Example Project',
+            'notice' => 'year',
+            'createdOn' => '2026-01-05',
+            'modifiedOn' => '2026-01-06',
+        ], $data[PageCopyright::WIRE_KEY]);
+    }
+
+    public function testCopyrightIsAssembledForAPageOutsideTheCatalog(): void
+    {
+        $this->mountCopyrightHolder();
+        new AbstractPagePageResponseEmitTestUncatalogedCopyrightPage(new AbstractPagePageResponseEmitTestAgent())
+            ->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(1, $answers);
+        $data = $answers[0][PageResponseSignalData::payload][PagePayload::data];
+        self::assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_LABEL, $data);
+        self::assertSame('Example Project', $data[PageCopyright::WIRE_KEY][PageCopyright::HOLDER]);
+        self::assertSame('Example page data', $data[AbstractPagePageResponseEmitTestCopyrightPage::DATA_KEY]);
+    }
+
+    /** A dated page outside the catalog still answers for its mark when the settings fragment is absent. */
+    public function testCopyrightIsNullForADatedPageWithoutTheSettingsFragment(): void
+    {
+        Hilos::$setting = new SettingsAccessor();
+        new AbstractPagePageResponseEmitTestUncatalogedCopyrightPage(new AbstractPagePageResponseEmitTestAgent())
+            ->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(1, $answers);
+        $data = $answers[0][PageResponseSignalData::payload][PagePayload::data];
+        self::assertArrayHasKey(PageCopyright::WIRE_KEY, $data);
+        self::assertNull($data[PageCopyright::WIRE_KEY]);
+    }
+
+    /** @return iterable<string, array{class-string<AbstractPage>}> Declared pages with and without catalog entries */
+    public static function pagesDeclaringDatesWithoutAPayload(): iterable
+    {
+        yield 'cataloged' => [AbstractPagePageResponseEmitTestNoDatesPage::class];
+        yield 'uncataloged' => [AbstractPagePageResponseEmitTestUncatalogedNoDatesPage::class];
+    }
+
+    /** @param class-string<AbstractPage> $pageClass A page whose complete answer owes a copyright key */
+    #[DataProvider('pagesDeclaringDatesWithoutAPayload')]
+    public function testCopyrightIsNullWhenADeclaredPageHasNoDates(string $pageClass): void
+    {
+        $this->mountCopyrightHolder();
+        new $pageClass(new AbstractPagePageResponseEmitTestAgent())->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(1, $answers);
+        $data = $answers[0][PageResponseSignalData::payload][PagePayload::data];
+        self::assertArrayHasKey(PageCopyright::WIRE_KEY, $data);
+        self::assertNull($data[PageCopyright::WIRE_KEY]);
+    }
+
+    public function testDatesWithoutADeclarationRefuseTheSubscriptionBeforeAnyFrame(): void
+    {
+        $page = new AbstractPagePageResponseEmitTestUndeclaredDatesPage(new AbstractPagePageResponseEmitTestAgent());
+
+        try {
+            $page->onSubscribe('ak-1', new PageRouteParams([]));
+            self::fail('A page supplying undeclared dates must refuse the subscription.');
+        } catch (PageInternalErrorException $exception) {
+            self::assertSame('Page probe_undeclared_dates supplies dates without declaring SUPPLIES_DATES', $exception->getMessage());
+        }
+
+        self::assertSame([], $this->queuedSignalNames());
+    }
+
+    /** The viewer's next complete answer clears the public mark while keeping personal data hidden. */
+    public function testAdminViewModeViewerGetsCopyrightBesideTheFilteredPageData(): void
+    {
+        $this->mountCopyrightHolder();
+        Hilos::$browser = $this->createPartialMock(BrowserContext::class, ['buildSubscribeSnapshot', 'isAdminViewModeViewer']);
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        Hilos::$browser->method('isAdminViewModeViewer')->willReturn(true);
+        $page = new AbstractPagePageResponseEmitTestCopyrightPage(new AbstractPagePageResponseEmitTestAgent());
+        $page->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(1, $answers);
+        $data = $answers[0][PageResponseSignalData::payload][PagePayload::data];
+        self::assertSame(HiddenValue::mark(), $data[AbstractPagePageResponseEmitTestCopyrightPage::DATA_KEY]);
+        self::assertSame('Example Project', $data[PageCopyright::WIRE_KEY][PageCopyright::HOLDER]);
+
+        Hilos::$setting = new SettingsAccessor(CopyrightSettingsCatalog::class);
+        $page->onSubscribe('ak-1', new PageRouteParams([]));
+
+        $answers = $this->queuedPageResponses();
+        self::assertCount(1, $answers);
+        $data = $answers[0][PageResponseSignalData::payload][PagePayload::data];
+        self::assertSame(HiddenValue::mark(), $data[AbstractPagePageResponseEmitTestCopyrightPage::DATA_KEY]);
+        self::assertArrayHasKey(PageCopyright::WIRE_KEY, $data);
+        self::assertNull($data[PageCopyright::WIRE_KEY]);
     }
 
     /** The snapshot and catalog shell reach the reader in one response with no companion ack. */
@@ -608,6 +729,16 @@ final class AbstractPagePageResponseEmitTest extends TestCase
         Hilos::$browser = new OneFrameTestBrowser();
     }
 
+    private function mountCopyrightHolder(): void
+    {
+        Hilos::$setting = new class (CopyrightSettingsCatalog::class) extends SettingsAccessor {
+            public function effectiveValueFor(string $key): mixed
+            {
+                return $key === CopyrightSettings::HOLDER_KEY ? 'Example Project' : parent::effectiveValueFor($key);
+            }
+        };
+    }
+
     /**
      * Drains the queue into the page_response frames it holds.
      *
@@ -706,6 +837,52 @@ final class AbstractPagePageResponseEmitTestDefaultPage extends AbstractPage
 final class AbstractPagePageResponseEmitTestCatalogPage extends AbstractPagePageResponseEmitTestRegisteredPage
 {
     public const string PAGE = HilosPageConstants::HILOS_LOGS_KEYS;
+}
+
+/** A cataloged page whose subscription supplies both dates and page-owned data. */
+class AbstractPagePageResponseEmitTestCopyrightPage extends AbstractPagePageResponseEmitTestRegisteredPage
+{
+    public const string PAGE = HilosPageConstants::HILOS_LOGS_KEYS;
+    public const bool SUPPLIES_DATES = true;
+    public const string DATA_KEY = 'examplePageData';
+
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
+    {
+        return new PagePayload(
+            data: [self::DATA_KEY => 'Example page data'],
+            dates: new PageDates('2026-01-05', '2026-01-06'),
+        );
+    }
+}
+
+/** The same payload on a page without a catalog entry. */
+final class AbstractPagePageResponseEmitTestUncatalogedCopyrightPage extends AbstractPagePageResponseEmitTestCopyrightPage
+{
+    public const string PAGE = 'probe_copyright';
+}
+
+/** A cataloged page declaring dates whose payload is currently absent. */
+class AbstractPagePageResponseEmitTestNoDatesPage extends AbstractPagePageResponseEmitTestRegisteredPage
+{
+    public const string PAGE = HilosPageConstants::HILOS_LOGS_KEYS;
+    public const bool SUPPLIES_DATES = true;
+}
+
+/** The same declaration on a page without a catalog entry. */
+final class AbstractPagePageResponseEmitTestUncatalogedNoDatesPage extends AbstractPagePageResponseEmitTestNoDatesPage
+{
+    public const string PAGE = 'probe_no_dates';
+}
+
+/** A broken page that supplies dates without the required declaration. */
+final class AbstractPagePageResponseEmitTestUndeclaredDatesPage extends AbstractPage
+{
+    public const string PAGE = 'probe_undeclared_dates';
+
+    protected function buildPagePayload(string $acceptKey, PageRouteParams $params): ?PagePayload
+    {
+        return new PagePayload(dates: new PageDates('2026-01-05', '2026-01-06'));
+    }
 }
 
 /**

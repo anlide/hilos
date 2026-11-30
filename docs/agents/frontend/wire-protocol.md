@@ -559,8 +559,12 @@ A live page-data publisher may also send `page_response` with only changed
 through the existing page subscription and viewer-hiding path; its payload
 contains no `entities`, `lists`, `tables`, `windows` or `refusedWindows`
 sections. It updates the current page scope but is not a subscription
-acknowledgement and does not replace the complete first answer. It also does
-not pay a page owed whole; only a complete page answer does
+acknowledgement and does not replace the complete first answer. The normalizer
+writes only the keys a `page_response` carries. A missing key keeps its value
+in the scope. A complete answer clears a value by sending that key with `null`,
+as a page that declares `SUPPLIES_DATES` does with
+`data.pageCopyright` ([page-head.md](../architecture/page-head.md#copyright-mark)).
+Only a complete page answer pays a page owed whole
 ([browser-source-fanout.md](../architecture/browser-source-fanout.md#what-a-debt-is-paid-with)).
 See [`BrowserContext`](../../../framework/backend/Core/Browser/Context/BrowserContext.php).
 

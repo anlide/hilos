@@ -58,7 +58,10 @@ import { registerLayoutThemeCases } from '../../test-support/layoutThemeCases.js
 import { registerLayoutLanguageWindowCases } from '../../test-support/layoutLanguageWindowCases.js'
 import { registerLayoutViewModeCases } from '../../test-support/layoutViewModeCases.js'
 import { registerLayoutAdminGearCases } from '../../test-support/layoutAdminGearCases.js'
-import { registerLayoutFooterCases } from '../../test-support/layoutFooterCases.js'
+import {
+  registerLayoutCopyrightCases,
+  registerLayoutFooterCases,
+} from '../../test-support/layoutFooterCases.js'
 import { registerLayoutBannerCases } from '../../test-support/layoutBannerCases.js'
 import { registerLayoutNavigationCases } from '../../test-support/layoutNavigationCases.js'
 import { registerLayoutLifetimeCases } from '../../test-support/layoutLifetimeCases.js'
@@ -570,6 +573,7 @@ registerLayoutFooterCases(
   { describe, it, expect, vi },
   mountLayoutChrome,
 )
+registerLayoutCopyrightCases('Vue', { describe, it, expect }, mountLayoutChrome)
 
 registerLayoutLifetimeCases(
   'Vue',

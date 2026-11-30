@@ -9,11 +9,12 @@ use Hilos\Pages\AbstractHilosAboutPage;
 
 /**
  * AboutPage - About page implementation for the hilos-website demo.
- *
- * The framework page sends no payload; only the owning agent type is bound
- * here.
  */
 final class AboutPage extends AbstractHilosAboutPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = AgentType::HILOS_INDEX;
+
+    // Maintain the About text dates by hand. Update MODIFIED_ON when the text changes.
+    protected const ?string CREATED_ON = '2026-06-14';
+    protected const ?string MODIFIED_ON = '2026-11-26';
 }

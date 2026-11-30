@@ -117,9 +117,9 @@ abstract class ProductsTableEnvironment extends StockLibraryEnvironment
     ): int {
         $slug = 'product-' . RandomHelper::hex(8);
         Database::sql(
-            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$name, $categoryId, $kind->value, $price, $description, self::pictureFile(), $slug, $changedAt],
+            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
+            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$name, $categoryId, $kind->value, $price, $description, self::pictureFile(), $slug, $changedAt, $changedAt],
         );
 
         return Database::lastInsertId();

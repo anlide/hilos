@@ -23,6 +23,7 @@ use Hilos\Database\Object\Item\Object_;
  * @property int $pictureFileId
  * @property string $slug
  * @property int $changedAt Moment of the last edit, epoch milliseconds
+ * @property int $createdAt Moment of creation, epoch milliseconds
  */
 final class Product extends Object_
 {
@@ -38,11 +39,12 @@ final class Product extends Object_
     public const string pictureFileId = 'pictureFileId';
     public const string slug = 'slug';
     public const string changedAt = 'changedAt';
+    public const string createdAt = 'createdAt';
 
     /**
      * Returns the value of a product object property by name.
      *
-     * @param string $property Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt)
+     * @param string $property Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt, createdAt)
      * @return mixed Property value or parent method result
      * @throws DatabaseException If entity or collection access fails
      */
@@ -58,6 +60,7 @@ final class Product extends Object_
             self::pictureFileId => $this->entity->picture_file_id,
             self::slug => $this->entity->slug,
             self::changedAt => $this->entity->changed_at,
+            self::createdAt => $this->entity->created_at,
             default => parent::__get($property),
         };
     }
@@ -65,7 +68,7 @@ final class Product extends Object_
     /**
      * Sets the value of a product object property.
      *
-     * @param string $property Property name to set (name, categoryId, kind, price, description, pictureFileId, slug, changedAt)
+     * @param string $property Property name to set (name, categoryId, kind, price, description, pictureFileId, slug, changedAt, createdAt)
      * @param mixed $value New value
      * @throws DatabaseException If entity or collection access fails
      */
@@ -80,6 +83,7 @@ final class Product extends Object_
             self::pictureFileId => $this->entity->picture_file_id = (int)$value,
             self::slug => $this->entity->slug = (string)$value,
             self::changedAt => $this->entity->changed_at = (int)$value,
+            self::createdAt => $this->entity->created_at = (int)$value,
             default => parent::__set($property, $value),
         };
     }
@@ -101,6 +105,7 @@ final class Product extends Object_
             self::pictureFileId => $this->entity->picture_file_id,
             self::slug => $this->entity->slug,
             self::changedAt => $this->entity->changed_at,
+            self::createdAt => $this->entity->created_at,
         ];
     }
 }

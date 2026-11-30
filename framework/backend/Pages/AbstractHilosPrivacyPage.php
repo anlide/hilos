@@ -51,6 +51,8 @@ abstract class AbstractHilosPrivacyPage extends AbstractHilosPage
     /** Public footer page: readable without a session ({@see PageAccessLevel}). */
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::PUBLIC;
 
+    public const bool SUPPLIES_DATES = true;
+
     public const array BROWSER = [
         BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_PRIVACY,
     ];
@@ -104,7 +106,10 @@ abstract class AbstractHilosPrivacyPage extends AbstractHilosPage
             $data[LegalAgreementsProjector::SECTION] = LegalAgreementsProjector::stateFor($userId, $today)->toArray();
         }
 
-        return new PagePayload(data: $data);
+        return new PagePayload(
+            data: $data,
+            dates: $privacy === null ? null : LegalAgreementsProjector::pageDates(LegalDocument::PRIVACY),
+        );
     }
 
     /**

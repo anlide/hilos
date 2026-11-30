@@ -27,6 +27,7 @@ use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\Config\PageAgentIndexKey;
 use Hilos\Core\Page\Config\PageAgentIndexSource;
+use Hilos\Core\Page\DTO\PageDates;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\Exception\MissingPageRouteParamException;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
@@ -42,6 +43,7 @@ use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Files\HilosFiles;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -64,6 +66,8 @@ final class ProductPage extends AbstractPage
     public const PageReach REACH = PageReach::ROUTE;
 
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::PUBLIC;
+
+    public const bool SUPPLIES_DATES = true;
 
     public const string SUBSCRIPTION_AGENT_TYPE = AgentType::PRODUCT;
 
@@ -192,7 +196,8 @@ final class ProductPage extends AbstractPage
      * @throws PageMovedException When the slug is a former address of a visible product
      * @throws PageResourceNotFoundException When the address names no visible product
      * @throws PageInternalErrorException When the resource or its address declaration is invalid
-     * @throws InvalidArgumentException When the catalog picture variant is misconfigured
+     * @throws InvalidArgumentException When the catalog picture variant or the product dates are invalid
+     * @throws EnvException When the project time zone cannot be read
      * @throws RtActionsStateCollectionNullException When the connections collection is unavailable
      * @throws HilosException When the catalog or cart reading fails
      */
@@ -206,27 +211,30 @@ final class ProductPage extends AbstractPage
         $agent = $this->agent instanceof ProductAgent ? $this->agent : null;
         $audience = $agent?->prepareViewerAnswer($acceptKey, $product->id);
 
-        $payload = new PagePayload(data: [
-            self::DATA_PRODUCT => [
-                EntityProduct::id => $product->id,
-                EntityProduct::slug => $product->slug,
-                EntityProduct::name => $product->name,
-                EntityProduct::kind => $product->kind->value,
-                EntityProduct::price => $product->price,
-                EntityProduct::description => $product->description,
-                self::pictureUrl => HilosFiles::downloadPath($product->pictureFileId, CatalogPictureUploadTarget::VARIANT_LG),
-                self::units => $reading->units,
-                self::availability => $reading->availability->value,
-                self::categoryName => $reading->category->name,
-                self::categorySlug => $reading->category->slug,
+        $payload = new PagePayload(
+            data: [
+                self::DATA_PRODUCT => [
+                    EntityProduct::id => $product->id,
+                    EntityProduct::slug => $product->slug,
+                    EntityProduct::name => $product->name,
+                    EntityProduct::kind => $product->kind->value,
+                    EntityProduct::price => $product->price,
+                    EntityProduct::description => $product->description,
+                    self::pictureUrl => HilosFiles::downloadPath($product->pictureFileId, CatalogPictureUploadTarget::VARIANT_LG),
+                    self::units => $reading->units,
+                    self::availability => $reading->availability->value,
+                    self::categoryName => $reading->category->name,
+                    self::categorySlug => $reading->category->slug,
+                ],
+                self::DATA_PRODUCT_VIEWERS => self::viewerData($product->slug, $audience?->otherViewers ?? 0),
+                self::DATA_PRODUCT_CARTS => ProductCartCount::data(
+                    $product->id,
+                    Hilos::$browser?->productCartCount($product->id) ?? ProductCartCount::forProduct($product->id),
+                    $product->slug,
+                ),
             ],
-            self::DATA_PRODUCT_VIEWERS => self::viewerData($product->slug, $audience?->otherViewers ?? 0),
-            self::DATA_PRODUCT_CARTS => ProductCartCount::data(
-                $product->id,
-                Hilos::$browser?->productCartCount($product->id) ?? ProductCartCount::forProduct($product->id),
-                $product->slug,
-            ),
-        ]);
+            dates: PageDates::fromMoments($product->createdAt, $product->changedAt),
+        );
 
         return new PageResourceAnswer($resource, $payload, static function () use ($resource, $basis, $agent, $acceptKey, $audience): void {
             Hilos::$browser?->rememberProductPageBasis($resource, $basis);

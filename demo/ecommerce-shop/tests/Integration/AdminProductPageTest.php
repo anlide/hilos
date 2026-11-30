@@ -1223,7 +1223,7 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
     {
         return hash('sha256', json_encode([
             $this->bulbs, $this->bulbsName, $this->categoryId, ProductKind::STOCK->value, 41000,
-            'Product of the case', $this->pictureFileOf($this->bulbs), 1795132800123,
+            'Product of the case', $this->pictureFileOf($this->bulbs), 1795132800123, 1795132800123,
         ], JSON_THROW_ON_ERROR));
     }
 

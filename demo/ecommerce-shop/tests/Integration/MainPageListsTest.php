@@ -384,10 +384,11 @@ final class MainPageListsTest extends MainPageEnvironment
     private static function productIn(int $categoryId, ProductKind $kind): int
     {
         $slug = 'product-' . RandomHelper::hex(8);
+        $changedAt = 1000;
         Database::sql(
-            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at) '
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [$slug, $categoryId, $kind->value, 12_000, 'Product of the case', self::pictureFile(), $slug, 1000],
+            'INSERT INTO product (name, category_id, kind, price, description, picture_file_id, slug, changed_at, created_at) '
+            . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$slug, $categoryId, $kind->value, 12_000, 'Product of the case', self::pictureFile(), $slug, $changedAt, $changedAt],
         );
 
         return Database::lastInsertId();

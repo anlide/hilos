@@ -5,6 +5,12 @@ export const HILOS_LAYOUT_COPY = {
   navigation: 'Navigation',
   siteMap: 'Site map',
   build: 'build',
+  pageAbout: 'About this page',
+  pageCreated: 'Created',
+  pageModified: 'Modified',
+  copyrightHolder: 'Copyright holder',
+  pageRights:
+    'The project holds the rights to the design, code and materials. Messages and files of users belong to their authors.',
 } as const
 
 /** The displayed build badge and its full build identifier. */

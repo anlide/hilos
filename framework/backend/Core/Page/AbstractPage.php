@@ -7,6 +7,7 @@ namespace Hilos\Core\Page;
 use Hilos\AdminViewMode\WireField;
 use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Action\ActionFailureReason;
 use Hilos\Core\Action\ActionHostInterface;
 use Hilos\Core\Action\ActionReply;
@@ -136,6 +137,15 @@ abstract class AbstractPage implements ActionHostInterface
      * is open to a frozen person anyway, the same as to a guest.
      */
     public const bool OPEN_WHILE_FROZEN = false;
+
+    /**
+     * Whether this page supplies its own dates (a content page).
+     *
+     * Each complete answer carries the copyright object when dates and a holder are available.
+     * Otherwise it carries null to clear an earlier mark in the same scope. A page that does
+     * not declare it carries no copyright key and must not supply dates.
+     */
+    public const bool SUPPLIES_DATES = false;
 
     /**
      * Action names on this page that the anti-abuse layer rate-limits (HIL-420).
@@ -440,6 +450,8 @@ abstract class AbstractPage implements ActionHostInterface
      * everything the page needs to draw itself. It is laid UNDER what the page built: a page that
      * wrote an identity key of its own keeps it, which is how a detail page will one day put the
      * name of its entity where the catalog holds a static caption.
+     * A page that declares SUPPLIES_DATES always answers for its copyright. It carries the object
+     * when it has dates and a configured holder, or null to clear an earlier mark in the same scope.
      * Sending this full answer pays any page debt, including when an update calls this method.
      *
      * The row the page is about, when it has one, is resolved before that work and bound only
@@ -450,7 +462,7 @@ abstract class AbstractPage implements ActionHostInterface
      *
      * @param string $acceptKey WebSocket accept key
      * @param PageRouteParams $params Route params from page subscription
-     * @throws PageInternalErrorException When the row's address param is not a non-empty route param of the subscription
+     * @throws PageInternalErrorException When the row's address param is absent or empty, or the page supplies undeclared dates
      * @throws PageSubscriptionException When the resource hook, the before-response hook or the browser snapshot refuses
      * @throws InvalidArgumentException When the page-response or the facet-counts signal cannot be named
      * @throws HilosException Whatever else the resource hook, the before-response hook, the payload build or the browser part raises
@@ -469,7 +481,7 @@ abstract class AbstractPage implements ActionHostInterface
     /**
      * @param string $acceptKey Connection this whole answers
      * @param PageRouteParams $params Route params from page subscription
-     * @throws PageInternalErrorException When the row's address param is absent
+     * @throws PageInternalErrorException When the row's address param is absent or the page supplies undeclared dates
      * @throws PageSubscriptionException When assembling the answer refuses the subscription
      * @throws InvalidArgumentException When the page-response or facet-counts signal cannot be named
      * @throws HilosException When the page or browser cannot assemble the answer
@@ -578,8 +590,8 @@ abstract class AbstractPage implements ActionHostInterface
      * computed value or one from RT, {@see WireField::each()} for a nested object or list. A key it does not
      * name reaches a viewer as the hidden mark. The other sections a page may build - entities, lists,
      * tables - are hidden from a viewer whole. The shell the framework lays over the page - its label, lead,
-     * breadcrumb and children, from the page catalog - is not personal and needs no declaration here
-     * (HIL-1250).
+     * breadcrumb and children from the page catalog, and copyright data from the page dates and project
+     * settings - is not personal and needs no declaration here (HIL-1250).
      *
      * @return array<string, WireField> Data key to where it comes from; empty by default, which hides the whole section
      */
@@ -1273,12 +1285,13 @@ abstract class AbstractPage implements ActionHostInterface
     }
 
     /**
-     * Lays this page's catalog identity under the payload the page built.
+     * Adds the catalog identity and copyright data to the payload the page built.
      *
      * Union rather than merge, so a key the page already wrote wins over the catalog: the
-     * framework fills what the page left unsaid and overwrites nothing. A page the catalog does
-     * not know - a public footer page, a project page outside the admin tree - passes through
-     * unchanged, which is not an error but the ordinary case for most of a project's pages.
+     * framework fills what the page left unsaid. Copyright data can also accompany a page outside
+     * the catalog, such as a public footer page.
+     * A page that declares SUPPLIES_DATES always answers for its copyright. It carries the object
+     * when it has dates and a configured holder, or null to clear an earlier mark in the same scope.
      *
      * A viewer of the admin view mode is sent the page's own sections hidden (HIL-1250): `data` by the
      * page's declaration ({@see self::dataFields()}), everything else whole. The union is turned around
@@ -1291,11 +1304,17 @@ abstract class AbstractPage implements ActionHostInterface
      * @param ?PagePayload $payload Payload the page built, or null when it built none
      * @param string $acceptKey Connection the payload goes to
      * @param PageRouteParams $params Current subscription params for tab applicability
-     * @return PagePayload Payload carrying the page identity the catalog holds
-     * @throws HilosException When a tab cannot read its applicability metadata
+     * @return PagePayload Payload carrying the available identity and copyright data
+     * @throws PageInternalErrorException When the page supplies dates without declaring SUPPLIES_DATES
+     * @throws HilosException When tab applicability or a copyright setting cannot be read
      */
     private function withPageIdentity(?PagePayload $payload, string $acceptKey, PageRouteParams $params): PagePayload
     {
+        $dates = $payload?->dates;
+        $copyright = PageCopyright::wire($dates);
+        if ($dates !== null && !static::SUPPLIES_DATES) {
+            throw new PageInternalErrorException('Page ' . static::PAGE . ' supplies dates without declaring SUPPLIES_DATES');
+        }
         $payload ??= new PagePayload();
         $viewer = Hilos::$browser?->isAdminViewModeViewer(static::ACCESS_LEVEL, $acceptKey) === true;
         if ($viewer) {
@@ -1308,26 +1327,35 @@ abstract class AbstractPage implements ActionHostInterface
         }
 
         $identity = PageCatalogResolver::identity(static::PAGE);
-        if ($identity === null) {
+        if ($identity === null && !static::SUPPLIES_DATES) {
             return $payload;
         }
 
-        $shell = [
-            PageCatalogConstants::WIRE_PAGE_LABEL => $identity[PageCatalogConstants::CATALOG_ENTRY_LABEL],
-            PageCatalogConstants::WIRE_PAGE_LEAD => $identity[PageCatalogConstants::CATALOG_ENTRY_LEAD],
-            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => PageCatalogResolver::breadcrumb(static::PAGE),
-            PageCatalogConstants::WIRE_PAGE_CHILDREN => static::servedPageCards(
-                PageCatalogResolver::children(static::PAGE),
-                PageCatalogConstants::WIRE_CHILD_PAGE,
-            ),
-        ];
-        $shell = array_replace($shell, PageCatalogResolver::head(static::PAGE, $params)?->toArray() ?? []);
+        $shell = [];
+        if ($identity !== null) {
+            $shell = [
+                PageCatalogConstants::WIRE_PAGE_LABEL => $identity[PageCatalogConstants::CATALOG_ENTRY_LABEL],
+                PageCatalogConstants::WIRE_PAGE_LEAD => $identity[PageCatalogConstants::CATALOG_ENTRY_LEAD],
+                PageCatalogConstants::WIRE_PAGE_BREADCRUMB => PageCatalogResolver::breadcrumb(static::PAGE),
+                PageCatalogConstants::WIRE_PAGE_CHILDREN => static::servedPageCards(
+                    PageCatalogResolver::children(static::PAGE),
+                    PageCatalogConstants::WIRE_CHILD_PAGE,
+                ),
+            ];
+            $shell = array_replace($shell, PageCatalogResolver::head(static::PAGE, $params)?->toArray() ?? []);
+        }
+        $data = $viewer ? $shell + $payload->data : $payload->data + $shell;
+        if (static::SUPPLIES_DATES) {
+            $data[PageCopyright::WIRE_KEY] = $copyright;
+        }
 
         return new PagePayload(
             entities: $payload->entities,
-            data: $viewer ? $shell + $payload->data : $payload->data + $shell,
+            data: $data,
             lists: $payload->lists,
             tables: $payload->tables,
+            windows: $payload->windows,
+            refusedWindows: $payload->refusedWindows,
             pageSubscriptionProof: $payload->pageSubscriptionProof,
         );
     }

@@ -309,6 +309,10 @@ has its own page at `/terms/history`. Privacy's history has its own page at
 text on `/privacy`. A project that declares no document, or whose catalog is
 faulty, gets a null document section and the page's unpublished line.
 
+The copyright mark uses the first revision's `publishedOn` as the creation day
+and the displayed revision's `publishedOn` as the modification day. An
+unpublished page supplies no copyright dates.
+
 The history pages use ordinary page subscriptions and the existing public
 document projection. Their `page_response` carries `legalTerms` or
 `legalPrivacy`, the first native viewport window for `hilosTermsHistory` or

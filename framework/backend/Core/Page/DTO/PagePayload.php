@@ -19,6 +19,7 @@ use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
  * PageResponseSignalData with the page key. Every section is a wire payload and
  * is omitted on serialization when empty, so the frontend never receives a JSON
  * array where it expects a map.
+ * The optional dates are used to assemble the page copyright data.
  */
 final class PagePayload
 {
@@ -83,6 +84,7 @@ final class PagePayload
      * @param array<string, mixed> $windows First window per viewport-table key
      * @param array<string, mixed> $refusedWindows Refusal of each viewport table whose first window could not be built
      * @param ?string $pageSubscriptionProof Proof attached to the page response envelope during assembly
+     * @param ?PageDates $dates Calendar days for assembling the page copyright data
      */
     public function __construct(
         public readonly array $entities = [],
@@ -92,6 +94,7 @@ final class PagePayload
         public readonly array $windows = [],
         public readonly array $refusedWindows = [],
         public readonly ?string $pageSubscriptionProof = null,
+        public readonly ?PageDates $dates = null,
     ) {
     }
 
@@ -131,6 +134,7 @@ final class PagePayload
             tables: $this->tables + $under->tables,
             windows: $this->windows + $under->windows,
             refusedWindows: $this->refusedWindows + $under->refusedWindows,
+            dates: $this->dates ?? $under->dates,
         );
     }
 

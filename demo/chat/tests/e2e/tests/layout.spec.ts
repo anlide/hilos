@@ -5,6 +5,8 @@ import {
   gotoPage,
 } from '../../../../../framework/frontend/e2e/index.js'
 
+// spec-owner: demo — Chat supplies the Terms page and configured copyright holder.
+
 const PUBLIC_PAGES = [
   {
     page: 'hilos_privacy',
@@ -86,6 +88,40 @@ test('the footer and its site map open the framework public pages without a relo
     await expect(page.getByTestId('conn-state')).toHaveText('connected')
     await document.unchanged()
     expect(fullLoads).toBe(loadsAfterColdLoad)
+  } finally {
+    await document.dispose()
+  }
+})
+
+test('the © mark opens what a content page knows about itself and stays off other pages', async ({
+  page,
+}) => {
+  await gotoPage(expect, page, '/terms')
+
+  const copyrightMark = page.getByRole('button', {
+    name: /^© \d{4}(–\d{4})? Hilos Chat$/,
+  })
+  await expect(copyrightMark).toBeVisible()
+  await copyrightMark.click()
+
+  const aboutDialog = page.getByRole('dialog', { name: 'About this page' })
+  await expect(aboutDialog).toBeVisible()
+  await expect(aboutDialog.getByTestId('page-about-holder')).toHaveText(
+    'Hilos Chat',
+  )
+  await expect(aboutDialog.getByTestId('page-about-created')).toHaveText(/\S/)
+  await expect(aboutDialog.getByTestId('page-about-modified')).toHaveText(/\S/)
+
+  await page.keyboard.press('Escape')
+  await expect(aboutDialog).toBeHidden()
+
+  const document = await watchClientDocument(page)
+  try {
+    await page.getByTestId('nav-brand').click()
+    await expect.poll(() => new URL(page.url()).pathname).toBe('/')
+    await expectPageReady(expect, page)
+    await document.unchanged()
+    await expect(page.getByTestId('footer-copyright')).toHaveCount(0)
   } finally {
     await document.dispose()
   }

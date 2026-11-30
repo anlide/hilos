@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Demo\EcommerceShop\Tests\Integration;
 
 use Closure;
+use DateTimeImmutable;
 use Demo\EcommerceShop\Agents\GuestCartsLibraryAgent;
 use Demo\EcommerceShop\Agents\Hilos\UserAgent;
 use Demo\EcommerceShop\Agents\ProductAgent;
@@ -37,10 +38,14 @@ use Demo\EcommerceShop\Pages\ProductPage;
 use Demo\EcommerceShop\Runtime\State\Item\ProductViewerCount;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Demo\EcommerceShop\ShopFront\ProductPageAddresses;
+use Demo\EcommerceShop\ShopFront\ProductReading;
 use Demo\EcommerceShop\Tables\ProductStock\ProductStockTable;
 use Generator;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
+use Hilos\Copyright\PageCopyright;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
@@ -1485,6 +1490,54 @@ final class ProductPageTest extends ProductPageEnvironment
             EcommerceShopDbContext::sessionProductCarts => [$productId],
             EcommerceShopDbContext::userProductCarts => [$productId],
         ], $reads);
+    }
+
+    /** The product dates follow the project calendar and an edit to the moment alone refreshes the card. */
+    public function testCopyrightDaysRefreshWhenOnlyTheProductEditMomentChanges(): void
+    {
+        $zoneKey = EnvConstants::HILOS_PROJECT_TIME_ZONE->name;
+        $previousZone = getenv($zoneKey);
+        putenv($zoneKey . '=Europe/Warsaw');
+        try {
+            $productId = $this->stock->id;
+            $createdAt = new DateTimeImmutable('2026-11-26T23:30:00Z')->getTimestamp() * TimeConstants::MS_PER_SECOND;
+            $changedAt = new DateTimeImmutable('2026-11-27T23:30:00Z')->getTimestamp() * TimeConstants::MS_PER_SECOND;
+            Database::sql('UPDATE product SET created_at = ?, changed_at = ? WHERE id = ?', [$createdAt, $changedAt, $productId]);
+            $initialReading = ProductReading::atAddress($this->stock->slug);
+            self::assertNotNull($initialReading);
+            $initialFingerprint = $initialReading->fingerprint();
+
+            $this->subscribe(self::GUEST, $this->stock->slug);
+            $first = $this->takeFrame(self::GUEST)->data;
+            self::assertInstanceOf(PageResponseSignalData::class, $first);
+            self::assertSame(ProductPage::PAGE, $first->pageKey);
+            $initialData = $first->payload->toArray()[PagePayload::data];
+            self::assertSame('2026-11-27', $initialData[PageCopyright::WIRE_KEY][PageCopyright::CREATED_ON]);
+            self::assertSame('2026-11-28', $initialData[PageCopyright::WIRE_KEY][PageCopyright::MODIFIED_ON]);
+
+            $nextChangedAt = new DateTimeImmutable('2026-11-28T23:30:00Z')->getTimestamp() * TimeConstants::MS_PER_SECOND;
+            Database::sql('UPDATE product SET changed_at = ? WHERE id = ?', [$nextChangedAt, $productId]);
+            $updatedReading = ProductReading::atAddress($this->stock->slug);
+            self::assertNotNull($updatedReading);
+            self::assertNotSame($initialFingerprint, $updatedReading->fingerprint());
+
+            $this->deliver(new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(
+                EcommerceShopDbContext::products,
+                (string) $productId,
+                [EntityProduct::changed_at => $nextChangedAt],
+                previous: [EntityProduct::changed_at => $changedAt],
+            )));
+
+            $reply = $this->takeFrame(self::GUEST)->data;
+            self::assertInstanceOf(PageResponseSignalData::class, $reply);
+            self::assertSame(ProductPage::PAGE, $reply->pageKey);
+            $updatedData = $reply->payload->toArray()[PagePayload::data];
+            self::assertSame($initialData[ProductPage::DATA_PRODUCT], $updatedData[ProductPage::DATA_PRODUCT]);
+            self::assertSame('2026-11-27', $updatedData[PageCopyright::WIRE_KEY][PageCopyright::CREATED_ON]);
+            self::assertSame('2026-11-29', $updatedData[PageCopyright::WIRE_KEY][PageCopyright::MODIFIED_ON]);
+        } finally {
+            putenv($zoneKey . ($previousZone === false ? '' : '=' . $previousZone));
+        }
     }
 
     /** Guests and signed-in visitors see the same card, including the category and units over every warehouse. */
