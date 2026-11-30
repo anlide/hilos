@@ -295,6 +295,7 @@ use Demo\Polls\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Polls\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Polls\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
 use Demo\Polls\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
+use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -828,7 +829,7 @@ final class PollsTopologyRegistryTest extends TestCase
     {
         self::assertTrue(Hilos::hasFeature(HilosFeature::CHANGE_LOG));
         foreach ([ChangeLogDashboardPage::class, ChangeLogFeedPage::class, ChangeLogTablesPage::class,
-            ChangeLogNoisyPage::class, ChangeLogTablePage::class,
+            ChangeLogNoisyPage::class, ChangeLogArchivePage::class, ChangeLogTablePage::class,
             ChangeLogTableColumnsPage::class, ChangeLogTableTriggersPage::class, ChangeLogTableHistoryPage::class] as $page) {
             self::assertSame($page, Hilos::PAGES[$page::PAGE]);
             self::assertSame(AgentType::HILOS_CHANGE_LOG, $page::SUBSCRIPTION_AGENT_TYPE);
@@ -850,16 +851,21 @@ final class PollsTopologyRegistryTest extends TestCase
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);
         self::assertSame(AgentType::HILOS_CHANGE_LOG, ChangeLogFeedPage::SUBSCRIPTION_AGENT_TYPE);
         self::assertSame(AgentType::HILOS_CHANGE_LOG, ChangeLogNoisyPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(AgentType::HILOS_CHANGE_LOG, ChangeLogArchivePage::SUBSCRIPTION_AGENT_TYPE);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_FEED,
             ChangeLogFeedPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
+        self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
+            ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame(ChangeLogArchivePage::class, Hilos::PAGES[ChangeLogArchivePage::PAGE]);
         self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([PollsTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame([PollsTableContext::hilosChangeLogBatches => []], Hilos::PAGE_TABLES[ChangeLogArchivePage::PAGE]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogTables]);
         self::assertSame([PollsTableContext::hilosChangeLogTables => []], Hilos::PAGE_TABLES[ChangeLogTablesPage::PAGE]);
         self::assertSame(HilosChangeLogHistoryTable::class, Hilos::TABLES[PollsTableContext::hilosChangeLogHistory]);
@@ -1812,6 +1818,7 @@ final class PollsTopologyRegistryTest extends TestCase
                 ChangeLogFeedPage::PAGE,
                 ChangeLogTablesPage::PAGE,
                 ChangeLogNoisyPage::PAGE,
+                ChangeLogArchivePage::PAGE,
                 ChangeLogTableHistoryPage::PAGE,
                 ChangeLogTableColumnsPage::PAGE,
                 ChangeLogTableTriggersPage::PAGE,

@@ -324,6 +324,9 @@ final class HilosPageConstants
     /** Hilos — change log noisy columns. */
     public const string HILOS_CHANGE_LOG_NOISY = 'hilos_change_log_noisy';
 
+    /** Hilos — change log archive batches. */
+    public const string HILOS_CHANGE_LOG_ARCHIVE = 'hilos_change_log_archive';
+
     /** @var string Hilos — change log tracked tables list */
     public const string HILOS_CHANGE_LOG_TABLES = 'hilos_change_log_tables';
 

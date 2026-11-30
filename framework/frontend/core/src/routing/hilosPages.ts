@@ -85,6 +85,7 @@ export const HilosPages = {
   CHANGE_LOG_FEED: 'hilos_change_log_feed',
   CHANGE_LOG_TABLES: 'hilos_change_log_tables',
   CHANGE_LOG_NOISY: 'hilos_change_log_noisy',
+  CHANGE_LOG_ARCHIVE: 'hilos_change_log_archive',
   CHANGE_LOG_TABLE: 'hilos_change_log_table',
   CHANGE_LOG_TABLE_COLUMNS: 'hilos_change_log_table_columns',
   CHANGE_LOG_TABLE_TRIGGERS: 'hilos_change_log_table_triggers',
@@ -362,6 +363,10 @@ export const HILOS_ROUTE_DECLARATIONS: Record<
   [HilosPages.CHANGE_LOG_FEED]: { path: '/hilos/change-log/feed', admin: true },
   [HilosPages.CHANGE_LOG_NOISY]: {
     path: '/hilos/change-log/noisy',
+    admin: true,
+  },
+  [HilosPages.CHANGE_LOG_ARCHIVE]: {
+    path: '/hilos/change-log/archive',
     admin: true,
   },
   [HilosPages.CHANGE_LOG_TABLES]: {

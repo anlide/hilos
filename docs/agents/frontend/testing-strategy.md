@@ -811,10 +811,11 @@ They cover an administrator blocking a person from
 that person's card: the column's value is journaled in every demo, and the
 signed-in person is the author (a registration receipt has no author because it
 comes from a guest). roblox-game-server additionally covers the adopted Vue
-section head, overview tiles, four section links with Back, and direct Feed and
-Noisy columns entry through F5. File Gallery Manager checks the React section
-head through the shared owner-page checks. Concert Tickets checks the Angular section and table heads; its
-table paths cover direct entry, reload/F5, Back and Forward, with receipt/history
+section head, overview tiles, all five section links with Back, and direct Feed,
+Noisy columns and Archive entry through F5. File Gallery Manager checks the
+React section head through the shared owner-page checks. Concert Tickets checks
+the Angular section and table heads. Its table paths cover direct entry,
+reload/F5, Back and Forward, with receipt/history
 links, record-filter clearing, the old-address refusal and the Noisy page.
 Only chat carries `change-log-bot.spec.ts` (`spec-owner: demo`): a bot's
 description is the only long text under the journal. binance-btc-tracker,
@@ -1892,19 +1893,30 @@ Preferans call them:
 ### The Change Log section — names and checks
 
 `changeLog.ts` owns `CHANGE_LOG_PATH`, `CHANGE_LOG_FEED_PATH`,
-`CHANGE_LOG_TABLES_PATH`, `CHANGE_LOG_NOISY_PATH`, `CHANGE_LOG_LEAD`,
+`CHANGE_LOG_TABLES_PATH`, `CHANGE_LOG_NOISY_PATH`, `CHANGE_LOG_ARCHIVE_PATH`,
+`CHANGE_LOG_LEAD`,
 `CHANGE_LOG_TABLES_LEAD` and `CHANGE_LOG_BLOCK_ACTION`; the path constants and
 exported checks are re-exported from `framework/frontend/e2e/index.ts`.
 `chooseChangeLogFeedTable` takes no `expect` and chooses by text, since option numbers belong to each demo.
 `expectChangeLogOverview`, `expectChangeLogFeed`, `expectTrackedTablesPage`,
-`expectChangeLogReference` and `expectChangeLogNoisyColumns` check their own
-page bodies. `expectChangeLog…`, `expectRegistrationReceiptFacts` and
-`expectTracked…` take the spec's `expect` first, then its `Page`.
+`expectChangeLogReference`, `expectChangeLogNoisyColumns` and
+`expectChangeLogArchive` check their own page bodies. `expectChangeLog…`,
+`expectRegistrationReceiptFacts` and `expectTracked…` take the spec's `expect`
+first, then its `Page`.
 `expectChangeLogSectionHead(expect, page, currentPage)` checks the adopted
-owner in all three kits, its four section links, current page and absence of
-child cards. The owner-page checks exercise the shared head in Vue Chat,
+owner in all three kits, its five section links in Vue or four in React and
+Angular while Archive is unbuilt there, current page and absence of child
+cards. The owner-page checks exercise the shared head in Vue Chat,
 React Tasks and Angular Concert Tickets, while preserving the exact legacy heading
 fallback for consumers that have not adopted the shared head.
+`expectChangeLogArchive(expect, page)` checks the Archive owner and its loaded
+table. The Roblox spec,
+`demo/roblox-game-server/tests/e2e/tests/change-log.spec.ts`, checks Archive
+through its tab, direct entry and F5; `expectFirstSectionReply` checks that the
+first response carries only the `hilosChangeLogBatches` window. The Vue test,
+`framework/frontend/vue/src/admin/changeLog/HilosChangeLogArchivePage.test.ts`,
+checks batch values and the empty state. The Archive route opens independently
+of whether a batch exists.
 `expectChangeLogReceiptWriter(expect, page, actorLabel, action, agentId)` checks
 the exact Who, Action and Agent values in the receipt's first attribution `dl`.
 It returns the complete visible header with whitespace normalized, including

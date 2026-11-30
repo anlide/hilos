@@ -11,6 +11,7 @@ import * as analyticsSessionList from '../../src/admin/analytics/hilosAnalyticsB
 import * as appearance from '../../src/admin/appearance/index.js'
 import * as backup from '../../src/admin/backup/index.js'
 import * as changeLog from '../../src/admin/changeLog/index.js'
+import * as changeLogBatches from '../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { changeLogMutationBadge } from '../../src/admin/changeLog/hilosChangeLog.js'
 import { changeLogHistoryChangeLines } from '../../src/admin/changeLog/hilosChangeLogTable.js'
 import * as communications from '../../src/admin/communications/index.js'
@@ -797,11 +798,33 @@ const adminModerationRuleEditTypes = [
 const changeLogPresentationValues = [
   'changeLogMutationBadge',
   'changeLogHistoryChangeLines',
+  'CHANGE_LOG_BATCH_MONTH_FIELD',
+  'CHANGE_LOG_BATCH_STATE_FIELD',
+  'CHANGE_LOG_BATCH_ENTRIES_FIELD',
+  'CHANGE_LOG_BATCH_DATABASE_BYTES_FIELD',
+  'CHANGE_LOG_BATCH_FILE_BYTES_FIELD',
+  'resolveHilosChangeLogBatchesRow',
+  'CHANGE_LOG_BATCH_STATES',
+  'changeLogBatchState',
+  'formatChangeLogBatchMonth',
+  'formatChangeLogBatchEntries',
+  'formatChangeLogBatchWeight',
+  'formatChangeLogBatchFileSize',
+  'CHANGE_LOG_ARCHIVE_NOTE',
+  'CHANGE_LOG_ARCHIVE_EMPTY',
+  'CHANGE_LOG_ARCHIVE_RETURNED_FILTER',
+  'createHilosChangeLogBatchesTable',
 ]
-const changeLogPresentationTypes = ['HilosChangeLogHistoryChangeLine']
+const changeLogPresentationTypes = [
+  'HilosChangeLogHistoryChangeLine',
+  'HilosChangeLogBatchState',
+  'HilosChangeLogBatchesRow',
+  'HilosChangeLogBatchesTable',
+]
 const changeLogPresentation = {
   changeLogMutationBadge,
   changeLogHistoryChangeLines,
+  ...changeLogBatches,
 }
 
 /**
@@ -1857,6 +1880,7 @@ describe('core public entries', () => {
     const changeLogPresentationExports = new Map([
       ...exportsOf('admin/changeLog/hilosChangeLog.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogTable.ts'),
+      ...exportsOf('admin/changeLog/hilosChangeLogBatches.ts'),
     ])
     const changeLogPresentationNames = [
       ...changeLogPresentationValues,

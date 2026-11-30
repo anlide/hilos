@@ -401,30 +401,43 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
       HilosPages.CHANGE_LOG_FEED,
       'HILOS_CHANGE_LOG_FEED',
       '/hilos/change-log/feed',
+      [],
     ],
     [
       HilosPages.CHANGE_LOG_NOISY,
       'HILOS_CHANGE_LOG_NOISY',
       '/hilos/change-log/noisy',
+      [],
     ],
-  ] as const)('serves the built Change Log page %s', (page, phpKey, path) => {
-    const php = readFileSync(
-      new URL(
-        '../../../../backend/Constants/HilosPageConstants.php',
-        import.meta.url,
-      ),
-      'utf8',
-    )
-    expect(php).toContain(`${phpKey} = '${page}';`)
-    expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({ path, admin: true })
-    expect(createPageRouter(HILOS_ROUTE_DECLARATIONS).match(path)).toEqual({
-      page,
-      params: {},
-      admin: true,
-    })
-    for (const kit of ['vue', 'react', 'angular'] as const)
-      expect(hilosUnbuiltPages(kit).has(page)).toBe(false)
-  })
+    [
+      HilosPages.CHANGE_LOG_ARCHIVE,
+      'HILOS_CHANGE_LOG_ARCHIVE',
+      '/hilos/change-log/archive',
+      ['react', 'angular'],
+    ],
+  ] as const)(
+    'declares the Change Log route and view layers for %s',
+    (page, phpKey, path, unbuilt) => {
+      const php = readFileSync(
+        new URL(
+          '../../../../backend/Constants/HilosPageConstants.php',
+          import.meta.url,
+        ),
+        'utf8',
+      )
+      expect(php).toContain(`${phpKey} = '${page}';`)
+      expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({ path, admin: true })
+      expect(createPageRouter(HILOS_ROUTE_DECLARATIONS).match(path)).toEqual({
+        page,
+        params: {},
+        admin: true,
+      })
+      for (const kit of ['vue', 'react', 'angular'] as const)
+        expect(hilosUnbuiltPages(kit).has(page)).toBe(
+          unbuilt.some((layer) => layer === kit),
+        )
+    },
+  )
 
   it.each([
     [HilosPages.CHANGE_LOG_TABLE, 'HILOS_CHANGE_LOG_TABLE', ''],

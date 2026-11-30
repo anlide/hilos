@@ -63,6 +63,7 @@ interface LocalMoment extends LocalDay {
 const DATE_TOKENS = /YYYY|MM|DD/gu
 const TIME_TOKENS = /HH|hh|mm|ss|SSS|a/gu
 const CALENDAR_DAY = /^(\d{4})-(\d{2})-(\d{2})$/u
+const CALENDAR_MONTH = /^(\d{4})-(\d{2})$/u
 const PART_DIGITS = 2
 const HALF_DAY_HOURS = 12
 const DAYS_PER_WEEK = 7
@@ -368,6 +369,21 @@ export function formatCalendarDay(date: string): string | null {
   }
 
   return writeDate(hilosReaderFormats().date, local)
+}
+
+/**
+ * Write the recorded calendar month without applying a time zone.
+ * Deliberately absent from the base package barrel.
+ *
+ * @param month The month as YYYY-MM.
+ * @returns The month name and year, or null for an invalid calendar month.
+ */
+export function formatCalendarMonth(month: string): string | null {
+  const parts = CALENDAR_MONTH.exec(month)
+  if (parts === null || parts[0] !== month) return null
+  const name = READER_MONTH_NAMES[Number(parts[2]) - 1]
+
+  return name === undefined ? null : writeMonthYear(name, Number(parts[1]))
 }
 
 /**

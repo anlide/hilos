@@ -74,6 +74,7 @@ use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelFramePage
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -351,6 +352,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -741,6 +743,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             EcommerceShopTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            EcommerceShopTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             EcommerceShopTableContext::hilosChangeLogHistory => [],

@@ -264,13 +264,15 @@ final class PageCatalogResolverTest extends TestCase
     {
         ChangeLogHeadHilos::initBrowser();
         foreach ([HilosPageConstants::HILOS_CHANGE_LOG, HilosPageConstants::HILOS_CHANGE_LOG_FEED,
-            HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY] as $page) {
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY,
+            HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE] as $page) {
             $head = PageCatalogResolver::head($page, new PageRouteParams([]));
             self::assertSame([
                 ['page' => HilosPageConstants::HILOS_CHANGE_LOG, 'label' => 'Overview'],
                 ['page' => HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'label' => 'Feed'],
                 ['page' => HilosPageConstants::HILOS_CHANGE_LOG_TABLES, 'label' => 'Tracked tables'],
                 ['page' => HilosPageConstants::HILOS_CHANGE_LOG_NOISY, 'label' => 'Noisy columns'],
+                ['page' => HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE, 'label' => 'Archive'],
             ], $head->pageTabs);
             self::assertSame([
                 ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
@@ -411,7 +413,7 @@ final class PageCatalogResolverTest extends TestCase
     }
 
     /** The four real Vue and Angular providers keep the section and table owners independent. */
-    public function testProjectProvidersAdoptTheChangeLogSectionHeadOnAllFourPages(): void
+    public function testProjectProvidersAdoptTheChangeLogSectionHeadOnAllFivePages(): void
     {
         self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD,
             HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG]);
@@ -426,7 +428,8 @@ final class PageCatalogResolverTest extends TestCase
                 [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
             ), PageCatalogResolver::catalog()[HilosPageConstants::HILOS_CHANGE_LOG]);
             foreach ([HilosPageConstants::HILOS_CHANGE_LOG, HilosPageConstants::HILOS_CHANGE_LOG_FEED,
-                HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY] as $page) {
+                HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY,
+                HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE] as $page) {
                 self::assertSame(HilosPageConstants::HILOS_CHANGE_LOG, PageCatalogResolver::rowOwner($page));
                 $head = PageCatalogResolver::head($page, new PageRouteParams([]));
                 self::assertNotNull($head);
@@ -445,6 +448,7 @@ final class PageCatalogResolverTest extends TestCase
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'label' => 'Feed'],
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_TABLES, 'label' => 'Tracked tables'],
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_NOISY, 'label' => 'Noisy columns'],
+                        ['page' => HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE, 'label' => 'Archive'],
                     ],
                     'pageChildren' => [],
                 ], $head->toArray());
@@ -475,7 +479,7 @@ final class PageCatalogResolverTest extends TestCase
     }
 
     /** The real React providers adopt the section and nested table owner separately. */
-    public function testReactProvidersAdoptTheChangeLogHeadOnAllFourOwnerPages(): void
+    public function testReactProvidersAdoptTheChangeLogHeadOnAllFiveOwnerPages(): void
     {
         self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD,
             HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_CHANGE_LOG]);
@@ -486,7 +490,8 @@ final class PageCatalogResolverTest extends TestCase
                 [PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true],
             ), PageCatalogResolver::catalog()[HilosPageConstants::HILOS_CHANGE_LOG]);
             foreach ([HilosPageConstants::HILOS_CHANGE_LOG, HilosPageConstants::HILOS_CHANGE_LOG_FEED,
-                HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY] as $page) {
+                HilosPageConstants::HILOS_CHANGE_LOG_TABLES, HilosPageConstants::HILOS_CHANGE_LOG_NOISY,
+                HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE] as $page) {
                 self::assertSame(HilosPageConstants::HILOS_CHANGE_LOG, PageCatalogResolver::rowOwner($page));
                 $head = PageCatalogResolver::head($page, new PageRouteParams([]));
                 self::assertNotNull($head);
@@ -505,6 +510,7 @@ final class PageCatalogResolverTest extends TestCase
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'label' => 'Feed'],
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_TABLES, 'label' => 'Tracked tables'],
                         ['page' => HilosPageConstants::HILOS_CHANGE_LOG_NOISY, 'label' => 'Noisy columns'],
+                        ['page' => HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE, 'label' => 'Archive'],
                     ],
                     'pageChildren' => [],
                 ], $head->toArray());
@@ -3191,6 +3197,7 @@ abstract class ChangeLogHeadHilos extends Hilos
         HilosPageConstants::HILOS_CHANGE_LOG_FEED => PageHeadTestPage::class,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLES => PageHeadTestPage::class,
         HilosPageConstants::HILOS_CHANGE_LOG_NOISY => PageHeadTestPage::class,
+        HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE => PageHeadTestPage::class,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE => PageHeadTestPage::class,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_COLUMNS => ConditionalTableHeadPage::class,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_TRIGGERS => PageHeadTestPage::class,

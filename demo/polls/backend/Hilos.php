@@ -245,6 +245,7 @@ use Demo\Polls\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Polls\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Polls\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
 use Demo\Polls\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
+use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Polls\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -335,6 +336,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -768,6 +770,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             PollsTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            PollsTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             PollsTableContext::hilosChangeLogHistory => [],

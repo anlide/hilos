@@ -47,6 +47,7 @@ use Demo\ConcertTickets\Groups\Hilos\NotificationsGroup;
 use Demo\ConcertTickets\Legal\ConcertTicketsLegalCatalog;
 use Demo\ConcertTickets\Notification\ConcertTicketsDeliveryChannelRegistry;
 use Demo\ConcertTickets\Pages\Hilos\AboutPage;
+use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -220,6 +221,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -549,6 +551,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             ConcertTicketsTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            ConcertTicketsTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             ConcertTicketsTableContext::hilosChangeLogHistory => [],

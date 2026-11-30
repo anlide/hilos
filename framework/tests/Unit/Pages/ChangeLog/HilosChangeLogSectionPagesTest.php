@@ -17,6 +17,7 @@ use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\View\Collection\ChangeLogTables;
 use Hilos\Hilos;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogNoisyPage;
@@ -40,6 +41,8 @@ final class HilosChangeLogSectionPagesTest extends TestCase
                 HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_FEED],
             AbstractHilosChangeLogNoisyPage::class => [HilosPageConstants::HILOS_CHANGE_LOG_NOISY,
                 HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY],
+            AbstractHilosChangeLogArchivePage::class => [HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE],
             AbstractHilosChangeLogTableColumnsPage::class => [HilosPageConstants::HILOS_CHANGE_LOG_TABLE_COLUMNS,
                 HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_COLUMNS],
             AbstractHilosChangeLogTableTriggersPage::class => [HilosPageConstants::HILOS_CHANGE_LOG_TABLE_TRIGGERS,
@@ -54,6 +57,8 @@ final class HilosChangeLogSectionPagesTest extends TestCase
         }
         self::assertSame([], AbstractHilosChangeLogDashboardPage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogDashboardPage::READING_ACTIONS);
+        self::assertSame([], AbstractHilosChangeLogArchivePage::ACTIONS);
+        self::assertSame([], AbstractHilosChangeLogArchivePage::READING_ACTIONS);
         self::assertSame([
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosChangeLogReceiptReadActionDTO::class,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosChangeLogEntryReadActionDTO::class,
@@ -94,6 +99,9 @@ final class HilosChangeLogSectionPagesTest extends TestCase
             $tablePage = new ReflectionClass(SectionTablesPage::class)->newInstanceWithoutConstructor();
             self::assertNull(new ReflectionMethod($tablePage, 'buildPagePayload')
                 ->invoke($tablePage, 'tables', new PageRouteParams([])));
+            $archive = new ReflectionClass(SectionArchivePage::class)->newInstanceWithoutConstructor();
+            self::assertNull(new ReflectionMethod($archive, 'buildPagePayload')
+                ->invoke($archive, 'archive', new PageRouteParams([])));
         } finally {
             Hilos::$db = $previous;
         }
@@ -105,6 +113,10 @@ final class SectionFeedPage extends AbstractHilosChangeLogFeedPage
 }
 
 final class SectionNoisyPage extends AbstractHilosChangeLogNoisyPage
+{
+}
+
+final class SectionArchivePage extends AbstractHilosChangeLogArchivePage
 {
 }
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   formatCalendarDay,
+  formatCalendarMonth,
   formatMoment,
   formatSnapshotMoment,
   formatTimeZoneChoiceMoment,
@@ -535,6 +536,20 @@ describe('calendar days', () => {
   ])('returns null for %s', (day) => {
     expect(formatCalendarDay(day)).toBeNull()
   })
+})
+
+describe('calendar months', () => {
+  it('keeps the recorded month in a reader zone west of UTC', () => {
+    reader.choose('Pacific/Pago_Pago')
+    expect(formatCalendarMonth('2026-08')).toBe('August 2026')
+  })
+
+  it.each(['2026-00', '2026-13', '2026-8', '2026-08-01', '2026-08\n', ''])(
+    'returns null for an invalid calendar month %j',
+    (month) => {
+      expect(formatCalendarMonth(month)).toBeNull()
+    },
+  )
 })
 
 describe('unusable input and host capabilities', () => {

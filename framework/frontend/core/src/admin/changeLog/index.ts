@@ -154,6 +154,27 @@ export {
   type HilosChangeLogNoisyColumnsTable,
 } from './hilosChangeLogNoisyColumns.js'
 export {
+  CHANGE_LOG_BATCH_MONTH_FIELD,
+  CHANGE_LOG_BATCH_STATE_FIELD,
+  CHANGE_LOG_BATCH_ENTRIES_FIELD,
+  CHANGE_LOG_BATCH_DATABASE_BYTES_FIELD,
+  CHANGE_LOG_BATCH_FILE_BYTES_FIELD,
+  resolveHilosChangeLogBatchesRow,
+  CHANGE_LOG_BATCH_STATES,
+  changeLogBatchState,
+  formatChangeLogBatchMonth,
+  formatChangeLogBatchEntries,
+  formatChangeLogBatchWeight,
+  formatChangeLogBatchFileSize,
+  CHANGE_LOG_ARCHIVE_NOTE,
+  CHANGE_LOG_ARCHIVE_EMPTY,
+  CHANGE_LOG_ARCHIVE_RETURNED_FILTER,
+  createHilosChangeLogBatchesTable,
+  type HilosChangeLogBatchState,
+  type HilosChangeLogBatchesRow,
+  type HilosChangeLogBatchesTable,
+} from './hilosChangeLogBatches.js'
+export {
   CHANGE_LOG_TABLE_COLUMNS_NAME_FIELD,
   CHANGE_LOG_TABLE_COLUMNS_STORAGE_FIELD,
   CHANGE_LOG_TABLE_COLUMNS_MODE_FIELD,

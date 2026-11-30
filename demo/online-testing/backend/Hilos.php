@@ -187,6 +187,7 @@ use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\OnlineTesting\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
 use Demo\OnlineTesting\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
+use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\OnlineTesting\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -271,6 +272,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -608,6 +610,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             OnlineTestingTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            OnlineTestingTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             OnlineTestingTableContext::hilosChangeLogHistory => [],

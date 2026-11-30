@@ -132,6 +132,7 @@ class HilosPageFactory extends AbstractPageFactory
         HilosPageConstants::HILOS_CHANGE_LOG_FEED => true,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLES => true,
         HilosPageConstants::HILOS_CHANGE_LOG_NOISY => true,
+        HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE => true,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE => true,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_COLUMNS => true,
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_TRIGGERS => true,

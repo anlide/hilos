@@ -11,6 +11,7 @@ use Hilos\Core\Feature\FeatureRequirements;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogNoisyPage;
@@ -44,6 +45,7 @@ final class ChangeLogFeature extends FeatureDefinition
                 AbstractHilosChangeLogDashboardPage::class,
                 AbstractHilosChangeLogFeedPage::class,
                 AbstractHilosChangeLogNoisyPage::class,
+                AbstractHilosChangeLogArchivePage::class,
                 AbstractHilosChangeLogTablesPage::class,
                 AbstractHilosChangeLogTablePage::class,
                 AbstractHilosChangeLogTableColumnsPage::class,
@@ -63,6 +65,7 @@ final class ChangeLogFeature extends FeatureDefinition
             requiredPageTables: [
                 AbstractHilosChangeLogFeedPage::class => HilosChangeLogFeedTable::class,
                 AbstractHilosChangeLogNoisyPage::class => HilosChangeLogNoisyColumnsTable::class,
+                AbstractHilosChangeLogArchivePage::class => HilosChangeLogBatchesTable::class,
                 AbstractHilosChangeLogTablesPage::class => HilosChangeLogTablesTable::class,
                 AbstractHilosChangeLogTableHistoryPage::class => HilosChangeLogHistoryTable::class,
                 AbstractHilosChangeLogTableColumnsPage::class => HilosChangeLogTableColumnsTable::class,

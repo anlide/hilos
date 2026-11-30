@@ -44,6 +44,7 @@ use Demo\RobloxGameServer\Legal\RobloxGameServerLegalCatalog;
 use Demo\RobloxGameServer\Notification\RobloxGameServerDeliveryChannelRegistry;
 use Demo\RobloxGameServer\Pages\Hilos\AboutPage;
 use Demo\RobloxGameServer\Pages\Hilos\Backup\BackupPage;
+use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -287,6 +288,7 @@ class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -605,6 +607,9 @@ class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             RobloxGameServerTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            RobloxGameServerTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             RobloxGameServerTableContext::hilosChangeLogHistory => [],

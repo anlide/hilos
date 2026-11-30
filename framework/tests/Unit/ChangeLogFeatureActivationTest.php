@@ -47,6 +47,7 @@ use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Pages\AbstractHilosSettingsPage;
+use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogNoisyPage;
@@ -237,9 +238,11 @@ final class ChangeLogFeatureActivationTest extends TestCase
             'columns page' => [ChangeLogFeatureMissingTableColumnsPageHilos::class, AbstractHilosChangeLogTableColumnsPage::class],
             'feed page' => [ChangeLogFeatureMissingFeedPageHilos::class, AbstractHilosChangeLogFeedPage::class],
             'noisy page' => [ChangeLogFeatureMissingNoisyPageHilos::class, AbstractHilosChangeLogNoisyPage::class],
+            'archive page' => [ChangeLogFeatureMissingArchivePageHilos::class, AbstractHilosChangeLogArchivePage::class],
             'noisy table' => [ChangeLogFeatureMissingNoisyHilos::class, HilosChangeLogNoisyColumnsTable::class],
             'batches table' => [ChangeLogFeatureMissingBatchesHilos::class, HilosChangeLogBatchesTable::class],
             'noisy binding' => [ChangeLogFeatureMissingNoisyBindingHilos::class, 'PAGE_TABLES'],
+            'archive binding' => [ChangeLogFeatureMissingArchiveBindingHilos::class, 'PAGE_TABLES'],
             'tables page' => [ChangeLogFeatureMissingTablesPageHilos::class, AbstractHilosChangeLogTablesPage::class],
             'table page' => [ChangeLogFeatureMissingTablePageHilos::class, AbstractHilosChangeLogTablePage::class],
             'reader' => [ChangeLogFeatureMissingAgentHilos::class, 'is not registered in AGENTS'],
@@ -298,6 +301,7 @@ class ChangeLogFeatureCompleteHilos extends ChangeLogFeatureSettingsHilos
         ...parent::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
@@ -335,6 +339,7 @@ class ChangeLogFeatureCompleteHilos extends ChangeLogFeatureSettingsHilos
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
@@ -389,6 +394,10 @@ final class ChangeLogFeatureFeedPage extends AbstractHilosChangeLogFeedPage
 }
 
 final class ChangeLogFeatureNoisyPage extends AbstractHilosChangeLogNoisyPage
+{
+}
+
+final class ChangeLogFeatureArchivePage extends AbstractHilosChangeLogArchivePage
 {
 }
 
@@ -475,6 +484,7 @@ final class ChangeLogFeatureMissingDashboardHilos extends ChangeLogFeatureComple
     public const array PAGES = [
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
@@ -490,6 +500,7 @@ final class ChangeLogFeatureMissingFeedPageHilos extends ChangeLogFeatureComplet
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
         ChangeLogFeatureTableColumnsPage::PAGE => ChangeLogFeatureTableColumnsPage::class,
@@ -504,6 +515,22 @@ final class ChangeLogFeatureMissingNoisyPageHilos extends ChangeLogFeatureComple
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
+        ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
+        ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
+        ChangeLogFeatureTableColumnsPage::PAGE => ChangeLogFeatureTableColumnsPage::class,
+        ChangeLogFeatureTableTriggersPage::PAGE => ChangeLogFeatureTableTriggersPage::class,
+        ChangeLogFeatureTableHistoryPage::PAGE => ChangeLogFeatureTableHistoryPage::class,
+    ];
+}
+
+final class ChangeLogFeatureMissingArchivePageHilos extends ChangeLogFeatureCompleteHilos
+{
+    public const array PAGES = [
+        ...ChangeLogFeatureSettingsHilos::PAGES,
+        ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
+        ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
+        ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
         ChangeLogFeatureTableColumnsPage::PAGE => ChangeLogFeatureTableColumnsPage::class,
@@ -518,6 +545,7 @@ final class ChangeLogFeatureMissingTablesPageHilos extends ChangeLogFeatureCompl
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
         ChangeLogFeatureTableColumnsPage::PAGE => ChangeLogFeatureTableColumnsPage::class,
@@ -535,6 +563,7 @@ final class ChangeLogFeatureMissingTablePageHilos extends ChangeLogFeatureComple
         ChangeLogFeatureTableHistoryPage::PAGE => ChangeLogFeatureTableHistoryPage::class,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
     ];
@@ -612,6 +641,7 @@ final class ChangeLogFeatureMissingFeedBindingHilos extends ChangeLogFeatureComp
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
@@ -624,6 +654,20 @@ final class ChangeLogFeatureMissingNoisyBindingHilos extends ChangeLogFeatureCom
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
+        ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
+        ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
+    ];
+}
+
+final class ChangeLogFeatureMissingArchiveBindingHilos extends ChangeLogFeatureCompleteHilos
+{
+    public const array PAGE_TABLES = [
+        ...ChangeLogFeatureSettingsHilos::PAGE_TABLES,
+        ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
+        ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
+        ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
+        ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
@@ -637,6 +681,7 @@ final class ChangeLogFeatureMissingTablesBindingHilos extends ChangeLogFeatureCo
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
 }
@@ -649,6 +694,7 @@ final class ChangeLogFeatureMissingHistoryBindingHilos extends ChangeLogFeatureC
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
     ];
 }
@@ -734,6 +780,7 @@ final class ChangeLogFeatureMissingTableColumnsPageHilos extends ChangeLogFeatur
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
@@ -762,6 +809,7 @@ final class ChangeLogFeatureMissingTableColumnsBindingHilos extends ChangeLogFea
         ChangeLogFeatureTableTriggersPage::PAGE => [HilosChangeLogTableTriggersTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
@@ -773,6 +821,7 @@ final class ChangeLogFeatureMissingTableTriggersPageHilos extends ChangeLogFeatu
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,
@@ -801,6 +850,7 @@ final class ChangeLogFeatureMissingTableTriggersBindingHilos extends ChangeLogFe
         ChangeLogFeatureTableColumnsPage::PAGE => [HilosChangeLogTableColumnsTable::TABLE => []],
         ChangeLogFeatureFeedPage::PAGE => [HilosChangeLogFeedTable::TABLE => []],
         ChangeLogFeatureNoisyPage::PAGE => [HilosChangeLogNoisyColumnsTable::TABLE => []],
+        ChangeLogFeatureArchivePage::PAGE => [HilosChangeLogBatchesTable::TABLE => []],
         ChangeLogFeatureTablesPage::PAGE => [HilosChangeLogTablesTable::TABLE => []],
         ChangeLogFeatureTableHistoryPage::PAGE => [HilosChangeLogHistoryTable::TABLE => []],
     ];
@@ -812,6 +862,7 @@ final class ChangeLogFeatureMissingTableHistoryPageHilos extends ChangeLogFeatur
         ...ChangeLogFeatureSettingsHilos::PAGES,
         ChangeLogFeatureDashboardPage::PAGE => ChangeLogFeatureDashboardPage::class,
         ChangeLogFeatureNoisyPage::PAGE => ChangeLogFeatureNoisyPage::class,
+        ChangeLogFeatureArchivePage::PAGE => ChangeLogFeatureArchivePage::class,
         ChangeLogFeatureFeedPage::PAGE => ChangeLogFeatureFeedPage::class,
         ChangeLogFeatureTablesPage::PAGE => ChangeLogFeatureTablesPage::class,
         ChangeLogFeatureTablePage::PAGE => ChangeLogFeatureTablePage::class,

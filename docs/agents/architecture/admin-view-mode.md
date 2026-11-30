@@ -791,6 +791,16 @@ page responses, their windows and view-mode masking are also covered by
 `framework/tests/Integration/ChangeLogSectionPagesIntegrationTest.php` and
 `demo/chat/tests/Integration/ChangeLogTablesPageIntegrationTest.php`.
 
+The Archive page (`/hilos/change-log/archive`) carries the standard section
+head, including `pageLead`, and its first response contains one
+`hilosChangeLogBatches` window. The batch fields are metadata, not personal
+values: the source schema marks them as non-personal, so
+`BrowserContext::judgeViewerColumn()` gives a view-mode viewer the same window
+slots as an administrator. The page offers no mutation actions. Its page test
+is `framework/frontend/vue/src/admin/changeLog/HilosChangeLogArchivePage.test.ts`;
+the first response and viewer window are covered by
+`framework/tests/Integration/ChangeLogSectionPagesIntegrationTest.php`.
+
 The Tracked table page carries its one-table section under both verdicts in
 `demo/chat/tests/Integration/ChangeLogTablePageIntegrationTest.php`: a viewer
 receives the same columns, modes and service triggers as an admin; an untracked

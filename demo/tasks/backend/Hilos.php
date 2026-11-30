@@ -242,6 +242,7 @@ use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Tasks\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
 use Demo\Tasks\Core\Agent\Daemon\Hilos\DemoHilosChangeLogArchiverAgentDaemon;
+use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Tasks\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -330,6 +331,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -740,6 +742,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             TasksTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            TasksTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             TasksTableContext::hilosChangeLogHistory => [],

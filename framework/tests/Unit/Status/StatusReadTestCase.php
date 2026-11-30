@@ -15,6 +15,7 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\StatusIncident as EntityStatusIncident;
 use Hilos\Database\Entity\Item\Setting as EntitySetting;
@@ -230,12 +231,12 @@ final class StatusProjectionRuntime extends RtContext
 
 final class StatusProjectionDbContext extends HilosDbContext
 {
-    /** Mounts actual ORM stores as complete manual sets. */
+    /** Mounts complete fixture sets, with source schema metadata for the incident timeline. */
     public function configure(): void
     {
-        $this->_objectCollections[self::statusIncidents] = ObjectStatusIncidents::initEmpty();
+        $this->_objectCollections[self::statusIncidents] = StatusProjectionIncidentObjects::initEmpty();
         $this->setRepresent(self::statusIncidents, StatusProjectionIncidents::class);
-        $this->_objectCollections[self::statusIncidentUpdates] = ObjectStatusIncidentUpdates::initEmpty();
+        $this->_objectCollections[self::statusIncidentUpdates] = StatusProjectionUpdateObjects::initEmpty();
         $this->setRepresent(self::statusIncidentUpdates, StatusIncidentUpdates::class);
         $this->_objectCollections[self::statusWorks] = ObjectStatusWorks::initEmpty();
         $this->setRepresent(self::statusWorks, StatusWorks::class);
@@ -289,6 +290,26 @@ final class StatusProjectionDbContext extends HilosDbContext
     {
         $this->_objectCollections[self::statusIncidentUpdates][$update->id] = ObjectStatusIncidentUpdate::fromEntity($update);
     }
+}
+
+/** Gives the in-memory wire fixtures the same source schema as their persisted rows. */
+trait StatusProjectionSourceBinding
+{
+    /** @return DatabaseBinding The Entity's source schema and connection metadata */
+    public function getDatabase(): DatabaseBinding
+    {
+        return static::entityClass()::getDatabase();
+    }
+}
+
+final class StatusProjectionIncidentObjects extends ObjectStatusIncidents
+{
+    use StatusProjectionSourceBinding;
+}
+
+final class StatusProjectionUpdateObjects extends ObjectStatusIncidentUpdates
+{
+    use StatusProjectionSourceBinding;
 }
 
 /** Records the actual bounded selection; the production ORM still does the filtering. */

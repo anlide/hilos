@@ -122,6 +122,7 @@ use Demo\Chat\Pages\Hilos\Billing\BillingPage;
 use Demo\Chat\Pages\Hilos\Billing\BillingPaymentsPage;
 use Demo\Chat\Pages\Hilos\Billing\BillingProviderPage;
 use Demo\Chat\Pages\Hilos\Billing\BillingRefundsPage;
+use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -529,6 +530,7 @@ final class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -1151,6 +1153,9 @@ final class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             ChatTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            ChatTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             ChatTableContext::hilosChangeLogHistory => [],

@@ -147,6 +147,7 @@ use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosDaemonAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\DemoHilosLogsAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\Hilos\FilesLibraryAgentDaemon;
 use Demo\ConcertTickets\Core\Agent\Daemon\OAuthAgentDaemon;
+use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -399,6 +400,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
             ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
             ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+            ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
             ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
             ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
             ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -1013,6 +1015,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ChangeLogFeedPage::PAGE,
             ChangeLogTablesPage::PAGE,
             ChangeLogNoisyPage::PAGE,
+            ChangeLogArchivePage::PAGE,
             ChangeLogTableHistoryPage::PAGE,
             ChangeLogTableColumnsPage::PAGE,
             ChangeLogTableTriggersPage::PAGE,
@@ -1498,7 +1501,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
     {
         self::assertTrue(Hilos::hasFeature(HilosFeature::CHANGE_LOG));
         foreach ([ChangeLogDashboardPage::class, ChangeLogFeedPage::class, ChangeLogTablesPage::class,
-            ChangeLogNoisyPage::class, ChangeLogTablePage::class,
+            ChangeLogNoisyPage::class, ChangeLogArchivePage::class, ChangeLogTablePage::class,
             ChangeLogTableColumnsPage::class, ChangeLogTableTriggersPage::class, ChangeLogTableHistoryPage::class] as $page) {
             self::assertSame($page, Hilos::PAGES[$page::PAGE]);
             self::assertSame(AgentType::HILOS_CHANGE_LOG, $page::SUBSCRIPTION_AGENT_TYPE);
@@ -1522,10 +1525,13 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ChangeLogFeedPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
+        self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
+            ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame([], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([ConcertTicketsTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);
+        self::assertSame([ConcertTicketsTableContext::hilosChangeLogBatches => []], Hilos::PAGE_TABLES[ChangeLogArchivePage::PAGE]);
         self::assertSame(HilosChangeLogTablesTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogTables]);
         self::assertSame([ConcertTicketsTableContext::hilosChangeLogTables => []], Hilos::PAGE_TABLES[ChangeLogTablesPage::PAGE]);
         self::assertSame(HilosChangeLogHistoryTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogHistory]);

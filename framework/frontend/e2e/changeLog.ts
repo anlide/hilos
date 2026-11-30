@@ -19,6 +19,7 @@ export const CHANGE_LOG_PATH = '/hilos/change-log'
 export const CHANGE_LOG_FEED_PATH = '/hilos/change-log/feed'
 export const CHANGE_LOG_NOISY_PATH = '/hilos/change-log/noisy'
 export const CHANGE_LOG_TABLES_PATH = '/hilos/change-log/tables'
+export const CHANGE_LOG_ARCHIVE_PATH = '/hilos/change-log/archive'
 export const CHANGE_LOG_LEAD =
   'Who changed what in the tracked tables, and through which action.'
 export const CHANGE_LOG_TABLES_LEAD =
@@ -109,13 +110,14 @@ export async function expectChangeLogSectionHead(
   const tabs = page.getByTestId('hilos-page-tabs')
   await expect(tabs).toHaveRole('navigation')
   await expect(tabs).toHaveAccessibleName('Change Log pages')
-  await expect(tabs.getByRole('link')).toHaveText([
-    'Overview',
-    'Feed',
-    'Tracked tables',
-    'Noisy columns',
-  ])
-  await expect(tabs.getByRole('link')).toHaveCount(4)
+  const archiveTab = tabs.getByTestId('hilos-page-tab-hilos_change_log_archive')
+  const archivePresent = (await archiveTab.count()) > 0
+  const tabLabels = ['Overview', 'Feed', 'Tracked tables', 'Noisy columns']
+  if (archivePresent || currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
+    tabLabels.push('Archive')
+  }
+  await expect(tabs.getByRole('link')).toHaveText(tabLabels)
+  await expect(tabs.getByRole('link')).toHaveCount(tabLabels.length)
   await expect(page.getByRole('tablist')).toHaveCount(0)
   for (const [key, path] of [
     ['hilos_change_log', CHANGE_LOG_PATH],
@@ -131,6 +133,16 @@ export async function expectChangeLogSectionHead(
     } else {
       await expect(tab).not.toHaveAttribute('aria-current')
       await expect(tab).not.toHaveClass(/\bactive\b/)
+    }
+  }
+  if (archivePresent || currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
+    await expect(archiveTab).toHaveAttribute('href', CHANGE_LOG_ARCHIVE_PATH)
+    if (currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
+      await expect(archiveTab).toHaveAttribute('aria-current', 'page')
+      await expect(archiveTab).toHaveClass(/\bactive\b/)
+    } else {
+      await expect(archiveTab).not.toHaveAttribute('aria-current')
+      await expect(archiveTab).not.toHaveClass(/\bactive\b/)
     }
   }
   await expect(tabs.locator('[aria-current]')).toHaveCount(1)
@@ -569,6 +581,28 @@ export async function expectChangeLogNoisyColumns(
   await expect(noiseTable).toBeVisible()
   await expect(noiseTable).toContainText('hilos_user.last_activity')
   await expect(noiseTable).toContainText('Changes on every user request')
+}
+
+/** Check the Archive owner and wait for an available table window. */
+export async function expectChangeLogArchive(
+  expect: Expect,
+  page: Page,
+): Promise<void> {
+  await expectChangeLogOwnerHead(
+    expect,
+    page,
+    HilosPages.CHANGE_LOG_ARCHIVE,
+    'Archive',
+  )
+  const archiveTable = page.getByRole('table', {
+    name: 'Change Log',
+    exact: true,
+  })
+  await expect(archiveTable).toBeVisible()
+  await expect(page.getByTestId('hilos-table-loading')).toHaveCount(0)
+  await expect(archiveTable.getByTestId('hilos-table-unavailable')).toHaveCount(
+    0,
+  )
 }
 
 /**

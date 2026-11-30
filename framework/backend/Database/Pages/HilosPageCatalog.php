@@ -576,6 +576,12 @@ final class HilosPageCatalog
             PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_CHANGE_LOG,
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Noisy columns',
         ],
+        HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE => [
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Archive',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Months of the journal moved out of its database, and brought back.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_CHANGE_LOG,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Archive',
+        ],
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE => [
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Tracked table',
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Tracked table',

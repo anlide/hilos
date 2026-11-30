@@ -4,6 +4,7 @@ import { expect, test } from '../test.js'
 import {
   CHANGE_LOG_BLOCK_ACTION,
   CHANGE_LOG_PATH,
+  CHANGE_LOG_ARCHIVE_PATH,
   CHANGE_LOG_NOISY_PATH,
   CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_TABLES_PATH,
@@ -12,6 +13,7 @@ import {
   expectChangeLogDashboardCard,
   expectChangeLogSectionHead,
   expectChangeLogNoisyColumns,
+  expectChangeLogArchive,
   expectTrackedTablesPage,
   expectChangeLogFeedRow,
   expectChangeLogOverview,
@@ -66,12 +68,17 @@ const SECTION = [
     label: 'Noisy columns',
     path: CHANGE_LOG_NOISY_PATH,
   },
+  {
+    key: 'hilos_change_log_archive',
+    label: 'Archive',
+    path: CHANGE_LOG_ARCHIVE_PATH,
+  },
 ] as const
 
 /** Observe the real first answer, including a missing payload as failed evidence. */
 function watchSectionReplies(page: Page) {
-  const replies: Array<{ page: string; payload: unknown }> = []
-  const observer = watchSocketFrames(page, ({ wire }) => {
+  const replies: Array<{ socket: number; page: string; payload: unknown }> = []
+  const observer = watchSocketFrames(page, ({ socket, wire }) => {
     const message = wire as
       | { type?: unknown; data?: { page?: unknown; payload?: unknown } }
       | undefined
@@ -79,10 +86,14 @@ function watchSectionReplies(page: Page) {
       message?.type === 'page_response' &&
       typeof message.data?.page === 'string'
     ) {
-      replies.push({ page: message.data.page, payload: message.data.payload })
+      replies.push({
+        socket,
+        page: message.data.page,
+        payload: message.data.payload,
+      })
     }
   })
-  return { replies, stop: observer.stop }
+  return { replies, sockets: observer.sockets, stop: observer.stop }
 }
 
 /** The first response carries the whole section identity and that page's own data. */
@@ -148,9 +159,13 @@ function expectFirstSectionReply(
       },
     })
   }
+  if (key === 'hilos_change_log_archive') {
+    const windows = deliveryObject(deliveryObject(first!.payload).windows)
+    expect(Object.keys(windows)).toEqual(['hilosChangeLogBatches'])
+  }
 }
 
-test('navigates both overview tiles and all four native section links with Back', async ({
+test('navigates both overview tiles and all five native section links with Back', async ({
   page,
 }) => {
   const observed = watchSectionReplies(page)
@@ -172,7 +187,13 @@ test('navigates both overview tiles and all four native section links with Back'
     await expect(tables).toHaveAttribute('href', CHANGE_LOG_TABLES_PATH)
     await tables.click()
     await expectTrackedTablesPage(expect, page)
-    for (const section of [SECTION[3], SECTION[0], SECTION[1], SECTION[2]]) {
+    for (const section of [
+      SECTION[3],
+      SECTION[0],
+      SECTION[1],
+      SECTION[2],
+      SECTION[4],
+    ]) {
       await page.getByTestId(`hilos-page-tab-${section.key}`).click()
       await expectPageReady(expect, page)
       await expect(page).toHaveURL(new RegExp(`${section.path}$`))
@@ -185,7 +206,7 @@ test('navigates both overview tiles and all four native section links with Back'
   }
 })
 
-for (const section of [SECTION[1], SECTION[3]]) {
+for (const section of [SECTION[1], SECTION[3], SECTION[4]]) {
   test(`opens ${section.label} directly with its first complete answer and keeps it through F5`, async ({
     page,
   }) => {
@@ -195,7 +216,9 @@ for (const section of [SECTION[1], SECTION[3]]) {
       await gotoPage(expect, page, section.path)
       if (section.key === 'hilos_change_log_feed')
         await expectChangeLogFeed(expect, page)
-      else await expectChangeLogNoisyColumns(expect, page)
+      else if (section.key === 'hilos_change_log_noisy')
+        await expectChangeLogNoisyColumns(expect, page)
+      else await expectChangeLogArchive(expect, page)
       expectFirstSectionReply(observed.replies, section.key)
       expect(
         observed.replies.some(
@@ -203,12 +226,21 @@ for (const section of [SECTION[1], SECTION[3]]) {
             reply.page === 'hilos' || reply.page === 'hilos_change_log',
         ),
       ).toBe(false)
+      const socketsBeforeReload = observed.sockets()
       await page.reload()
       await expectPageReady(expect, page)
       await expectChangeLogSectionHead(expect, page, section.key)
       if (section.key === 'hilos_change_log_feed')
         await expectChangeLogFeed(expect, page)
-      else await expectChangeLogNoisyColumns(expect, page)
+      else if (section.key === 'hilos_change_log_noisy')
+        await expectChangeLogNoisyColumns(expect, page)
+      else {
+        await expectChangeLogArchive(expect, page)
+        expectFirstSectionReply(
+          observed.replies.filter(({ socket }) => socket > socketsBeforeReload),
+          section.key,
+        )
+      }
       expect(
         observed.replies.filter((reply) => reply.page === section.key),
       ).toHaveLength(2)

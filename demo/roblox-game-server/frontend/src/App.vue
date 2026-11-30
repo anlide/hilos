@@ -75,6 +75,11 @@ const pages: Record<string, PageView<Component>> = {
   [HilosPages.CHANGE_LOG_NOISY]: lazyPage(() =>
     import('./views/Hilos/ChangeLog/ChangeLogNoisy.vue').then((m) => m.default),
   ),
+  [HilosPages.CHANGE_LOG_ARCHIVE]: lazyPage(() =>
+    import('./views/Hilos/ChangeLog/ChangeLogArchive.vue').then(
+      (m) => m.default,
+    ),
+  ),
   [HilosPages.CHANGE_LOG_TABLES]: lazyPage(() =>
     import('./views/Hilos/ChangeLog/ChangeLogTables.vue').then(
       (m) => m.default,

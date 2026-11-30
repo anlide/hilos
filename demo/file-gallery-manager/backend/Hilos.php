@@ -39,6 +39,7 @@ use Demo\FileGalleryManager\Groups\Hilos\NotificationsGroup;
 use Demo\FileGalleryManager\Legal\FileGalleryManagerLegalCatalog;
 use Demo\FileGalleryManager\Notification\FileGalleryManagerDeliveryChannelRegistry;
 use Demo\FileGalleryManager\Pages\Hilos\AboutPage;
+use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -224,6 +225,7 @@ class Hilos extends HilosFacade
         ChangeLogDashboardPage::PAGE => ChangeLogDashboardPage::class,
         ChangeLogFeedPage::PAGE => ChangeLogFeedPage::class,
         ChangeLogNoisyPage::PAGE => ChangeLogNoisyPage::class,
+        ChangeLogArchivePage::PAGE => ChangeLogArchivePage::class,
         ChangeLogTablesPage::PAGE => ChangeLogTablesPage::class,
         ChangeLogTablePage::PAGE => ChangeLogTablePage::class,
         ChangeLogTableColumnsPage::PAGE => ChangeLogTableColumnsPage::class,
@@ -494,6 +496,9 @@ class Hilos extends HilosFacade
         ],
         ChangeLogNoisyPage::PAGE => [
             FileGalleryManagerTableContext::hilosChangeLogNoisyColumns => [],
+        ],
+        ChangeLogArchivePage::PAGE => [
+            FileGalleryManagerTableContext::hilosChangeLogBatches => [],
         ],
         ChangeLogTableHistoryPage::PAGE => [
             FileGalleryManagerTableContext::hilosChangeLogHistory => [],

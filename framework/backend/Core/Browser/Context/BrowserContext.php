@@ -154,7 +154,6 @@ use Hilos\AdminViewMode\WireField;
 use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Core\Page\PageAccessLevel;
-use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
@@ -8724,10 +8723,9 @@ abstract class BrowserContext
     /**
      * Whether a column of a collection is shown to a viewer.
      *
-     * The field resolves to its column the way the object layer resolves it, the column to its table,
-     * and the table's verdict on the primary database says: shown only when the column is in
-     * `_piiNotPersonal` of its entity. A column in `_pii`, every column of a purged table, a column in
-     * neither, a collection that is not mounted and a field that is not a column are all hidden.
+     * The mounted collection resolves the field to its column and identifies the schema and table
+     * whose verdict must declare the column not personal. Personal and unclassified columns, purged
+     * tables, and fields without a mounted collection, column or resolved schema are hidden.
      *
      * @param string $collection Collection name as mounted on the database context
      * @param string $field Object field or column name
@@ -8750,12 +8748,20 @@ abstract class BrowserContext
     {
         $objects = Hilos::$db?->mountedObjectCollection($collection);
         $column = $objects?->columnForField($field);
-        $registry = $this->viewerPiiRegistry();
-        if ($objects === null || $column === null || $registry === null) {
+        if ($objects === null || $column === null) {
             return false;
         }
 
-        $notPersonal = $registry->notPersonalColumns(DatabaseConnectionDefaults::PRIMARY_INDEX, $objects->getTableName());
+        try {
+            $schemaIndex = $objects->getDatabase()?->schemaIndex;
+        } catch (DatabaseException) {
+            return false;
+        }
+        if ($schemaIndex === null) {
+            return false;
+        }
+
+        $notPersonal = $this->viewerPiiRegistry()?->notPersonalColumns($schemaIndex, $objects->getTableName());
 
         return in_array($column, $notPersonal ?? [], true);
     }

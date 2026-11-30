@@ -633,6 +633,9 @@ final class HilosSignalConstants
     /** Subscription signal for Hilos change log noisy columns. */
     public const string SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY = 'subscription_page_hilos_change_log_noisy';
 
+    /** Subscription signal for Hilos change log archive. */
+    public const string SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE = 'subscription_page_hilos_change_log_archive';
+
     /** Subscription signal for Hilos change log tables list. */
     public const string SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLES = 'subscription_page_hilos_change_log_tables';
 

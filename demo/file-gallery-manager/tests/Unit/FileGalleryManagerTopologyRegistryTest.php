@@ -14,6 +14,7 @@ use Demo\FileGalleryManager\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Analytics\PeoplePage;
 use Demo\FileGalleryManager\Pages\Hilos\Analytics\PersonPage;
 use Demo\FileGalleryManager\Pages\Hilos\AnalyticsPage;
+use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\FileGalleryManager\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -269,6 +270,7 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
                 ChangeLogDashboardPage::class,
                 ChangeLogFeedPage::class,
                 ChangeLogNoisyPage::class,
+                ChangeLogArchivePage::class,
                 ChangeLogTablesPage::class,
                 ChangeLogTablePage::class,
                 ChangeLogTableColumnsPage::class,
@@ -328,6 +330,7 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
             ChangeLogFeedPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogFeed => []],
             ChangeLogTablesPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogTables => []],
             ChangeLogNoisyPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogNoisyColumns => []],
+            ChangeLogArchivePage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogBatches => []],
             ChangeLogTableHistoryPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogHistory => []],
             ChangeLogTableColumnsPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogTableColumns => []],
             ChangeLogTableTriggersPage::PAGE => [FileGalleryManagerTableContext::hilosChangeLogTableTriggers => []],

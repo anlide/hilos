@@ -26,6 +26,7 @@ use Demo\RobloxGameServer\Database\RobloxGameServerDbContext;
 use Demo\RobloxGameServer\Hilos;
 use Demo\RobloxGameServer\Pages\Hilos\AnalyticsPage;
 use Demo\RobloxGameServer\Pages\Hilos\Backup\BackupPage;
+use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\RobloxGameServer\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
@@ -413,7 +414,7 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
     {
         self::assertTrue(Hilos::hasFeature(HilosFeature::CHANGE_LOG));
         foreach ([ChangeLogDashboardPage::class, ChangeLogFeedPage::class, ChangeLogTablesPage::class,
-            ChangeLogNoisyPage::class, ChangeLogTablePage::class,
+            ChangeLogNoisyPage::class, ChangeLogArchivePage::class, ChangeLogTablePage::class,
             ChangeLogTableColumnsPage::class, ChangeLogTableTriggersPage::class, ChangeLogTableHistoryPage::class] as $page) {
             self::assertSame($page, Hilos::PAGES[$page::PAGE]);
             self::assertSame(AgentType::HILOS_CHANGE_LOG, $page::SUBSCRIPTION_AGENT_TYPE);
@@ -437,11 +438,17 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
             ChangeLogFeedPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
+        self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
+            ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
         foreach ([
             ChangeLogFeedPage::PAGE => [RobloxGameServerTableContext::hilosChangeLogFeed, HilosChangeLogFeedTable::class],
             ChangeLogNoisyPage::PAGE => [
                 RobloxGameServerTableContext::hilosChangeLogNoisyColumns,
                 HilosChangeLogNoisyColumnsTable::class,
+            ],
+            ChangeLogArchivePage::PAGE => [
+                RobloxGameServerTableContext::hilosChangeLogBatches,
+                HilosChangeLogBatchesTable::class,
             ],
             ChangeLogTablesPage::PAGE => [RobloxGameServerTableContext::hilosChangeLogTables, HilosChangeLogTablesTable::class],
             ChangeLogTableHistoryPage::PAGE => [
@@ -460,10 +467,6 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
             self::assertSame($tableClass, Hilos::TABLES[$table]);
             self::assertSame([$table => []], Hilos::PAGE_TABLES[$page]);
         }
-        self::assertSame(
-            HilosChangeLogBatchesTable::class,
-            Hilos::TABLES[RobloxGameServerTableContext::hilosChangeLogBatches],
-        );
         foreach ([
             ChangeLogTablePage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE,
             ChangeLogTableColumnsPage::class => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_TABLE_COLUMNS,
