@@ -9,6 +9,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Test-only master request to the worker already holding the local source. */
@@ -29,6 +30,14 @@ final class WorkerTestAccountOperationProbeDTO extends WorkerDTO
         if ($correlationId === '') {
             throw new InvalidFormatException('Account operation probe requires a nonempty correlation');
         }
+    }
+
+    /**
+     * @return DeliveryClass Account operation test probe
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Master-to-worker message type */

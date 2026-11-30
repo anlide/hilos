@@ -20,6 +20,7 @@ use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
 use Hilos\Database\Exception\Transaction\TransactionLeftOpenException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -559,6 +560,14 @@ final class WorkerTransactionLeftOpenTestMessage extends WorkerDTO
      */
     public function __construct(private string $type)
     {
+    }
+
+    /**
+     * @return DeliveryClass Unguaranteed delivery for this type-only test message
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Unguaranteed;
     }
 
     public function getType(): string

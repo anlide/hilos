@@ -6,6 +6,7 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -25,6 +26,14 @@ final class WorkerProtectedModeSettingsDTO extends WorkerDTO
      */
     public function __construct(public readonly bool $manualRestartIsNormal)
     {
+    }
+
+    /**
+     * @return DeliveryClass Protected mode settings update
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

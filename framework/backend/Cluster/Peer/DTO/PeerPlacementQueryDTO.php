@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Socket\DeliveryClass;
 
 /** A leader's request for a causally current hosted set, echoed by the reporting node. */
 final class PeerPlacementQueryDTO extends PeerDTO
@@ -36,6 +40,21 @@ final class PeerPlacementQueryDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * The query remains a request until the state topic for hosted agents replaces it (not in the code yet — HIL-2375).
+     *
+     * @return PeerFrameDelivery Delivery of the placement query frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::Placement],
+        );
     }
 
     /**

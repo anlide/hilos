@@ -8,6 +8,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -33,6 +34,14 @@ class WorkerProtectedModeCircleDTO extends WorkerDTO
     public function __construct(
         public readonly ProtectedModeCircleSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Verifier circle update
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

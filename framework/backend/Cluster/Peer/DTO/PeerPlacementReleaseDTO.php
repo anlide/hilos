@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Socket\DeliveryClass;
+
 /**
  * Placement frame a node that stops leading broadcasts to every linked node.
  *
@@ -23,6 +28,19 @@ final class PeerPlacementReleaseDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the placement release frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::State,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::Placement],
+        );
     }
 
     /**

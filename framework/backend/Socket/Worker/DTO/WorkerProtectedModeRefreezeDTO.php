@@ -8,6 +8,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -32,6 +33,14 @@ class WorkerProtectedModeRefreezeDTO extends WorkerDTO
     public function __construct(
         public readonly ProtectedModeRefreezeSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Refreeze request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

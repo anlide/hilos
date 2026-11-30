@@ -6,6 +6,7 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Terminal binary deliveries, reported without payloads or caller-supplied byte counts. */
@@ -28,6 +29,14 @@ final class WorkerUploadConsumedDTO extends WorkerDTO
                 throw new InvalidFormatException('Upload receipts must be a list of strings');
             }
         }
+    }
+
+    /**
+     * @return DeliveryClass Upload consumption receipt
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /** @return string Worker message type */

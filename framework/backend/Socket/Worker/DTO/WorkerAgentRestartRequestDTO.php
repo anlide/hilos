@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\DaemonSection\DTO\DaemonAgentRestartRequestSignalData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Registered worker's admitted page request to its own master. */
@@ -18,6 +19,14 @@ final class WorkerAgentRestartRequestDTO extends WorkerDTO
     /** @param DaemonAgentRestartRequestSignalData $data Restart and server-owned return address */
     public function __construct(public readonly DaemonAgentRestartRequestSignalData $data)
     {
+    }
+
+    /**
+     * @return DeliveryClass Agent restart request to the master
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /** @return string Worker control message type */

@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -30,6 +31,14 @@ class WorkerRtSourceReleasedDTO extends WorkerDTO
     public function __construct(
         public readonly string $agentId,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass RT source release
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

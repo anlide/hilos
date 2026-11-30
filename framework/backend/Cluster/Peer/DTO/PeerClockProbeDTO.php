@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 
 /** A correlated clock question, accepted only on a handshaked link. */
 final class PeerClockProbeDTO extends PeerDTO
@@ -23,6 +26,14 @@ final class PeerClockProbeDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the clock probe frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Unguaranteed, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /** @return array<string, mixed> Clock-probe payload */

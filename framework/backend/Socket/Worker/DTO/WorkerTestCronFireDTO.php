@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Master request to the worker running one agent: arm that agent's cron rule for its next check. */
@@ -28,6 +29,14 @@ final class WorkerTestCronFireDTO extends WorkerDTO
         if ($correlationId === '' || $agentId === '' || $ruleName === '') {
             throw new InvalidFormatException('Cron fire requires a nonempty correlationId, agentId and ruleName');
         }
+    }
+
+    /**
+     * @return DeliveryClass Test request to fire a cron signal
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Master-to-worker message type */

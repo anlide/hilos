@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Socket\DeliveryClass;
+
 /**
  * Claim frame a fresh leader broadcasts to ask every node what its agents own of the RT state.
  *
@@ -25,6 +29,14 @@ final class PeerRtClaimsQueryDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the RT claims query frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

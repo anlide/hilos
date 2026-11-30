@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Verdict the leader sends back on a placement ask (HIL-1041).
@@ -123,6 +127,19 @@ final class PeerPlacementVerdictDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the placement verdict frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::Agent],
+        );
     }
 
     /**

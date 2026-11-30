@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Socket\DeliveryClass;
 
 /** One node asks another master to restart an agent, retaining the command's return address. */
 final class PeerAgentRestartDTO extends PeerDTO
@@ -52,6 +56,19 @@ final class PeerAgentRestartDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the agent restart frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::Agent, PeerOrderGroup::Placement],
+        );
     }
 
     /** @return array<string, mixed> Wire payload */

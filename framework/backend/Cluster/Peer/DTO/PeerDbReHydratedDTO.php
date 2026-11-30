@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Database\ReHydrateRound;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Peer frame a node sends back once it has finished re-reading a replaced database.
@@ -61,6 +64,14 @@ final class PeerDbReHydratedDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the DB rehydrated frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

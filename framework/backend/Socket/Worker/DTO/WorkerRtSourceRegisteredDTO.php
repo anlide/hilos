@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\TruthSource\RtNodeSourceMap;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -64,6 +65,14 @@ class WorkerRtSourceRegisteredDTO extends WorkerDTO
         public readonly array $keysByCollection = [],
         public readonly array $setKeyByCollection = [],
     ) {
+    }
+
+    /**
+     * @return DeliveryClass RT source registration
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

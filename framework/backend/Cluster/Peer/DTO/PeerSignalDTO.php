@@ -5,9 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Throwable;
 
@@ -76,6 +80,29 @@ final class PeerSignalDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * An unconfirmed agent signal uses unguaranteed delivery (not in the code yet — HIL-2364).
+     *
+     * @return PeerFrameDelivery Delivery of a confirmed signal to an agent
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: true,
+            orderGroups: [PeerOrderGroup::Agent],
+        );
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of a signal carrying an upload reservation
+     */
+    public static function uploadPortionDelivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []);
     }
 
     /**

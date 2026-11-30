@@ -8,6 +8,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -31,6 +32,14 @@ class WorkerProtectedModePassDTO extends WorkerDTO
     public function __construct(
         public readonly ProtectedModePassSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Verification pass request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

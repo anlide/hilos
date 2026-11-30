@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Placement frame a node sends back to the leader reporting the outcome of a placement.
@@ -165,6 +169,22 @@ final class PeerAgentStatusDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * The status answers a placement order. An unsolicited stop joins the state topic for the node's hosted agents
+     * (not in the code yet — HIL-2375).
+     *
+     * @return PeerFrameDelivery Delivery of the agent status frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: true,
+            orderGroups: [PeerOrderGroup::Agent],
+        );
     }
 
     /**

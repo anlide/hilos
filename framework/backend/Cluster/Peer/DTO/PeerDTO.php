@@ -6,14 +6,18 @@ namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\BaseDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Placement\PlacementRefusal;
 
 /**
  * Thin envelope base for every framed message on the peer channel.
  *
- * A peer frame is newline-delimited JSON tagged with a `type`; this base only
- * knows how to name that type and dispatch a raw frame to the right concrete
- * DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
+ * Each frame type declares its delivery according to docs/agents/architecture/transport.md.
+ * The transport does not read this declaration yet. HIL-2353 and HIL-2354 use the class,
+ * HIL-2382 the lane, and HIL-2383 the after-write mark and order groups.
+ *
+ * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
+ * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
  * the membership-gossip frames ({@see PeerRosterDTO}, {@see PeerAnnounceDTO})
  * carry node entries; the consensus frames ({@see PeerRequestVoteDTO},
  * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
@@ -77,6 +81,11 @@ abstract class PeerDTO extends BaseDTO
      * @return string Message type
      */
     abstract public function getType(): string;
+
+    /**
+     * @return PeerFrameDelivery Delivery declared for the frame type
+     */
+    abstract public static function delivery(): PeerFrameDelivery;
 
     /**
      * Parses a newline-delimited JSON peer frame into its concrete DTO.

@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * One frame of the ordinary RT stream on a peer link, in either direction: a part of an
@@ -31,6 +34,14 @@ final class PeerRtSyncStreamDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the RT sync stream frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []);
     }
 
     /** @return array<string, mixed> Frame fields under the message type */

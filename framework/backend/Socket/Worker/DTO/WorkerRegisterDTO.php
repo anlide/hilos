@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -32,6 +33,14 @@ class WorkerRegisterDTO extends WorkerDTO
         public readonly int $workerIndex,
         public readonly bool $monopolistic = false,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Worker registration handshake
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Unguaranteed;
     }
 
     /**

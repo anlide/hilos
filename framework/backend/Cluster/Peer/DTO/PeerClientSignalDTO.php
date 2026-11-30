@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Socket\DeliveryClass;
 use Throwable;
 
 /**
@@ -82,6 +85,16 @@ final class PeerClientSignalDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * An unconfirmed browser signal uses unguaranteed delivery (not in the code yet — HIL-2364).
+     *
+     * @return PeerFrameDelivery Delivery of a confirmed signal to a browser
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 
 /** Request receiver capacity before serializing raw upload bytes. */
 final class PeerUploadReserveDTO extends PeerDTO
@@ -30,6 +33,14 @@ final class PeerUploadReserveDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the upload reserve frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Data, afterWrites: false, orderGroups: []);
     }
 
     /** @return array<string, mixed> Peer wire boundary */

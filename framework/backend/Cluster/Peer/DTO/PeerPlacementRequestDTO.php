@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Placement frame a node sends the leader to ask that an agent be placed somewhere.
@@ -59,6 +63,19 @@ final class PeerPlacementRequestDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the placement request frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(
+            DeliveryClass::Request,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::Agent],
+        );
     }
 
     /**

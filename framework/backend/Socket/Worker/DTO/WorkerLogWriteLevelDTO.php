@@ -6,6 +6,7 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -33,6 +34,14 @@ class WorkerLogWriteLevelDTO extends WorkerDTO
     public function __construct(
         public readonly string $level,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Log write level update
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

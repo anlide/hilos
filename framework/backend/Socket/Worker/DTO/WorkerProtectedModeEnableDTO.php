@@ -9,6 +9,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -36,6 +37,14 @@ class WorkerProtectedModeEnableDTO extends WorkerDTO
     public function __construct(
         public readonly ProtectedModeEnableSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Freeze request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

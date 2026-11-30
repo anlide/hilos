@@ -9,6 +9,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -35,6 +36,14 @@ class WorkerGroupJoinDTO extends WorkerDTO
     public function __construct(
         public readonly GroupJoinSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Group membership addition
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

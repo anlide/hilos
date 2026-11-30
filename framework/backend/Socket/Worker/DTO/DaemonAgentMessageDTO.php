@@ -11,6 +11,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\HilosException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 
@@ -42,6 +43,16 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?string $uploadReceiptId = null,
         public readonly ?Closure $writePermitted = null,
     ) {
+    }
+
+    /**
+     * An unconfirmed signal uses unguaranteed delivery (not in the code yet — HIL-2364).
+     *
+     * @return DeliveryClass Confirmed signal sent to an agent on the worker
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

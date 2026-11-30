@@ -9,6 +9,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Group\GroupMembership;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -35,6 +36,14 @@ class WorkerGroupLeaveAllDTO extends WorkerDTO
     public function __construct(
         public readonly GroupLeaveAllSignalData $data,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Group membership removal
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

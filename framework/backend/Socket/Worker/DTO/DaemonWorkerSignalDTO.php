@@ -13,6 +13,7 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataEnvelope;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -48,6 +49,17 @@ class DaemonWorkerSignalDTO extends WorkerDTO
         public readonly string $signalName,
         public readonly SignalDataInterface $data,
     ) {
+    }
+
+    /**
+     * The master broadcasts reliably to its workers. Signal types can opt out of confirmation
+     * (not in the code yet — HIL-2364).
+     *
+     * @return DeliveryClass Signal broadcast to the workers
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

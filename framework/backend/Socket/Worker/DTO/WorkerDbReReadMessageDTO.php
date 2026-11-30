@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Database\DbSyncApplicator;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -31,6 +32,14 @@ use Hilos\Socket\Worker\WorkerDTO;
 class WorkerDbReReadMessageDTO extends WorkerDTO
 {
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_DB_RE_READ;
+
+    /**
+     * @return DeliveryClass Database reread notification
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
+    }
 
     /**
      * Returns message type.

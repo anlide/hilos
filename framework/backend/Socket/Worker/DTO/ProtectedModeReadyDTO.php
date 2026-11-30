@@ -8,6 +8,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -31,6 +32,14 @@ class ProtectedModeReadyDTO extends WorkerDTO
     public function __construct(
         public readonly string $agentId,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Freeze readiness reply
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

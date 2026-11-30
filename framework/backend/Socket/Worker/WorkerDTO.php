@@ -17,6 +17,7 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\HilosException;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\Exception\UnknownWorkerMessageTypeException;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
@@ -75,7 +76,8 @@ use Hilos\Socket\Worker\DTO\WorkerTestOrmForgottenDTO;
 /**
  * WorkerDTO - Abstract base class for worker DTOs.
  *
- * Provides common functionality for worker communication DTOs.
+ * Each message type declares its delivery class for the master-worker channel.
+ * HIL-2360 through HIL-2362 add the worker pulse, handler reports and refusals that determine a sender's outcome.
  */
 abstract class WorkerDTO extends BaseDTO
 {
@@ -92,6 +94,11 @@ abstract class WorkerDTO extends BaseDTO
      * @return string Message type
      */
     abstract public function getType(): string;
+
+    /**
+     * @return DeliveryClass Delivery class of this message type on the master-worker channel
+     */
+    abstract public static function delivery(): DeliveryClass;
 
     /**
      * Factory method to create WorkerDTO from JSON string.

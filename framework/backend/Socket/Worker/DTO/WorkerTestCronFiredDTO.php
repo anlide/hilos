@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Worker outcome of an armed cron rule; the connection supplies the sender's identity. */
@@ -34,6 +35,14 @@ final class WorkerTestCronFiredDTO extends WorkerDTO
             || (!$ok && ($firedAt !== null || $error === null || $error === ''))) {
             throw new InvalidFormatException('Cron fire acknowledgement requires a correlation and a consistent outcome');
         }
+    }
+
+    /**
+     * @return DeliveryClass Reply to the cron fire test request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Worker-to-master message type */

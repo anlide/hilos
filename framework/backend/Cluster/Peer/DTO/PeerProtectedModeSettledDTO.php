@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Peer frame the leader sends every follower once every node of the round has quiesced.
@@ -29,6 +32,14 @@ final class PeerProtectedModeSettledDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the protected mode settled frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

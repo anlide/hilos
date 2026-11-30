@@ -24,9 +24,9 @@ This page replaces "best-effort" with one rule, in three parts:
 - Every message that crosses a process boundary — node to node, master to
   worker, an agent's signal through both — belongs to a delivery class declared
   on its type:
-  - a frame between nodes on its peer frame type, and a message between a
-    master and its worker on its message type
-    (not in the code yet — HIL-2352);
+  - a frame between nodes on its peer frame type, through `PeerDTO::delivery()`,
+  - a message between a master and its worker on its message type, through
+    `WorkerDTO::delivery()`,
   - an agent's signal by the delivery its signal type declares
     (not in the code yet — HIL-2364).
 - A sender whose class owes it an outcome gets exactly one outcome:
@@ -84,12 +84,11 @@ These names are fixed here, so that the leaves that build the transport do not
 coin their own. Write them on the wire and in the code exactly as they stand
 here.
 
-- **Delivery class** — one of four, declared on a type: `unguaranteed` (without
+- **Delivery class** — one of four values of `DeliveryClass` — `unguaranteed` (without
   guarantees), `reliable` (a reliable frame), `request` (a request with an
-  outcome), `state` (a state topic)
-  (not in the code yet — HIL-2352).
-- **Lane** — `control` or `data`, declared on a type next to its class
-  (not in the code yet — HIL-2352).
+  outcome), `state` (a state topic).
+- **Lane** — `control` or `data` (`PeerLane`), declared on a peer frame type
+  alongside its delivery class.
 - **Outcome** — what a sender is told, exactly once: `done`, `refused`,
   `not_delivered`, `unknown`, `expired`
   (not in the code yet — HIL-2359).
@@ -103,9 +102,10 @@ here.
 - **Mark `after`** — a field of a control frame: the number of the last
   operation the RT stream took before the frame
   (not in the code yet — HIL-2383).
-- **Order group** — `agent` or `placement`, declared on a type next to its
-  mark: the later frames a held frame holds behind itself
-  (not in the code yet — HIL-2352).
+- **Order group** — `agent` or `placement` (`PeerOrderGroup`). A peer frame type
+  declares its group memberships alongside its after-write mark. A held frame
+  keeps later frames of the same group and key behind it
+  (not in the code yet — HIL-2383).
 - **Signal delivery** — what a signal type declares: `confirmed`, the default,
   or `unconfirmed`
   (not in the code yet — HIL-2364).
@@ -316,9 +316,11 @@ Today an upload's window is counted on the link instance that carries it.
 
 **What a type declares.**
 
-- Together with its class a type declares its lane, whether it is read after
-  the writes sent before it, and its order group; the guard checks all three
-  (not in the code yet — HIL-2352).
+Together with its class, each peer frame type declares its lane, whether it
+must follow preceding RT writes, and its order groups. The transport does
+not read these declarations yet. `PeerFrameDeliveryDeclarationTest` visits
+every concrete peer frame type and the upload portion of `peer_signal`,
+checking that each returns a declaration with a list of distinct order groups.
 
 **The mark.** Some control frames are read against the receiver's copy of RT:
 a signal an agent sent right after its write must not be handled before that
@@ -696,8 +698,9 @@ How a row is read:
 - A row whose **Built by** says *today* names a class the code already keeps
   for the type. A row with a marker states what the named leaf builds, and a
   row with two markers has two builders.
-- The class, lane, mark and group of a row are declared on the type itself
-  (not in the code yet — HIL-2352).
+- Each type declares its class, lane, after-write mark and order groups through
+  `PeerDTO::delivery()`. The upload portion has its own declaration in
+  `PeerSignalDTO::uploadPortionDelivery()`.
 - The **Lane** column holds once control has a lane of its own
   (not in the code yet — HIL-2382).
 - The **`after`** and **Order group** columns hold once the mark replaces
@@ -854,8 +857,9 @@ How a row is read:
 
 - A row whose **Built by** says *today* names a class the code already keeps
   for the type, as in the table of the channel between nodes.
-- The class of a row is declared on the message type itself
-  (not in the code yet — HIL-2352).
+- Each message type declares its class through `WorkerDTO::delivery()`.
+  `WorkerMessageDeliveryDeclarationTest` visits every concrete worker message
+  type in the DTO directory and checks that it returns a `DeliveryClass`.
 
 On the master-worker channel `reliable` means: in order, for as long as the
 worker lives. There is no session to resume, and the death of the worker ends

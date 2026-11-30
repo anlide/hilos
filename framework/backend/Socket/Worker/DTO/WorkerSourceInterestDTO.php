@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -54,6 +55,14 @@ class WorkerSourceInterestDTO extends WorkerDTO
         public readonly array $dbCollections,
         public readonly int $announcement,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Source interest declaration
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

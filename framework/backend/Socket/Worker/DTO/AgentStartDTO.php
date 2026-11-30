@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -33,6 +34,14 @@ class AgentStartDTO extends WorkerDTO
         public readonly string $agentId,
         public readonly array $liveAcceptKeys = [],
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Agent start order
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

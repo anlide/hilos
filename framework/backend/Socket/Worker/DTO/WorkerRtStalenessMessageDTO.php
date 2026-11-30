@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\RtStaleness;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -49,6 +50,14 @@ class WorkerRtStalenessMessageDTO extends WorkerDTO
         public readonly array $stateIds,
         public readonly ?float $since,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass RT staleness notification
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

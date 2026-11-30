@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -34,6 +35,14 @@ class WorkerDbSyncDeletedMessageDTO extends WorkerDTO implements WorkerDbSyncMes
         public readonly DbSyncDeletedSignalData $signalData,
         public readonly ?string $originNodeId = null,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Row deletion notification
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

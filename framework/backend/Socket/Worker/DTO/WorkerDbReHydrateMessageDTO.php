@@ -8,6 +8,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\ReHydrateRound;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -44,6 +45,14 @@ class WorkerDbReHydrateMessageDTO extends WorkerDTO
         public readonly ?string $agentId,
         public readonly int $round = 0,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Rehydration barrier request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

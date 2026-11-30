@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Addressed frame answering a {@see PeerRtSnapshotQueryDTO} with rows the asker does not hold.
@@ -63,6 +66,16 @@ final class PeerRtReplicaOfferDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * On the control lane an offer follows earlier snapshots. HIL-2383 may instead carry it in the data lane.
+     *
+     * @return PeerFrameDelivery Delivery of the RT replica offer frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: []);
     }
 
     /**

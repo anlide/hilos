@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Immediate outcome of a worker's mutation of a cron pause set. */
@@ -30,6 +31,14 @@ final class WorkerTestCronScheduleResultDTO extends WorkerDTO
         if ($correlationId === '' || ($ok && $error !== null) || (!$ok && ($error === null || $error === ''))) {
             throw new InvalidFormatException('Cron schedule acknowledgement requires a correlation and a consistent outcome');
         }
+    }
+
+    /**
+     * @return DeliveryClass Reply to the cron schedule test request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Worker-to-master message type */

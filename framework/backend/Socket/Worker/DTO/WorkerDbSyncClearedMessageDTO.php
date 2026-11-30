@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -34,6 +35,14 @@ class WorkerDbSyncClearedMessageDTO extends WorkerDTO
         public readonly DbSyncClearedSignalData $signalData,
         public readonly ?string $originNodeId = null,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Collection clear notification
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

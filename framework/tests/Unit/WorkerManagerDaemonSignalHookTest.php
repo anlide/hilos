@@ -16,6 +16,7 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Hilos;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
@@ -264,6 +265,14 @@ final class WorkerManagerDaemonSignalHookTestClient extends WorkerDaemonClient
  */
 final class WorkerManagerDaemonSignalHookTestImpostor extends WorkerDTO
 {
+    /**
+     * @return DeliveryClass Delivery class of the broadcast this message imitates
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DaemonWorkerSignalDTO::delivery();
+    }
+
     public function getType(): string
     {
         return WorkerConstants::MESSAGE_DAEMON_WORKER_SIGNAL;

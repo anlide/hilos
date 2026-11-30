@@ -8,6 +8,7 @@ use Hilos\Auth\AccountOperation\Testing\AccountOperationProbeState;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Immediate worker-local probe outcome on the requesting connection. */
@@ -35,6 +36,14 @@ final class WorkerTestAccountOperationProbedDTO extends WorkerDTO
             || (!$ok && ($state !== null || $error === null || trim($error) === ''))) {
             throw new InvalidFormatException('Account operation probe outcome requires a correlation and consistent state or error');
         }
+    }
+
+    /**
+     * @return DeliveryClass Reply to the account operation test probe
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Worker-to-master message type */

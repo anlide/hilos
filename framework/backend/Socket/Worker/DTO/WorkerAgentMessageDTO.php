@@ -10,6 +10,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\HilosException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -40,6 +41,17 @@ class WorkerAgentMessageDTO extends WorkerDTO
         public readonly ?string $agentId,
         public readonly SignalDTO $signal,
     ) {
+    }
+
+    /**
+     * The worker-to-master message is reliable. Its payload can carry an unconfirmed signal
+     * (not in the code yet — HIL-2364).
+     *
+     * @return DeliveryClass Worker-to-master delivery of an agent signal
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

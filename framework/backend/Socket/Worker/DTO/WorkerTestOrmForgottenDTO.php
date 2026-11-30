@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Worker outcome; the connection supplies the sender's identity. */
@@ -30,6 +31,14 @@ final class WorkerTestOrmForgottenDTO extends WorkerDTO
         if ($correlationId === '' || ($ok && $error !== null) || (!$ok && ($error === null || $error === ''))) {
             throw new InvalidFormatException('ORM forget acknowledgement requires a correlation and a consistent outcome');
         }
+    }
+
+    /**
+     * @return DeliveryClass Reply to the ORM test request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Worker-to-master message type */

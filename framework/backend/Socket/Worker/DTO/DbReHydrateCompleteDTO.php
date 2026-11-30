@@ -8,6 +8,7 @@ use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Database\ReHydrateRound;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -43,6 +44,14 @@ class DbReHydrateCompleteDTO extends WorkerDTO
         public readonly bool $complete,
         public readonly array $problems = [],
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Rehydration barrier outcome
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

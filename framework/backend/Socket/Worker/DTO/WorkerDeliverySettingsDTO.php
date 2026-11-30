@@ -6,6 +6,7 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Effective WebSocket delivery window read by a worker and reported to its master. */
@@ -24,6 +25,14 @@ final class WorkerDeliverySettingsDTO extends WorkerDTO
         if ($windowMs <= 0) {
             throw new InvalidFormatException('WebSocket delivery window must be positive');
         }
+    }
+
+    /**
+     * @return DeliveryClass Delivery settings update
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

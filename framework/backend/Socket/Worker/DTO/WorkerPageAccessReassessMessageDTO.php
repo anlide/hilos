@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageAccessReassessment;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -34,6 +35,14 @@ class WorkerPageAccessReassessMessageDTO extends WorkerDTO
     public function __construct(
         public readonly int $userId,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Page access reassessment for one user
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

@@ -8,6 +8,7 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Database\Context\DbContext;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -41,6 +42,14 @@ class WorkerDbInterestReadyMessageDTO extends WorkerDTO
     public function __construct(
         public readonly string $collectionKey,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Database interest readiness reply
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

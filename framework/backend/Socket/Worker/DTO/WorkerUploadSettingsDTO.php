@@ -6,6 +6,7 @@ namespace Hilos\Socket\Worker\DTO;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Effective upload byte budget read by a worker and reported to its master. */
@@ -24,6 +25,14 @@ final class WorkerUploadSettingsDTO extends WorkerDTO
         if ($memoryPoolBytes <= 0) {
             throw new InvalidFormatException('Upload memory pool bytes must be positive');
         }
+    }
+
+    /**
+     * @return DeliveryClass Upload settings update
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

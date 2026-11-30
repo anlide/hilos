@@ -19,6 +19,7 @@ use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Snapshot\RtWorkScheduler;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Exception\Base\BrokenPipeException;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\WorkerDaemonClient;
@@ -506,6 +507,14 @@ final class WorkerManagerTickGuardTestMessage extends WorkerDTO
      */
     public function __construct(private string $type)
     {
+    }
+
+    /**
+     * @return DeliveryClass Unguaranteed delivery for this type-only test message
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Unguaranteed;
     }
 
     public function getType(): string

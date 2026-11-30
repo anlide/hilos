@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Peer frame that carries one minted pass across the cluster.
@@ -52,6 +55,14 @@ final class PeerProtectedModePassDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the protected mode pass frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

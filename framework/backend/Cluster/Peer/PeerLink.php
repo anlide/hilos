@@ -301,6 +301,9 @@ final class PeerLink extends AbstractClient
      * before it. A stop or a restart of an agent goes at once too, unless a frame naming the same agent
      * still waits for its turn ({@see self::queueFrame()}). A Stop also follows pending placement queries and releases.
      *
+     * This list sets the order today. It holds peer_placement_query, peer_placement_release and peer_placement_verdict
+     * behind RT writes even though {@see PeerDTO::delivery()} declares each without the mark. HIL-2383 retires the list.
+     *
      * @param PeerDTO $frame Frame to send
      * @return bool Whether it goes in its turn behind the writes streamed before it
      */

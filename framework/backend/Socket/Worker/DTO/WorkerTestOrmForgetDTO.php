@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Master request addressed to one worker connection. */
@@ -23,6 +24,14 @@ final class WorkerTestOrmForgetDTO extends WorkerDTO
         if ($correlationId === '') {
             throw new InvalidFormatException('ORM forget requires a nonempty correlationId');
         }
+    }
+
+    /**
+     * @return DeliveryClass Test request to forget ORM state
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Master-to-worker message type */

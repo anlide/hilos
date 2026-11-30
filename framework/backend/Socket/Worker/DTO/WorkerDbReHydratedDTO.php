@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\ReHydrateRound;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Worker\WorkerDTO;
 
@@ -48,6 +49,14 @@ class WorkerDbReHydratedDTO extends WorkerDTO
         public readonly bool $ok,
         public readonly ?string $error = null,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass Worker reply to the rehydration barrier
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /**

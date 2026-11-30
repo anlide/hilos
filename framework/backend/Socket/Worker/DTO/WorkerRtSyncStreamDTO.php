@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -22,6 +23,14 @@ final class WorkerRtSyncStreamDTO extends WorkerDTO
      */
     public function __construct(public readonly RtSyncStreamFrame $frame)
     {
+    }
+
+    /**
+     * @return DeliveryClass RT stream delivery
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /** @return string Message type */

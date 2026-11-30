@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\DTO;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Socket\DeliveryClass;
 
 /**
  * Peer frame that reports the operation behind a freeze still moving.
@@ -49,6 +52,14 @@ final class PeerProtectedModeProgressDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /**
+     * @return PeerFrameDelivery Delivery of the protected mode progress frame
+     */
+    public static function delivery(): PeerFrameDelivery
+    {
+        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
 
     /**

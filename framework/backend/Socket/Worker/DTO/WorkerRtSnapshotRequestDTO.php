@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /**
@@ -35,6 +36,14 @@ class WorkerRtSnapshotRequestDTO extends WorkerDTO
     public function __construct(
         public readonly string $collectionKey,
     ) {
+    }
+
+    /**
+     * @return DeliveryClass RT snapshot request on the worker channel
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Reliable;
     }
 
     /**

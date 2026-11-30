@@ -8,6 +8,7 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Daemon\Cron\CronScheduleTestOperation;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Master request to mutate the pause set of a current agent cron rule. */
@@ -33,6 +34,14 @@ final class WorkerTestCronScheduleDTO extends WorkerDTO
         if ($correlationId === '' || $agentId === '' || $ruleName === '' || $pauseId === '') {
             throw new InvalidFormatException('Cron schedule requires a nonempty correlationId, agentId, ruleName and pauseId');
         }
+    }
+
+    /**
+     * @return DeliveryClass Cron schedule test request
+     */
+    public static function delivery(): DeliveryClass
+    {
+        return DeliveryClass::Request;
     }
 
     /** @return string Master-to-worker message type */
