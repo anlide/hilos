@@ -94,8 +94,8 @@ test('reads the legal catalog, deviations and revision comparison', async ({
         privacy: ['2026-10-09', '2026-09-17'],
       },
       statement: {
-        terms: '2026-10-07',
-        privacy: '2026-10-09',
+        terms: '07.10.2026',
+        privacy: '09.10.2026',
       },
     },
   ]
@@ -162,7 +162,7 @@ test('reads the legal catalog, deviations and revision comparison', async ({
       await expect(page.getByRole('table')).toContainText(tab.statement.terms)
       if (tab.suffix === 'set') {
         await expect(page.getByTestId('legal-set-metadata')).toContainText(
-          'Set 1 from 2026-09-17',
+          'Set 1 from 17.09.2026',
         )
       }
     })
@@ -203,11 +203,11 @@ test('reads the legal catalog, deviations and revision comparison', async ({
   const expectRevisionIdentity = async () => {
     await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(
-      'Revision of 2026-10-01',
+      'Revision of 01.10.2026',
     )
-    await expect(page).toHaveTitle('Revision of 2026-10-01 · Hilos Polls')
+    await expect(page).toHaveTitle('Revision of 01.10.2026 · Hilos Polls')
     await expect(page.getByTestId('legal-revision-metadata')).toHaveText(
-      'Terms of use · Published 2026-10-01 · Effective 2026-10-01 · Set 1',
+      'Terms of use · Published 01.10.2026 · Effective 01.10.2026 · Set 1',
     )
     await expect(page.getByTestId('legal-revision-significance')).toHaveText(
       'substantial',
@@ -222,8 +222,8 @@ test('reads the legal catalog, deviations and revision comparison', async ({
     await expect(page.getByTestId('legal-revision-text')).toHaveCount(0)
     const comparison = page.getByTestId('legal-changes-wide')
     await expect(comparison.getByTestId('legal-change-row')).toHaveCount(1)
-    await expect(comparison).toContainText('Before — revision 2026-09-17')
-    await expect(comparison).toContainText('After — revision 2026-10-01')
+    await expect(comparison).toContainText('Before — revision 17.09.2026')
+    await expect(comparison).toContainText('After — revision 01.10.2026')
     await expect(comparison).toContainText(
       'The service is provided as is, with no uptime promise.',
     )
@@ -426,7 +426,7 @@ test('offers complete acceptance filters and merges legal setting changes across
   await clickSubmit(expect, revisionFilter.getByTestId('hilos-dropdown-toggle'))
   await expect(
     revisionFilter.getByTestId('hilos-dropdown-option-0'),
-  ).toContainText('2026-10-07')
+  ).toContainText('07.10.2026')
   await clickSubmit(expect, revisionFilter.getByTestId('hilos-dropdown-toggle'))
 
   const other = await page.context().newPage()

@@ -9,8 +9,13 @@ import {
   HilosLegalSettingKey,
   HILOS_LEGAL_VALUE_COPY,
   LEGAL_CATALOG_REFUSAL_SECTION,
+  type HilosLegalCheckRow,
 } from '@hilos/core/admin/legal'
-import { HilosPages, type HilosLegalContext } from '@hilos/core/base'
+import {
+  hilosReaderDisplay,
+  HilosPages,
+  type HilosLegalContext,
+} from '@hilos/core/base'
 import { computed, onMounted, onUnmounted } from 'vue'
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosLink from '../../HilosLink.vue'
@@ -30,6 +35,11 @@ const refusal = useSignal(
 const settingsRows = useSignal(settings.controller.rows)
 const settingsBody = useSignal(settings.controller.frame.body)
 const checksBody = useSignal(checks.controller.frame.body)
+const readerDisplay = useSignal(hilosReaderDisplay)
+function describeCheck(row: HilosLegalCheckRow) {
+  void readerDisplay.value
+  return describeHilosLegalCheck(row)
+}
 const consent = computed(
   () =>
     settingsRows.value.find(
@@ -229,10 +239,10 @@ onUnmounted(() => {
               :class="row.ok ? 'text-bg-success' : 'text-bg-warning'"
               >{{ row.ok ? 'OK' : 'Review' }}</span
             >
-            <strong>{{ describeHilosLegalCheck(row).title }}</strong>
+            <strong>{{ describeCheck(row).title }}</strong>
             <ul v-if="row.items.length" class="small mt-2 mb-0">
               <li
-                v-for="(line, index) in describeHilosLegalCheck(row).lines"
+                v-for="(line, index) in describeCheck(row).lines"
                 :key="index"
               >
                 {{ line }}

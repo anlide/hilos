@@ -31,7 +31,7 @@ describe('HilosLegalDocumentSetPage', () => {
     expect(h.root.querySelectorAll('h1')).toHaveLength(1)
     expect(text(h.root, 'h1')).toBe('Terms of use')
     expect(text(h.root, '[data-id="legal-set-metadata"]')).toBe(
-      'Set 1 from 2026-09-01 · substantial',
+      'Set 1 from 01.09.2026 · substantial',
     )
     expect(h.root.querySelector('table')?.textContent).toContain(
       'Retention is limited',

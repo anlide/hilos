@@ -24,6 +24,17 @@ describe('HilosLegalRevisionPage', () => {
     expect(text(h.root, '[data-id="legal-changes"]')).toContain(
       'Historical deviation',
     )
+    h.data('legalRevision', {
+      ...legalRevision,
+      predecessorId: '2025-12-15',
+      revisionId: '2026-01-01',
+    })
+    expect(text(h.root, '[data-id="legal-changes"]')).toContain(
+      'Before — revision 15.12.2025',
+    )
+    expect(text(h.root, '[data-id="legal-changes"]')).toContain(
+      'After — revision 01.01.2026',
+    )
     expect(h.root.querySelector('[data-id="legal-revision-text"]')).toBeNull()
     expect(h.root.querySelector('a[href$="/text"]')).not.toBeNull()
     h.data('legalRevision', {

@@ -5,6 +5,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -23,6 +25,11 @@ const documentKey = computedSignal(() =>
   String(router.currentRoute.get().params.documentKey ?? ''),
 )
 const clauses = createHilosLegalDocumentSetTable(props.context, documentKey)
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 onMounted(clauses.start)
 onUnmounted(() => {
   clauses.dispose()
@@ -41,7 +48,8 @@ onUnmounted(() => {
         class="small text-body-secondary"
         data-id="legal-set-metadata"
       >
-        Set {{ details.set.version }} from {{ details.set.publishedOn }} ·
+        Set {{ details.set.version }} from
+        {{ legalDate(details.set.publishedOn) }} ·
         {{ details.set.significance }}
       </p>
       <HilosViewportTable :controller="clauses.controller">

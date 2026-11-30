@@ -29,7 +29,7 @@ import { createSignal } from '../../../src/state/signal.js'
 const preparing = {
   state: 'preparing',
   document: 'terms',
-  revisionId: 'current',
+  revisionId: '2026-09-27',
   search: 'anna',
   requestedAt: 1000,
   finishedAt: null,
@@ -400,7 +400,7 @@ describe('the lines of the export', () => {
       }),
     ).toBe('All records')
     expect(hilosLegalAcceptancesExportFilterLine(preparing)).toBe(
-      'Terms of use · current · “anna”',
+      'Terms of use · 27.09.2026 · “anna”',
     )
     expect(
       hilosLegalAcceptancesExportFilterLine({

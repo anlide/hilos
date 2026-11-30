@@ -5,7 +5,9 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -38,6 +40,7 @@ export function HilosLegalDocumentPageShell({
     [context],
   )
   const refusal = useSignal(refusalSource)
+  useSignal(hilosReaderDisplay)
   const name = useMemo(
     () =>
       computedSignal(() => {
@@ -95,8 +98,9 @@ export function HilosLegalDocumentPageShell({
             className="text-body-secondary mb-0"
             data-id="legal-document-revision"
           >
-            {available.revision.publishedOn} · {available.revision.significance}{' '}
-            · Effective {available.revision.effectiveOn}
+            {formatHilosLegalDate(available.revision.publishedOn)} ·{' '}
+            {available.revision.significance} · Effective{' '}
+            {formatHilosLegalDate(available.revision.effectiveOn)}
           </p>
         ) : undefined
       }

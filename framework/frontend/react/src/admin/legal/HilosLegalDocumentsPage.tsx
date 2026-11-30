@@ -12,6 +12,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   resolveHilosPath,
@@ -50,6 +52,7 @@ export function HilosLegalDocumentsPage({
   const refusal = useSignal(
     context.scopes.pageDataSignal(LEGAL_CATALOG_REFUSAL_SECTION),
   )
+  useSignal(hilosReaderDisplay)
 
   useLayoutEffect(() => {
     // Both controllers belong to one committed setup, including StrictMode replay.
@@ -117,10 +120,14 @@ export function HilosLegalDocumentsPage({
               row.revision ? (
                 <>
                   <div>
-                    {row.publishedOn} · {row.revision.significance}
+                    {row.publishedOn
+                      ? formatHilosLegalDate(row.publishedOn)
+                      : ''}{' '}
+                    · {row.revision.significance}
                   </div>
                   <div className="small text-body-secondary">
-                    Effective from {row.revision.effectiveOn}
+                    Effective from{' '}
+                    {formatHilosLegalDate(row.revision.effectiveOn)}
                   </div>
                 </>
               ) : (

@@ -9,6 +9,7 @@ import {
   LEGAL_ACCEPTANCES_EXPORT_DOWNLOAD_PATH,
 } from '@hilos/core/admin/legal'
 import {
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   hilosReaderDisplay,
   HILOS_STEP_UP_COPY,
@@ -33,6 +34,10 @@ const exporter = createHilosLegalAcceptancesExport(
   table.controller,
 )
 const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 const node = useSignal(exporter.state)
 const busy = useSignal(exporter.busy)
 const refusal = useSignal(exporter.refusal)
@@ -48,9 +53,12 @@ const status = computed(() => {
   void readerDisplay.value
   return hilosLegalAcceptancesExportStatus(node.value)
 })
-const filterLine = computed(() =>
-  node.value === null ? '' : hilosLegalAcceptancesExportFilterLine(node.value),
-)
+const filterLine = computed(() => {
+  void readerDisplay.value
+  return node.value === null
+    ? ''
+    : hilosLegalAcceptancesExportFilterLine(node.value)
+})
 const statusRoom = computed(() => {
   void readerDisplay.value
   return hilosLegalAcceptancesExportStatusRoom()
@@ -137,7 +145,7 @@ onUnmounted(() => {
           hilosLegalDocumentLabel(row.document)
         }}</template>
         <template #cell-revisionId="{ row }"
-          >{{ row.revisionId }}
+          >{{ legalDate(row.revisionId) }}
           <span v-if="row.declared === false" class="badge text-bg-warning"
             >Not in code</span
           ></template

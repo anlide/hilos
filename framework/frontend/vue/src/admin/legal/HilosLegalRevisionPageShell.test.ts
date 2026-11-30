@@ -1,4 +1,10 @@
-import { HilosPages, pageIdentity, resolvePageTitle } from '@hilos/core/base'
+import {
+  bindTabLanguageState,
+  HilosPages,
+  pageIdentity,
+  resolvePageTitle,
+  SIGNAL_HANDSHAKE_RESPONSE,
+} from '@hilos/core/base'
 import { describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
 import { readTextWithoutAriaHidden } from '../../../../test/breadcrumb.js'
@@ -25,7 +31,7 @@ describe('Revision shell', () => {
         expect(h.view.findAllComponents(HilosAdminPage)).toHaveLength(1)
         expect(h.view.findAllComponents(HilosPageHead)).toHaveLength(1)
         expect(h.view.findAll('h1').map((node) => node.text())).toEqual([
-          'Revision of 2026-01-01',
+          'Revision of 01.01.2026',
         ])
         const identity = pageIdentity(h.scopes).get()!
         expect(
@@ -37,7 +43,7 @@ describe('Revision shell', () => {
             true,
             identity.pageHeadOwner?.label,
           ),
-        ).toBe('Revision of 2026-01-01 · Chat')
+        ).toBe('Revision of 01.01.2026 · Chat')
         const crumbs = h.view.get('nav[aria-label="Breadcrumb"]')
         expect(
           crumbs
@@ -49,7 +55,7 @@ describe('Revision shell', () => {
           'Documents',
           'Terms of use',
           'Revisions',
-          'Revision of 2026-01-01',
+          'Revision of 01.01.2026',
         ])
         expect(
           crumbs.findAll('a').map((node) => node.attributes('href')),
@@ -64,7 +70,7 @@ describe('Revision shell', () => {
           crumbs
             .findAll('[aria-current="page"]')
             .map((node) => readTextWithoutAriaHidden(node.element)),
-        ).toEqual(['Revision of 2026-01-01'])
+        ).toEqual(['Revision of 01.01.2026'])
         const nav = h.view.get('nav[aria-label="Revision pages"]')
         expect(
           nav
@@ -85,7 +91,7 @@ describe('Revision shell', () => {
         ).toEqual([label])
         expect(h.view.find('[role="tablist"]').exists()).toBe(false)
         expect(h.view.get('[data-id="legal-revision-metadata"]').text()).toBe(
-          'Terms of use · Published 2026-01-01 · Effective 2026-01-15 · Set 1',
+          'Terms of use · Published 01.01.2026 · Effective 15.01.2026 · Set 1',
         )
         expect(
           h.view.get('[data-id="legal-revision-significance"]').text(),
@@ -114,7 +120,7 @@ describe('Revision shell', () => {
         revision: { ...legalRevision.revision!, publishedOn: '2025-12-31' },
       })
       await nextTick()
-      expect(h.view.get('h1').text()).toBe('Revision of 2025-12-31')
+      expect(h.view.get('h1').text()).toBe('Revision of 31.12.2025')
       expect(
         identity
           .get()
@@ -258,6 +264,67 @@ describe('Revision shell', () => {
       )
       expect(h.view.get('h1').text()).toBe('Revision')
     } finally {
+      h.view.unmount()
+    }
+  })
+
+  it('updates h1 and title on region change without remounting', async () => {
+    const h = revisionHarness(HilosLegalRevisionPageShell)
+    const release = bindTabLanguageState(h.context.connection)
+    try {
+      await nextTick()
+      expect(h.view.get('h1').text()).toBe('Revision of 01.01.2026')
+      const identity = pageIdentity(h.scopes).get()!
+      expect(
+        resolvePageTitle(
+          HilosPages.LEGAL_REVISION,
+          {},
+          'Chat',
+          identity.label,
+          true,
+          identity.pageHeadOwner?.label,
+        ),
+      ).toBe('Revision of 01.01.2026 · Chat')
+
+      h.emit('projectSignal', {
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          data: {
+            tabLanguage: {
+              languageId: 1,
+              languageCode: 'en',
+              rtl: false,
+              localeId: 3,
+              localeCode: 'en-US',
+              formats: {
+                date: 'MM/DD/YYYY',
+                time: 'hh:mm:ss A',
+                number: '1,000.00',
+                phone: '+X (XXX) XXX-XXXX',
+                address: 'House Street, City, Region Index',
+                measurement: 'imperial',
+                collation: 'und',
+                firstWeekday: 0,
+              },
+            },
+          },
+        },
+      })
+      await nextTick()
+      expect(h.view.get('h1').text()).toBe('Revision of 01/01/2026')
+      const updatedIdentity = pageIdentity(h.scopes).get()!
+      expect(
+        resolvePageTitle(
+          HilosPages.LEGAL_REVISION,
+          {},
+          'Chat',
+          updatedIdentity.label,
+          true,
+          updatedIdentity.pageHeadOwner?.label,
+        ),
+      ).toBe('Revision of 01/01/2026 · Chat')
+    } finally {
+      release()
       h.view.unmount()
     }
   })

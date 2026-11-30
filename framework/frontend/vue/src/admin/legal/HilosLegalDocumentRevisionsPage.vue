@@ -5,6 +5,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   resolveHilosPath,
   type HilosLegalContext,
@@ -31,6 +33,11 @@ const revisions = createHilosLegalRevisionsTable(
   documentKey,
   HilosPages.LEGAL_DOCUMENT_REVISIONS,
 )
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string | null | undefined): string {
+  void readerDisplay.value
+  return date ? formatHilosLegalDate(date) : '—'
+}
 onMounted(revisions.start)
 onUnmounted(() => {
   revisions.dispose()
@@ -46,7 +53,7 @@ onUnmounted(() => {
     <template v-if="details">
       <HilosViewportTable :controller="revisions.controller">
         <template #cell-publishedOn="{ row }">
-          <div class="fw-semibold">{{ row.publishedOn ?? '—' }}</div>
+          <div class="fw-semibold">{{ legalDate(row.publishedOn) }}</div>
           <div class="small text-body-secondary">{{ row.rowKey }}</div>
           <span v-if="row.current" class="badge text-bg-primary">Current</span>
           <span v-if="!row.declared" class="badge text-bg-warning"
@@ -57,7 +64,7 @@ onUnmounted(() => {
           row.significance ?? '—'
         }}</template>
         <template #cell-effectiveOn="{ row }">{{
-          row.effectiveOn ?? '—'
+          legalDate(row.effectiveOn)
         }}</template>
         <template #cell-setVersion="{ row }">{{
           row.setVersion ?? '—'

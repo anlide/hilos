@@ -10,8 +10,10 @@ import {
   computedSignal,
   createHilosLegalConsentPreview,
   createHilosLegalReconsentPreview,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   HilosPages,
+  hilosReaderDisplay,
   LEGAL_RECONSENT_COPY,
   type HilosLegalContext,
   type HilosLegalConsentTerms,
@@ -33,6 +35,7 @@ import {
   HilosLegalConsent,
   HilosLegalReconsent,
   HilosLink,
+  hilosSignal,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 import { HilosLegalDocumentPageShell } from './HilosLegalDocumentPageShell.js'
@@ -122,8 +125,9 @@ import { HilosLegalDocumentPageShell } from './HilosLegalDocumentPageShell.js'
                 Hilos has released set {{ newer.version }} for this document
               </h2>
               <p class="small">
-                {{ newer.publishedOn }} · {{ newer.significance }}. The project
-                keeps its declared set until it publishes a new revision.
+                {{ legalDate(newer.publishedOn) }} · {{ newer.significance }}.
+                The project keeps its declared set until it publishes a new
+                revision.
               </p>
               <ul class="mb-0 small">
                 @for (change of newer.changes; track change.clauseKey) {
@@ -281,6 +285,11 @@ export class HilosLegalDocumentPage {
   /** The project's existing connection, actions and page scopes. */
   readonly context = input.required<HilosLegalContext>()
   protected readonly page = HilosPages.LEGAL_DOCUMENT
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly details = signal<
     HilosLegalAdminDocument | null | undefined
   >(undefined)

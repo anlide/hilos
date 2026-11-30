@@ -1,6 +1,8 @@
 import { useContext, useEffect, useMemo } from 'react'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   resolveHilosPath,
   type HilosLegalContext,
@@ -63,6 +65,7 @@ export function HilosLegalRevisionPage({
     [revisions, revisionId],
   )
   const accepted = useSignal(summary)
+  useSignal(hilosReaderDisplay)
   useEffect(() => {
     revisions.start()
     return () => revisions.dispose()
@@ -80,8 +83,8 @@ export function HilosLegalRevisionPage({
               {details.changes !== null && details.predecessorId !== null ? (
                 <HilosLegalChanges
                   changes={details.changes}
-                  fromLabel={details.predecessorId}
-                  toLabel={details.revisionId}
+                  fromLabel={formatHilosLegalDate(details.predecessorId)}
+                  toLabel={formatHilosLegalDate(details.revisionId)}
                 />
               ) : (
                 <p className="text-body-secondary">

@@ -3,7 +3,9 @@ import {
   computedSignal,
   createHilosLegalConsentPreview,
   createHilosLegalReconsentPreview,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   LEGAL_RECONSENT_COPY,
   type HilosLegalContext,
@@ -65,6 +67,7 @@ export function HilosLegalDocumentPage({
     [binding, context],
   )
   const lapsedLabel = useSignal(lapsedLabelSource)
+  useSignal(hilosReaderDisplay)
   useLayoutEffect(() => {
     const settings = createHilosLegalSettingsTable(
       context,
@@ -192,9 +195,9 @@ export function HilosLegalDocumentPage({
                 document
               </h2>
               <p className="small">
-                {details.newerSet.publishedOn} · {details.newerSet.significance}
-                . The project keeps its declared set until it publishes a new
-                revision.
+                {formatHilosLegalDate(details.newerSet.publishedOn)} ·{' '}
+                {details.newerSet.significance}. The project keeps its declared
+                set until it publishes a new revision.
               </p>
               <ul className="mb-0 small">
                 {details.newerSet.changes.map((change) => (

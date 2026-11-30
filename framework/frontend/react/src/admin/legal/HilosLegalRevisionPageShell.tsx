@@ -5,7 +5,9 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -48,6 +50,7 @@ export function HilosLegalRevisionPageShell({
     [context, page, refusalSource, revisionSource],
   )
   const details = useSignal(currentRevision)
+  useSignal(hilosReaderDisplay)
   const documentName = useMemo(
     () =>
       computedSignal(() => {
@@ -59,11 +62,12 @@ export function HilosLegalRevisionPageShell({
   const revisionName = useMemo(
     () =>
       computedSignal(() => {
+        void hilosReaderDisplay.get()
         const current = currentRevision.get()
         if (!current) return undefined
         return current.declared && current.revision
-          ? 'Revision of ' + current.revision.publishedOn
-          : 'Revision ' + current.revisionId
+          ? 'Revision of ' + formatHilosLegalDate(current.revision.publishedOn)
+          : 'Revision ' + formatHilosLegalDate(current.revisionId)
       }),
     [currentRevision],
   )
@@ -118,9 +122,11 @@ export function HilosLegalRevisionPageShell({
             {details.declared && details.revision && (
               <>
                 {' '}
-                · Published {details.revision.publishedOn} · Effective{' '}
-                {details.revision.effectiveOn} · Set{' '}
-                {details.revision.setVersion}
+                · Published {formatHilosLegalDate(
+                  details.revision.publishedOn,
+                )}{' '}
+                · Effective {formatHilosLegalDate(details.revision.effectiveOn)}{' '}
+                · Set {details.revision.setVersion}
               </>
             )}
           </p>

@@ -12,6 +12,7 @@ import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import {
   bindNarrowScreen,
   bindPopupPlacement,
+  hilosReaderDisplay,
   type HilosTableFacetCount,
   type HilosTableFilterView,
   type TableViewportController,
@@ -19,6 +20,7 @@ import {
 
 import HilosDropdown from './HilosDropdown.vue'
 import type { HilosDropdownOption } from './hilosDropdown.js'
+import { useSignal } from './useSignal.js'
 
 const props = defineProps<{
   /** The declared filter together with the value it currently holds. */
@@ -62,9 +64,12 @@ const dataId = computed(
 // that list. Casting the value to a string would lose its type on the way back.
 const NO_CHOICE = -1
 
-const declaredOptions = computed(() =>
-  props.view.filter.kind === 'select' ? props.view.filter.options() : [],
-)
+const readerDisplay = useSignal(hilosReaderDisplay)
+
+const declaredOptions = computed(() => {
+  void readerDisplay.value
+  return props.view.filter.kind === 'select' ? props.view.filter.options() : []
+})
 
 // Read fresh inside a computed rather than copied into state: options that
 // arrive in the page scope later — the channels of a delivery log — redraw the

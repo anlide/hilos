@@ -260,8 +260,8 @@ describe('React Legal Documents with the real table frame', () => {
           (row) => inRow(row, '[data-id="legal-document-row"]').textContent,
         ),
       ).toEqual(['Server terms label', 'retired'])
-      expect(body[0]!.textContent).toContain('2026-09-27 · substantial')
-      expect(body[0]!.textContent).toContain('Effective from 2026-10-01')
+      expect(body[0]!.textContent).toContain('27.09.2026 · substantial')
+      expect(body[0]!.textContent).toContain('Effective from 01.10.2026')
       expect(
         inRow(body[0], '[data-id="legal-count-covered"]').textContent,
       ).toBe('4')

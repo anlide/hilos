@@ -17,11 +17,13 @@ import {
   hilosLegalLapsedHref,
   hilosLegalLapsedLabel,
   LEGAL_CATALOG_REFUSAL_SECTION,
+  type HilosLegalCheckRow,
   type HilosLegalOverview,
   type HilosLegalSettingRow,
 } from '@hilos/core/admin/legal'
 import {
   HilosPages,
+  hilosReaderDisplay,
   subscribeSignal,
   type HilosLegalContext,
   type HilosTableBody,
@@ -32,6 +34,7 @@ import {
   HilosHideable,
   HilosLink,
   HilosSkeleton,
+  hilosSignal,
   HilosTableCell,
   HilosTableEmptyState,
   HilosViewportTable,
@@ -287,7 +290,14 @@ export class HilosLegalPage {
   protected readonly page = HilosPages.LEGAL
   protected readonly keys = HilosLegalRowKey
   protected readonly lapsedHref = hilosLegalLapsedHref
-  protected readonly describeCheck = describeHilosLegalCheck
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected describeCheck(row: HilosLegalCheckRow): {
+    title: string
+    lines: string[]
+  } {
+    this.readerDisplay()
+    return describeHilosLegalCheck(row)
+  }
   protected readonly refusal = signal<string | null>(null)
   protected readonly overview = signal<HilosLegalOverview | null>(null)
   protected readonly checksBody = signal<HilosTableBody>('loading')

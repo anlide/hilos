@@ -9,7 +9,9 @@ import {
 } from '@angular/core'
 import {
   computedSignal,
+  formatHilosLegalDate,
   HilosPages,
+  hilosReaderDisplay,
   resolveHilosPath,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -23,6 +25,7 @@ import {
   HilosLink,
   HilosLegalChanges,
   HILOS_ROUTER,
+  hilosSignal,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 import { HilosLegalRevisionPageShell } from './HilosLegalRevisionPageShell.js'
@@ -42,8 +45,8 @@ import { HilosLegalRevisionPageShell } from './HilosLegalRevisionPageShell.js'
               @if (data.changes !== null && data.predecessorId !== null) {
                 <hilos-legal-changes
                   [changes]="data.changes"
-                  [fromLabel]="data.predecessorId"
-                  [toLabel]="data.revisionId"
+                  [fromLabel]="legalDate(data.predecessorId)"
+                  [toLabel]="legalDate(data.revisionId)"
                 />
               } @else {
                 <p class="text-body-secondary">
@@ -72,6 +75,11 @@ export class HilosLegalRevisionPage {
   /** The project's existing connection and page scopes. */
   readonly context = input.required<HilosLegalContext>()
   protected readonly page = HilosPages.LEGAL_REVISION
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly acceptancesPath = resolveHilosPath(
     HilosPages.LEGAL_ACCEPTANCES,
   )

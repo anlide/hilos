@@ -42,9 +42,9 @@ async function expectHistoricalPrivacyText(page: Page) {
   await expectPageReady(expect, page)
   const heading = page.getByRole('heading', { level: 1 })
   await expect(heading).toHaveCount(1)
-  await expect(heading).toHaveText('Revision of 2026-09-17')
+  await expect(heading).toHaveText('Revision of 17.09.2026')
   await expect(page.getByTestId('legal-revision-metadata')).toContainText(
-    'Privacy policy · Published 2026-09-17 · Effective 2026-09-17 · Set 1',
+    'Privacy policy · Published 17.09.2026 · Effective 17.09.2026 · Set 1',
   )
   await expect(
     page.getByTestId('hilos-page-tab-hilos_legal_revision_text'),

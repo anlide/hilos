@@ -75,7 +75,7 @@ describe('HilosLegalDocumentPageShell', () => {
     expect(text(h.root, '[data-id="legal-document-key"]')).toBe('terms')
     expect(text(h.root, '[data-id="legal-document-set-version"]')).toBe('Set 1')
     expect(text(h.root, '[data-id="legal-document-revision"]')).toBe(
-      '2026-09-27 · substantial · Effective 2026-10-01',
+      '27.09.2026 · substantial · Effective 01.10.2026',
     )
     const crumbs = h.root.querySelector('nav[aria-label="Breadcrumb"]')!
     expect(

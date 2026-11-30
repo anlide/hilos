@@ -30,6 +30,7 @@ import {
   describeHilosLegalReconsentChange,
   describeHilosLegalReconsentPlate,
   describeHilosLegalReconsentRefusal,
+  formatHilosLegalDate,
   HILOS_PAGE_ROUTES,
   hilosLegalDocumentLabel,
   hilosLegalReconsentSections,
@@ -275,8 +276,10 @@ let nextHeadingId = 0
             <h3 class="h6">{{ label(viewed()!.document) }}</h3>
             <hilos-legal-changes
               [changes]="viewedChanges()"
-              [fromLabel]="viewed()!.held?.revisionId ?? ''"
-              [toLabel]="viewed()!.current.revisionId"
+              [fromLabel]="
+                viewed()!.held ? legalDate(viewed()!.held!.publishedOn) : ''
+              "
+              [toLabel]="legalDate(viewed()!.current.publishedOn)"
             />
           </div>
         } @else if (content() !== null && view().kind === 'refuse') {
@@ -424,6 +427,10 @@ export class HilosLegalReconsent {
   protected readonly keepAction = createHilosTrackedAction()
   protected readonly label = hilosLegalDocumentLabel
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
 
   private readonly sections = computed(() => {
     const content = this.content()

@@ -6,7 +6,9 @@ import {
 import {
   bindPageInstanceName,
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -31,6 +33,11 @@ const currentRevision = computedSignal(() =>
     : undefined,
 )
 const details = useSignal(currentRevision)
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 const unbindDocument = bindPageInstanceName(
   props.context.scopes,
   HilosPages.LEGAL_DOCUMENT,
@@ -43,11 +50,12 @@ const unbindRevision = bindPageInstanceName(
   props.context.scopes,
   HilosPages.LEGAL_REVISION,
   computedSignal(() => {
+    void hilosReaderDisplay.get()
     const current = currentRevision.get()
     if (!current) return undefined
     return current.declared && current.revision
-      ? 'Revision of ' + current.revision.publishedOn
-      : 'Revision ' + current.revisionId
+      ? 'Revision of ' + formatHilosLegalDate(current.revision.publishedOn)
+      : 'Revision ' + formatHilosLegalDate(current.revisionId)
   }),
 )
 onUnmounted(() => {
@@ -87,8 +95,8 @@ onUnmounted(() => {
       <p class="text-body-secondary mb-0" data-id="legal-revision-metadata">
         {{ hilosLegalDocumentLabel(details.document)
         }}<template v-if="details.declared && details.revision">
-          · Published {{ details.revision.publishedOn }} · Effective
-          {{ details.revision.effectiveOn }} · Set
+          · Published {{ legalDate(details.revision.publishedOn) }} · Effective
+          {{ legalDate(details.revision.effectiveOn) }} · Set
           {{ details.revision.setVersion }}
         </template>
       </p>

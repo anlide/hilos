@@ -21,6 +21,7 @@ import {
   describeHilosLegalReconsentChange,
   describeHilosLegalReconsentPlate,
   describeHilosLegalReconsentRefusal,
+  formatHilosLegalDate,
   HILOS_PAGE_ROUTES,
   hilosLegalDocumentLabel,
   hilosLegalReconsentSections,
@@ -355,8 +356,10 @@ export function HilosLegalReconsent({
             <h3 className="h6">{hilosLegalDocumentLabel(viewed.document)}</h3>
             <HilosLegalChanges
               changes={[...viewed.changes]}
-              fromLabel={viewed.held?.revisionId ?? ''}
-              toLabel={viewed.current.revisionId}
+              fromLabel={
+                viewed.held ? formatHilosLegalDate(viewed.held.publishedOn) : ''
+              }
+              toLabel={formatHilosLegalDate(viewed.current.publishedOn)}
             />
           </div>
         ) : content !== null && view.kind === 'refuse' ? (

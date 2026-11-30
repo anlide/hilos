@@ -23,7 +23,7 @@ describe('Document Set', () => {
       expect(h.dispatch).not.toHaveBeenCalled()
 
       expect(h.view.get('[data-id="legal-set-metadata"]').text()).toContain(
-        'Set 1 from 2026-01-01',
+        'Set 1 from 01.01.2026',
       )
       expect(h.view.text()).not.toContain('Retention clarified')
 

@@ -18,6 +18,18 @@ describe('Revision Overview', () => {
       expect(h.view.get('[data-id="legal-changes"]').text()).toContain(
         'Historical deviation',
       )
+      h.scope.data.set('legalRevision', {
+        ...legalRevision,
+        predecessorId: '2025-12-15',
+        revisionId: '2026-01-01',
+      })
+      await nextTick()
+      expect(h.view.get('[data-id="legal-changes"]').text()).toContain(
+        'Before — revision 15.12.2025',
+      )
+      expect(h.view.get('[data-id="legal-changes"]').text()).toContain(
+        'After — revision 01.01.2026',
+      )
       expect(h.view.find('[data-id="legal-revision-text"]').exists()).toBe(
         false,
       )

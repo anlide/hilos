@@ -3,8 +3,10 @@ import { TestBed } from '@angular/core/testing'
 import { By } from '@angular/platform-browser'
 import {
   bindAdminAccess,
+  bindTabLanguageState,
   HilosPages,
   pageIdentity,
+  SIGNAL_HANDSHAKE_RESPONSE,
   TableViewportController,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -80,8 +82,8 @@ describe('HilosLegalRevisionPageShell', () => {
         h.fixture.debugElement.queryAll(By.directive(HilosPageHead)),
       ).toHaveLength(1)
       expect(h.root.querySelectorAll('h1')).toHaveLength(1)
-      expect(text(h.root, 'h1')).toBe('Revision of 2026-01-01')
-      expect(h.router.currentTitle.get()).toBe('Revision of 2026-01-01 · Polls')
+      expect(text(h.root, 'h1')).toBe('Revision of 01.01.2026')
+      expect(h.router.currentTitle.get()).toBe('Revision of 01.01.2026 · Polls')
       const crumbs = h.root.querySelector('nav[aria-label="Breadcrumb"]')!
       expect(
         [...crumbs.querySelectorAll('li')].map((crumb) =>
@@ -93,7 +95,7 @@ describe('HilosLegalRevisionPageShell', () => {
         'Documents',
         'Terms of use',
         'Revisions',
-        'Revision of 2026-01-01',
+        'Revision of 01.01.2026',
       ])
       expect(
         [...crumbs.querySelectorAll('a')].map((node) =>
@@ -110,7 +112,7 @@ describe('HilosLegalRevisionPageShell', () => {
         readTextWithoutAriaHidden(
           crumbs.querySelector('[aria-current="page"]')!,
         ),
-      ).toBe('Revision of 2026-01-01')
+      ).toBe('Revision of 01.01.2026')
       expect(crumbs.querySelector('[aria-current="page"] a')).toBeNull()
       const nav = h.root.querySelector('nav[aria-label="Revision pages"]')!
       const links = [...nav.querySelectorAll('a')]
@@ -137,7 +139,7 @@ describe('HilosLegalRevisionPageShell', () => {
         '/hilos/legal/document/terms/revision/historical%2Frevision/text',
       )
       expect(text(h.root, '[data-id="legal-revision-metadata"]')).toBe(
-        'Terms of use · Published 2026-01-01 · Effective 2026-01-15 · Set 1',
+        'Terms of use · Published 01.01.2026 · Effective 15.01.2026 · Set 1',
       )
       expect(text(h.root, '[data-id="legal-revision-significance"]')).toBe(
         'editorial',
@@ -189,11 +191,11 @@ describe('HilosLegalRevisionPageShell', () => {
         publishedOn: '2025-12-31',
       },
     })
-    expect(text(h.root, 'h1')).toBe('Revision of 2025-12-31')
+    expect(text(h.root, 'h1')).toBe('Revision of 31.12.2025')
     expect(h.router.pageIdentity.get()?.breadcrumb[3]?.label).toBe(
       'Privacy policy',
     )
-    expect(h.router.currentTitle.get()).toBe('Revision of 2025-12-31 · Polls')
+    expect(h.router.currentTitle.get()).toBe('Revision of 31.12.2025 · Polls')
     h.scopes.openPage(HilosPages.LEGAL_REVISION)
     h.answer()
     expect(h.root.querySelector('[data-id="legal-revision-text"]')).toBeNull()
@@ -222,7 +224,7 @@ describe('HilosLegalRevisionPageShell', () => {
     shell.scopes.openPage(HilosPages.LEGAL_REVISION_TEXT)
     shell.answer()
     expect(shell.router.pageIdentity.get()?.pageHeadOwner?.label).toBe(
-      'Revision of 2026-01-01',
+      'Revision of 01.01.2026',
     )
     expect(shell.router.pageIdentity.get()?.breadcrumb[3]?.label).toBe(
       'Terms of use',
@@ -237,7 +239,7 @@ describe('HilosLegalRevisionPageShell', () => {
       'Document',
     )
     expect(pageIdentity(replacement.scopes).get()?.pageHeadOwner?.label).toBe(
-      'Revision of 2026-01-01',
+      'Revision of 01.01.2026',
     )
     shell.fixture.destroy()
     expect(pageIdentity(replacement.scopes).get()?.pageHeadOwner?.label).toBe(
@@ -346,11 +348,56 @@ describe('HilosLegalRevisionPageShell', () => {
         h.data('legalCatalogRefusal', null)
         expect(h.root.querySelector('[role="alert"]')).toBeNull()
         expect(h.root.querySelector('table')).not.toBeNull()
-        expect(text(h.root, 'h1')).toBe('Revision of 2026-01-01')
+        expect(text(h.root, 'h1')).toBe('Revision of 01.01.2026')
       }
     } finally {
       h.fixture.destroy()
       release()
+    }
+  })
+
+  it('updates h1 and title on region change without remounting', () => {
+    const h = revisionHarness(
+      HilosLegalRevisionPageShell,
+      HilosPages.LEGAL_REVISION,
+      {},
+      { page: HilosPages.LEGAL_REVISION },
+    )
+    const release = bindTabLanguageState(h.context.connection)
+    try {
+      expect(text(h.root, 'h1')).toBe('Revision of 01.01.2026')
+      expect(h.router.currentTitle.get()).toBe('Revision of 01.01.2026 · Polls')
+
+      h.emit('projectSignal', {
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          data: {
+            tabLanguage: {
+              languageId: 1,
+              languageCode: 'en',
+              rtl: false,
+              localeId: 3,
+              localeCode: 'en-US',
+              formats: {
+                date: 'MM/DD/YYYY',
+                time: 'hh:mm:ss A',
+                number: '1,000.00',
+                phone: '+X (XXX) XXX-XXXX',
+                address: 'House Street, City, Region Index',
+                measurement: 'imperial',
+                collation: 'und',
+                firstWeekday: 0,
+              },
+            },
+          },
+        },
+      })
+      h.fixture.detectChanges()
+      expect(text(h.root, 'h1')).toBe('Revision of 01/01/2026')
+      expect(h.router.currentTitle.get()).toBe('Revision of 01/01/2026 · Polls')
+    } finally {
+      release()
+      h.fixture.destroy()
     }
   })
 })

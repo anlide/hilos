@@ -29,6 +29,7 @@ import {
   describeHilosLegalReconsentChange,
   describeHilosLegalReconsentPlate,
   describeHilosLegalReconsentRefusal,
+  formatHilosLegalDate,
   HILOS_PAGE_ROUTES,
   hilosLegalDocumentLabel,
   hilosLegalReconsentSections,
@@ -97,6 +98,10 @@ const { busy: signOutBusy, run: runSignOut } = useTrackedAction()
 const { busy: keepBusy, run: runKeep } = useTrackedAction()
 
 const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 const sections = computed<readonly HilosLegalReconsentSection[]>(() =>
   props.content === null ? [] : hilosLegalReconsentSections(props.content),
 )
@@ -381,8 +386,8 @@ function onKeepAccount(): void {
         <h3 class="h6">{{ hilosLegalDocumentLabel(viewed.document) }}</h3>
         <HilosLegalChanges
           :changes="[...viewed.changes]"
-          :from-label="viewed.held?.revisionId ?? ''"
-          :to-label="viewed.current.revisionId"
+          :from-label="viewed.held ? legalDate(viewed.held.publishedOn) : ''"
+          :to-label="legalDate(viewed.current.publishedOn)"
         />
       </div>
       <div

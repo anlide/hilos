@@ -20,7 +20,10 @@ import { ActionError } from '../../connection/actionLifecycle.js'
 import { formatBytes } from '../../format/bytes.js'
 import { formatMoment } from '../../format/moment.js'
 import { formatNumber } from '../../format/number.js'
-import { type HilosLegalContext } from '../../legal/legalAgreements.js'
+import {
+  formatHilosLegalDate,
+  type HilosLegalContext,
+} from '../../legal/legalAgreements.js'
 import {
   createSignal,
   subscribeSignal,
@@ -122,8 +125,8 @@ export function hilosLegalAcceptancesExportStatusRoom(): string {
 }
 
 /**
- * The line saying what an export holds: the document's name, the revision and
- * the search in curly quotes, joined by ' · ' — or 'All records' when nothing
+ * The line saying what an export holds: the document's name, the revision's date
+ * and the search in curly quotes, joined by ' · ' — or 'All records' when nothing
  * narrowed it.
  *
  * @param filters The filters and the search the export was ordered under.
@@ -135,7 +138,9 @@ export function hilosLegalAcceptancesExportFilterLine(
     ...(filters.document === null
       ? []
       : [hilosLegalDocumentLabel(filters.document)]),
-    ...(filters.revisionId === null ? [] : [filters.revisionId]),
+    ...(filters.revisionId === null
+      ? []
+      : [formatHilosLegalDate(filters.revisionId)]),
     ...(filters.search === null ? [] : [`“${filters.search}”`]),
   ]
 

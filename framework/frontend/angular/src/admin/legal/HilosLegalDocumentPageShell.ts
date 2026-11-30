@@ -19,13 +19,16 @@ import {
 import {
   bindPageInstanceName,
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   HilosPages,
+  hilosReaderDisplay,
   type HilosLegalContext,
 } from '@hilos/core/base'
 import {
   HilosAdminPage,
   HilosSkeleton,
+  hilosSignal,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 
@@ -79,8 +82,9 @@ import {
               class="text-body-secondary mb-0"
               data-id="legal-document-revision"
             >
-              {{ revision.publishedOn }} · {{ revision.significance }} ·
-              Effective {{ revision.effectiveOn }}
+              {{ legalDate(revision.publishedOn) }} ·
+              {{ revision.significance }} · Effective
+              {{ legalDate(revision.effectiveOn) }}
             </p>
           }
         }
@@ -114,6 +118,11 @@ export class HilosLegalDocumentPageShell {
   readonly context = input.required<HilosLegalContext>()
   /** The tab whose own answer supplies the document. */
   readonly page = input.required<string>()
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly body = contentChild<TemplateRef<unknown>>('pageBody')
   // Instantiate the caller's body under the real admin heading and view mode.
   protected readonly bodyInjector = viewChild(HilosAdminPage, {

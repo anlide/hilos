@@ -15,10 +15,13 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
   HilosPages,
+  hilosReaderDisplay,
   type HilosLegalContext,
 } from '@hilos/core/base'
 import {
+  hilosSignal,
   HilosTableCell,
   HilosViewportTable,
   HILOS_ROUTER,
@@ -37,7 +40,7 @@ import { HilosLegalDocumentPageShell } from './HilosLegalDocumentPageShell.js'
         @if (details(); as data) {
           @if (data.set; as set) {
             <p class="small text-body-secondary" data-id="legal-set-metadata">
-              Set {{ set.version }} from {{ set.publishedOn }} ·
+              Set {{ set.version }} from {{ legalDate(set.publishedOn) }} ·
               {{ set.significance }}
             </p>
           }
@@ -60,6 +63,11 @@ export class HilosLegalDocumentSetPage {
 
   protected readonly page = HilosPages.LEGAL_DOCUMENT_SET
   protected readonly keys = HilosLegalRowKey
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly details = signal<
     HilosLegalAdminDocument | null | undefined
   >(undefined)

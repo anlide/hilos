@@ -13,6 +13,7 @@ import {
   type HilosLegalSettingRow,
 } from '@hilos/core/admin/legal'
 import {
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
   type TableViewportController,
@@ -80,6 +81,7 @@ export function HilosLegalPage({ context }: { context: HilosLegalContext }) {
   const settingsRows = useSignal(settings.controller.rows)
   const settingsBody = useSignal(settings.controller.frame.body)
   const checksBody = useSignal(checks.controller.frame.body)
+  useSignal(hilosReaderDisplay)
   const consent = settingsRows.find(
     ({ row }) => row?.rowKey === HilosLegalSettingKey.consentForm,
   )?.row

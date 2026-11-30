@@ -19,13 +19,16 @@ import {
 import {
   bindPageInstanceName,
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   HilosPages,
+  hilosReaderDisplay,
   type HilosLegalContext,
 } from '@hilos/core/base'
 import {
   HilosAdminPage,
   HilosSkeleton,
+  hilosSignal,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
 
@@ -72,8 +75,8 @@ import {
           <p class="text-body-secondary mb-0" data-id="legal-revision-metadata">
             {{ documentLabel(data.document) }}
             @if (data.declared && data.revision) {
-              · Published {{ data.revision.publishedOn }} · Effective
-              {{ data.revision.effectiveOn }} · Set
+              · Published {{ legalDate(data.revision.publishedOn) }} · Effective
+              {{ legalDate(data.revision.effectiveOn) }} · Set
               {{ data.revision.setVersion }}
             }
           </p>
@@ -118,6 +121,11 @@ export class HilosLegalRevisionPageShell {
   /** The tab whose own answer supplies the revision. */
   readonly page = input.required<string>()
   protected readonly documentLabel = hilosLegalDocumentLabel
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly body = contentChild<TemplateRef<unknown>>('pageBody')
   // Instantiate the caller's body under the real admin heading and view mode.
   protected readonly bodyInjector = viewChild(HilosAdminPage, {
@@ -162,11 +170,13 @@ export class HilosLegalRevisionPageShell {
         scopes,
         HilosPages.LEGAL_REVISION,
         computedSignal(() => {
+          void hilosReaderDisplay.get()
           const current = currentRevision.get()
           if (!current) return undefined
           return current.declared && current.revision
-            ? 'Revision of ' + current.revision.publishedOn
-            : 'Revision ' + current.revisionId
+            ? 'Revision of ' +
+                formatHilosLegalDate(current.revision.publishedOn)
+            : 'Revision ' + formatHilosLegalDate(current.revisionId)
         }),
       )
       const off = [

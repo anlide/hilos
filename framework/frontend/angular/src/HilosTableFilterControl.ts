@@ -25,6 +25,7 @@ import {
 import {
   bindNarrowScreen,
   bindPopupPlacement,
+  hilosReaderDisplay,
   type HilosTableFacetCount,
   type HilosTableFilterView,
   type TableViewportController,
@@ -32,6 +33,7 @@ import {
 
 import { HilosDropdown } from './HilosDropdown.js'
 import type { HilosDropdownOption } from './hilosDropdownOption.js'
+import { hilosSignal } from './hilosSignal.js'
 
 // Distinct ids so two controls on one page never point a label at the same field.
 let filterControlSeq = 0
@@ -211,7 +213,10 @@ export class HilosTableFilterControl<R> {
 
   // --- select ---------------------------------------------------------------
 
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+
   private readonly declaredOptions = computed(() => {
+    this.readerDisplay()
     const filter = this.view().filter
 
     return filter.kind === 'select' ? filter.options() : []

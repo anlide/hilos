@@ -34,7 +34,7 @@ describe('React legal Standard set page', () => {
     expect(
       view.container.querySelector('[data-id="legal-set-metadata"]')
         ?.textContent,
-    ).toContain('Set 1 from 2026-01-01 · substantial')
+    ).toContain('Set 1 from 01.01.2026 · substantial')
     const table = within(view.getByRole('table'))
     expect(table.getByText('retention').tagName).toBe('CODE')
     expect(table.getByText('Retention is limited')).not.toBeNull()

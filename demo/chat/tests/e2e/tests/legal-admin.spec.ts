@@ -246,7 +246,7 @@ async function expectDocumentOpening(
   const window = object(object(payload.windows)[binding[2]])
   await expect(page.getByTestId('legal-document-key')).toHaveText('terms')
   await expect(page.getByTestId('legal-document-revision')).toContainText(
-    '2026-10-01',
+    '01.10.2026',
   )
   if (pageKey === DOCUMENT) {
     expect(window.filter).toEqual({})
@@ -287,7 +287,7 @@ async function expectDocumentOpening(
         }),
       )
       await expect(page.getByTestId('legal-set-metadata')).toContainText(
-        'Set 1 from 2026-09-17',
+        'Set 1 from 17.09.2026',
       )
       await expect(page.getByRole('table')).toContainText(
         'Content is kept for 12 months.',
@@ -318,7 +318,7 @@ async function expectDocumentOpening(
         OLD_REVISION,
       ])
       await expect(page.getByRole('table')).toContainText('editorial')
-      await expect(page.getByRole('table')).toContainText(OLD_REVISION)
+      await expect(page.getByRole('table')).toContainText('17.09.2026')
       await expect(
         page.getByRole('columnheader').filter({
           has: page.getByTestId('hilos-table-sort-publishedOn'),
@@ -371,7 +371,7 @@ async function expectHistoricalTextOpening(
   )
   await expect(text).not.toContainText('it is reset without notice')
   await expect(page.getByTestId('legal-revision-metadata')).toContainText(
-    'Published 2026-09-27 · Effective 2026-09-27',
+    'Published 27.09.2026 · Effective 27.09.2026',
   )
   await expect(
     page.getByTestId('hilos-admin-page').getByRole('button'),
@@ -589,7 +589,7 @@ test('Legal opens complete replies and navigates through searched and sorted Doc
         `${acceptedCount} acceptances`,
       )
       await expect(page.getByTestId('hilos-admin-page')).toContainText(
-        'Published 2026-09-27 · Effective 2026-09-27',
+        'Published 27.09.2026 · Effective 27.09.2026',
       )
       await expect(
         page.getByTestId('hilos-admin-page').getByRole('button'),
@@ -1056,7 +1056,7 @@ test('Legal opens complete replies and navigates through searched and sorted Doc
       ).toEqual(keys)
       await expect(page.getByTestId('legal-document-key')).toHaveText('privacy')
       await expect(page.getByTestId('legal-document-revision')).toContainText(
-        '2026-10-05',
+        '05.10.2026',
       )
       await expect(page.getByTestId('hilos-table-search')).toHaveValue('')
       await expect(page.getByTestId('hilos-table-count')).toHaveText(

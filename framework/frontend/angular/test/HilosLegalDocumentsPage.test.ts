@@ -318,8 +318,8 @@ describe('HilosLegalDocumentsPage', () => {
       ).toEqual(['terms', 'retired'])
       expect(body[0]!.textContent).toContain('terms')
       expect(body[0]!.textContent).not.toContain('Not in code')
-      expect(body[0]!.textContent).toContain('2026-09-27 · substantial')
-      expect(body[0]!.textContent).toContain('Effective from 2026-10-01')
+      expect(body[0]!.textContent).toContain('27.09.2026 · substantial')
+      expect(body[0]!.textContent).toContain('Effective from 01.10.2026')
       expect(
         get(body[0]!, '[data-id="legal-count-covered"]').textContent?.trim(),
       ).toBe('4')

@@ -8,6 +8,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   resolveHilosPath,
@@ -55,6 +57,7 @@ export function HilosLegalDocumentRevisionsPage({
   )
   const [binding, setBinding] =
     useState<HilosLegalDocumentRevisionsBinding | null>(null)
+  useSignal(hilosReaderDisplay)
 
   useLayoutEffect(() => {
     const revisions = createHilosLegalRevisionsTable(
@@ -81,7 +84,11 @@ export function HilosLegalDocumentRevisionsPage({
           cells={{
             [HilosLegalRowKey.publishedOn]: (row) => (
               <>
-                <div className="fw-semibold">{row.publishedOn ?? '—'}</div>
+                <div className="fw-semibold">
+                  {row.publishedOn
+                    ? formatHilosLegalDate(row.publishedOn)
+                    : '—'}
+                </div>
                 <div className="small text-body-secondary">{row.rowKey}</div>
                 {row.current && (
                   <span className="badge text-bg-primary">Current</span>
@@ -92,7 +99,8 @@ export function HilosLegalDocumentRevisionsPage({
               </>
             ),
             [HilosLegalRowKey.significance]: (row) => row.significance ?? '—',
-            [HilosLegalRowKey.effectiveOn]: (row) => row.effectiveOn ?? '—',
+            [HilosLegalRowKey.effectiveOn]: (row) =>
+              row.effectiveOn ? formatHilosLegalDate(row.effectiveOn) : '—',
             [HilosLegalRowKey.setVersion]: (row) => row.setVersion ?? '—',
             [HilosLegalRowKey.heldCount]: (row) => row.heldCount,
             [HILOS_TABLE_ACTIONS_KEY]: (row) => (

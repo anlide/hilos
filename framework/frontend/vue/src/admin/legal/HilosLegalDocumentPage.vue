@@ -2,7 +2,9 @@
 import {
   createHilosLegalConsentPreview,
   createHilosLegalReconsentPreview,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   LEGAL_RECONSENT_COPY,
   type HilosLegalContext,
@@ -39,6 +41,11 @@ const lapsedLabel = computed(() =>
   ),
 )
 const preview = createHilosLegalConsentPreview(props.context)
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 const previewOpen = useSignal(preview.opened)
 const previewTerms = useSignal(preview.terms)
 const previewLoading = useSignal(preview.loading)
@@ -144,7 +151,7 @@ onUnmounted(() => {
           document
         </h2>
         <p class="small">
-          {{ details.newerSet.publishedOn }} ·
+          {{ legalDate(details.newerSet.publishedOn) }} ·
           {{ details.newerSet.significance }}. The project keeps its declared
           set until it publishes a new revision.
         </p>

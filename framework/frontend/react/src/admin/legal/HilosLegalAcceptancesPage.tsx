@@ -10,6 +10,7 @@ import {
   LEGAL_ACCEPTANCES_EXPORT_DOWNLOAD_PATH,
 } from '@hilos/core/admin/legal'
 import {
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   HILOS_STEP_UP_COPY,
   HILOS_TABLE_ACTIONS_KEY,
@@ -143,7 +144,7 @@ export function HilosLegalAcceptancesPage({
               hilosLegalDocumentLabel(row.document),
             [HilosLegalRowKey.revisionId]: (row) => (
               <>
-                {row.revisionId}{' '}
+                {formatHilosLegalDate(row.revisionId)}{' '}
                 {row.declared === false && (
                   <span className="badge text-bg-warning">Not in code</span>
                 )}

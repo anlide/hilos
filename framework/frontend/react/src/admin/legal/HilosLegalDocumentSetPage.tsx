@@ -8,6 +8,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -53,6 +55,7 @@ export function HilosLegalDocumentSetPage({
   const [binding, setBinding] = useState<HilosLegalDocumentSetBinding | null>(
     null,
   )
+  useSignal(hilosReaderDisplay)
 
   useLayoutEffect(() => {
     const clauses = createHilosLegalDocumentSetTable(context, documentKey)
@@ -76,7 +79,8 @@ export function HilosLegalDocumentSetPage({
               className="small text-body-secondary"
               data-id="legal-set-metadata"
             >
-              Set {details.set.version} from {details.set.publishedOn} ·{' '}
+              Set {details.set.version} from{' '}
+              {formatHilosLegalDate(details.set.publishedOn)} ·{' '}
               {details.set.significance}
             </p>
           )}

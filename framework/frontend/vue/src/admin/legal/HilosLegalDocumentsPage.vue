@@ -8,6 +8,8 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   resolveHilosPath,
   type HilosLegalContext,
@@ -39,6 +41,11 @@ const documents = createHilosLegalDocumentsTable(
 const refusal = useSignal(
   props.context.scopes.pageDataSignal(LEGAL_CATALOG_REFUSAL_SECTION),
 )
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string | null | undefined): string {
+  void readerDisplay.value
+  return date ? formatHilosLegalDate(date) : ''
+}
 onMounted(() => {
   settings.start()
   documents.start()
@@ -78,9 +85,11 @@ onUnmounted(() => {
       </template>
       <template #cell-publishedOn="{ row }">
         <template v-if="row.revision">
-          <div>{{ row.publishedOn }} · {{ row.revision.significance }}</div>
+          <div>
+            {{ legalDate(row.publishedOn) }} · {{ row.revision.significance }}
+          </div>
           <div class="small text-body-secondary">
-            Effective from {{ row.revision.effectiveOn }}
+            Effective from {{ legalDate(row.revision.effectiveOn) }}
           </div>
         </template>
         <span v-else class="text-body-secondary">Not in code</span>

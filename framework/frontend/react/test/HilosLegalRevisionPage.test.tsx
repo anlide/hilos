@@ -17,6 +17,17 @@ describe('React Revision Overview', () => {
     const changes = view.container.querySelector('[data-id="legal-changes"]')!
     expect(changes.textContent).toContain('Previous retention')
     expect(changes.textContent).toContain('Historical deviation')
+    h.setPageData('legalRevision', {
+      ...legalRevision,
+      predecessorId: '2025-12-15',
+      revisionId: '2026-01-01',
+    })
+    expect(
+      view.container.querySelector('[data-id="legal-changes"]')!.textContent,
+    ).toContain('Before — revision 15.12.2025')
+    expect(
+      view.container.querySelector('[data-id="legal-changes"]')!.textContent,
+    ).toContain('After — revision 01.01.2026')
     expect(
       view.container.querySelector('[data-id="legal-revision-text"]'),
     ).toBeNull()

@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { type ActionHandle } from '../../connection/actionLifecycle.js'
 import { formatMoment } from '../../format/moment.js'
 import {
+  formatHilosLegalDate,
   legalChangeSchema,
   legalClauseSchema,
   legalRevisionSchema,
@@ -486,9 +487,9 @@ export function describeHilosLegalCheck(row: HilosLegalCheckRow): {
     )
     switch (row.rowKey) {
       case 'undeclared_revision':
-        return `${document}: ${readString(item, HilosLegalRowKey.revisionId)} — ${readNumber(item, LegalCheckItemRowKey.people)} people.`
+        return `${document}: ${formatHilosLegalDate(readString(item, HilosLegalRowKey.revisionId))} — ${readNumber(item, LegalCheckItemRowKey.people)} people.`
       case 'zero_window':
-        return `${document}: ${readString(item, HilosLegalRowKey.revisionId)} takes effect on publication.`
+        return `${document}: ${formatHilosLegalDate(readString(item, HilosLegalRowKey.revisionId))} takes effect on publication.`
       case 'newer_standard_set':
         return `${document}: set ${readNumber(item, LegalCheckItemRowKey.setVersion)} (${readString(item, LegalCheckItemRowKey.significance)}); the project uses set ${readNumber(item, LegalCheckItemRowKey.documentSetVersion)}.`
       case 'deviations':
@@ -911,8 +912,8 @@ export function createHilosLegalAcceptancesTable(
               value: entry.revisionId,
               label:
                 entry.declared === false
-                  ? `${entry.revisionId} (not in code)`
-                  : entry.revisionId,
+                  ? `${formatHilosLegalDate(entry.revisionId)} (not in code)`
+                  : formatHilosLegalDate(entry.revisionId),
             })),
         },
       ],

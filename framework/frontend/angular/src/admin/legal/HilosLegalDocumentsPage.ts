@@ -16,7 +16,9 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
   HilosPages,
+  hilosReaderDisplay,
   HILOS_TABLE_ACTIONS_KEY,
   resolveHilosPath,
   subscribeSignal,
@@ -25,6 +27,7 @@ import {
 import {
   HilosAdminPage,
   HilosLink,
+  hilosSignal,
   HilosTableCell,
   HilosViewportTable,
 } from '@hilos/angular/base'
@@ -62,9 +65,12 @@ import {
           </ng-template>
           <ng-template [hilosTableCell]="keys.publishedOn" let-row>
             @if (row.revision) {
-              <div>{{ row.publishedOn }} · {{ row.revision.significance }}</div>
+              <div>
+                {{ legalDate(row.publishedOn) }} ·
+                {{ row.revision.significance }}
+              </div>
               <div class="small text-body-secondary">
-                Effective from {{ row.revision.effectiveOn }}
+                Effective from {{ legalDate(row.revision.effectiveOn) }}
               </div>
             } @else {
               <span class="text-body-secondary">Not in code</span>
@@ -120,6 +126,11 @@ export class HilosLegalDocumentsPage {
   protected readonly actionsKey = HILOS_TABLE_ACTIONS_KEY
   protected readonly path = resolveHilosPath
   protected readonly lapsedHref = hilosLegalLapsedHref
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly refusal = signal<string | null>(null)
   /** Both carriers of the page; the refusal policy names the past-deadline column. */
   protected readonly tables = computed(() => {

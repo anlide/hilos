@@ -157,7 +157,7 @@ test('Legal document links open real clauses from the keyboard and name the tabl
   await expectPageReady(expect, page)
   await expect(page.getByTestId('legal-document-key')).toHaveText('terms')
   await expect(page.getByTestId('legal-document-revision')).toContainText(
-    '2026-10-01',
+    '01.10.2026',
   )
   const heading = page.getByRole('heading', { level: 1 })
   await expect(heading).toHaveCount(1)
@@ -180,7 +180,7 @@ test('Legal document links open real clauses from the keyboard and name the tabl
       'deviations',
       'it is reset without notice',
     ],
-    ['hilos_legal_document_revisions', 'revisions', '2026-09-27'],
+    ['hilos_legal_document_revisions', 'revisions', '27.09.2026'],
   ]) {
     await page.keyboard.press('Tab')
     const link = links.getByTestId(`hilos-page-tab-${key}`)
@@ -219,8 +219,8 @@ test('Legal document links open real clauses from the keyboard and name the tabl
   await expect(page).toHaveURL(revisionPath)
   await expectPageReady(expect, page)
   await expect(heading).toHaveCount(1)
-  await expect(heading).toHaveText('Revision of 2026-09-27')
-  await expect(page).toHaveTitle('Revision of 2026-09-27 · Hilos Chat')
+  await expect(heading).toHaveText('Revision of 27.09.2026')
+  await expect(page).toHaveTitle('Revision of 27.09.2026 · Hilos Chat')
   const revisionLinks = page.getByRole('navigation', {
     name: 'Revision pages',
     exact: true,
@@ -246,8 +246,8 @@ test('Legal document links open real clauses from the keyboard and name the tabl
   await expect(page).toHaveURL(`${revisionPath}/text`)
   await expectPageReady(expect, page)
   await expect(heading).toHaveCount(1)
-  await expect(heading).toHaveText('Revision of 2026-09-27')
-  await expect(page).toHaveTitle('Revision of 2026-09-27 · Hilos Chat')
+  await expect(heading).toHaveText('Revision of 27.09.2026')
+  await expect(page).toHaveTitle('Revision of 27.09.2026 · Hilos Chat')
   await expect(text).toHaveAttribute('aria-current', 'page')
   await expect(
     revisionLinks

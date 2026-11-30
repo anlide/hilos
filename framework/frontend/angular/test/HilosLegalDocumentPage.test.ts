@@ -126,7 +126,7 @@ describe('HilosLegalDocumentPage Overview', () => {
       'Hilos has released set 4 for this document',
     )
     expect(text(warning, 'p')).toBe(
-      '2026-10-20 · editorial. The project keeps its declared set until it publishes a new revision.',
+      '20.10.2026 · editorial. The project keeps its declared set until it publishes a new revision.',
     )
     expect(
       [...warning.querySelectorAll('li')].map((item) =>

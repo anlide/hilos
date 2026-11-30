@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   computedSignal,
+  formatHilosLegalDate,
+  hilosReaderDisplay,
   HilosPages,
   resolveHilosPath,
   type HilosLegalContext,
@@ -37,6 +39,11 @@ const revisions = createHilosLegalRevisionsTable(
 const accepted = useSignal(
   createHilosLegalRevisionAcceptanceSummary(revisions.controller, revisionId),
 )
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 onMounted(() => revisions.start())
 onUnmounted(() => revisions.dispose())
 </script>
@@ -52,8 +59,8 @@ onUnmounted(() => revisions.dispose())
         <HilosLegalChanges
           v-if="details.changes !== null && details.predecessorId !== null"
           :changes="details.changes"
-          :from-label="details.predecessorId"
-          :to-label="details.revisionId"
+          :from-label="legalDate(details.predecessorId)"
+          :to-label="legalDate(details.revisionId)"
         />
         <p v-else class="text-body-secondary">
           This is the first revision; there is nothing to compare it with.

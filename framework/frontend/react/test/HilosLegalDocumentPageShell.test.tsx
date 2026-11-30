@@ -93,7 +93,7 @@ describe('React legal Document tabs with their real shared page head', () => {
       expect(
         h.view.container.querySelector('[data-id="legal-document-revision"]')
           ?.textContent,
-      ).toBe('2026-09-27 · substantial · Effective 2026-10-05')
+      ).toBe('27.09.2026 · substantial · Effective 05.10.2026')
       expect(
         h.view.container.querySelector(
           '[data-id="hilos-page-head-block"] [aria-hidden="true"]',

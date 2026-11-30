@@ -17,9 +17,10 @@ a button. Internal to the Vue view layer on purpose: it is
 not exported from index.ts, for the reason the bar is not. -->
 <script setup lang="ts" generic="R">
 import { computed } from 'vue'
-import type {
-  HilosTableFilterView,
-  TableViewportController,
+import {
+  hilosReaderDisplay,
+  type HilosTableFilterView,
+  type TableViewportController,
 } from '@hilos/core/base'
 
 import { useSignal } from './useSignal.js'
@@ -38,11 +39,13 @@ const declaration = props.controller.frame.declaration
 const controlsAvailable = useSignal(props.controller.windowControlsAvailable)
 const search = useSignal(props.controller.search)
 const filters = useSignal(props.controller.frame.filters)
+const readerDisplay = useSignal(hilosReaderDisplay)
 
 // How one active filter reads in the sentence — the forms the control in the bar
 // already reads in (HilosTableFilterControl.vue): a dropdown names its option, a
 // date range leaves out a bound that is not there, a toggle is its own label.
 function filterTerm(view: HilosTableFilterView): string {
+  void readerDisplay.value
   const filter = view.filter
   if (filter.kind === 'select') {
     const option = filter

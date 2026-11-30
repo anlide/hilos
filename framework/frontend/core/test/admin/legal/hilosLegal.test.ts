@@ -79,7 +79,7 @@ const vocabulary: HilosLegalAcceptanceFilters = {
       document: 'terms',
       declared: true,
       revisions: [
-        { revisionId: 'current', declared: true },
+        { revisionId: '2026-09-27', declared: true },
         { revisionId: 'off-window', declared: false },
       ],
     },
@@ -1699,16 +1699,16 @@ describe('legal administration rows and sections', () => {
       describeHilosLegalCheck({
         rowKey: 'undeclared_revision',
         ok: false,
-        items: [{ document: 'terms', revisionId: 'gone', people: 3 }],
+        items: [{ document: 'terms', revisionId: '2026-09-27', people: 3 }],
       }).lines[0],
-    ).toContain('3 people')
+    ).toBe('Terms of use: 27.09.2026 — 3 people.')
     expect(
       describeHilosLegalCheck({
         rowKey: 'zero_window',
         ok: false,
-        items: [{ document: 'terms', revisionId: 'new' }],
+        items: [{ document: 'terms', revisionId: '2026-09-27' }],
       }).lines[0],
-    ).toContain('publication')
+    ).toBe('Terms of use: 27.09.2026 takes effect on publication.')
     expect(
       describeHilosLegalCheck({
         rowKey: 'newer_standard_set',
@@ -1891,7 +1891,7 @@ describe('legal table controllers', () => {
     )
     table.controller.setFilter('document', 'terms')
     expect(revisions.options()).toEqual([
-      { value: 'current', label: 'current' },
+      { value: '2026-09-27', label: '27.09.2026' },
       { value: 'off-window', label: 'off-window (not in code)' },
     ])
     table.controller.setFilter('revision', 'off-window')

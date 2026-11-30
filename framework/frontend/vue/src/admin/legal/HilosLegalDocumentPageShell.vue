@@ -6,7 +6,9 @@ import {
 import {
   bindPageInstanceName,
   computedSignal,
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
+  hilosReaderDisplay,
   HilosPages,
   type HilosLegalContext,
 } from '@hilos/core/base'
@@ -25,6 +27,11 @@ const refusalSignal = props.context.scopes.pageDataSignal(
   LEGAL_CATALOG_REFUSAL_SECTION,
 )
 const refusal = useSignal(refusalSignal)
+const readerDisplay = useSignal(hilosReaderDisplay)
+function legalDate(date: string): string {
+  void readerDisplay.value
+  return formatHilosLegalDate(date)
+}
 const unbindName = bindPageInstanceName(
   props.context.scopes,
   HilosPages.LEGAL_DOCUMENT,
@@ -71,9 +78,9 @@ onUnmounted(unbindName)
       #head-description
     >
       <p class="text-body-secondary mb-0" data-id="legal-document-revision">
-        {{ document.revision.publishedOn }} ·
+        {{ legalDate(document.revision.publishedOn) }} ·
         {{ document.revision.significance }} · Effective
-        {{ document.revision.effectiveOn }}
+        {{ legalDate(document.revision.effectiveOn) }}
       </p>
     </template>
     <div

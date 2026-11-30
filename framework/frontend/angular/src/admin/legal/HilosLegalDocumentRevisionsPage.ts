@@ -15,13 +15,16 @@ import {
 } from '@hilos/core/admin/legal'
 import {
   computedSignal,
+  formatHilosLegalDate,
   HilosPages,
+  hilosReaderDisplay,
   HILOS_TABLE_ACTIONS_KEY,
   resolveHilosPath,
   type HilosLegalContext,
 } from '@hilos/core/base'
 import {
   HilosLink,
+  hilosSignal,
   HilosTableCell,
   HilosViewportTable,
   HILOS_ROUTER,
@@ -45,7 +48,9 @@ import { HilosLegalDocumentPageShell } from './HilosLegalDocumentPageShell.js'
         @if (details(); as data) {
           <hilos-viewport-table [controller]="table().controller">
             <ng-template [hilosTableCell]="keys.publishedOn" let-row>
-              <div class="fw-semibold">{{ row.publishedOn ?? '—' }}</div>
+              <div class="fw-semibold">
+                {{ row.publishedOn ? legalDate(row.publishedOn) : '—' }}
+              </div>
               <div class="small text-body-secondary">{{ row.rowKey }}</div>
               @if (row.current) {
                 <span class="badge text-bg-primary">Current</span>
@@ -58,7 +63,7 @@ import { HilosLegalDocumentPageShell } from './HilosLegalDocumentPageShell.js'
               row.significance ?? '—'
             }}</ng-template>
             <ng-template [hilosTableCell]="keys.effectiveOn" let-row>{{
-              row.effectiveOn ?? '—'
+              row.effectiveOn ? legalDate(row.effectiveOn) : '—'
             }}</ng-template>
             <ng-template [hilosTableCell]="keys.setVersion" let-row>{{
               row.setVersion ?? '—'
@@ -95,6 +100,11 @@ export class HilosLegalDocumentRevisionsPage {
   protected readonly keys = HilosLegalRowKey
   protected readonly actionsKey = HILOS_TABLE_ACTIONS_KEY
   protected readonly path = resolveHilosPath
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly details = signal<
     HilosLegalAdminDocument | null | undefined
   >(undefined)

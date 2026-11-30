@@ -27,43 +27,12 @@ import {
   signal,
 } from '@angular/core'
 import type { TemplateRef } from '@angular/core'
-import { subscribeSignal } from '@hilos/core/base'
+import { hilosReaderDisplay, subscribeSignal } from '@hilos/core/base'
 import type {
   HilosTableFilterView,
   TableViewportController,
 } from '@hilos/core/base'
-
-/**
- * How one active filter reads in the sentence — the forms the control in the bar
- * already reads in (HilosTableFilterControl.ts): a dropdown names its option, a
- * date range leaves out a bound that is not there, a toggle is its own label.
- *
- * @param view The active filter to name.
- */
-function filterTerm(view: HilosTableFilterView): string {
-  const filter = view.filter
-  if (filter.kind === 'select') {
-    const option = filter
-      .options()
-      .find((declared) => declared.value === view.value)
-
-    return `${filter.label}: ${option === undefined ? String(view.value) : option.label}`
-  }
-  if (filter.kind === 'date_range') {
-    const { from, to } = view.value as { from?: unknown; to?: unknown }
-    if (from !== undefined && to !== undefined) {
-      return `${filter.label}: ${String(from)} – ${String(to)}`
-    }
-    if (from !== undefined) {
-      return `${filter.label}: from ${String(from)}`
-    }
-    if (to !== undefined) {
-      return `${filter.label}: until ${String(to)}`
-    }
-  }
-
-  return filter.label
-}
+import { hilosSignal } from './hilosSignal.js'
 
 /** One worded state of the body of a table. */
 @Component({
@@ -216,6 +185,37 @@ export class HilosTableEmptyState<R> {
     () => this.controller().frame.declaration,
   )
 
+  private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+
+  // How one active filter reads in the sentence — the forms the control in the bar
+  // already reads in (HilosTableFilterControl.ts): a dropdown names its option, a
+  // date range leaves out a bound that is not there, a toggle is its own label.
+  private filterTerm(view: HilosTableFilterView): string {
+    this.readerDisplay()
+    const filter = view.filter
+    if (filter.kind === 'select') {
+      const option = filter
+        .options()
+        .find((declared) => declared.value === view.value)
+
+      return `${filter.label}: ${option === undefined ? String(view.value) : option.label}`
+    }
+    if (filter.kind === 'date_range') {
+      const { from, to } = view.value as { from?: unknown; to?: unknown }
+      if (from !== undefined && to !== undefined) {
+        return `${filter.label}: ${String(from)} – ${String(to)}`
+      }
+      if (from !== undefined) {
+        return `${filter.label}: from ${String(from)}`
+      }
+      if (to !== undefined) {
+        return `${filter.label}: until ${String(to)}`
+      }
+    }
+
+    return filter.label
+  }
+
   protected readonly controlsAvailable = signal(true)
   private readonly search = signal('')
   private readonly filters = signal<readonly HilosTableFilterView[]>([])
@@ -224,6 +224,7 @@ export class HilosTableEmptyState<R> {
   // with one press, and a sentence promising less than the button does would be
   // the wrong thing to read before pressing it.
   protected readonly terms = computed(() => {
+    this.readerDisplay()
     const parts: string[] = []
     const search = this.search()
     if (search !== '') {
@@ -231,7 +232,7 @@ export class HilosTableEmptyState<R> {
     }
     for (const view of this.filters()) {
       if (view.active) {
-        parts.push(filterTerm(view))
+        parts.push(this.filterTerm(view))
       }
     }
 

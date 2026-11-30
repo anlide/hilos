@@ -207,8 +207,8 @@ describe('Legal Documents with the real table frame', () => {
       expect(
         body.map((row) => row.get('[data-id="legal-document-row"]').text()),
       ).toEqual(['Server terms label', 'retired'])
-      expect(body[0]!.text()).toContain('2026-09-27 · substantial')
-      expect(body[0]!.text()).toContain('Effective from 2026-10-01')
+      expect(body[0]!.text()).toContain('27.09.2026 · substantial')
+      expect(body[0]!.text()).toContain('Effective from 01.10.2026')
       expect(body[0]!.get('[data-id="legal-count-covered"]').text()).toBe('4')
       expect(body[0]!.get('[data-id="legal-count-window"]').text()).toBe('2')
       expect(

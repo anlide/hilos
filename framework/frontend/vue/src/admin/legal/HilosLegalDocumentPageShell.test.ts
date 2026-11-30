@@ -65,7 +65,7 @@ describe('Document shell and assembled pages', () => {
         ).toBe('Set 1')
         expect(
           h.view.get('[data-id="legal-document-revision"]').text(),
-        ).toContain('2026-09-27 · substantial · Effective 2026-10-05')
+        ).toContain('27.09.2026 · substantial · Effective 05.10.2026')
         expect(h.view.find('h2[data-id="hilos-table-title"]').exists()).toBe(
           false,
         )

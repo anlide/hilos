@@ -17,6 +17,7 @@ import {
   LEGAL_ACCEPTANCES_EXPORT_DOWNLOAD_PATH,
 } from '@hilos/core/admin/legal'
 import {
+  formatHilosLegalDate,
   hilosLegalDocumentLabel,
   HILOS_STEP_UP_COPY,
   HILOS_TABLE_ACTIONS_KEY,
@@ -138,7 +139,7 @@ import {
             documentLabel(row.document)
           }}</ng-template>
           <ng-template [hilosTableCell]="keys.revisionId" let-row
-            >{{ row.revisionId }}
+            >{{ legalDate(row.revisionId) }}
             @if (row.declared === false) {
               <span class="badge text-bg-warning">Not in code</span>
             }
@@ -220,6 +221,10 @@ export class HilosLegalAcceptancesPage {
   protected readonly stepUpCopy = HILOS_STEP_UP_COPY
   protected readonly downloadPath = LEGAL_ACCEPTANCES_EXPORT_DOWNLOAD_PATH
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
+  protected legalDate(date: string): string {
+    this.readerDisplay()
+    return formatHilosLegalDate(date)
+  }
   protected readonly statusRoom = computed(() => {
     this.readerDisplay()
     return hilosLegalAcceptancesExportStatusRoom()
@@ -240,6 +245,7 @@ export class HilosLegalAcceptancesPage {
     return hilosLegalAcceptancesExportStatus(this.node())
   })
   protected readonly filterLine = computed(() => {
+    this.readerDisplay()
     const node = this.node()
     return node === null ? '' : hilosLegalAcceptancesExportFilterLine(node)
   })

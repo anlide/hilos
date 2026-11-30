@@ -2,8 +2,10 @@ import { StrictMode, type ComponentType } from 'react'
 import { act, cleanup, within } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  bindTabLanguageState,
   HilosPages,
   resolvePageTitle,
+  SIGNAL_HANDSHAKE_RESPONSE,
   type HilosLegalContext,
 } from '@hilos/core/base'
 import { HilosLegalRevisionPageShell } from '../src/admin/legal/HilosLegalRevisionPageShell.js'
@@ -34,7 +36,7 @@ describe('React Revision shell', () => {
         view
           .getAllByRole('heading', { level: 1 })
           .map((node) => node.textContent),
-      ).toEqual(['Revision of 2026-01-01'])
+      ).toEqual(['Revision of 01.01.2026'])
       const identity = h.router.pageIdentity.get()!
       expect(
         resolvePageTitle(
@@ -45,7 +47,7 @@ describe('React Revision shell', () => {
           true,
           identity.pageHeadOwner?.label,
         ),
-      ).toBe('Revision of 2026-01-01 · Tasks')
+      ).toBe('Revision of 01.01.2026 · Tasks')
       const crumbs = view.getByRole('navigation', { name: 'Breadcrumb' })
       expect(
         Array.from(crumbs.querySelectorAll('a')).map((node) => [
@@ -63,7 +65,7 @@ describe('React Revision shell', () => {
       expect(currentCrumbs).toHaveLength(1)
       expect(
         within(currentCrumbs[0] as HTMLElement).getByText(
-          'Revision of 2026-01-01',
+          'Revision of 01.01.2026',
         ),
       ).not.toBeNull()
       expect(currentCrumbs[0]?.querySelector('a')).toBeNull()
@@ -92,7 +94,7 @@ describe('React Revision shell', () => {
         view.container.querySelector('[data-id="legal-revision-metadata"]')
           ?.textContent,
       ).toBe(
-        'Terms of use · Published 2026-01-01 · Effective 2026-01-15 · Set 1',
+        'Terms of use · Published 01.01.2026 · Effective 15.01.2026 · Set 1',
       )
       expect(
         view.container.querySelector('[data-id="legal-revision-significance"]')
@@ -131,7 +133,7 @@ describe('React Revision shell', () => {
       revision: { ...legalRevision.revision!, publishedOn: '2025-12-31' },
     })
     expect(view.getByRole('heading', { level: 1 }).textContent).toBe(
-      'Revision of 2025-12-31',
+      'Revision of 31.12.2025',
     )
     expect(
       identity
@@ -161,7 +163,7 @@ describe('React Revision shell', () => {
       </StrictMode>,
     )
     expect(other.router.pageIdentity.get()?.pageHeadOwner?.label).toBe(
-      'Revision of 2026-01-01',
+      'Revision of 01.01.2026',
     )
     view.unmount()
     for (const harness of [h, other]) {
@@ -230,7 +232,7 @@ describe('React Revision shell', () => {
           cold.scope.data.set(key, value)
       })
       expect(coldView.getByRole('heading', { level: 1 }).textContent).toBe(
-        'Revision of 2026-01-01',
+        'Revision of 01.01.2026',
       )
       coldView.unmount()
 
@@ -266,7 +268,7 @@ describe('React Revision shell', () => {
         ).not.toBeNull()
         h.setPageData('legalRevision', legalRevision)
         expect(view.getByRole('heading', { level: 1 }).textContent).toBe(
-          'Revision of 2026-01-01',
+          'Revision of 01.01.2026',
         )
       }
       h.setPageData('legalCatalogRefusal', '<b>A clause is missing</b>')
@@ -288,6 +290,75 @@ describe('React Revision shell', () => {
         view.container.querySelector('[data-id="legal-changes"]'),
       ).toBeNull()
       view.unmount()
+    }
+  })
+
+  it('updates h1 and title on region change without remounting', () => {
+    const h = legalRevisionTestHarness()
+    const release = bindTabLanguageState(h.context.connection)
+    try {
+      const view = h.mount(
+        <HilosLegalRevisionPageShell
+          context={h.context}
+          page={HilosPages.LEGAL_REVISION}
+        />,
+      )
+      expect(view.getByRole('heading', { level: 1 }).textContent).toBe(
+        'Revision of 01.01.2026',
+      )
+      const identity = h.router.pageIdentity.get()!
+      expect(
+        resolvePageTitle(
+          HilosPages.LEGAL_REVISION,
+          {},
+          'Tasks',
+          identity.label,
+          true,
+          identity.pageHeadOwner?.label,
+        ),
+      ).toBe('Revision of 01.01.2026 · Tasks')
+
+      h.emit('projectSignal', {
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          data: {
+            tabLanguage: {
+              languageId: 1,
+              languageCode: 'en',
+              rtl: false,
+              localeId: 3,
+              localeCode: 'en-US',
+              formats: {
+                date: 'MM/DD/YYYY',
+                time: 'hh:mm:ss A',
+                number: '1,000.00',
+                phone: '+X (XXX) XXX-XXXX',
+                address: 'House Street, City, Region Index',
+                measurement: 'imperial',
+                collation: 'und',
+                firstWeekday: 0,
+              },
+            },
+          },
+        },
+      })
+      expect(view.getByRole('heading', { level: 1 }).textContent).toBe(
+        'Revision of 01/01/2026',
+      )
+      const updatedIdentity = h.router.pageIdentity.get()!
+      expect(
+        resolvePageTitle(
+          HilosPages.LEGAL_REVISION,
+          {},
+          'Tasks',
+          updatedIdentity.label,
+          true,
+          updatedIdentity.pageHeadOwner?.label,
+        ),
+      ).toBe('Revision of 01/01/2026 · Tasks')
+      view.unmount()
+    } finally {
+      release()
     }
   })
 })
