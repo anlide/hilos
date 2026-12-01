@@ -4,23 +4,15 @@ import type { VNode } from 'vue'
 import { describe, expect, it } from 'vitest'
 import {
   AUTH_SURFACE_HEADING_ID,
-  createSignal,
   type HilosRouter,
   type PageError,
-  type PageSubscriptionError,
-  type WritableSignal,
 } from '@hilos/core/base'
 
 import {
   registerErrorPageCases,
   type ErrorPageView,
 } from '../../test-support/errorPageCases.js'
-import {
-  DELETED,
-  NOT_FOUND,
-  NOT_SERVED_TRAIL,
-  routerWithError,
-} from '../../test-support/errorPageFixtures.js'
+import { DELETED } from '../../test-support/errorPageFixtures.js'
 import {
   registerPageErrorViewCases,
   type WithPageErrorView,
@@ -134,73 +126,6 @@ describe('ErrorPage Vue exposed API', () => {
       const home = view.root.querySelector('[data-id="page-error-home"]')
       expect(home).not.toBeNull()
       expect(view.homeLink()).toBe(home)
-    })
-  })
-})
-
-// The refusal trail is drawn by the Vue ErrorPage alone until HIL-2468 ports it.
-describe('ErrorPage Vue refusal trail', () => {
-  const addresses: Record<string, string> = {
-    home: '/',
-    section: '/section',
-    missing: '/section/missing',
-  }
-
-  /** The outlet's router, refusing with the trail and resolving its keys. */
-  function routerRefusing(): {
-    router: HilosRouter
-    pageError: WritableSignal<PageSubscriptionError | null>
-  } {
-    const pageError = createSignal<PageSubscriptionError | null>(
-      NOT_SERVED_TRAIL,
-    )
-    return {
-      router: {
-        ...routerWithError(null),
-        pageError,
-        resolvePath: (page) => addresses[page],
-      },
-      pageError,
-    }
-  }
-
-  it('draws a not_served trail above the code: ancestors as links, the place as text', async () => {
-    const { router } = routerRefusing()
-    await withPageErrorView({ router }, async ({ root }) => {
-      const trail = root.querySelector('nav[aria-label="breadcrumb"]')
-      expect(trail).not.toBeNull()
-      const items = [...trail!.querySelectorAll('li')]
-      expect(
-        items.map((item) => item.textContent?.replace('/', '').trim()),
-      ).toEqual(['Home', 'Section', 'Missing'])
-      expect(
-        [...trail!.querySelectorAll('a')].map((link) => [
-          link.textContent?.trim(),
-          link.getAttribute('href'),
-        ]),
-      ).toEqual([
-        ['Home', '/'],
-        ['Section', '/section'],
-      ])
-      expect(items[2].getAttribute('aria-current')).toBe('page')
-      expect(items[2].querySelector('a')).toBeNull()
-      const heading = root.querySelector('[data-id="page-error"] h1')
-      expect(
-        trail!.compareDocumentPosition(heading!) &
-          Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy()
-    })
-  })
-
-  it('drops the trail when the next refusal carries none', async () => {
-    const { router, pageError } = routerRefusing()
-    await withPageErrorView({ router }, async ({ root, flush }) => {
-      expect(root.querySelector('nav[aria-label="breadcrumb"]')).not.toBeNull()
-
-      await flush(() => pageError.set(NOT_FOUND))
-
-      expect(root.querySelector('[data-id="page-error"]')).not.toBeNull()
-      expect(root.querySelector('nav[aria-label="breadcrumb"]')).toBeNull()
     })
   })
 })

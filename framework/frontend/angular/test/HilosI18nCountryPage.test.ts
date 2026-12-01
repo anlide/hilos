@@ -1045,15 +1045,41 @@ describe('HilosI18nCountryPage under a country deleted elsewhere', () => {
     const live = liveCard()
     await live.answer()
 
-    await live.refuse(DELETED_ELSEWHERE)
+    await live.refuse({
+      ...DELETED_ELSEWHERE,
+      pageBreadcrumb: [
+        { page: HilosPages.DASHBOARD, label: 'Hilos' },
+        { page: HilosPages.I18N, label: 'Internationalization' },
+        { page: HilosPages.I18N_COUNTRIES, label: 'Countries' },
+        { page: HilosPages.I18N_COUNTRY, label: 'Country' },
+      ],
+    })
 
+    const shell = live.el('hilos-admin-page')!
     expect(pageErrors()).toHaveLength(1)
     expect(
-      live
-        .el('hilos-admin-page')
-        ?.querySelector('[data-id="page-error-transition-message"]')
+      shell
+        .querySelector('[data-id="page-error-transition-message"]')
         ?.textContent?.trim(),
     ).toBe('It was deleted just now.')
+    const trail = shell.querySelector(
+      '[data-id="page-error"] nav[aria-label="breadcrumb"]',
+    )!
+    expect(trail).not.toBeNull()
+    expect(
+      [...trail.querySelectorAll('a')].map((link) => [
+        link.textContent?.trim(),
+        link.getAttribute('href'),
+      ]),
+    ).toEqual([
+      ['Hilos', '/hilos'],
+      ['Internationalization', '/hilos/i18n'],
+      ['Countries', '/hilos/i18n/countries'],
+    ])
+    const place = trail.querySelector('li[aria-current="page"]')!
+    expect(place).not.toBeNull()
+    expect(place.querySelector('a')).toBeNull()
+    expect(place.textContent?.replace('/', '').trim()).toBe('Country')
     expect(live.el('hilos-page-head')).toBeNull()
     expect(live.el('country-card-main')).toBeNull()
     expect(live.el('modal')).toBeNull()

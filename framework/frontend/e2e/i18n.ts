@@ -845,15 +845,13 @@ function countryNotFound(
 /**
  * The server 404 on the same address of the country's tab, in place of the
  * whole page: no head or tabs, and none of the tab's own body. The line under
- * the 404 is drawn only by a live deletion. The Vue kit draws the refusal trail
- * over the 404 — the sections above the country, then the tab as text — the
- * same after a live deletion as after a reload; React and Angular draw no crumbs
- * yet.
+ * the 404 is drawn only by a live deletion. Every view kit draws the refusal
+ * trail over the 404 — the sections above the country, then the tab as text —
+ * the same after a live deletion as after a reload.
  *
  * @param expect The spec's expect.
  * @param page The window on the deleted country's tab.
  * @param countryId The deleted country's captured primary id.
- * @param kit The view kit the demo is built with.
  * @param tab The tab the window stands on.
  * @param line Whether the deletion line stands under the 404.
  */
@@ -861,7 +859,6 @@ async function expectCountryNotFoundScreen(
   expect: Expect,
   page: Page,
   countryId: string,
-  kit: 'vue' | 'react' | 'angular',
   tab: keyof typeof COUNTRY_TABS,
   line: boolean,
 ): Promise<void> {
@@ -884,23 +881,18 @@ async function expectCountryNotFoundScreen(
   } else {
     await expect(deletion).toHaveCount(0)
   }
-  if (kit === 'vue') {
-    await expect(page.getByTestId('hilos-breadcrumb')).toHaveCount(1)
-    const trail = error.getByTestId('hilos-breadcrumb')
-    await expectBreadcrumbLabels(expect, trail.locator('li'), [
-      'Hilos',
-      'Internationalization',
-      'Countries',
-      COUNTRY_TABS[tab].crumb,
-    ])
-    await expectBreadcrumbLabels(
-      expect,
-      trail.locator('[aria-current="page"]'),
-      [COUNTRY_TABS[tab].crumb],
-    )
-  } else {
-    await expect(page.getByTestId('hilos-breadcrumb')).toHaveCount(0)
-  }
+  await expect(page.getByTestId('hilos-breadcrumb')).toHaveCount(1)
+  const trail = error.getByTestId('hilos-breadcrumb')
+  await expectBreadcrumbLabels(expect, trail.locator('li'), [
+    'Hilos',
+    'Internationalization',
+    'Countries',
+    COUNTRY_TABS[tab].crumb,
+  ])
+  await expectBreadcrumbLabels(expect, trail.locator('[aria-current="page"]'), [
+    COUNTRY_TABS[tab].crumb,
+  ])
+  await expect(trail.getByRole('link', { name: 'Countries' })).toBeVisible()
   for (const gone of [
     'hilos-page-head',
     'hilos-page-tabs',
@@ -919,7 +911,6 @@ async function expectCountryNotFoundScreen(
  * @param page The window that was open on the country's tab.
  * @param frames Frames observed on that window since before it opened.
  * @param countryId The deleted country's captured primary id.
- * @param kit The view kit the demo is built with.
  * @param tab The tab the window was open on; Overview unless named.
  */
 export async function expectDeletedCountryCard(
@@ -927,10 +918,9 @@ export async function expectDeletedCountryCard(
   page: Page,
   frames: readonly PageErrorFrameLog[],
   countryId: string,
-  kit: 'vue' | 'react' | 'angular',
   tab: keyof typeof COUNTRY_TABS = 'overview',
 ): Promise<void> {
-  await expectCountryNotFoundScreen(expect, page, countryId, kit, tab, true)
+  await expectCountryNotFoundScreen(expect, page, countryId, tab, true)
   await expect
     .poll(() =>
       frames.some((frame) => {
@@ -949,7 +939,6 @@ export async function expectDeletedCountryCard(
  * @param frames Frames observed on that window, including the reload.
  * @param countryId The deleted country's captured primary id.
  * @param loggedBeforeReload How many frames the log held before the reload.
- * @param kit The view kit the demo is built with.
  * @param tab The tab the window was reloaded on; Overview unless named.
  */
 export async function expectDeletedCountryCardReloaded(
@@ -958,10 +947,9 @@ export async function expectDeletedCountryCardReloaded(
   frames: readonly PageErrorFrameLog[],
   countryId: string,
   loggedBeforeReload: number,
-  kit: 'vue' | 'react' | 'angular',
   tab: keyof typeof COUNTRY_TABS = 'overview',
 ): Promise<void> {
-  await expectCountryNotFoundScreen(expect, page, countryId, kit, tab, false)
+  await expectCountryNotFoundScreen(expect, page, countryId, tab, false)
   await expect
     .poll(() =>
       frames.slice(loggedBeforeReload).some((frame) => {

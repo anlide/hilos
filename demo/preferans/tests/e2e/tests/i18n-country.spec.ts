@@ -751,14 +751,12 @@ test('country.live-deletion', async ({ page, context, i18n }) => {
         card,
         cardFrames,
         countryIds[code]!,
-        'angular',
       )
       await expectDeletedCountryCard(
         expect,
         names,
         nameFrames,
         countryIds[code]!,
-        'angular',
         'names',
       )
       await expect(card.getByTestId('i18n-country-window')).toBeVisible()
@@ -798,14 +796,12 @@ test('country.live-deletion', async ({ page, context, i18n }) => {
         card,
         cardFrames,
         countryIds[code]!,
-        'angular',
       )
       await expectDeletedCountryCard(
         expect,
         names,
         nameFrames,
         countryIds[code]!,
-        'angular',
         'names',
       )
       await live.unchanged()
@@ -822,7 +818,6 @@ test('country.live-deletion', async ({ page, context, i18n }) => {
           frames,
           countryIds[code]!,
           beforeReload,
-          'angular',
           tab,
         )
         const beforeDirect = frames.length
@@ -838,7 +833,6 @@ test('country.live-deletion', async ({ page, context, i18n }) => {
           frames,
           countryIds[code]!,
           beforeDirect,
-          'angular',
           tab,
         )
       }
