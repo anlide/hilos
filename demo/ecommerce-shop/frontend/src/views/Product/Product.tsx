@@ -9,6 +9,7 @@ import {
 import { currentCart, type CartLine } from '../../bootstrap/cart.js'
 import { scopes } from '../../bootstrap/session.js'
 import { ProductCartCount } from '../../catalog/ProductCartCount.js'
+import { ProductCountAnnouncements } from '../../catalog/ProductCountRegions.js'
 import { ProductViewerCount } from '../../catalog/ProductViewerCount.js'
 import { kindText } from '../../catalog/catalog.js'
 import {
@@ -137,6 +138,13 @@ export function ProductContent({
         </div>
         <p className="text-body-secondary text-break">{product.description}</p>
         <div className={showCounts ? 'border rounded p-2 mb-3' : undefined}>
+          <ProductCountAnnouncements
+            surface="shop"
+            productId={product.id}
+            viewerCount={otherViewerCount}
+            cartCount={cartCount}
+            visible={showCounts}
+          />
           <div className="d-flex flex-wrap gap-3 small">
             <ProductViewerCount
               count={otherViewerCount}

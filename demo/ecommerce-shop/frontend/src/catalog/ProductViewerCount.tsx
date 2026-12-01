@@ -1,18 +1,24 @@
 import { PRODUCT_COUNT_VARIANTS } from './productCountVariants.js'
 
+/** The surface whose wording describes the product viewer count. */
+export type ProductViewerSurface = 'shop' | 'admin'
+
 interface ProductViewerCountProps {
   /** The last viewer count, when the current card has one. */
   readonly count: number | undefined
   /** The shop excludes its own viewer. The admin Overview shows the total. */
-  readonly surface: 'shop' | 'admin'
+  readonly surface: ProductViewerSurface
   /** Whether the surface currently shows the reading. */
   readonly visible?: boolean
 }
 
-function viewerCountLabel(
-  count: number,
-  surface: ProductViewerCountProps['surface'],
-) {
+/**
+ * Format the viewer count wording for the given surface.
+ *
+ * @param count The non-negative viewer count.
+ * @param surface The surface whose wording applies.
+ */
+export function viewerCountLabel(count: number, surface: ProductViewerSurface) {
   const shop = surface === 'shop'
   if (count === 0) {
     return `${shop ? 'Nobody else' : 'Nobody'} is looking at it now`
@@ -31,34 +37,28 @@ function ViewerIcon() {
   return <i className="bi bi-eye me-1 text-body-secondary" aria-hidden="true" />
 }
 
-/** A live viewer count with the wording of the surface that shows it. */
+/** A visible viewer count with the wording of the surface that shows it. */
 export function ProductViewerCount({
   count,
   surface,
   visible = true,
 }: ProductViewerCountProps) {
-  const label =
-    visible && count !== undefined ? viewerCountLabel(count, surface) : null
+  if (!visible) return null
+
+  const label = count !== undefined ? viewerCountLabel(count, surface) : null
 
   return (
-    <>
-      <span className="visually-hidden" role="status" aria-live="polite">
-        {label}
-      </span>
-      {visible && (
-        <span className="hilos-stack mw-100 text-break">
-          {PRODUCT_COUNT_VARIANTS.map((variant) => (
-            <span key={variant} className="invisible" aria-hidden="true" inert>
-              <ViewerIcon />
-              {viewerCountLabel(variant, surface)}
-            </span>
-          ))}
-          <span data-id="product-viewer-count" aria-hidden="true">
-            {label !== null && <ViewerIcon />}
-            {label ?? '—'}
-          </span>
+    <span className="hilos-stack mw-100 text-break">
+      {PRODUCT_COUNT_VARIANTS.map((variant) => (
+        <span key={variant} className="invisible" aria-hidden="true" inert>
+          <ViewerIcon />
+          {viewerCountLabel(variant, surface)}
         </span>
-      )}
-    </>
+      ))}
+      <span data-id="product-viewer-count" aria-hidden="true">
+        {label !== null && <ViewerIcon />}
+        {label ?? '—'}
+      </span>
+    </span>
   )
 }

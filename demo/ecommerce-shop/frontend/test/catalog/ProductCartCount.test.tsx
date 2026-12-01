@@ -26,30 +26,33 @@ describe('the product cart count', () => {
     [0, 'In nobody’s cart yet'],
     [1, 'In 1 cart'],
     [5, 'In 5 carts'],
-  ])('shows and announces the count of %i carts', (cartCount, text) => {
-    act(() => root.render(<ProductCartCount cartCount={undefined} />))
-    const status = container.querySelector('[role="status"]')
-    const reading = container.querySelector('[data-id="product-cart-count"]')
-    expect(status?.getAttribute('aria-live')).toBe('polite')
-    expect(status?.textContent).toBe('')
-    expect(reading?.textContent).toBe('')
+  ])(
+    'shows the count of %i carts without owning a live region',
+    (cartCount, text) => {
+      act(() => root.render(<ProductCartCount cartCount={undefined} />))
+      const reading = container.querySelector('[data-id="product-cart-count"]')
+      expect(container.querySelector('[role="status"], [aria-live]')).toBeNull()
+      expect(reading?.getAttribute('aria-hidden')).toBe('true')
+      expect(reading?.textContent).toBe('')
 
-    act(() => root.render(<ProductCartCount cartCount={cartCount} />))
-    expect([...container.querySelectorAll('[role="status"]')]).toEqual([status])
-    expect(status?.textContent).toBe(text)
-    expect(reading?.textContent).toBe(text)
-    expect(reading?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
-      'true',
-    )
-    expect(reading?.querySelector('strong')?.textContent).toBe(
-      cartCount === 0 ? undefined : String(cartCount),
-    )
+      act(() => root.render(<ProductCartCount cartCount={cartCount} />))
+      expect(container.querySelector('[role="status"], [aria-live]')).toBeNull()
+      expect(reading?.textContent).toBe(text)
+      expect(reading?.getAttribute('aria-hidden')).toBe('true')
+      expect(reading?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
+        'true',
+      )
+      expect(reading?.querySelector('strong')?.textContent).toBe(
+        cartCount === 0 ? undefined : String(cartCount),
+      )
 
-    act(() =>
-      root.render(<ProductCartCount cartCount={cartCount} visible={false} />),
-    )
-    expect(container.querySelector('[role="status"]')).toBe(status)
-    expect(status?.textContent).toBe('')
-    expect(container.querySelector('[data-id="product-cart-count"]')).toBeNull()
-  })
+      act(() =>
+        root.render(<ProductCartCount cartCount={cartCount} visible={false} />),
+      )
+      expect(container.querySelector('[role="status"], [aria-live]')).toBeNull()
+      expect(
+        container.querySelector('[data-id="product-cart-count"]'),
+      ).toBeNull()
+    },
+  )
 })

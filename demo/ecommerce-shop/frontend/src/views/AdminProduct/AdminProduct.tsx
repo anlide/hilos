@@ -10,6 +10,7 @@ import { HilosLink, HilosRouterContext, useSignal } from '@hilos/react/base'
 
 import { AdminProductHead } from '../../catalog/AdminProductHead.js'
 import { ProductCartCount } from '../../catalog/ProductCartCount.js'
+import { ProductCountAnnouncements } from '../../catalog/ProductCountRegions.js'
 import { ProductViewerCount } from '../../catalog/ProductViewerCount.js'
 import { formatMoney } from '../../money/money.js'
 import { PAGE_ADMIN_PRODUCT, PAGE_PRODUCT } from '../../pages/keys.js'
@@ -183,6 +184,12 @@ function ProductCard({ productId }: { productId: number }) {
                       className="col-8 mb-0"
                       data-id="admin-product-shop-front"
                     >
+                      <ProductCountAnnouncements
+                        surface="admin"
+                        productId={product.productId}
+                        viewerCount={product.viewerCount}
+                        cartCount={cartCount}
+                      />
                       <div className="d-flex flex-wrap gap-3">
                         <ProductViewerCount
                           count={product.viewerCount}

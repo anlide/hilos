@@ -26,6 +26,7 @@ import type { ComponentType } from 'react'
 import AuthSurface from './auth/AuthSurface.js'
 import { connection } from './bootstrap/connection.js'
 import { currentUserName } from './bootstrap/session.js'
+import { ProductCountRegions } from './catalog/ProductCountRegions.js'
 import {
   PAGE_ADMIN_CATEGORIES,
   PAGE_ADMIN_PRODUCT,
@@ -391,12 +392,14 @@ export default function App({ authGate }: AppProps) {
         )
       }
     >
-      <HilosView
-        pages={pages}
-        pageSkeletons={pageSkeletons}
-        authSurface={AuthSurface}
-        authGate={authGate}
-      />
+      <ProductCountRegions>
+        <HilosView
+          pages={pages}
+          pageSkeletons={pageSkeletons}
+          authSurface={AuthSurface}
+          authGate={authGate}
+        />
+      </ProductCountRegions>
     </HilosLayout>
   )
 }

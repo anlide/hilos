@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { scopes } from '../../src/bootstrap/session.js'
+import { ProductCountRegions } from '../../src/catalog/ProductCountRegions.js'
 import { ProductViewerCount } from '../../src/catalog/ProductViewerCount.js'
 import { PAGE_PRODUCT } from '../../src/pages/keys.js'
 import { router } from '../../src/pages/routes.js'
@@ -40,7 +41,7 @@ describe('the product viewer count', () => {
     [1, '1 other is looking at it now', '1 person is looking at it now'],
     [5, '5 others are looking at it now', '5 people are looking at it now'],
   ])(
-    'announces %i viewers with each surface’s wording',
+    'shows %i viewers with each surface’s wording without owning a live region',
     (count, shop, admin) => {
       for (const [surface, text] of [
         ['shop', shop],
@@ -51,24 +52,42 @@ describe('the product viewer count', () => {
             <ProductViewerCount count={undefined} surface={surface} />,
           ),
         )
-        const status = container.querySelector('[role="status"]')
         const reading = container.querySelector(
           '[data-id="product-viewer-count"]',
         )
-        expect(status?.getAttribute('aria-live')).toBe('polite')
-        expect(status?.textContent).toBe('')
+        expect(
+          container.querySelector('[role="status"], [aria-live]'),
+        ).toBeNull()
+        expect(reading?.getAttribute('aria-hidden')).toBe('true')
         expect(reading?.textContent).toBe('—')
 
         act(() =>
           root.render(<ProductViewerCount count={count} surface={surface} />),
         )
-        expect(container.querySelector('[role="status"]')).toBe(status)
-        expect(status?.textContent).toBe(text)
+        expect(
+          container.querySelector('[role="status"], [aria-live]'),
+        ).toBeNull()
         expect(reading?.textContent).toBe(text)
-        expect(reading?.closest('[role="status"], [aria-live]')).toBeNull()
+        expect(reading?.getAttribute('aria-hidden')).toBe('true')
         expect(reading?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
           'true',
         )
+
+        act(() =>
+          root.render(
+            <ProductViewerCount
+              count={count}
+              surface={surface}
+              visible={false}
+            />,
+          ),
+        )
+        expect(
+          container.querySelector('[role="status"], [aria-live]'),
+        ).toBeNull()
+        expect(
+          container.querySelector('[data-id="product-viewer-count"]'),
+        ).toBeNull()
       }
     },
   )
@@ -110,30 +129,45 @@ describe('the product viewer count', () => {
     act(() =>
       root.render(
         <HilosRouterContext.Provider value={navigator}>
-          <Product />
+          <ProductCountRegions>
+            <Product />
+          </ProductCountRegions>
         </HilosRouterContext.Provider>,
       ),
     )
-    const status = container.querySelector('[role="status"]')
+    const status = container.querySelector(
+      '[data-id="product-viewer-count-status"]',
+    )
+    const cartStatus = container.querySelector(
+      '[data-id="product-cart-count-status"]',
+    )
     const reading = () =>
       container.querySelector('[data-id="product-viewer-count"]')
+    expect(status?.getAttribute('role')).toBe('status')
     expect(status?.getAttribute('aria-live')).toBe('polite')
     expect(status?.textContent).toBe('')
+    expect(cartStatus?.textContent).toBe('')
     expect(reading()).toBeNull()
 
     const stocked = { ...product, units: 10, availability: 'in_stock' } as const
     act(() => update(stocked, 1))
-    expect(container.querySelector('[role="status"]')).toBe(status)
+    expect(
+      container.querySelector('[data-id="product-viewer-count-status"]'),
+    ).toBe(status)
     expect(status?.textContent).toBe('1 other is looking at it now')
     expect(reading()?.textContent).toBe('1 other is looking at it now')
 
     act(() => update(product, 2))
-    expect(container.querySelector('[role="status"]')).toBe(status)
+    expect(
+      container.querySelector('[data-id="product-viewer-count-status"]'),
+    ).toBe(status)
     expect(status?.textContent).toBe('')
     expect(reading()).toBeNull()
 
     act(() => update(stocked, 2))
-    expect(container.querySelector('[role="status"]')).toBe(status)
+    expect(
+      container.querySelector('[data-id="product-viewer-count-status"]'),
+    ).toBe(status)
     expect(status?.textContent).toBe('2 others are looking at it now')
     expect(reading()?.textContent).toBe('2 others are looking at it now')
   })

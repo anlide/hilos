@@ -5,7 +5,12 @@ interface ProductCartCountProps {
   readonly visible?: boolean
 }
 
-function cartCountLabel(cartCount: number) {
+/**
+ * Format the cart count wording shared by the storefront and Overview.
+ *
+ * @param cartCount The non-negative cart count.
+ */
+export function cartCountLabel(cartCount: number) {
   if (cartCount === 0) return 'In nobody’s cart yet'
 
   return (
@@ -22,42 +27,31 @@ function CartIcon() {
   )
 }
 
-/** An independent live cart count shared by the storefront and Overview. */
+/** A visible cart count shared by the storefront and Overview. */
 export function ProductCartCount({
   cartCount,
   visible = true,
 }: ProductCartCountProps) {
-  const label =
-    visible && cartCount !== undefined ? cartCountLabel(cartCount) : null
+  if (!visible) return null
+
+  const label = cartCount !== undefined ? cartCountLabel(cartCount) : null
 
   return (
-    <>
-      <span
-        className="visually-hidden"
-        data-id="product-cart-count-status"
-        role="status"
-        aria-live="polite"
-      >
-        {label}
-      </span>
-      {visible && (
-        <span className="hilos-stack mw-100 text-break">
-          {PRODUCT_COUNT_VARIANTS.map((variant) => (
-            <span key={variant} className="invisible" aria-hidden="true" inert>
-              <CartIcon />
-              {cartCountLabel(variant)}
-            </span>
-          ))}
-          <span data-id="product-cart-count" aria-hidden="true">
-            {label !== null && (
-              <>
-                <CartIcon />
-                {label}
-              </>
-            )}
-          </span>
+    <span className="hilos-stack mw-100 text-break">
+      {PRODUCT_COUNT_VARIANTS.map((variant) => (
+        <span key={variant} className="invisible" aria-hidden="true" inert>
+          <CartIcon />
+          {cartCountLabel(variant)}
         </span>
-      )}
-    </>
+      ))}
+      <span data-id="product-cart-count" aria-hidden="true">
+        {label !== null && (
+          <>
+            <CartIcon />
+            {label}
+          </>
+        )}
+      </span>
+    </span>
   )
 }
