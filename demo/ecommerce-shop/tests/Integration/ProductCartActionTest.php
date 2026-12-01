@@ -54,6 +54,7 @@ use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -63,6 +64,7 @@ use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 
@@ -222,6 +224,37 @@ final class ProductCartActionTest extends IntegrationTestCase
         $this->assertOrigin($facts[0], $ask, $owner, 'add-one');
     }
 
+    /** Keeps the product tab connected while another transaction holds its session row. */
+    public function testAccountAddRefusesABusySessionWithoutChangingTheCart(): void
+    {
+        $userId = $this->person();
+        $sessionId = $this->session($userId);
+        $this->connect(self::CLICKER, $sessionId, $userId);
+        $productId = $this->subscribe(self::CLICKER, self::STOCK_SLUG);
+        Database::sqlRun('INSERT INTO user_product_cart (user_id, product_id, quantity) VALUES (?, ?, ?)', [$userId, $productId, 2]);
+        $owner = $this->personAgent($userId);
+        $this->drainSignals();
+
+        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $peer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
+        try {
+            $peer->begin_transaction();
+            $lock = $peer->execute_query('SELECT id FROM hilos_session WHERE id = ? FOR UPDATE NOWAIT', [$sessionId]);
+            self::assertSame($sessionId, (int)$lock->fetch_column());
+            $lock->free();
+
+            $requestId = 'add-with-busy-session';
+            [$states, $reply, $facts] = $this->complete($this->submit($productId, $requestId), $owner);
+            $this->assertFailure($reply, $requestId, 'Your session is busy. Please try again.');
+            self::assertSame([], $states);
+            self::assertSame([], $facts);
+            self::assertSame([2], self::accountQuantities($userId));
+            self::assertSame([], self::guestQuantities($sessionId));
+        } finally {
+            $peer->close();
+        }
+    }
+
     public function testDelayedAddIsRefusedUntilTheFailedCardIsDeliveredAgain(): void
     {
         $sessionId = $this->session();
@@ -375,7 +408,7 @@ final class ProductCartActionTest extends IntegrationTestCase
 
         [$states, $reply, $facts] = $this->complete($ask, $owner);
 
-        $this->assertFailure($reply, 'binding-changed-in-flight', 'Your cart is not ready. Please try again.');
+        $this->assertFailure($reply, 'binding-changed-in-flight', 'Your session is no longer active. Reload the page.');
         self::assertSame([], $states);
         self::assertSame([], $facts);
         self::assertSame([], self::guestQuantities($sessionId));
@@ -647,6 +680,13 @@ final class ProductCartActionTest extends IntegrationTestCase
             } elseif (($data instanceof DbSyncCreatedSignalData || $data instanceof DbSyncUpdatedSignalData)
                 && in_array($data->collectionKey, [EcommerceShopDbContext::sessionProductCarts, EcommerceShopDbContext::userProductCarts], true)) {
                 $facts[] = $data;
+            } elseif ($data instanceof DbSyncSignalDataInterface || $data instanceof DbSyncClearedSignalData) {
+                self::assertNotContains($data->collectionKey, [
+                    EcommerceShopDbContext::sessionProductCarts,
+                    EcommerceShopDbContext::sessionVoucherCarts,
+                    EcommerceShopDbContext::userProductCarts,
+                    EcommerceShopDbContext::userVoucherCarts,
+                ]);
             }
         }
 

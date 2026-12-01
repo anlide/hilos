@@ -445,8 +445,41 @@ final class CartStateTest extends IntegrationTestCase
         self::assertSame($userId, Hilos::$db->sessions[$sessionId]->userId);
 
         $this->dispatchCartStep($owner, 'account-rebound', $lineId, CartStepQuantityActionDTO::ACCOUNT, CartLineRules::STEP_DOWN);
-        $this->assertCartActionRefused('account-rebound', self::LINE_UNAVAILABLE);
+        $this->assertCartActionRefused('account-rebound', 'Your session is no longer active. Reload the page.');
         self::assertSame(2, self::storedQuantity(UserProductCart::_table, $lineId));
+    }
+
+    /** Keeps the cart subscription active while another transaction holds its session row. */
+    public function testAccountStepRefusesABusySessionWithoutChangingTheCart(): void
+    {
+        $productId = self::seededProduct('ceramic-pot-18-cm-sand');
+        $userId = $this->person('Cart step shopper');
+        $sessionId = $this->storedGuestSession();
+        Hilos::$db->sessions[$sessionId]->actions->bindUser($userId);
+        $lineId = self::accountLine($userId, $productId, 2);
+        $this->startCartWorker();
+        $owner = $this->personAgent($userId);
+        $this->connectCartTab(self::FIRST_TAB, $userId, $sessionId);
+        $this->subscribeCart($owner, self::FIRST_TAB);
+        self::assertSame([$lineId], array_column($this->takeCartPage(self::FIRST_TAB)['lines'], 'lineId'));
+        $group = CartGroup::forUser($userId);
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(self::FIRST_TAB, $group));
+
+        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $peer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
+        try {
+            $peer->begin_transaction();
+            $lock = $peer->execute_query('SELECT id FROM hilos_session WHERE id = ? FOR UPDATE NOWAIT', [$sessionId]);
+            self::assertSame($sessionId, (int)$lock->fetch_column());
+            $lock->free();
+
+            $requestId = 'step-with-busy-session';
+            $this->dispatchCartStep($owner, $requestId, $lineId, CartStepQuantityActionDTO::ACCOUNT, CartLineRules::STEP_DOWN);
+            $this->assertCartActionRefused($requestId, 'Your session is busy. Please try again.');
+            self::assertSame(2, self::storedQuantity(UserProductCart::_table, $lineId));
+        } finally {
+            $peer->close();
+        }
     }
 
     public function testAccountStepRejectsAConnectionWithoutASessionId(): void
@@ -769,7 +802,7 @@ final class CartStateTest extends IntegrationTestCase
         $this->rebindStoredSession($sessionId, $otherUserId);
         self::assertSame($userId, Hilos::$db->sessions[$sessionId]->userId);
         $this->dispatchCartSetQuantity($owner, 'rebound-session', $replacement, CartStepQuantityActionDTO::ACCOUNT, '4', 1);
-        $this->assertCartActionRefused('rebound-session', self::LINE_UNAVAILABLE, self::SET_ACTION);
+        $this->assertCartActionRefused('rebound-session', 'Your session is no longer active. Reload the page.', self::SET_ACTION);
         self::assertSame(1, self::storedQuantity(UserProductCart::_table, $replacement));
         self::assertSame(2, self::storedQuantity(UserProductCart::_table, $foreignLineId));
     }
@@ -877,7 +910,11 @@ final class CartStateTest extends IntegrationTestCase
                 self::assertSame($sessionId, (int)$result->fetch_column());
                 $result->free();
                 $this->dispatchCartSetQuantity($owner, 'set-with-busy-session', $lineId, $ownerKind, '5', 4);
-                $this->assertCartActionRefused('set-with-busy-session', self::LINE_UNAVAILABLE, self::SET_ACTION);
+                $this->assertCartActionRefused(
+                    'set-with-busy-session',
+                    $registered ? 'Your session is busy. Please try again.' : self::LINE_UNAVAILABLE,
+                    self::SET_ACTION,
+                );
                 self::assertSame(4, self::storedQuantity($table, $lineId));
             } finally {
                 $peer->rollback();

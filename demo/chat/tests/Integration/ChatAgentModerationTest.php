@@ -1533,7 +1533,7 @@ final class ChatAgentModerationTest extends IntegrationTestCase
             self::assertSame($reply?->fileIds ?? [], Hilos::$db->eventAttachments->allFileIds());
             $this->underAgent($library, static fn () =>
                 Database::transaction(DatabaseNames::PRIMARY, static fn () => $session->actions->unbindUser()));
-            self::assertTrue(Hilos::$db->sessions->isStoredGuest($sessionId));
+            self::assertTrue(Hilos::$db->sessions->matchesStoredIdentity($sessionId, null));
         } finally {
             $probe->listening = false;
             $this->releaseSessionWriter($configurations);

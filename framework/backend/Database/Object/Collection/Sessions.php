@@ -38,19 +38,6 @@ class Sessions extends Objects
     public const string COLLECTION_KEY = HilosDbContext::sessions;
 
     /**
-     * Checks persisted guest status before a delayed request can use an older session mirror.
-     *
-     * @param int $sessionId Session primary key
-     * @return bool True when storage still holds the session without a bound user
-     * @throws DatabaseException When the primary-key read fails
-     * @throws InvalidArgumentException When the entity query is invalid
-     */
-    public function isStoredGuest(int $sessionId): bool
-    {
-        return $this->matchesStoredIdentity($sessionId, null);
-    }
-
-    /**
      * Checks one session's committed identity without relying on a worker's object mirror.
      *
      * @param int $sessionId Session primary key
@@ -123,43 +110,6 @@ class Sessions extends Objects
         return ($storedUserId === null ? null : (int)$storedUserId) === $userId
             && ($token === null || $row[EntitySession::token] === $token)
             && ($expiresAt === null || (int)$expiresAt > TimeHelper::nowMs());
-    }
-
-    /**
-     * Reads the current binding because the session mirror can lag behind a committed change.
-     * The shared row lock keeps the binding in place for the rest of the caller's transaction.
-     *
-     * @param int $sessionId Session primary key
-     * @param int $userId Expected bound user
-     * @return bool Whether the stored session is bound to this user
-     * @throws DatabaseException When storage or its database binding refuses the read
-     */
-    public function isStoredBoundToUser(int $sessionId, int $userId): bool
-    {
-        $storedUserId = Database::sql(
-            'SELECT `' . EntitySession::user_id . '` FROM ' . static::entityClass()::getSqlTableName()
-            . ' WHERE `' . EntitySession::id . '` = ? LOCK IN SHARE MODE',
-            [$sessionId],
-            index: static::entityClass()::getDatabase()->connectionIndex,
-        )->field(EntitySession::user_id);
-
-        return $storedUserId !== null && (int) $storedUserId === $userId;
-    }
-
-    /**
-     * @param int $sessionId Session primary key
-     * @param ?string $token Expected cookie token, or null when rotation is immaterial
-     * @return bool Whether storage holds an unexpired session matching the guest binding
-     * @throws DatabaseException When the primary-key read fails
-     * @throws InvalidArgumentException When the entity query is invalid
-     */
-    public function isStoredActiveGuest(int $sessionId, ?string $token = null): bool
-    {
-        $session = static::entityClass()::getById($sessionId);
-
-        return $session !== null && $session->user_id === null
-            && ($token === null || $session->token === $token)
-            && ($session->expires_at === null || $session->expires_at > TimeHelper::nowMs());
     }
 
     /**

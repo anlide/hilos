@@ -36,44 +36,6 @@ class Sessions extends DbCollection
     public const string OBJECT_COLLECTION_CLASS = ObjectSessions::class;
 
     /**
-     * Reads persisted guest status independently of the worker's session mirror.
-     *
-     * @param int $sessionId Session primary key
-     * @return bool True when the stored session exists and has no bound user
-     * @throws DatabaseException When the primary-key read fails
-     * @throws InvalidArgumentException When the entity query is invalid
-     */
-    public function isStoredGuest(int $sessionId): bool
-    {
-        return $this->objectCollection->isStoredGuest($sessionId);
-    }
-
-    /**
-     * Reads the binding from storage and holds a shared row lock until the caller's transaction ends.
-     *
-     * @param int $sessionId Session primary key
-     * @param int $userId Expected bound user
-     * @return bool Whether the stored session is bound to this user
-     * @throws DatabaseException When storage or its database binding refuses the read
-     */
-    public function isStoredBoundToUser(int $sessionId, int $userId): bool
-    {
-        return $this->objectCollection->isStoredBoundToUser($sessionId, $userId);
-    }
-
-    /**
-     * @param int $sessionId Session primary key
-     * @param ?string $token Expected cookie token, or null when rotation is immaterial
-     * @return bool Whether the persisted session is active and matches the guest binding
-     * @throws DatabaseException When the primary-key read fails
-     * @throws InvalidArgumentException When the entity query is invalid
-     */
-    public function isStoredActiveGuest(int $sessionId, ?string $token = null): bool
-    {
-        return $this->objectCollection->isStoredActiveGuest($sessionId, $token);
-    }
-
-    /**
      * Reads the current account binding independently of the worker's session mirror.
      *
      * @param int $sessionId Session primary key

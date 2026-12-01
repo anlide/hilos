@@ -62,6 +62,7 @@ use Hilos\Database\DatabaseNames;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\NamedDatabaseException;
+use Hilos\Database\Exception\SqlRuntime\LockWaitTimeoutException;
 use Hilos\Database\Exception\TestRollbackRefusedException;
 use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
 use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
@@ -212,7 +213,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
      * @param int $sessionId Browser session invoking the step
      * @param int $lineId Primary key of the saved line
      * @param int $step One unit up or down
-     * @throws ValidationException When the session no longer belongs to the person, the line cannot be addressed,
+     * @throws ValidationException When the session is inactive or busy, the line cannot be addressed,
      *     or the product rules refuse the step
      * @throws InvalidArgumentException When the direction, database read or sync signal is invalid
      * @throws LogicException When a configured collection cannot provide its item class
@@ -237,9 +238,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
     {
         $userId = (int)$this->getIndex();
         Database::transaction(DatabaseNames::PRIMARY, function () use ($sessionId, $userId, $lineId, $step): void {
-            if (!Hilos::$db->sessions->isStoredActiveForUser($sessionId, $userId)) {
-                throw new ValidationException(CartLineRules::LINE_UNAVAILABLE);
-            }
+            $this->requireActiveCartSession($sessionId, $userId);
 
             try {
                 AddressablePerson::require($userId);
@@ -264,7 +263,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
      * @param int $lineId Primary key of the saved line
      * @param string $quantity Original quantity text from the form
      * @param int $expectedQuantity Saved quantity the edit started from
-     * @throws ValidationException When the cart line cannot be addressed or the quantity is refused
+     * @throws ValidationException When the session is inactive or busy, the line cannot be addressed, or the quantity is refused
      * @throws InvalidArgumentException When a database read or sync signal is invalid
      * @throws LogicException When a configured collection cannot provide its item class
      * @throws DatabaseException When a read, write or commit fails
@@ -288,14 +287,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
     {
         $userId = (int)$this->getIndex();
         Database::transaction(DatabaseNames::PRIMARY, function () use ($sessionId, $userId, $lineId, $quantity, $expectedQuantity): void {
-            try {
-                $sessionActive = Hilos::$db->sessions->lockStoredActiveSession($sessionId, $userId);
-            } catch (DatabaseException $failure) {
-                throw new ValidationException(CartLineRules::LINE_UNAVAILABLE, previous: $failure);
-            }
-            if (!$sessionActive) {
-                throw new ValidationException(CartLineRules::LINE_UNAVAILABLE);
-            }
+            $this->requireActiveCartSession($sessionId, $userId);
 
             try {
                 AddressablePerson::require($userId);
@@ -687,9 +679,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
             $this->refuseAnotherPerson($userId, EcommerceShopSignalConstants::ACCOUNT_CART_ADD_PRODUCT);
 
             Database::transaction(DatabaseNames::PRIMARY, function () use ($ask, $userId): void {
-                if (!Hilos::$db->sessions->isStoredBoundToUser($ask->sessionId, $userId)) {
-                    throw new ValidationException(CartAddProductSignalData::CART_NOT_READY);
-                }
+                $this->requireActiveCartSession($ask->sessionId, $userId);
 
                 AddressablePerson::require($userId);
                 Hilos::$db->userProductCarts->actions->add($userId, $ask->productId);
@@ -705,6 +695,27 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
         }
 
         $this->sendToAgent($ask->replySignal, new CartAddProductDoneSignalData($ask->productSlug, HandoverAnswerSignalData::to($ask, $refusal)));
+    }
+
+    /**
+     * Holds the active session binding through the caller's cart transaction.
+     *
+     * @param int $sessionId Browser session making the cart change
+     * @param int $userId Person whose cart is being changed
+     * @throws ValidationException When the session is inactive, belongs to another person, or is busy
+     * @throws DatabaseException When the transaction is missing or the stored session cannot be read
+     */
+    private function requireActiveCartSession(int $sessionId, int $userId): void
+    {
+        try {
+            $sessionActive = Hilos::$db->sessions->lockStoredActiveSession($sessionId, $userId);
+        } catch (LockWaitTimeoutException $failure) {
+            throw new ValidationException('Your session is busy. Please try again.', previous: $failure);
+        }
+
+        if (!$sessionActive) {
+            throw new ValidationException('Your session is no longer active. Reload the page.');
+        }
     }
 
     /**
