@@ -94,6 +94,8 @@ use Demo\Chat\Pages\Hilos\Moderation\ModerationKindPage;
 use Demo\Chat\Pages\Hilos\Moderation\ModerationKindRulesPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Core\Agent\Daemon\Hilos\DemoHilosChangeLogAgentDaemon;
@@ -1984,6 +1986,8 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::SECURITY_IMPERSONATION_SWITCH_SET => HilosPageConstants::HILOS_SECURITY_IMPERSONATION,
             HilosSignalConstants::SECURITY_IMPERSONATION_SCOPE_SET => HilosPageConstants::HILOS_SECURITY_IMPERSONATION,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => HilosPageConstants::HILOS_TERMS,
@@ -2093,6 +2097,8 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::SECURITY_IMPERSONATION_SWITCH_SET => AgentType::HILOS_INDEX,
             HilosSignalConstants::SECURITY_IMPERSONATION_SCOPE_SET => AgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => AgentType::HILOS_INDEX,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => AgentType::HILOS_INDEX,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => AgentType::HILOS_INDEX,
@@ -3102,6 +3108,14 @@ final class ChatTopologyRegistryTest extends TestCase
         }
 
         $this->assertSame($declaredRoutes, Hilos::getActionDtoRoutes());
+        self::assertSame(
+            HilosIntegrationsServiceKeyResetInfoActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO],
+        );
+        self::assertSame(
+            HilosIntegrationsServiceKeyResetActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET],
+        );
     }
 
     public function testPageSignalRoutesCoverDeclaredPageSignals(): void

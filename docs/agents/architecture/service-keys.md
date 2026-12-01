@@ -169,24 +169,22 @@ empty password field. The dialog closes on the write acknowledgement.
 Security's client secret write remains available to frontends that still use
 it during the move to Integrations.
 
-Reset a local override only in Integrations after Security retires the old
-reset path (not in the code yet — HIL-2451). For “Set here”, ↺ opens a shared
-dialog in Integrations showing “Now” and “After reset”, each with its source
-(not in the code yet — HIL-2445). The server resolves the preview without the
-stored override. For an OAuth client secret, show “From env” if the declared
-env variable supplies a non-empty value. Otherwise, including when no env
-variable is declared, show “Not set” (not in the code yet — HIL-2445). Warn
-only if the consumer will stop working. For every other source, disable ↺
-and let “?” explain why. The owner supplies the warning and reason from the
-server (not in the code yet — HIL-2445). When HIL-2445 adds the Integrations reset,
-keep the existing Security client secret reset available to frontends that
-still use it.
+For “Set here”, ↺ opens the shared Integrations reset dialog in Vue. It shows
+“Current” and “After reset”, each with its source. The owner resolves the
+preview without the stored override. An OAuth client secret falls back to
+“From env” when its declared environment variable supplies a non-empty
+value. Otherwise it becomes “Not set”, including when no variable is
+declared. The owner supplies a warning only when removing the secret would
+withdraw an enabled, ready sign-in method. Before removing the override, the
+owner rechecks the confirmed default source and whether a warning is due.
+For “From env” and “Not set”, ↺ is disabled and “?” displays the owner's
+reason for that source.
 
-The owner supplies the text for the shared reset dialog
-(not in the code yet — HIL-2445).
-In [admin view mode](admin-view-mode.md), the viewer sees the row with set and
-replace controls disabled, and the server refuses those writes. Apply the
-same gate to the reset control and action (not in the code yet — HIL-2445).
+In [admin view mode](admin-view-mode.md), the viewer can read reset details.
+The set, replace and reset controls are disabled and the server refuses
+those writes. The Security client secret reset remains available to
+frontends that still use it until the server retires that path
+(not in the code yet — HIL-2451).
 
 ## A Section That Uses A Key
 
@@ -218,9 +216,8 @@ card comes from the page catalog, and Overview shows the Service keys tile.
 OAuth client secrets are the only settable keys today. A secret saved in
 Integrations or through Security during the move has the **Set here** source.
 When an administrator sets, replaces or resets a secret on any node, the
-provider row change refreshes its Service keys row. Reset in Integrations
-belongs to HIL-2445. The future **Changed** column will show when and by whom
-a key changed using the R5 change log.
+provider row change refreshes its Service keys row. The future **Changed**
+column will show when and by whom a key changed using the R5 change log.
 
 The Connectors tab belongs to HIL-209. Daemon continues to show the whole
 environment of each node, including the masked entries for service keys.

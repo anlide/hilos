@@ -11,6 +11,7 @@ import {
   expectTableTotal,
   gotoPage,
   openIntegrationsFromDashboard,
+  openSignInOnPage,
   readServiceKeysTile,
   serviceKeyRow,
   showAnnouncedRows,
@@ -27,7 +28,7 @@ import { HilosPages } from '../../../../../framework/frontend/core/src/routing/h
 const standGitHubSecret = 'stand-github-secret'
 
 test.use({ timezoneId: 'Atlantic/Azores' })
-// Both write scenarios borrow the same provider and restore it during cleanup.
+// Run in order so the scenarios can borrow and restore providers independently.
 test.describe.configure({ mode: 'default' })
 
 test('an admin opens Integrations from the dashboard and reads service-key counts', async ({
@@ -64,13 +65,16 @@ serviceKeysTest(
     })
     try {
       await gotoPage(expect, page, SERVICE_KEYS_PATH)
-      for (const code of [github, 'oauth:google']) {
+      for (const [code, value, source] of [
+        [github, 'Set', 'From env'],
+        ['oauth:google', 'Not set', 'Not set'],
+      ] as const) {
         await expect(
           serviceKeyRow(page, code).getByTestId(
             'integrations-service-key-value',
           ),
-        ).toHaveText('Set')
-        await expectServiceKeySource(expect, page, code, 'From env')
+        ).toHaveText(value)
+        await expectServiceKeySource(expect, page, code, source)
       }
       await expect(
         serviceKeyRow(page, 'MAIL_SMTP_PASSWORD').getByTestId(
@@ -165,7 +169,7 @@ serviceKeysTest(
 )
 
 serviceKeysTest(
-  'sets and replaces the GitHub secret in Integrations without reloading or exposing its values',
+  'sets, replaces, and resets the GitHub secret to env in Integrations without reloading or exposing its values',
   async ({ page, cleanup }) => {
     const github = 'oauth:github'
     const localValues = [
@@ -225,6 +229,41 @@ serviceKeysTest(
         await openEmptyEditor()
         await modal.getByTestId('integrations-service-key-cancel').click()
         await expect(modal).toHaveCount(0)
+
+        await test.step('reset GitHub to its environment value', async () => {
+          const reset = row.getByTestId('integrations-service-key-reset')
+          const dialog = modal.getByTestId(
+            'integrations-service-key-reset-dialog',
+          )
+          await reset.click()
+          await expect(
+            dialog.getByText('From env', { exact: true }),
+          ).toBeVisible()
+          await expect(dialog).not.toContainText('will no longer be offered')
+          await clickSubmit(
+            expect,
+            modal.getByTestId('integrations-service-key-reset-confirm'),
+          )
+          await expect(modal).toHaveCount(0)
+          await expectServiceKeySource(expect, page, github, 'From env')
+          await expect(
+            row.getByTestId('integrations-service-key-value'),
+          ).toHaveText('Set')
+          await expect(reset).toBeDisabled()
+
+          await row.getByTestId('integrations-service-key-reset-info').click()
+          await expect(dialog).toContainText(
+            'This key comes from the environment. No local override is stored.',
+          )
+          await modal
+            .getByTestId('integrations-service-key-reset-close')
+            .click()
+          await expect(modal).toHaveCount(0)
+          await document.unchanged()
+          expect(containsSecret(await page.content()), 'secret in DOM').toBe(
+            false,
+          )
+        })
       } finally {
         await document.dispose()
       }
@@ -236,6 +275,81 @@ serviceKeysTest(
       ).toBe(false)
     } finally {
       wire.stop()
+    }
+  },
+)
+
+serviceKeysTest(
+  'warns before resetting the Google secret and withdraws Google sign-in from an open guest page',
+  async ({ page, browser, cleanup }) => {
+    const google = 'oauth:google'
+    await createTestAdmin(expect, page)
+    await borrowOAuthProvider(cleanup, google)
+    await gotoPage(expect, page, SERVICE_KEYS_PATH)
+    await expectServiceKeySource(expect, page, google, 'Not set')
+
+    const guestContext = await browser.newContext()
+    try {
+      const guest = await guestContext.newPage()
+      await openSignInOnPage(
+        expect,
+        guest,
+        resolveHilosPath(HilosPages.PROFILE),
+      )
+      const signIn = guest.getByTestId('auth-surface')
+      const googleSignIn = signIn.getByTestId('auth-icon-oauth-google')
+      await expect(googleSignIn).toHaveCount(0)
+
+      const guestDocument = await watchClientDocument(guest)
+      try {
+        const row = serviceKeyRow(page, google)
+        const value = row.getByTestId('integrations-service-key-value')
+        const modal = page.getByTestId('modal')
+        await row.getByTestId('integrations-service-key-set').click()
+        await typeInto(
+          modal.getByTestId('integrations-service-key-input'),
+          'integrations-google-secret',
+        )
+        await clickSubmit(
+          expect,
+          modal.getByTestId('integrations-service-key-submit'),
+        )
+        await expect(modal).toHaveCount(0)
+        await expectServiceKeySource(expect, page, google, 'Set here')
+        await expect(value).toHaveText('Set')
+        await expect(googleSignIn).toBeVisible()
+        await guestDocument.unchanged()
+
+        const reset = row.getByTestId('integrations-service-key-reset')
+        const dialog = modal.getByTestId(
+          'integrations-service-key-reset-dialog',
+        )
+        await reset.click()
+        await expect(dialog).toContainText('Not set')
+        await expect(dialog).toContainText(
+          'Sign-in with Google will no longer be offered.',
+        )
+        await clickSubmit(
+          expect,
+          modal.getByTestId('integrations-service-key-reset-confirm'),
+        )
+        await expect(modal).toHaveCount(0)
+        await expectServiceKeySource(expect, page, google, 'Not set')
+        await expect(value).toHaveText('Not set')
+        await expect(googleSignIn).toHaveCount(0)
+        await expect(signIn).toBeVisible()
+        await guestDocument.unchanged()
+        await expect(reset).toBeDisabled()
+
+        await row.getByTestId('integrations-service-key-reset-info').click()
+        await expect(dialog).toContainText('This key has no configured value.')
+        await modal.getByTestId('integrations-service-key-reset-close').click()
+        await expect(modal).toHaveCount(0)
+      } finally {
+        await guestDocument.dispose()
+      }
+    } finally {
+      await guestContext.close()
     }
   },
 )

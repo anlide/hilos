@@ -14,6 +14,7 @@ use Hilos\Pages\AbstractHilosTermsHistoryPage;
 use Hilos\Pages\AbstractHilosProfileAgreementsHistoryPage;
 use Hilos\Pages\AbstractHilosTermsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogFeedPage;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
 use Hilos\Pages\Logs\AbstractHilosLogsViewPage;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
@@ -47,6 +48,7 @@ final class ReadingActionsRegistryTest extends TestCase
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ,
         ],
+        AbstractHilosIntegrationsSecretsPage::class => [HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO],
         AbstractHilosLogsViewPage::class => [
             HilosSignalConstants::LOGS_READ_LINES,
             HilosSignalConstants::LOGS_FOLLOW_START,

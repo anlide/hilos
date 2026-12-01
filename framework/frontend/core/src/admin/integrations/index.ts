@@ -26,4 +26,5 @@ export {
   createHilosIntegrationsServiceKeysTable,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,
+  type ServiceKeyResetInfo,
 } from './hilosIntegrationsServiceKeys.js'

@@ -7,7 +7,10 @@ import {
   serviceKeyRowSchema,
 } from '../../../src/admin/integrations/index.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
-import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import {
+  ActionLifecycle,
+  type ActionHandle,
+} from '../../../src/connection/actionLifecycle.js'
 import {
   SIGNAL_TYPE_ACTION,
   SIGNAL_TYPE_ACTION_SUCCESS,
@@ -201,47 +204,130 @@ describe('Integrations Service keys table', () => {
   })
 })
 
+function keyActionsHarness() {
+  const socket = new Socket()
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const actions = createHilosIntegrationsServiceKeyActions({
+    connection,
+    scopes: new ScopeManager(),
+    actions: new ActionLifecycle(connection),
+  })
+  connection.connect()
+  socket.emit('open')
+
+  return {
+    ...actions,
+    close: () => connection.close(),
+    frame: () => JSON.parse(String(socket.send.mock.lastCall?.[0])),
+    acknowledge(handle: ActionHandle, data: object) {
+      socket.emit('message', {
+        data: JSON.stringify({
+          type: SIGNAL_TYPE_ACTION_SUCCESS,
+          data,
+          requestId: handle.requestId,
+          outcome: 'success',
+        }),
+      })
+    },
+  }
+}
+
 describe('Integrations Service key actions', () => {
   it('sends only the code and entered value and tracks their acknowledgement', async () => {
-    const socket = new Socket()
-    const connection = new HilosConnection({
-      url: 'ws://test/ws',
-      webSocketFactory: () => socket,
-    })
-    const { sendSet } = createHilosIntegrationsServiceKeyActions({
-      connection,
-      scopes: new ScopeManager(),
-      actions: new ActionLifecycle(connection),
-    })
+    const { sendSet, frame, acknowledge, close } = keyActionsHarness()
     const action = 'integrations_service_key_set'
     const value = ' sample value '
 
     try {
-      connection.connect()
-      socket.emit('open')
       const handle = sendSet(providerKey.code, value)
       expect(handle.requestId).not.toBe('')
-      expect(JSON.parse(String(socket.send.mock.lastCall?.[0]))).toEqual({
+      expect(frame()).toEqual({
         type: SIGNAL_TYPE_ACTION,
         action,
         data: { code: providerKey.code, value },
         requestId: handle.requestId,
       })
 
-      socket.emit('message', {
-        data: JSON.stringify({
-          type: SIGNAL_TYPE_ACTION_SUCCESS,
-          data: { action },
-          requestId: handle.requestId,
-          outcome: 'success',
-        }),
-      })
+      acknowledge(handle, { action })
       await expect(handle.done).resolves.toEqual({
         message: undefined,
         reply: undefined,
       })
     } finally {
-      connection.close()
+      close()
+    }
+  })
+
+  it('sends just the key code for reset guidance and requires the exact reply shape', async () => {
+    const { sendResetInfo, frame, acknowledge, close } = keyActionsHarness()
+    const action = 'integrations_service_key_reset_info'
+    const reason = 'There is no value set here to reset.'
+    const forecast = { source: 'here', afterSource: 'env', warning: null }
+
+    try {
+      for (const reply of [
+        forecast,
+        { source: 'here', afterSource: 'none', warning: 'Sign-in will stop.' },
+        { source: 'env', reason },
+        { source: 'none', reason },
+      ]) {
+        const handle = sendResetInfo(providerKey.code)
+        expect(frame()).toEqual({
+          type: SIGNAL_TYPE_ACTION,
+          action,
+          data: { code: providerKey.code },
+          requestId: handle.requestId,
+        })
+        acknowledge(handle, { action, reply })
+        await expect(handle.done).resolves.toEqual({
+          message: undefined,
+          reply,
+        })
+      }
+
+      for (const reply of [
+        { source: 'here', afterSource: 'env' },
+        { ...forecast, afterSource: 'here' },
+        { ...forecast, warning: false },
+        { ...forecast, label: providerKey.label },
+        { source: 'none', reason: null },
+        { source: 'env', reason, warning: null },
+      ]) {
+        const handle = sendResetInfo(providerKey.code)
+        acknowledge(handle, { action, reply })
+        await expect(handle.done).rejects.toMatchObject({
+          outcome: 'invalid-reply',
+        })
+      }
+    } finally {
+      close()
+    }
+  })
+
+  it('sends the confirmed source and warning flag and resolves the reset acknowledgement', async () => {
+    const { sendReset, frame, acknowledge, close } = keyActionsHarness()
+    const action = 'integrations_service_key_reset'
+    const message = 'The service key was reset to its default.'
+
+    try {
+      const handle = sendReset(providerKey.code, 'none', true)
+      expect(frame()).toEqual({
+        type: SIGNAL_TYPE_ACTION,
+        action,
+        data: {
+          code: providerKey.code,
+          expectedAfterSource: 'none',
+          warningShown: true,
+        },
+        requestId: handle.requestId,
+      })
+      acknowledge(handle, { action, message })
+      await expect(handle.done).resolves.toEqual({ message, reply: undefined })
+    } finally {
+      close()
     }
   })
 })

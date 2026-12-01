@@ -240,7 +240,7 @@ and open only outside a takeover ([account-standing.md](account-standing.md)).
 The start refuses a reading name the page does not own through `ACTIONS` or
 the agent through `AGENT_ACTIONS` (`TopologyValidator`): a typo would quietly
 close a reading action. The same agent validation checks `FROZEN_EXIT_ACTIONS`.
-No owner is required to mark its actions. Today there are eleven reading actions,
+No owner is required to mark its actions. Today there are twelve reading actions,
 pinned by `ReadingActionsRegistryTest`:
 
 | Owner (`READING_ACTIONS`) | Actions |
@@ -250,6 +250,7 @@ pinned by `ReadingActionsRegistryTest`:
 | `AbstractHilosProfileAgreementsHistoryPage` | `HILOS_LEGAL_REVISION_TEXT` (`hilos_legal_revision_text`), `HILOS_LEGAL_REVISION_CHANGES` (`hilos_legal_revision_changes`) |
 | `AbstractUsersLibraryAgent` | `HILOS_LEGAL_CONSENT` (`hilos_legal_consent`), `HILOS_LEGAL_RECONSENT` (`hilos_legal_reconsent`), `HILOS_LEGAL_RECONSENT_PREVIEW` (`hilos_legal_reconsent_preview`) |
 | `AbstractHilosChangeLogFeedPage` | `HILOS_CHANGE_LOG_RECEIPT_READ` (`hilos_change_log_receipt_read`), `HILOS_CHANGE_LOG_ENTRY_READ` (`hilos_change_log_entry_read`) |
+| `AbstractHilosIntegrationsSecretsPage` | `INTEGRATIONS_SERVICE_KEY_RESET_INFO` (`integrations_service_key_reset_info`) |
 
 The logs viewer page sends its view-mode verdict to the file owner, which
 hides line text (HIL-1257). The users library's re-consent reply carries a null

@@ -6,6 +6,7 @@ namespace Hilos\Integrations\ServiceKey;
 
 use Hilos\Auth\AuthMethodKey;
 use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
+use Hilos\Auth\Method\EnabledAuthMethods;
 use Hilos\Auth\OAuth\OAuthConfigField;
 use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthConfigSource;
@@ -107,6 +108,79 @@ final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
             throw new TableActionException('The OAuth client secret could not be saved.');
         }
 
+        $this->announceMethodChanges($methodsBefore, $source);
+    }
+
+    /**
+     * @param string $code Declared OAuth provider key
+     * @return ServiceKeyResetInfo Effective source and what removing its local secret would change
+     * @throws TableActionException When the provider is unknown
+     * @throws HilosException When the provider configuration or enabled methods cannot be read
+     */
+    public function resetInfo(string $code): ServiceKeyResetInfo
+    {
+        $descriptor = Hilos::oauthProviderDirectoryClass()::get($code);
+        if ($descriptor === null) {
+            throw new TableActionException('This OAuth provider is unknown.');
+        }
+
+        $resolver = new OAuthConfigResolver();
+        $current = $resolver->resolve($descriptor, OAuthConfigField::CLIENT_SECRET);
+        if ($current->source === OAuthConfigSource::ENV) {
+            return ServiceKeyResetInfo::withoutOverride(ServiceKeySource::ENV, 'This key comes from the environment. No local override is stored.');
+        }
+        if ($current->source === OAuthConfigSource::DEFAULT) {
+            return ServiceKeyResetInfo::withoutOverride(ServiceKeySource::NONE, 'This key has no configured value.');
+        }
+
+        $default = $resolver->resolveDefault($descriptor, OAuthConfigField::CLIENT_SECRET);
+        $afterSource = $default->source === OAuthConfigSource::ENV ? ServiceKeySource::ENV : ServiceKeySource::NONE;
+        $warning = null;
+        if ($afterSource === ServiceKeySource::NONE && EnabledAuthMethods::isEnabled($code) && $resolver->isReady($descriptor)) {
+            $warning = 'Sign-in with ' . $descriptor->label . ' will no longer be offered.';
+        }
+
+        return ServiceKeyResetInfo::withOverride($afterSource, $warning);
+    }
+
+    /**
+     * @param string $code Declared OAuth provider key
+     * @param ServiceKeySource $expectedAfterSource Default source shown at confirmation
+     * @param bool $warningShown Whether confirmation showed the sign-in consequence
+     * @param SignalSourceInterface $source Owning agent's signal source
+     * @throws TableActionException When the confirmation has gone stale or the secret cannot be reset
+     * @throws InvalidArgumentException When the changed methods cannot be announced
+     */
+    public function reset(string $code, ServiceKeySource $expectedAfterSource, bool $warningShown, SignalSourceInterface $source): void
+    {
+        $methodsBefore = $this->offeredMethods();
+        try {
+            Database::transaction(OAuthProvider::getDatabaseName(), function () use ($code, $expectedAfterSource, $warningShown): void {
+                $info = $this->resetInfo($code);
+                if ($info->source !== ServiceKeySource::HERE || $info->afterSource !== $expectedAfterSource
+                    || ($info->warning !== null) !== $warningShown) {
+                    throw new TableActionException('This key has changed. Check the reset details again.');
+                }
+
+                Hilos::$db->oauthProviders[$code]->actions->writeClientSecret(null);
+            });
+        } catch (TableActionException $failure) {
+            throw $failure;
+        } catch (Throwable $failure) {
+            Logger::error('OAuth client secret reset failed.', ['exception' => $failure::class]);
+            throw new TableActionException('The OAuth client secret could not be reset.');
+        }
+
+        $this->announceMethodChanges($methodsBefore, $source);
+    }
+
+    /**
+     * @param ?AuthMethodsSignalData $methodsBefore Offered methods before the committed write
+     * @param SignalSourceInterface $source Owning agent's signal source
+     * @throws InvalidArgumentException When the changed methods cannot be announced
+     */
+    private function announceMethodChanges(?AuthMethodsSignalData $methodsBefore, SignalSourceInterface $source): void
+    {
         $methodsAfter = $this->offeredMethods();
         if ($methodsBefore !== null && $methodsAfter !== null && $methodsBefore->toArray() !== $methodsAfter->toArray()) {
             Hilos::$sr->queueSignal(

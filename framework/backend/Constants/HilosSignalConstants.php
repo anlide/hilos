@@ -1516,6 +1516,12 @@ final class HilosSignalConstants
     /** Client → server: store an override for a service key on the Integrations page. */
     public const string INTEGRATIONS_SERVICE_KEY_SET = 'integrations_service_key_set';
 
+    /** Client → server: read the effect of resetting a service key on the Integrations page. */
+    public const string INTEGRATIONS_SERVICE_KEY_RESET_INFO = 'integrations_service_key_reset_info';
+
+    /** Client → server: remove a service key override on the Integrations page. */
+    public const string INTEGRATIONS_SERVICE_KEY_RESET = 'integrations_service_key_reset';
+
     // ── Hilos security admin: OAuth provider actions (client → server, HIL-286) ──
     /**
      * Client → server: write one field of one OAuth provider (client id, scope or secret).

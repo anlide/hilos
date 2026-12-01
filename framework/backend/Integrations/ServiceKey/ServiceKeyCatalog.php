@@ -69,6 +69,44 @@ final class ServiceKeyCatalog
             throw new TableActionException('An empty value does not set the key. To return to the environment value, click ↺.');
         }
 
+        $this->writableOwner($code)->set($code, $value, $source);
+    }
+
+    /**
+     * @param string $code Stable service key code
+     * @return ServiceKeyResetInfo Current source and reset guidance from the visible row's owner
+     * @throws TableActionException When the code is unknown or the row is read-only
+     * @throws HilosException When a source cannot read its key or the consumer's state
+     */
+    public function resetInfo(string $code): ServiceKeyResetInfo
+    {
+        return $this->writableOwner($code)->resetInfo($code);
+    }
+
+    /**
+     * @param string $code Stable service key code
+     * @param ServiceKeySource $expectedAfterSource Default source shown at confirmation
+     * @param bool $warningShown Whether confirmation showed a consequence of the reset
+     * @param SignalSourceInterface $source Owning agent's signal source
+     * @throws TableActionException When the code is unknown, the row is read-only, or the owner refuses the reset
+     * @throws HilosException When a source cannot read or reset its key or announce its consequences
+     */
+    public function reset(string $code, ServiceKeySource $expectedAfterSource, bool $warningShown, SignalSourceInterface $source): void
+    {
+        $this->writableOwner($code)->reset($code, $expectedAfterSource, $warningShown, $source);
+    }
+
+    /**
+     * @param string $code Stable service key code
+     * @return ServiceKeyWritableOwnerInterface Owner of the visible settable row
+     * @throws TableActionException When the code is unknown or the row is read-only
+     * @throws DatabaseException When a provider's row cannot be read
+     * @throws EnvException When the environment configuration for a key is invalid
+     * @throws LogicException When the OAuth collections or provider declaration are misconfigured
+     * @throws InvalidArgumentException When a provider row lookup is invalid
+     */
+    private function writableOwner(string $code): ServiceKeyWritableOwnerInterface
+    {
         $entry = $this->entries()[$code] ?? null;
         if ($entry === null) {
             throw new TableActionException('This service key is unknown.');
@@ -79,7 +117,7 @@ final class ServiceKeyCatalog
             throw new TableActionException('This service key cannot be set here.');
         }
 
-        $owner->set($row->code, $value, $source);
+        return $owner;
     }
 
     /**

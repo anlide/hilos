@@ -14,6 +14,7 @@ use Hilos\Core\Analytics\SecretPayloadMask;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
@@ -28,8 +29,12 @@ use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogConstants;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoReplyDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
@@ -80,8 +85,10 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
         self::assertSame([HilosDbContext::oauthProviders], ServiceKeysTestPage::READS_DB);
         self::assertSame([
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosIntegrationsServiceKeySetActionDTO::class,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => HilosIntegrationsServiceKeyResetInfoActionDTO::class,
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => HilosIntegrationsServiceKeyResetActionDTO::class,
         ], ServiceKeysTestPage::ACTIONS);
-        self::assertNotContains(HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET, ServiceKeysTestPage::READING_ACTIONS);
+        self::assertSame([HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO], ServiceKeysTestPage::READING_ACTIONS);
     }
 
     public function testSetActionKeepsTheValueInTheInboundPayloadOnly(): void
@@ -96,6 +103,41 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
             ['code' => 'example-key', 'value' => SecretPayloadMask::MASK],
             SecretPayloadMask::apply($payload, HilosIntegrationsServiceKeySetActionDTO::SECRET_FIELDS),
         );
+    }
+
+    public function testResetRequestsReadOnlyTheirNamedFieldsAndRequireTheConfirmationFlag(): void
+    {
+        $request = ['code' => 'example-key', 'expectedAfterSource' => 'env', 'warningShown' => false];
+        $preview = HilosIntegrationsServiceKeyResetInfoActionDTO::fromArray([SignalPayloadConstants::FIELD_DATA => $request]);
+        $reset = HilosIntegrationsServiceKeyResetActionDTO::fromArray($request + ['note' => 'a fixture note']);
+
+        self::assertSame('integrations_service_key_reset_info', $preview->getAction());
+        self::assertSame(['code' => 'example-key'], $preview->toArray());
+        self::assertSame('integrations_service_key_reset', $reset->getAction());
+        self::assertSame(ServiceKeySource::ENV, $reset->expectedAfterSource);
+        self::assertSame($request, $reset->toArray());
+
+        unset($request['warningShown']);
+        $this->expectException(InvalidFormatException::class);
+        HilosIntegrationsServiceKeyResetActionDTO::fromArray($request);
+    }
+
+    public function testResetReplyPreservesTheAlternativeShapesAndRequiresTheNullableWarning(): void
+    {
+        $replies = [
+            ['source' => 'here', 'afterSource' => 'env', 'warning' => null],
+            ['source' => 'here', 'afterSource' => 'none', 'warning' => 'Sign-in will stop.'],
+            ['source' => 'env', 'reason' => 'From the environment.'],
+            ['source' => 'none', 'reason' => 'No configured value.'],
+        ];
+        foreach ($replies as $reply) {
+            $dto = HilosIntegrationsServiceKeyResetInfoReplyDTO::fromArray($reply + ['note' => 'a fixture note']);
+            self::assertSame($reply, $dto->toArray());
+            self::assertSame($reply, HilosIntegrationsServiceKeyResetInfoReplyDTO::fromArray($dto->toArray())->toArray());
+        }
+
+        $this->expectException(InvalidFormatException::class);
+        HilosIntegrationsServiceKeyResetInfoReplyDTO::fromArray(['source' => 'here', 'afterSource' => 'env']);
     }
 
     public function testPageAnswerHasItsIdentitySharedIntegrationsHeadAndOrderedSectionOptions(): void

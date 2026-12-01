@@ -31,6 +31,7 @@ use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Integrations\ServiceKey\ServiceKeyOwnerInterface;
+use Hilos\Integrations\ServiceKey\ServiceKeyResetInfo;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Integrations\ServiceKey\ServiceKeyWritableOwnerInterface;
@@ -190,6 +191,82 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         self::assertSame([], $this->drainMethodAnnouncements());
     }
 
+    public function testCatalogRoutesResetOnlyThroughTheVisibleWritableOwner(): void
+    {
+        $source = new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX);
+        $info = ServiceKeyResetInfo::withOverride(ServiceKeySource::ENV, null);
+        $reader = $this->createStub(ServiceKeyOwnerInterface::class);
+        $reader->method('rows')->willReturn([
+            new ServiceKeyRow('read-only', 'Read-only key', 'Fixture', null, ServiceKeySource::ENV, null),
+        ]);
+        $writer = $this->createMock(ServiceKeyWritableOwnerInterface::class);
+        $writer->method('rows')->willReturn([
+            new ServiceKeyRow('test-key', 'Test key', 'Fixture', null, ServiceKeySource::HERE, null, settable: true),
+            new ServiceKeyRow('read-only', 'Hidden key', 'Fixture', null, ServiceKeySource::HERE, null, settable: true),
+        ]);
+        $writer->expects(self::once())->method('resetInfo')->with('test-key')->willReturn($info);
+        $writer->expects(self::once())->method('reset')->with('test-key', ServiceKeySource::ENV, false, $source);
+        $catalog = new ServiceKeyCatalog([$reader, $writer]);
+
+        self::assertSame($info, $catalog->resetInfo('test-key'));
+        $catalog->reset('test-key', ServiceKeySource::ENV, false, $source);
+
+        foreach ([
+            'read-only' => 'This service key cannot be set here.',
+            'missing-key' => 'This service key is unknown.',
+        ] as $code => $message) {
+            $this->assertResetRefused(static fn () => $catalog->resetInfo($code), $message);
+            $this->assertResetRefused(static fn () => $catalog->reset($code, ServiceKeySource::ENV, false, $source), $message);
+        }
+    }
+
+    public function testOAuthResetRechecksTheDefaultAndWarningAndKeepsTheProviderRow(): void
+    {
+        $code = OAuthProviderPreset::GITHUB->value;
+        putenv(EnvConstants::MAIL_SMTP_USERNAME->name . '=');
+        $catalog = new ServiceKeyCatalog();
+        $source = new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX);
+        $changed = 'This key has changed. Check the reset details again.';
+        $this->assertResetRefused(static fn () => $catalog->reset($code, ServiceKeySource::ENV, false, $source), $changed);
+        self::assertFalse(isset(Hilos::$db->oauthProviders[$code]));
+
+        $provider = Hilos::$db->oauthProviders->actions->add($code);
+        $provider->actions->updateClientId('fixture-client-id');
+        $provider->actions->writeClientSecret(self::DATABASE_SECRET);
+        $id = $provider->id;
+
+        $withEnv = $catalog->resetInfo($code);
+        self::assertSame(ServiceKeySource::HERE, $withEnv->source);
+        self::assertSame(ServiceKeySource::ENV, $withEnv->afterSource);
+        self::assertNull($withEnv->warning);
+        $catalog->reset($code, ServiceKeySource::ENV, false, $source);
+        self::assertSame(ServiceKeySource::ENV, $catalog->resetInfo($code)->source);
+        self::assertSame([], $this->drainMethodAnnouncements());
+        $this->assertResetRefused(static fn () => $catalog->reset($code, ServiceKeySource::ENV, false, $source), $changed);
+
+        $provider->actions->writeClientSecret(self::DATABASE_SECRET);
+        putenv(EnvConstants::MAIL_SMTP_PASSWORD->name);
+        $this->assertResetRefused(static fn () => $catalog->reset($code, ServiceKeySource::ENV, false, $source), $changed);
+        self::assertSame(ServiceKeySource::HERE, $catalog->row($code)->source);
+
+        $withoutEnv = $catalog->resetInfo($code);
+        self::assertSame(ServiceKeySource::NONE, $withoutEnv->afterSource);
+        self::assertSame('Sign-in with GitHub will no longer be offered.', $withoutEnv->warning);
+        $provider->actions->updateClientId(null);
+        $this->assertResetRefused(
+            static fn () => $catalog->reset($code, $withoutEnv->afterSource, $withoutEnv->warning !== null, $source),
+            $changed,
+        );
+        self::assertSame(ServiceKeySource::HERE, $catalog->row($code)->source);
+        $provider->actions->updateClientId('fixture-client-id');
+
+        $catalog->reset($code, ServiceKeySource::NONE, true, $source);
+        self::assertSame(ServiceKeySource::NONE, $catalog->resetInfo($code)->source);
+        self::assertSame($id, Hilos::$db->oauthProviders[$code]->id);
+        $this->assertNoSecretValuesInRows($catalog);
+        self::assertCount(1, $this->drainMethodAnnouncements());
+    }
+
     /** Binds an isolated OAuth provider and database context for the catalog read. */
     protected function setUp(): void
     {
@@ -255,6 +332,17 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         try {
             $catalog->set($code, $value, $source);
             self::fail('The requested key change should be refused.');
+        } catch (TableActionException $failure) {
+            self::assertSame($message, $failure->getMessage());
+        }
+    }
+
+    /** @param callable(): mixed $request Catalog read or write expected to be refused */
+    private function assertResetRefused(callable $request, string $message): void
+    {
+        try {
+            $request();
+            self::fail('The requested reset operation should be refused.');
         } catch (TableActionException $failure) {
             self::assertSame($message, $failure->getMessage());
         }

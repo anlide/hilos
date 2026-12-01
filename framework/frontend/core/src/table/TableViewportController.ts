@@ -772,6 +772,8 @@ export class TableViewportController<R> implements TableWindowSink {
   /** False until the first window arrives — lets the view tell "loading" from "empty". */
   private readonly loadedSignal = createSignal(false)
 
+  private readonly appliedWindowRevisionSignal = createSignal(0)
+
   /** Browser-mount identity; no server or other controller reads this local epoch. */
   private readonly windowRequestMount = Array.from(
     globalThis.crypto.getRandomValues(new Uint32Array(4)),
@@ -1821,6 +1823,14 @@ export class TableViewportController<R> implements TableWindowSink {
     return this.lastAppliedWindowRequestIdSignal
   }
 
+  /**
+   * Advances after each accepted window snapshot, including an empty one.
+   * Any held row focus has been renewed before this revision is published.
+   */
+  get appliedWindowRevision(): ReadonlySignal<number> {
+    return this.appliedWindowRevisionSignal
+  }
+
   /** A no-id snapshot remains authoritative; only the latest outstanding tracked id answers an ask. */
   acceptsWindowResponse(requestId?: string): boolean {
     return (
@@ -2376,6 +2386,9 @@ export class TableViewportController<R> implements TableWindowSink {
       )
     })
     this.completeWindowRequest(requestId)
+    this.appliedWindowRevisionSignal.set(
+      this.appliedWindowRevisionSignal.get() + 1,
+    )
   }
 
   /**

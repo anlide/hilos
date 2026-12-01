@@ -144,7 +144,8 @@ Integrations is a Mode-1 section that the project activates. The framework owns
 the catalog to which the project contributes its service keys.
 It provides the Service keys table.
 It also owns the Vue dialog and the actions to set or replace a key.
-Reset has its own framework dialog and action (not in the code yet — HIL-2445).
+Reset has its own Vue dialog and framework actions for reading details and
+confirming the reset.
 Sections that use a key point to its row in Integrations as each frontend
 moves there. For OAuth, that is HIL-2446 in Vue, HIL-2448 in React and HIL-2449
 in Angular. Security accepts the old client secret writes and resets until

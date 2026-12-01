@@ -24,8 +24,12 @@ use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\HilosException;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoReplyDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeysData;
+use Hilos\Utils\Logger;
 
 /**
  * Service keys tab of Integrations.
@@ -37,6 +41,12 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosPage
 
     public const array ACTIONS = [
         HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosIntegrationsServiceKeySetActionDTO::class,
+        HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => HilosIntegrationsServiceKeyResetInfoActionDTO::class,
+        HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => HilosIntegrationsServiceKeyResetActionDTO::class,
+    ];
+
+    public const array READING_ACTIONS = [
+        HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO,
     ];
 
     public const array BROWSER = [
@@ -49,10 +59,10 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosPage
      * @param string $acceptKey WebSocket accept key for the client
      * @param string $action Action name from the WebSocket envelope
      * @param ActionPayloadDTO $dto Parsed action payload
-     * @return ?ActionReplyDTO Null so the standard acknowledgement carries no key data
+     * @return ?ActionReplyDTO The read-only reset preview, or null for a write acknowledgement
      * @throws AgentUnknownActionException When the page does not support the action
      * @throws InvalidActionPayloadException When the payload does not match the action
-     * @throws TableActionException When the catalog or owner refuses the write
+     * @throws TableActionException When the catalog or owner refuses the request
      * @throws HilosException When the catalog cannot read or write the key
      */
     public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
@@ -64,6 +74,22 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosPage
                 }
 
                 $this->handleSet($dto);
+
+                return null;
+
+            case HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO:
+                if (!$dto instanceof HilosIntegrationsServiceKeyResetInfoActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosIntegrationsServiceKeyResetInfoActionDTO::class, $dto);
+                }
+
+                return $this->handleResetInfo($dto);
+
+            case HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET:
+                if (!$dto instanceof HilosIntegrationsServiceKeyResetActionDTO) {
+                    throw new InvalidActionPayloadException($action, HilosIntegrationsServiceKeyResetActionDTO::class, $dto);
+                }
+
+                $this->handleReset($dto);
 
                 return null;
 
@@ -102,5 +128,40 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosPage
     private function handleSet(HilosIntegrationsServiceKeySetActionDTO $dto): void
     {
         (new ServiceKeyCatalog())->set($dto->code, $dto->value, $this->getAgentSignalSource());
+    }
+
+    /**
+     * @param HilosIntegrationsServiceKeyResetInfoActionDTO $dto Requested service key
+     * @return HilosIntegrationsServiceKeyResetInfoReplyDTO Key sources and plain-text guidance
+     * @throws TableActionException When the key's reset information is unavailable
+     */
+    private function handleResetInfo(HilosIntegrationsServiceKeyResetInfoActionDTO $dto): HilosIntegrationsServiceKeyResetInfoReplyDTO
+    {
+        try {
+            return new HilosIntegrationsServiceKeyResetInfoReplyDTO((new ServiceKeyCatalog())->resetInfo($dto->code));
+        } catch (TableActionException $failure) {
+            throw $failure;
+        } catch (HilosException $failure) {
+            Logger::error('Service key reset information could not be read.', ['exception' => $failure::class]);
+            throw new TableActionException('The reset details could not be read.');
+        }
+    }
+
+    /**
+     * @param HilosIntegrationsServiceKeyResetActionDTO $dto Confirmed reset and expected result
+     * @throws TableActionException When the key cannot be reset or confirmation has gone stale
+     */
+    private function handleReset(HilosIntegrationsServiceKeyResetActionDTO $dto): void
+    {
+        try {
+            (new ServiceKeyCatalog())->reset($dto->code, $dto->expectedAfterSource, $dto->warningShown, $this->getAgentSignalSource());
+        } catch (TableActionException $failure) {
+            throw $failure;
+        } catch (HilosException $failure) {
+            Logger::error('Service key reset could not be completed.', ['exception' => $failure::class]);
+            throw new TableActionException('The service key could not be reset.');
+        }
+
+        $this->setActionSuccessMessage('The service key was reset to its default.');
     }
 }

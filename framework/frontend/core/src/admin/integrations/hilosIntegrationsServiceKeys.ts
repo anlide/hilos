@@ -22,6 +22,8 @@ export const SERVICE_KEY_FILTER_SOURCE = 'source'
 export const SERVICE_KEY_FILTER_SECTION = 'section'
 export const SERVICE_KEY_SECTION_NONE = 'none'
 const SERVICE_KEY_SET_ACTION = 'integrations_service_key_set'
+const SERVICE_KEY_RESET_INFO_ACTION = 'integrations_service_key_reset_info'
+const SERVICE_KEY_RESET_ACTION = 'integrations_service_key_reset'
 
 /** Row payload key of the declared service key code. */
 const SERVICE_KEY_CODE_FIELD = 'code'
@@ -43,6 +45,18 @@ export const SERVICE_KEY_SOURCE_FIELD = 'source'
 const SERVICE_KEY_SETTABLE_FIELD = 'settable'
 
 const serviceKeySourceSchema = z.enum(['here', 'env', 'none'])
+const serviceKeyDefaultSourceSchema = serviceKeySourceSchema.exclude(['here'])
+const serviceKeyResetInfoSchema = z.discriminatedUnion('source', [
+  z.strictObject({
+    source: z.literal('here'),
+    afterSource: serviceKeyDefaultSourceSchema,
+    warning: z.string().nullable(),
+  }),
+  z.strictObject({
+    source: serviceKeyDefaultSourceSchema,
+    reason: z.string(),
+  }),
+])
 
 /** One declared service key and its configuration status. */
 export interface HilosServiceKeyRow {
@@ -94,9 +108,12 @@ export interface HilosIntegrationsServiceKeysContext {
   readonly actions: ActionLifecycle
 }
 
+/** The key owner's forecast or explanation for the requested reset. */
+export type ServiceKeyResetInfo = z.infer<typeof serviceKeyResetInfoSchema>
+
 /**
- * Dispatch a write-only value and track its acknowledgement. The table
- * receives the committed source separately through its live subscription.
+ * Read reset guidance and track write acknowledgements. The table receives
+ * the committed source separately through its live subscription.
  *
  * @param context The project context providing the action lifecycle.
  */
@@ -104,10 +121,30 @@ export function createHilosIntegrationsServiceKeyActions(
   context: HilosIntegrationsServiceKeysContext,
 ): {
   sendSet(code: string, value: string): ActionHandle
+  sendResetInfo(code: string): ActionHandle<ServiceKeyResetInfo>
+  sendReset(
+    code: string,
+    expectedAfterSource: z.infer<typeof serviceKeyDefaultSourceSchema>,
+    warningShown: boolean,
+  ): ActionHandle
 } {
   return {
     sendSet(code, value) {
       return context.actions.dispatch(SERVICE_KEY_SET_ACTION, { code, value })
+    },
+    sendResetInfo(code) {
+      return context.actions.dispatch(
+        SERVICE_KEY_RESET_INFO_ACTION,
+        { code },
+        { replySchema: serviceKeyResetInfoSchema },
+      )
+    },
+    sendReset(code, expectedAfterSource, warningShown) {
+      return context.actions.dispatch(SERVICE_KEY_RESET_ACTION, {
+        code,
+        expectedAfterSource,
+        warningShown,
+      })
     },
   }
 }
@@ -174,6 +211,7 @@ export function createHilosIntegrationsServiceKeysTable(
     sendRendered: (rendered) =>
       connection.sendTableRendered(page, tableKey, rendered),
     sendFacets: (facets) => connection.sendTableFacets(page, tableKey, facets),
+    sendFocus: (rowKey) => connection.sendTableRowFocus(page, tableKey, rowKey),
     frame: {
       columns,
       search: { placeholder: copy.search },

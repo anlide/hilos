@@ -71,6 +71,7 @@ describe('TableViewportController', () => {
     vi.useFakeTimers()
     const { controller, sent, open } = makeController(10, undefined, true)
     open([{ rowKey: 'a', slots: {} }], 1)
+    const revision = controller.appliedWindowRevision.get()
     controller.setSearch('first')
     const old = sent.at(-1)?.requestId
     controller.setSearch('latest')
@@ -92,6 +93,7 @@ describe('TableViewportController', () => {
     controller.ingestWindow([], 0, true, null, null, 10, null, old)
     controller.ingestRefusal('internal_error', old)
     controller.ingestRefusal('internal_error', 'unknown')
+    expect(controller.appliedWindowRevision.get()).toBe(revision)
     expect(controller.rows.get()[0]?.occurrence).toBe(occurrence)
     expect(controller.pendingCount.get()).toBe(pending)
     expect(controller.focusedRow.get()?.rowKey).toBe('a')
@@ -109,6 +111,7 @@ describe('TableViewportController', () => {
       null,
       10,
     )
+    expect(controller.appliedWindowRevision.get()).toBe(revision + 1)
     expect(windows.find(([key]) => key === 'untracked')).toEqual([
       'untracked',
       0,
@@ -146,6 +149,7 @@ describe('TableViewportController', () => {
       0,
       latest,
     )
+    expect(controller.appliedWindowRevision.get()).toBe(revision + 2)
     expect(completed).toEqual([latest])
     expect(windows.find(([key]) => key === 'accepted')).toEqual(['accepted', 0])
     for (const [key, count] of windows) {
@@ -153,6 +157,7 @@ describe('TableViewportController', () => {
     }
     stopRows()
     controller.ingestWindow([], 0, true, null, null, 10, 0, latest)
+    expect(controller.appliedWindowRevision.get()).toBe(revision + 2)
     expect(controller.rows.get()[0]?.rowKey).toBe('accepted')
     stop()
     controller.dispose()
@@ -343,7 +348,15 @@ describe('TableViewportController', () => {
     controller.focusRow('a')
     options.set([{ value: 'down', label: 'Down' }])
     expect(facets).toEqual([{ state: ['up'] }, { state: ['down'] }])
+    const restoredFocus: unknown[] = []
+    const stop = subscribeSignal(controller.appliedWindowRevision, () => {
+      restoredFocus.push({
+        body: controller.focusedRow.get()?.slots,
+        sent: [...focus],
+      })
+    })
     answer('new')
+    stop()
     expect(facets).toEqual([
       { state: ['up'] },
       { state: ['down'] },
@@ -351,6 +364,7 @@ describe('TableViewportController', () => {
     ])
     expect(focus).toEqual(['a', 'a'])
     expect(controller.focusedRow.get()?.slots).toEqual({ name: 'new' })
+    expect(restoredFocus).toEqual([{ body: { name: 'new' }, sent: ['a', 'a'] }])
     expect(controller.descriptor()?.filter).toEqual({})
   })
 
@@ -916,6 +930,7 @@ describe('TableViewportController', () => {
     ])
     try {
       open([{ rowKey: 'kept', slots: {} }], 101)
+      const revision = controller.appliedWindowRevision.get()
       controller.setSearch('desired')
       controller.setSort('name')
       controller.setPage(2)
@@ -932,6 +947,7 @@ describe('TableViewportController', () => {
         { search: 'other' },
         [],
       )
+      expect(controller.appliedWindowRevision.get()).toBe(revision)
       expect(controller.descriptor()).toEqual(current)
       expect(controller.rows.get().map(({ rowKey }) => rowKey)).toEqual([
         'kept',
@@ -950,6 +966,7 @@ describe('TableViewportController', () => {
         { search: 'desired' },
         [],
       )
+      expect(controller.appliedWindowRevision.get()).toBe(revision + 1)
       expect(controller.order.get()).toEqual([
         { field: 'actual', direction: 'asc' },
       ])
