@@ -14,6 +14,7 @@ import {
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
+  createAppPageRouter,
   createSignal,
   pageIdentity,
 } from '@hilos/core/base'
@@ -34,7 +35,12 @@ import { hilosRouterKey } from '../../hilosRouterKey.js'
 
 const TABLE = 'hilosCommunicationsChannelFields'
 
-function router(scopes?: ScopeManager): HilosRouter {
+function router(
+  scopes?: ScopeManager,
+  overrides?: Partial<Pick<HilosRouter, 'resolvePath' | 'navigate'>>,
+): HilosRouter {
+  const routes = createAppPageRouter({})
+
   return {
     currentRoute: createSignal<PageRouteMatch>({
       page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
@@ -47,12 +53,13 @@ function router(scopes?: ScopeManager): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: scopes ? pageIdentity(scopes) : createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: () => undefined,
+    resolvePath:
+      overrides?.resolvePath ?? ((page, params) => routes.path(page, params)),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: overrides?.navigate ?? vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -114,7 +121,10 @@ function seededContext(initial: FieldSlot[]): {
     const data = {
       page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
       tableKey: TABLE,
-      rows: rows.map((field) => ({ rowKey: ROW_KEY, slots: { field } })),
+      rows: rows.map((field) => ({
+        rowKey: `notifications.channel.${field.channel}.${field.field}`,
+        slots: { field },
+      })),
       totalCount: rows.length,
       totalExact: true,
       firstAnchor: null,
@@ -593,24 +603,129 @@ describe('HilosCommunicationsChannelConfigurationPage surface', () => {
     expect(view.find('[data-id="channel-head-icon"]').exists()).toBe(true)
   })
 
-  it('shows secrets as env-only status without edit or reset controls', async () => {
+  it('shows secrets with an Integrations link and keeps ordinary fields editable', async () => {
     const { context, sent } = seededContext([
       {
         ...fromField('never render this', 'env'),
+        field: 'api_key',
+        label: 'API key',
+        secret: true,
+        editable: false,
+      },
+      {
+        ...fromField('', 'default'),
+        field: 'signing_secret',
+        label: 'Signing secret',
+        value: null,
+        secret: true,
+        editable: false,
+      },
+      fromField('+1000', 'settings'),
+    ])
+    const nav = router()
+    const view = await mountPage(context, nav)
+    const tableRows = view.findAll('table tbody tr')
+    expect(tableRows).toHaveLength(3)
+
+    const envSecretRow = tableRows[0]!
+    expect(envSecretRow.text()).toContain('Set in env')
+    expect(envSecretRow.text()).toContain('· kept in Integrations')
+    expect(envSecretRow.text()).not.toContain('never render this')
+    const envLink = envSecretRow.get(
+      'a[data-id="hilos-channel-field-integrations-api_key"]',
+    )
+    expect(envLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(envLink.text().trim()).toBe('Integrations')
+    expect(envLink.get('i').attributes('aria-hidden')).toBe('true')
+    expect(
+      envSecretRow
+        .find('[data-id="hilos-channel-field-edit-api_key"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      envSecretRow
+        .find('[data-id="hilos-channel-field-reset-api_key"]')
+        .exists(),
+    ).toBe(false)
+    expect(envSecretRow.find('[data-id="hilos-action-reason"]').exists()).toBe(
+      false,
+    )
+
+    const unsetSecretRow = tableRows[1]!
+    expect(unsetSecretRow.text()).toContain('Not set')
+    expect(unsetSecretRow.text()).toContain('· kept in Integrations')
+    const unsetLink = unsetSecretRow.get(
+      'a[data-id="hilos-channel-field-integrations-signing_secret"]',
+    )
+    expect(unsetLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(unsetLink.text().trim()).toBe('Integrations')
+    expect(unsetLink.get('i').attributes('aria-hidden')).toBe('true')
+    expect(
+      unsetSecretRow
+        .find('[data-id="hilos-channel-field-edit-signing_secret"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      unsetSecretRow
+        .find('[data-id="hilos-channel-field-reset-signing_secret"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      unsetSecretRow.find('[data-id="hilos-action-reason"]').exists(),
+    ).toBe(false)
+
+    // Both the desktop table and narrow-screen cards read the same actions slot.
+    expect(
+      view.findAll('a[data-id="hilos-channel-field-integrations-api_key"]'),
+    ).toHaveLength(2)
+
+    await envLink.trigger('click')
+    expect(nav.navigate).toHaveBeenCalledWith('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
+
+    const ordinaryRow = tableRows[2]!
+    expect(ordinaryRow.text()).toContain('+1000')
+    expect(
+      ordinaryRow.find('[data-id="hilos-channel-field-edit-from"]').exists(),
+    ).toBe(true)
+    expect(
+      ordinaryRow.find('[data-id="hilos-channel-field-reset-from"]').exists(),
+    ).toBe(true)
+    expect(
+      ordinaryRow
+        .find('[data-id="hilos-channel-field-integrations-from"]')
+        .exists(),
+    ).toBe(false)
+  })
+
+  it('keeps secret status without a link when the Integrations route is unresolved', async () => {
+    const { context, sent } = seededContext([
+      {
+        ...fromField('never render this', 'env'),
+        field: 'api_key',
+        label: 'API key',
         secret: true,
         editable: false,
       },
     ])
-    const view = await mountPage(context)
-    expect(view.text()).toContain('Set in env')
-    expect(view.text()).not.toContain('never render this')
+    const view = await mountPage(
+      context,
+      router(undefined, { resolvePath: () => undefined }),
+    )
+    const row = view.get('table tbody tr')
+    expect(row.text()).toContain('Set in env')
+    expect(row.text()).toContain('· kept in Integrations')
+    expect(row.text()).not.toContain('never render this')
     expect(
-      view.find('[data-id="hilos-channel-field-edit-from"]').exists(),
+      row.find('[data-id="hilos-channel-field-integrations-api_key"]').exists(),
     ).toBe(false)
     expect(
-      view.find('[data-id="hilos-channel-field-reset-from"]').exists(),
+      row.find('[data-id="hilos-channel-field-edit-api_key"]').exists(),
     ).toBe(false)
-    expect(view.find('[data-id="hilos-action-reason"]').exists()).toBe(false)
+    expect(
+      row.find('[data-id="hilos-channel-field-reset-api_key"]').exists(),
+    ).toBe(false)
+    expect(row.find('[data-id="hilos-action-reason"]').exists()).toBe(false)
     expect(sent).toEqual([])
   })
 
@@ -1025,5 +1140,45 @@ describe('HilosCommunicationsChannelConfigurationPage in the admin view mode', (
 
     expect(modalEl('modal')).toBeNull()
     expect(focus).toEqual([ROW_KEY, ''])
+  })
+
+  it('a viewer sees secret status and can follow the Integrations link without sending an action', async () => {
+    const { handshake } = bindSession()
+    handshake(null, true)
+    const { context, sent } = seededContext([
+      {
+        ...fromField('never render this', 'env'),
+        field: 'api_key',
+        label: 'API key',
+        secret: true,
+        editable: false,
+      },
+      {
+        ...fromField('', 'default'),
+        field: 'signing_secret',
+        label: 'Signing secret',
+        value: null,
+        secret: true,
+        editable: false,
+      },
+    ])
+    const nav = router()
+    const view = await mountPage(context, nav)
+    const tableRows = view.findAll('table tbody tr')
+    expect(tableRows).toHaveLength(2)
+
+    expect(tableRows[0]!.text()).toContain('Set in env')
+    expect(tableRows[0]!.text()).toContain('· kept in Integrations')
+    expect(tableRows[1]!.text()).toContain('Not set')
+    expect(tableRows[1]!.text()).toContain('· kept in Integrations')
+
+    const link = tableRows[0]!.get(
+      'a[data-id="hilos-channel-field-integrations-api_key"]',
+    )
+    expect(link.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(link.attributes('aria-disabled')).toBeUndefined()
+    await link.trigger('click')
+    expect(nav.navigate).toHaveBeenCalledWith('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
   })
 })

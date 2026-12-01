@@ -21,6 +21,7 @@ import HilosActionReason from '../../HilosActionReason.vue'
 import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosHiddenMark from '../../HilosHiddenMark.vue'
 import HilosHideable from '../../HilosHideable.vue'
+import HilosLink from '../../HilosLink.vue'
 import HilosModal from '../../HilosModal.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
 import LoadingButton from '../../LoadingButton.vue'
@@ -40,6 +41,9 @@ if (!router) {
     'HilosCommunicationsChannelConfigurationPage requires a provided router: app.provide(hilosRouterKey, router).',
   )
 }
+const integrationsSecretsPath = router.resolvePath(
+  HilosPages.INTEGRATIONS_SECRETS,
+)
 
 // The route channel, as a core signal the fields table follows: navigating to
 // another channel sets the table's channel filter again and asks the server for
@@ -229,9 +233,13 @@ async function submitReset(): Promise<void> {
         <code class="small text-body-secondary">{{ row.field }}</code>
       </template>
       <template #cell-value="{ row }">
-        <span v-if="row.secret" class="text-body-secondary fst-italic">
-          {{ row.valueSource === 'env' ? 'Set in env' : 'Not set' }}
-        </span>
+        <template v-if="row.secret">
+          <span class="text-body-secondary fst-italic">
+            {{ row.valueSource === 'env' ? 'Set in env' : 'Not set' }}
+          </span>
+          {{ ' ' }}
+          <span class="small text-body-secondary">· kept in Integrations</span>
+        </template>
         <HilosHideable v-else :value="row.value">
           <template #default="{ value }">
             <span>{{ hilosChannelDisplayValue(value) }}</span>
@@ -244,7 +252,18 @@ async function submitReset(): Promise<void> {
         </span>
       </template>
       <template #cell-actions="{ row }">
-        <template v-if="row.editable">
+        <template v-if="row.secret">
+          <HilosLink
+            v-if="integrationsSecretsPath"
+            :to="integrationsSecretsPath"
+            class="btn btn-sm btn-outline-secondary text-nowrap"
+            :data-id="`hilos-channel-field-integrations-${row.field}`"
+          >
+            <i class="bi bi-box-arrow-up-right me-1" aria-hidden="true"></i>
+            Integrations
+          </HilosLink>
+        </template>
+        <template v-else-if="row.editable">
           <button
             type="button"
             class="btn btn-sm btn-outline-primary"

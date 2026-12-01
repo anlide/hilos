@@ -106,8 +106,8 @@ function sendTest(): void {
               <div class="fs-4 fw-semibold mb-1">{{ channel.fieldCount }}</div>
               <p class="small text-body-secondary mb-0">
                 {{
-                  channel.secretFieldCount
-                    ? `${channel.secretFieldCount} secret, set in env only`
+                  channel.secretFieldCount > 0
+                    ? `${channel.secretFieldCount} secret, kept in Integrations`
                     : 'no secrets'
                 }}
               </p>

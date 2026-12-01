@@ -252,7 +252,7 @@ describe('HilosCommunicationsChannelPage Overview', () => {
     ).toContain('fields hold a bare default')
     expect(view.get('[data-id="channel-summary-fields"]').text()).toContain('8')
     expect(view.get('[data-id="channel-summary-fields"]').text()).toContain(
-      '3 secret, set in env only',
+      '3 secret, kept in Integrations',
     )
     expect(view.get('[data-id="channel-summary-overridden"]').text()).toContain(
       '2',
@@ -501,7 +501,7 @@ describe('HilosCommunicationsChannelPage actions', () => {
     expect(view.findAll('[data-id="hilos-hidden"]')).toHaveLength(2)
     expect(view.text()).not.toContain('Disabled')
     expect(view.get('[data-id="channel-summary-fields"]').text()).toContain(
-      '3 secret, set in env only',
+      '3 secret, kept in Integrations',
     )
     const test = view.get<HTMLButtonElement>('[data-id="hilos-channel-test"]')
     expect(test.element.disabled).toBe(true)
