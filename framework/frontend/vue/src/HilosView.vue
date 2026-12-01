@@ -53,6 +53,7 @@ import {
   onUnmounted,
   provide,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import type { Component } from 'vue'
@@ -75,8 +76,14 @@ import type { AuthGate, PageView } from '@hilos/core/base'
 import ErrorPage from './ErrorPage.vue'
 import HilosModal from './HilosModal.vue'
 import HilosSkeleton from './HilosSkeleton.vue'
+import HilosUserCardLive from './HilosUserCardLive.vue'
 import { hilosPageErrorBoundaryKey } from './hilosPageErrorBoundaryKey.js'
 import { hilosRouterKey } from './hilosRouterKey.js'
+import {
+  hilosUserCardLiveKey,
+  isHilosUserCardPage,
+  type HilosUserCardLiveSource,
+} from './hilosUserCardLiveKey.js'
 import { useSignal } from './useSignal.js'
 
 const props = defineProps<{
@@ -187,6 +194,24 @@ const showAuthInPlace = computed(
       !!props.authSurface),
 )
 
+const cardLiveSource = shallowRef<HilosUserCardLiveSource | null>(null)
+provide(hilosUserCardLiveKey, cardLiveSource)
+const cardLiveStatus = computed(() => {
+  const source = cardLiveSource.value
+  if (
+    source === null ||
+    source.page !== route.value.page ||
+    pageLoading.value ||
+    pageError.value !== null ||
+    accessLossReason.value !== null ||
+    !view.value
+  ) {
+    return null
+  }
+  const status = source.status.value
+  return status?.userId === Number(route.value.params.userId) ? status : null
+})
+
 // The modal only ever closes from within (Esc/backdrop/close button); route that
 // back through the gate so its state stays the single source of truth.
 function onModalToggle(open: boolean): void {
@@ -198,6 +223,10 @@ function onModalToggle(open: boolean): void {
 
 <template>
   <div data-id="hilos-page-state" :data-state="pageState" hidden />
+  <HilosUserCardLive
+    v-if="isHilosUserCardPage(route.page)"
+    :status="cardLiveStatus"
+  />
   <div ref="pageSlot" class="h-100" data-id="hilos-page-slot">
     <div ref="accessLossSurface" tabindex="-1">
       <div role="status" aria-live="polite">

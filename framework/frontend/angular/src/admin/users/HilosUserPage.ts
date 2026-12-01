@@ -209,6 +209,61 @@ function focusWindow(body: HTMLElement | undefined): void {
   ],
   template: `
     <hilos-admin-page [page]="page">
+      <div
+        class="visually-hidden"
+        role="status"
+        aria-live="polite"
+        data-id="hilos-user-standing-live"
+      >
+        {{ standingStatus() }}
+      </div>
+      <!-- The open observation announces its own stage inside the dialog. -->
+      <div
+        class="visually-hidden"
+        role="status"
+        [attr.aria-live]="mergeWindowOpen() ? 'off' : 'polite'"
+        data-id="hilos-user-merge-status-live"
+      >
+        {{ mergeStatus() }}
+      </div>
+      <div
+        class="hilos-stack mb-2"
+        [class.bg-body-tertiary]="standingStatus() === null"
+        [class.rounded]="standingStatus() === null"
+      >
+        <div [class]="standingRowClass + ' invisible'" aria-hidden="true" inert>
+          <span class="flex-grow-1 text-truncate">{{ mergedCopy.gone }}</span>
+          <span [class]="standingActionClass">{{ mergedCopy.open }}</span>
+        </div>
+        @if (mergedNotice(); as merged) {
+          <div [class]="standingRowClass" data-id="hilos-user-merged">
+            <span class="flex-grow-1 text-truncate">
+              @if (merged.userId !== null) {
+                {{ mergedCopy.into }}
+                <hilos-hideable [value]="merged.name" /> (#{{ merged.userId }}).
+              } @else {
+                {{ mergedCopy.gone }}
+              }
+            </span>
+            @if (merged.path !== null) {
+              <a
+                [class]="standingActionClass"
+                data-id="hilos-user-merged-link"
+                [hilosLink]="merged.path"
+                >{{ mergedCopy.open }}</a
+              >
+            }
+          </div>
+        } @else if (erasingNotice(); as notice) {
+          <div [class]="standingRowClass" data-id="hilos-user-erasing">
+            <span class="flex-grow-1 text-truncate">{{ notice }}</span>
+          </div>
+        }
+      </div>
+      <hilos-user-merge-section
+        [status]="mergeStatus()"
+        (view)="openMergeView()"
+      />
       @if (detail(); as detail) {
         <div class="card" data-id="hilos-user-detail">
           <div class="card-header d-flex flex-wrap align-items-center gap-2">
@@ -283,52 +338,6 @@ function focusWindow(body: HTMLElement | undefined): void {
         <!-- A merged account (HIL-1292) or one being erased (HIL-1962) says
         what happened and offers nothing to press: every action over it is
         refused by the server. -->
-        @if (mergedNotice(); as merged) {
-          <div
-            class="alert alert-secondary mt-4"
-            role="status"
-            data-id="hilos-user-merged"
-          >
-            @if (merged.userId !== null) {
-              {{ mergedCopy.into }}
-              <hilos-hideable [value]="merged.name" /> (#{{ merged.userId }}).
-              @if (merged.path !== null) {
-                <a
-                  class="alert-link"
-                  data-id="hilos-user-merged-link"
-                  [hilosLink]="merged.path"
-                  >{{ mergedCopy.open }}</a
-                >
-              }
-            } @else {
-              {{ mergedCopy.gone }}
-            }
-          </div>
-        } @else if (erasingNotice(); as notice) {
-          <div
-            class="alert alert-secondary mt-4"
-            role="status"
-            data-id="hilos-user-erasing"
-          >
-            {{ notice }}
-          </div>
-        }
-        <!-- The card's merge section and View merge button stand for the
-        merged, the erasing and in a project without merge dispatch
-        (HIL-2006, HIL-2007, HIL-2011). -->
-        <hilos-user-merge-section [section]="mergeSection()" />
-        @if (mergeSection() !== null) {
-          <div class="mb-4">
-            <button
-              type="button"
-              class="btn btn-outline-secondary"
-              data-id="hilos-user-merge-view"
-              (click)="openMergeView()"
-            >
-              {{ mergeWindowCopy.view }}
-            </button>
-          </div>
-        }
         @for (section of lifecycleSections(); track section.key) {
           <section
             class="card mt-4"
@@ -927,7 +936,7 @@ function focusWindow(body: HTMLElement | undefined): void {
                 <h3 class="h6">{{ mergeCopy.parts }}</h3>
                 <ul>
                   @for (part of view.pendingParts; track part.key) {
-                    <li>
+                    <li data-id="hilos-user-merge-part">
                       {{ part.participant }}
                       @if (part.account !== null) {
                         · #{{ part.account }}
@@ -942,7 +951,7 @@ function focusWindow(body: HTMLElement | undefined): void {
                 <h3 class="h6">{{ mergeCopy.waits }}</h3>
                 <ul>
                   @for (wait of view.waits; track wait.key) {
-                    <li>
+                    <li data-id="hilos-user-merge-wait">
                       {{ wait.participant }}
                       @if (wait.account !== null) {
                         · #{{ wait.account }}
@@ -1339,12 +1348,26 @@ export class HilosUserPage {
   protected readonly offersActions = computed(() =>
     hilosUserOffersActions(this.standing()),
   )
+  private readonly noticeStanding = computed(() =>
+    this.detail() === undefined ? null : this.standing(),
+  )
   protected readonly mergedNotice = computed(() =>
-    hilosUserMergedNotice(this.standing()),
+    hilosUserMergedNotice(this.noticeStanding()),
   )
   protected readonly erasingNotice = computed(() =>
-    hilosUserErasingNotice(this.standing()),
+    hilosUserErasingNotice(this.noticeStanding()),
   )
+  protected readonly standingStatus = computed(() => {
+    const notice = this.mergedNotice()
+    if (notice === null) return this.erasingNotice()
+    if (notice.userId === null) return this.mergedCopy.gone
+    const name = hiddenAsWord(notice.name)
+    return `${this.mergedCopy.into}${name === null ? '' : ` ${name}`} (#${notice.userId}).`
+  })
+  protected readonly standingRowClass =
+    'alert alert-secondary mb-0 d-flex align-items-center gap-2'
+  protected readonly standingActionClass =
+    'btn btn-sm btn-secondary flex-shrink-0 text-nowrap'
   protected readonly erasure = signal<HilosUserErasureSection | null>(null)
   protected readonly erasureCopy = HILOS_USER_ERASURE_COPY
   protected readonly mergedCopy = HILOS_USER_MERGED_COPY
@@ -1418,6 +1441,9 @@ export class HilosUserPage {
 
   protected readonly mergeSection = signal<HilosUserMergeSectionState | null>(
     null,
+  )
+  protected readonly mergeStatus = computed(
+    () => this.mergeSection()?.status ?? null,
   )
   protected readonly mergeView = signal<HilosAccountMergeWindowView | null>(
     null,

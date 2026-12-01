@@ -3,6 +3,7 @@ import { defineComponent, h, markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   bindAdminAccess,
+  bindAccessReaction,
   formatMoment,
   createAppPageRouter,
   createHilosRouter,
@@ -13,6 +14,9 @@ import {
   PageSubscription,
   resolvePageTitle,
   ScopeManager,
+  sessionAdminViewMode,
+  sessionUserId,
+  sessionUserIsAdmin,
   USER_ENTITY_TYPE,
   userFromFields,
   type ActionLifecycle,
@@ -23,14 +27,20 @@ import {
 } from '@hilos/core/base'
 import {
   HILOS_USER_ANALYTICS_ENABLED_KEY,
+  HILOS_USER_MERGE_SECTION,
   HILOS_USER_STANDING_SECTION,
   SIGNAL_ACCOUNT_STANDING_STATE,
+  type HilosAccountMergeProgress,
   type HilosPresence,
   type HilosUsersContext,
 } from '@hilos/core/admin/users'
 
 import { readTextWithoutAriaHidden } from '../../../../test/breadcrumb.js'
-import { HilosUserPageShell } from './index.js'
+import {
+  HilosUserPage,
+  HilosUserPageShell,
+  HilosUserSessionsPage,
+} from './index.js'
 import HilosView from '../../HilosView.vue'
 import LoadingButton from '../../LoadingButton.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
@@ -74,10 +84,17 @@ function harness(
     accessBuilt?: boolean
     analyticsBuilt?: boolean
     viewer?: boolean
+    sessionsBuilt?: boolean
+    admin?: boolean
   } = {},
 ) {
   const scopes = new ScopeManager()
   scopes.session.data.set('adminViewMode', options.viewer ?? false)
+  const reader = { type: USER_ENTITY_TYPE, id: 99 }
+  if (options.admin) {
+    scopes.session.entities.upsert(reader, { admin: true })
+    scopes.session.data.set('currentUser', reader)
+  }
   releases.push(bindAdminAccess(scopes))
   const subscription = new PageSubscription(
     {
@@ -91,11 +108,9 @@ function harness(
     scopes,
   )
   let path = options.path ?? '/hilos/user/1'
-  const unbuilt = new Set<string>([
-    HilosPages.USER_ROLES,
-    HilosPages.USER_SESSIONS,
-  ])
+  const unbuilt = new Set<string>([HilosPages.USER_ROLES])
   if (!options.accessBuilt) unbuilt.add(HilosPages.USER_ACCESS)
+  if (!options.sessionsBuilt) unbuilt.add(HilosPages.USER_SESSIONS)
   if (options.analyticsBuilt === false) {
     unbuilt.add(HilosPages.ANALYTICS_PERSON)
   }
@@ -130,6 +145,8 @@ function harness(
 
   const listeners = new Set<(signal: ProjectSignal) => void>()
   const connection = {
+    state: 'connected',
+    rtStaleness: { stale: false, since: undefined },
     on: (event: string, listener: (signal: ProjectSignal) => void) => {
       if (event === 'projectSignal') listeners.add(listener)
       return () => listeners.delete(listener)
@@ -156,6 +173,7 @@ function harness(
       photo?: Hideable<string | null>
       presence?: HilosPresence
       standing?: HilosAccountStanding | typeof HIDDEN_VALUE
+      merge?: HilosAccountMergeProgress
       analytics?: unknown
       detail?: boolean
     } = {},
@@ -177,6 +195,7 @@ function harness(
           pageTabs: PAGE_TABS,
           pageChildren: [],
           [HILOS_USER_STANDING_SECTION]: values.standing ?? CLEAR_STANDING,
+          [HILOS_USER_MERGE_SECTION]: values.merge ?? null,
           [HILOS_USER_ANALYTICS_ENABLED_KEY]: values.analytics ?? false,
         },
         tables: {
@@ -227,11 +246,16 @@ function harness(
     global,
     answer,
     listeners,
-    frame: (standing: HilosAccountStanding, userId = 1) => {
+    revokeAdmin: () => scopes.session.entities.upsert(reader, { admin: false }),
+    frame: (
+      standing: HilosAccountStanding,
+      userId = 1,
+      accountMerge?: HilosAccountMergeProgress,
+    ) => {
       for (const listener of listeners) {
         listener({
           type: SIGNAL_ACCOUNT_STANDING_STATE,
-          data: { userId, accountStanding: standing },
+          data: { userId, accountStanding: standing, accountMerge },
         } as ProjectSignal)
       }
     },
@@ -551,17 +575,29 @@ describe('HilosUserPageShell', () => {
     },
   )
 
-  it('says under the header that an erasing account is being deleted, in the notice room (HIL-1957)', async () => {
+  it('announces account standing in the same region as notices appear, change and clear', async () => {
     const t = harness()
-    t.answer({ standing: { ...CLEAR_STANDING, shown: 'erasing' } })
+    t.answer()
     const view = t.mount()
     await nextTick()
-    const room = view.get('.hilos-stack[role="status"]')
-    expect(room.get('[data-id="hilos-user-erasing"]').text()).toBe(
-      'This account is being deleted.',
-    )
-    expect(room.find('[data-id="hilos-user-merged"]').exists()).toBe(false)
-    expect(view.findAll('button')).toHaveLength(0)
+    const accountRegion = () =>
+      view.get('[data-id="hilos-user-merge-status-live"]').element
+        .previousElementSibling!
+    const live = accountRegion()
+    expect(live.getAttribute('role')).toBe('status')
+    expect(live.getAttribute('aria-live')).toBe('polite')
+    expect(live.textContent?.trim()).toBe('')
+
+    t.frame({ ...CLEAR_STANDING, shown: 'erasing' })
+    await nextTick()
+    const erasing = view.get('[data-id="hilos-user-erasing"]')
+    expect(erasing.text()).toBe('This account is being deleted.')
+    expect(erasing.element.closest('[role="status"], [aria-live]')).toBeNull()
+    expect(live.textContent?.trim()).toBe('This account is being deleted.')
+    const idle = erasing.element.parentElement!.querySelector('[inert]')!
+    expect(idle.getAttribute('aria-hidden')).toBe('true')
+    expect(idle.querySelector('button, a, [tabindex]')).toBeNull()
+    expect(view.find('[data-id="hilos-user-merged"]').exists()).toBe(false)
 
     t.frame({ ...CLEAR_STANDING, shown: 'merged' })
     await nextTick()
@@ -569,11 +605,16 @@ describe('HilosUserPageShell', () => {
     expect(view.get('[data-id="hilos-user-merged"]').text()).toBe(
       'This account was merged into another one.',
     )
+    expect(live.textContent?.trim()).toBe(
+      'This account was merged into another one.',
+    )
 
     t.frame(CLEAR_STANDING)
     await nextTick()
     expect(view.find('[data-id="hilos-user-erasing"]').exists()).toBe(false)
     expect(view.find('[data-id="hilos-user-merged"]').exists()).toBe(false)
+    expect(accountRegion()).toBe(live)
+    expect(live.textContent?.trim()).toBe('')
   })
 
   it('provides admin view mode to both content and modal slots without requiring either', async () => {
@@ -735,5 +776,147 @@ describe('user shell with the router and served test pages', () => {
     view.unmount()
     expect(t.listeners.size).toBe(0)
     expect(t.navigation.pageIdentity.get()?.pageHeadOwner?.label).toBe('User')
+  })
+
+  it('keeps both regions on the routed card through Overview, Sessions and back', async () => {
+    const t = harness({ admin: true, sessionsBuilt: true, viewer: true })
+    releases.push(
+      bindAccessReaction(
+        t.navigation,
+        sessionUserIsAdmin(t.scopes),
+        sessionUserId(t.scopes),
+        sessionAdminViewMode(t.scopes),
+      ),
+    )
+    const view = mount(HilosView, {
+      props: {
+        pages: {
+          [HilosPages.USER]: markRaw(
+            defineComponent(
+              () => () => h(HilosUserPage, { context: t.context }),
+            ),
+          ),
+          [HilosPages.USER_SESSIONS]: markRaw(
+            defineComponent(
+              () => () => h(HilosUserSessionsPage, { context: t.context }),
+            ),
+          ),
+        },
+      },
+      global: t.global,
+      attachTo: document.body,
+    })
+    const mergeRegion = () =>
+      view.get('[data-id="hilos-user-merge-status-live"]').element
+    const merge = mergeRegion()
+    const account = merge.previousElementSibling!
+    const expectRegions = (standing: string, stage: string) => {
+      expect(mergeRegion()).toBe(merge)
+      expect(merge.previousElementSibling).toBe(account)
+      expect(account.textContent?.trim()).toBe(standing)
+      expect(merge.textContent?.trim()).toBe(stage)
+    }
+    const progress: HilosAccountMergeProgress = {
+      operationId: 40,
+      survivorUserId: 9,
+      loserUserId: 1,
+      state: 'preparing',
+      stage: 'preparing',
+      outcome: null,
+      given: false,
+      received: false,
+      choice: null,
+      refusal: null,
+      parts: [],
+      waits: [],
+    }
+    const merged: HilosAccountStanding = {
+      ...CLEAR_STANDING,
+      shown: 'merged',
+      mergedInto: 9,
+      mergedIntoName: 'Bob',
+    }
+    const mergedText = 'This account was merged into Bob (#9).'
+    expectRegions('', '')
+    t.answer({ standing: merged, merge: progress })
+    await settle()
+    expectRegions(mergedText, 'Preparing merge')
+
+    await view
+      .get('nav[aria-label="User pages"] a[href$="/sessions"]')
+      .trigger('click')
+    await settle()
+    expectRegions('', '')
+    t.answer({ standing: merged, merge: progress })
+    await settle()
+    expect(
+      view.get('nav[aria-label="User pages"] [aria-current="page"]').text(),
+    ).toBe('Sessions')
+    expectRegions(mergedText, 'Preparing merge')
+
+    const opener = view.get<HTMLButtonElement>(
+      '[data-id="hilos-user-merge-view"]',
+    )
+    await opener.trigger('click')
+    await settle()
+    expect(merge.getAttribute('aria-live')).toBe('off')
+    t.frame(merged, 1, { ...progress, state: 'wait', stage: 'go' })
+    await settle()
+    expectRegions(mergedText, 'Merge in progress')
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(dialog.querySelector('[role="status"]')?.textContent?.trim()).toBe(
+      'Merge in progress',
+    )
+    const close = dialog.querySelector<HTMLButtonElement>(
+      '[data-id="hilos-user-merge-close"]',
+    )!
+    close.click()
+    await settle()
+    expect(document.activeElement).toBe(opener.element)
+    expect(merge.getAttribute('aria-live')).toBe('polite')
+
+    await opener.trigger('click')
+    await settle()
+    const departingClose = document.querySelector<HTMLButtonElement>(
+      '[data-id="hilos-user-merge-close"]',
+    )!
+    t.navigation.navigate('/hilos/user/1')
+    t.answer({ standing: merged, merge: progress })
+    await settle()
+    expect(
+      view.get('nav[aria-label="User pages"] [aria-current="page"]').text(),
+    ).toBe('Overview')
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    departingClose.click()
+    t.frame({ ...CLEAR_STANDING, shown: 'erasing' }, 1, {
+      ...progress,
+      state: 'end',
+      outcome: 'completed',
+    })
+    await settle()
+    expectRegions('This account is being deleted.', 'Merge completed')
+    expect(merge.getAttribute('aria-live')).toBe('polite')
+
+    t.scopes.page()!.tables.delete('userDetail', 1)
+    await settle()
+    expectRegions('', '')
+    t.navigation.navigate('/hilos/user/2')
+    t.answer({ id: 2, standing: merged })
+    await settle()
+    expectRegions(mergedText, '')
+    t.revokeAdmin()
+    await settle()
+    expectRegions('', '')
+    t.answer({ id: 2, standing: { ...merged, mergedIntoName: HIDDEN_VALUE } })
+    await settle()
+    expectRegions('This account was merged into Hidden (#9).', '')
+    t.navigation.denyCurrentPage()
+    await settle()
+    expectRegions('', '')
+    t.navigation.navigate('/hilos/users')
+    await settle()
+    expect(view.find('[data-id="hilos-user-merge-status-live"]').exists()).toBe(
+      false,
+    )
   })
 })

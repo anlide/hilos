@@ -2373,6 +2373,10 @@ describe('HilosUserPage merged account (HIL-1292)', () => {
       impersonation: impersonationSettings(),
     })
     renderPage(context)
+    const standingLive = byId('hilos-user-standing-live')
+    expect(standingLive).not.toBeNull()
+    expect(standingLive?.textContent).toBe('')
+    expect(byId('hilos-user-merged')).toBeNull()
     expect(byId('hilos-user-edit')).not.toBeNull()
     expect(byId('hilos-user-access')).not.toBeNull()
     expect(byId('hilos-user-merge-zone')).not.toBeNull()
@@ -2389,6 +2393,11 @@ describe('HilosUserPage merged account (HIL-1292)', () => {
     expect(badge?.querySelector('.bi-sign-merge-left')).not.toBeNull()
     const notice = byId('hilos-user-merged')
     expect(notice?.textContent).toContain('This account was merged into')
+    expect(notice?.getAttribute('role')).toBeNull()
+    expect(byId('hilos-user-standing-live')).toBe(standingLive)
+    expect(byId('hilos-user-standing-live')?.textContent).toContain(
+      'This account was merged into Bob (#9).',
+    )
     expect(notice?.textContent).toContain('Bob')
     expect(notice?.textContent).toContain('(#9)')
     const link = byId('hilos-user-merged-link')
@@ -2412,6 +2421,8 @@ describe('HilosUserPage merged account (HIL-1292)', () => {
       byId('hilos-user-merged')?.querySelector('[data-id="hilos-hidden"]'),
     ).not.toBeNull()
     expect(byId('hilos-user-merged')?.textContent).toContain('(#9)')
+    expect(byId('hilos-user-standing-live')).toBe(standingLive)
+    expect(byId('hilos-user-standing-live')?.textContent).not.toContain('Bob')
     expect(byId('hilos-user-merged-link')).not.toBeNull()
 
     // A chain that leads nowhere: merged, with nobody to point at.
@@ -2692,7 +2703,13 @@ describe('HilosUserPage erasure (HIL-1961)', () => {
     )
     const notice = byId('hilos-user-erasing')
     expect(notice?.textContent?.trim()).toBe('This account is being deleted.')
-    expect(notice?.getAttribute('role')).toBe('status')
+    expect(notice?.getAttribute('role')).toBeNull()
+    expect(byId('hilos-user-standing-live')?.getAttribute('role')).toBe(
+      'status',
+    )
+    expect(byId('hilos-user-standing-live')?.textContent).toBe(
+      'This account is being deleted.',
+    )
     expect(byId('hilos-user-erasure')).toBeNull()
     expect(byId('hilos-user-edit')).toBeNull()
     expect(byId('hilos-user-rights')).toBeNull()
@@ -2980,26 +2997,47 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
     })
     renderPage(context)
     expect(byId('hilos-user-merge-status')?.textContent).toBe('Preparing merge')
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe(
+      'Preparing merge',
+    )
+    expect(byId('hilos-user-merge')?.textContent).not.toContain('#74')
+    expect(byId('hilos-user-merge-part')).toBeNull()
+    expect(byId('hilos-user-merge-wait')).toBeNull()
+    expect(lines('hilos-user-erasure-part')).toEqual([
+      'messages · #7 — Expected',
+    ])
+    expect(byId('hilos-user-sessions')).not.toBeNull()
+    expect(byId('hilos-user-merge-zone')).toBeNull()
+    fireEvent.click(byId('hilos-user-merge-view')!)
+    expect(
+      byId('hilos-user-merge-status-live')?.getAttribute('aria-live'),
+    ).toBe('off')
+    expect(byId('modal')?.textContent).toContain(
+      'Prepare receiving account · #74',
+    )
+    expect(byId('modal')?.textContent).toContain('Prepare source account · #74')
     expect(lines('hilos-user-merge-part')).toEqual([
       'Prepare receiving account · #74',
     ])
     expect(lines('hilos-user-merge-wait')).toEqual([
       'Prepare source account · #74',
     ])
-    expect(lines('hilos-user-erasure-part')).toEqual([
-      'messages · #7 — Expected',
-    ])
-    expect(byId('hilos-user-sessions')).not.toBeNull()
-    expect(byId('hilos-user-merge-zone')).toBeNull()
     expect(context.sent).toEqual([])
   })
 
-  it('waits for the detail signal before projecting a snapshot', async () => {
+  it('shows the snapshot only while the current detail row exists', async () => {
     const context = cardContext(false, false)
     const page = context.scopes.page()!
     page.data.set(HILOS_USER_MERGE_SECTION, mergeWire())
-    renderPage(context)
-    expect(byId('hilos-user-merge')).toBeNull()
+    renderPage(context, router({ resolvePath: resolveHilosPath }))
+    const strip = byId('hilos-user-merge')
+    const standingVoice = byId('hilos-user-standing-live')
+    const mergeVoice = byId('hilos-user-merge-status-live')
+    expect(strip).not.toBeNull()
+    expect(standingVoice?.textContent).toBe('')
+    expect(mergeVoice?.textContent).toBe('')
+    expect(byId('hilos-user-merged')).toBeNull()
+    expect(byId('hilos-user-merge-status')).toBeNull()
     await act(async () => {
       page.entities.upsert(
         { type: USER_ENTITY_TYPE, id: 1 },
@@ -3009,18 +3047,44 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
         users: { type: USER_ENTITY_TYPE, id: 1 },
         connections: { presence: 'offline', onlineSessionCount: 0 },
       })
+      page.data.set(
+        'accountStanding',
+        standing({
+          shown: 'merged',
+          blocked: true,
+          mergedInto: 9,
+          mergedIntoName: 'Bob',
+        }),
+      )
     })
+    expect(byId('hilos-user-merge')).toBe(strip)
+    expect(byId('hilos-user-merged')?.textContent).toContain('Bob')
+    expect(byId('hilos-user-merged-link')).not.toBeNull()
     expect(byId('hilos-user-merge-status')?.textContent).toBe('Preparing merge')
-    expect(lines('hilos-user-merge-part')).toEqual([
-      'Prepare receiving account · #74',
-    ])
+    expect(byId('hilos-user-standing-live')).toBe(standingVoice)
+    expect(byId('hilos-user-merge-status-live')).toBe(mergeVoice)
+    expect(standingVoice?.textContent).toContain('Bob')
+    expect(mergeVoice?.textContent).toBe('Preparing merge')
+
+    await act(async () => context.removeRow())
+
+    expect(byId('hilos-user-standing-live')).toBe(standingVoice)
+    expect(byId('hilos-user-merge-status-live')).toBe(mergeVoice)
+    expect(byId('hilos-user-merged')).toBeNull()
+    expect(byId('hilos-user-merged-link')).toBeNull()
+    expect(byId('hilos-user-merge-status')).toBeNull()
+    expect(byId('hilos-user-merge-view')).toBeNull()
+    expect(standingVoice?.textContent).toBe('')
+    expect(mergeVoice?.textContent).toBe('')
   })
 
   it('follows live progress and clears the previous refusal and reading', async () => {
     const context = cardContext()
     renderPage(context)
     const frame = byId('hilos-user-merge')
-    expect(byId('hilos-user-merge-status')?.textContent).toBe('')
+    const live = byId('hilos-user-merge-status-live')
+    expect(byId('hilos-user-merge-status')).toBeNull()
+    expect(live?.textContent).toBe('')
     for (const [facts, expected] of [
       [{}, 'Preparing merge'],
       [{ state: 'wait', stage: 'go' }, 'Merge in progress'],
@@ -3042,15 +3106,18 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
         context.standingFrame({ userId: 1, accountMerge: mergeWire(facts) }),
       )
       expect(byId('hilos-user-merge-status')?.textContent).toBe(expected)
+      expect(byId('hilos-user-merge-status-live')).toBe(live)
+      expect(byId('hilos-user-merge-status-live')?.textContent).toBe(expected)
       expect(byId('hilos-user-merge')).toBe(frame)
     }
     expect(byId('hilos-user-merge-refusal')).toBeNull()
     await act(async () =>
       context.standingFrame({ userId: 1, accountMerge: null }),
     )
-    expect(byId('hilos-user-merge-status')?.textContent).toBe('')
-    expect(lines('hilos-user-merge-part')).toEqual([])
-    expect(lines('hilos-user-merge-wait')).toEqual([])
+    expect(byId('hilos-user-merge-status')).toBeNull()
+    expect(byId('hilos-user-merge-status-live')).toBe(live)
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe('')
+    expect(byId('hilos-user-merge-view')).toBeNull()
     expect(byId('hilos-user-merge-refusal')).toBeNull()
     expect(context.sent).toEqual([])
     expect(hilosToasts.toasts.get()).toEqual([])
@@ -3076,10 +3143,7 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
     expect(byId('hilos-user-merge-status')?.textContent).toBe(
       'Merge in progress',
     )
-    expect(lines('hilos-user-merge-part')).toEqual([])
-    expect(lines('hilos-user-merge-wait')).toEqual([
-      'Transfer account data · #8',
-    ])
+    expect(byId('hilos-user-merge')?.textContent).not.toContain('#8')
   })
 
   it('shows the viewer status without hidden accounts, outcomes or a previous refusal', async () => {
@@ -3106,10 +3170,14 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
     context.scopes.page()!.data.set(HILOS_USER_MERGE_SECTION, hiddenProgress)
     renderPage(context)
     expect(byId('hilos-user-merge-status')?.textContent).toBe('Merge refused')
-    expect(lines('hilos-user-merge-part')).toEqual(['Transfer account data'])
-    expect(lines('hilos-user-merge-wait')).toEqual(['Accept account data'])
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe(
+      'Merge refused',
+    )
     expect(byId('hilos-user-merge-refusal')).toBeNull()
     expect(byId('hilos-user-merge')?.textContent).not.toMatch(/#\d|_hidden/)
+    expect(byId('hilos-user-merge-status-live')?.textContent).not.toMatch(
+      /#\d|_hidden|occupied/,
+    )
     await act(async () =>
       context.standingFrame({
         userId: 1,
@@ -3117,6 +3185,9 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
       }),
     )
     expect(byId('hilos-user-merge-status')?.textContent).toBe('Merge finished')
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe(
+      'Merge finished',
+    )
     expect(context.sent).toEqual([])
   })
 
@@ -3141,15 +3212,21 @@ describe('HilosUserPage merge section (HIL-2010)', () => {
       }),
     )
     expect(byId('hilos-user-merged')?.textContent).toContain('Bob')
+    expect(byId('hilos-user-merged')?.getAttribute('role')).toBeNull()
     expect(byId('hilos-user-merged-link')?.getAttribute('href')).toBe(
       resolveHilosPath(HilosPages.USER, { userId: '9' }),
     )
     expect(byId('hilos-user-merge-status')?.textContent).toBe(
       'Merge in progress',
     )
-    expect(lines('hilos-user-merge-wait')).toEqual([
-      'Transfer account data · #8',
-    ])
+    expect(byId('hilos-user-standing-live')?.textContent).toContain('Bob')
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe(
+      'Merge in progress',
+    )
+    expect(byId('hilos-user-merge')?.textContent).not.toContain('#8')
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe(
+      'Merge in progress',
+    )
     expect(byId('hilos-user-edit')).toBeNull()
     expect(byId('hilos-user-merge-zone')).toBeNull()
     expect(context.sent).toEqual([])
@@ -3698,7 +3775,8 @@ describe('HilosUserPage merge observation, draft and cancellation', () => {
   it('under StrictMode opens the observation of a merge that arrived by a live frame', async () => {
     const world = setup(false, null)
     renderPage(world, router(), true)
-    expect(byId('hilos-user-merge-status')?.textContent).toBe('')
+    expect(byId('hilos-user-merge-status')).toBeNull()
+    expect(byId('hilos-user-merge-status-live')?.textContent).toBe('')
     expect(byId('hilos-user-merge-view')).toBeNull()
     await act(async () => {
       world.update(

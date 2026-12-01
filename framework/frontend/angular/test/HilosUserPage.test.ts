@@ -2571,8 +2571,11 @@ describe('HilosUserPage erasing account (HIL-1962)', () => {
 
       const notice = find('hilos-user-erasing')
       expect(notice).not.toBeNull()
-      expect(notice?.getAttribute('role')).toBe('status')
+      expect(notice?.getAttribute('role')).toBeNull()
       expect(notice?.textContent).toContain('This account is being deleted.')
+      expect(el(fixture, 'hilos-user-standing-live')?.textContent).toContain(
+        'This account is being deleted.',
+      )
       expect(find('hilos-user-sessions')).not.toBeNull()
 
       expect(find('hilos-user-edit')).toBeNull()
@@ -3091,38 +3094,52 @@ describe('HilosUserPage merge block (HIL-2011)', () => {
     return fixture
   }
 
-  function lines(fixture: ComponentFixture<unknown>, id: string): string[] {
-    return Array.from(
-      (fixture.nativeElement as HTMLElement).querySelectorAll(
-        `[data-id="${id}"]`,
-      ),
-    ).map((node) => (node.textContent ?? '').replace(/\s+/g, ' ').trim())
-  }
-
-  it('shows the initial answer with heading, status, unfinished part and wait', async () => {
-    const { context, standingFrame } = userContext(true)
-    context.scopes.page()!.data.set(HILOS_USER_MERGE_SECTION, mergeWire())
+  it('keeps both card strips and their voices mounted across live merge updates', async () => {
+    const { context, removeRow, standingFrame } = userContext(true)
+    const page = context.scopes.page()!
+    const mergedStanding = standing({
+      shown: 'merged',
+      blocked: true,
+      mergedInto: 9,
+      mergedIntoName: { _hidden: true },
+    })
     const fixture = mountCard(context)
     await settle(fixture)
 
-    expect(el(fixture, 'hilos-user-merge')).not.toBeNull()
-    expect(
-      el(fixture, 'hilos-user-merge')?.querySelector('h2')?.textContent,
-    ).toBe('Account merge')
+    const mergeStrip = el(fixture, 'hilos-user-merge')
+    const standingVoice = el(fixture, 'hilos-user-standing-live')
+    const mergeVoice = el(fixture, 'hilos-user-merge-status-live')
+    expect(standingVoice?.textContent?.trim()).toBe('')
+    expect(mergeVoice?.textContent?.trim()).toBe('')
+    expect(el(fixture, 'hilos-user-merged')).toBeNull()
+    expect(el(fixture, 'hilos-user-merge-status')).toBeNull()
+
+    page.data.set('accountStanding', mergedStanding)
+    page.data.set(HILOS_USER_MERGE_SECTION, mergeWire())
+    await settle(fixture)
+
+    const merged = el(fixture, 'hilos-user-merged')
+    const mergedLink = el(fixture, 'hilos-user-merged-link')
+    expect(merged).not.toBeNull()
+    expect(mergedLink).not.toBeNull()
+    expect(mergeStrip).not.toBeNull()
+    expect(standingVoice?.textContent?.trim()).toContain('Hidden (#9)')
+    expect(standingVoice?.textContent).not.toContain('Bob')
+    expect(mergeVoice?.textContent?.trim()).toBe('Preparing merge')
     expect(el(fixture, 'hilos-user-merge-status')?.textContent?.trim()).toBe(
       'Preparing merge',
     )
-    expect(lines(fixture, 'hilos-user-merge-part')).toEqual([
-      'Prepare receiving account',
-    ])
-    expect(lines(fixture, 'hilos-user-merge-wait')).toEqual([
-      'Prepare source account · #9',
-    ])
+    expect(merged?.textContent).not.toContain('Bob')
+    expect(mergeStrip?.textContent).not.toContain('operation')
+    expect(mergeStrip?.textContent).not.toContain('41')
     expect(el(fixture, 'hilos-user-merge-view')).not.toBeNull()
+    expect(el(fixture, 'hilos-user-standing-live')).toBe(standingVoice)
+    expect(el(fixture, 'hilos-user-merge-status-live')).toBe(mergeVoice)
 
-    // Live frame with refusal: server words in the refusal line
+    // Both strip rows can carry distinct current facts at once.
     standingFrame({
       userId: 1,
+      accountStanding: mergedStanding,
       accountMerge: mergeWire({
         state: 'refusal',
         refusal: { code: 'occupied', reason: reservedReason },
@@ -3132,36 +3149,55 @@ describe('HilosUserPage merge block (HIL-2011)', () => {
     expect(el(fixture, 'hilos-user-merge-status')?.textContent?.trim()).toBe(
       'Merge refused',
     )
-    expect(el(fixture, 'hilos-user-merge-refusal')?.textContent).toContain(
-      reservedReason,
-    )
+    expect(
+      el(fixture, 'hilos-user-merge-status-live')?.textContent?.trim(),
+    ).toBe('Merge refused')
+    expect(el(fixture, 'hilos-user-merge-refusal')).toBeNull()
+    expect(el(fixture, 'hilos-user-merged')).toBe(merged)
+    expect(el(fixture, 'hilos-user-merged-link')).toBe(mergedLink)
 
-    // Completed end
+    // The stage clears both visible text and the persistent voice.
     standingFrame({
       userId: 1,
       accountMerge: mergeWire({
-        state: 'end',
-        outcome: 'completed',
-        parts: [],
-        waits: [],
+        state: 'wait',
+        stage: 'go',
       }),
+      accountStanding: mergedStanding,
     })
     await settle(fixture)
     expect(el(fixture, 'hilos-user-merge-status')?.textContent?.trim()).toBe(
-      'Merge completed',
+      'Merge in progress',
     )
-    expect(el(fixture, 'hilos-user-merge-refusal')).toBeNull()
-    expect(el(fixture, 'hilos-user-merge-refusal-idle')).not.toBeNull()
-
-    // Null: text and past refusal are gone
+    expect(
+      el(fixture, 'hilos-user-merge-status-live')?.textContent?.trim(),
+    ).toBe('Merge in progress')
     standingFrame({
       userId: 1,
       accountMerge: null,
+      accountStanding: mergedStanding,
     })
     await settle(fixture)
-    expect(el(fixture, 'hilos-user-merge-status')?.textContent?.trim()).toBe('')
-    expect(el(fixture, 'hilos-user-merge-refusal')).toBeNull()
+    expect(el(fixture, 'hilos-user-merge-status')).toBeNull()
     expect(el(fixture, 'hilos-user-merge-view')).toBeNull()
+    expect(
+      el(fixture, 'hilos-user-merge')?.querySelector('[aria-hidden="true"]'),
+    ).not.toBeNull()
+    expect(
+      el(fixture, 'hilos-user-merge-status-live')?.textContent?.trim(),
+    ).toBe('')
+    expect(el(fixture, 'hilos-user-merge')).toBe(mergeStrip)
+    expect(el(fixture, 'hilos-user-merged')).toBe(merged)
+
+    removeRow()
+    await settle(fixture)
+
+    expect(el(fixture, 'hilos-user-standing-live')).toBe(standingVoice)
+    expect(el(fixture, 'hilos-user-merge-status-live')).toBe(mergeVoice)
+    expect(el(fixture, 'hilos-user-merged')).toBeNull()
+    expect(el(fixture, 'hilos-user-merged-link')).toBeNull()
+    expect(standingVoice?.textContent?.trim()).toBe('')
+    expect(mergeVoice?.textContent?.trim()).toBe('')
   })
 
   it('shows the block and View merge on a merged account and when accountMerge is false', async () => {
@@ -3311,6 +3347,14 @@ describe('HilosUserPage merge observation (HIL-2011)', () => {
     expect(dialog.textContent).toContain('#2')
     expect(dialog.textContent).toContain('Second-factor protection')
     expect(dialog.textContent).toContain('The other account password')
+    expect(dialog.textContent).toContain('Transfer account data')
+    expect(dialog.textContent).toContain('Close source sessions')
+    expect(el(fixture, 'hilos-user-merge')?.textContent).not.toContain(
+      'Transfer account data',
+    )
+    expect(
+      el(fixture, 'hilos-user-merge-status-live')?.getAttribute('aria-live'),
+    ).toBe('off')
 
     // No actions dispatched, no step-up, no candidate selection window
     expect(

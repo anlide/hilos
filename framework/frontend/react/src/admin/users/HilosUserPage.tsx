@@ -31,12 +31,11 @@
 // account is being deleted." notice, and the progress section instead — its
 // parts, the owners it waits for and the refused finals; when the erasure ends,
 // the card ends in the common 404 of a deleted page.
-// The merge section reads status, unfinished duties, waits and refusal from the
-// same standing, including while a merged account still waits for its owners.
-// View merge observes the recorded pair and choices without opening a draft or
-// asking for proof. An accepted start moves the draft into that observation;
-// cancellation follows its live outcome through the core, while Close only
-// releases the local window.
+// The merge strip reads the current stage from standing, including while a
+// merged account still waits for its owners. View merge opens the existing
+// observation without opening a draft or asking for proof. An accepted start
+// moves the draft into that observation; cancellation follows its live outcome
+// through the core, while Close only releases the local window.
 // Bootstrap classes only (styling-rules.md).
 import {
   Fragment,
@@ -300,7 +299,6 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
   // the header stands in for every action, and the core leaves the action
   // sections empty for it.
   const offersActions = hilosUserOffersActions(standing)
-  const erasingNotice = hilosUserErasingNotice(standing)
   // The progress of a begun erasure (HIL-1957); its start reads the reader's zone.
   const erasure = useSignal(
     useMemo(
@@ -327,10 +325,23 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
       [generation, userDetail],
     ),
   )
-  // A merged account (HIL-1292): the notice under the header stands in for
-  // every action section, which the core leaves empty for it.
-  const mergedNotice = hilosUserMergedNotice(standing)
+  const noticeStanding = detail === undefined ? null : standing
+  const mergedNotice = hilosUserMergedNotice(noticeStanding)
+  const erasingNotice = hilosUserErasingNotice(noticeStanding)
   const mergedCopy = HILOS_USER_MERGED_COPY
+  const mergedName =
+    mergedNotice === null ? null : hiddenAsWord(mergedNotice.name)
+  const standingStatus =
+    mergedNotice === null
+      ? erasingNotice
+      : mergedNotice.userId === null
+        ? mergedCopy.gone
+        : `${mergedCopy.into}${mergedName === null ? '' : ` ${mergedName}`} (#${mergedNotice.userId}).`
+  const mergeStatus = mergeSection?.status ?? null
+  const standingRowClass =
+    'alert alert-secondary mb-0 d-flex align-items-center gap-2'
+  const standingActionClass =
+    'btn btn-sm btn-secondary flex-shrink-0 text-nowrap'
   const overviewCopy = HILOS_USER_OVERVIEW_COPY
   const [lifecycleNow, setLifecycleNow] = useState(() => Date.now())
   useEffect(() => {
@@ -986,6 +997,67 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
 
   return (
     <HilosAdminPage page={HilosPages.USER}>
+      <div
+        className="visually-hidden"
+        role="status"
+        aria-live="polite"
+        data-id="hilos-user-standing-live"
+      >
+        {standingStatus}
+      </div>
+      <div
+        className="visually-hidden"
+        role="status"
+        aria-live={mergeObserved ? 'off' : 'polite'}
+        data-id="hilos-user-merge-status-live"
+      >
+        {mergeStatus}
+      </div>
+      <div
+        className={`hilos-stack mb-2${standingStatus === null ? ' bg-body-tertiary rounded' : ''}`}
+      >
+        <div
+          className={`${standingRowClass} invisible`}
+          aria-hidden="true"
+          inert
+        >
+          <span className="flex-grow-1 text-truncate">{mergedCopy.gone}</span>
+          <span className={standingActionClass}>{mergedCopy.open}</span>
+        </div>
+        {mergedNotice !== null ? (
+          <div className={standingRowClass} data-id="hilos-user-merged">
+            <span className="flex-grow-1 text-truncate">
+              {mergedNotice.userId !== null ? (
+                <>
+                  {mergedCopy.into} <HilosHideable value={mergedNotice.name} />{' '}
+                  (#{mergedNotice.userId}).
+                </>
+              ) : (
+                mergedCopy.gone
+              )}
+            </span>
+            {mergedNotice.path !== null ? (
+              <HilosLink
+                className={standingActionClass}
+                data-id="hilos-user-merged-link"
+                to={mergedNotice.path}
+              >
+                {mergedCopy.open}
+              </HilosLink>
+            ) : null}
+          </div>
+        ) : erasingNotice !== null ? (
+          <div className={standingRowClass} data-id="hilos-user-erasing">
+            <span className="flex-grow-1 text-truncate">{erasingNotice}</span>
+          </div>
+        ) : null}
+      </div>
+      <HilosUserMergeSection
+        status={mergeStatus}
+        onView={
+          generation === null ? null : () => generation.mergeWindow.open()
+        }
+      />
       {detail ? (
         <>
           <div className="card" data-id="hilos-user-detail">
@@ -1067,53 +1139,6 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
               </dl>
             </div>
           </div>
-          {/* A merged account (HIL-1292) or one being erased (HIL-1961) says
-          where it went and offers nothing to press: every action over it is
-          refused by the server. */}
-          {mergedNotice !== null ? (
-            <div
-              className="alert alert-secondary mt-4"
-              role="status"
-              data-id="hilos-user-merged"
-            >
-              {mergedNotice.userId !== null ? (
-                <>
-                  {mergedCopy.into} <HilosHideable value={mergedNotice.name} />{' '}
-                  (#{mergedNotice.userId}).{' '}
-                  {mergedNotice.path !== null ? (
-                    <HilosLink
-                      className="alert-link"
-                      data-id="hilos-user-merged-link"
-                      to={mergedNotice.path}
-                    >
-                      {mergedCopy.open}
-                    </HilosLink>
-                  ) : null}
-                </>
-              ) : (
-                mergedCopy.gone
-              )}
-            </div>
-          ) : erasingNotice !== null ? (
-            <div
-              className="alert alert-secondary mt-4"
-              role="status"
-              data-id="hilos-user-erasing"
-            >
-              {erasingNotice}
-            </div>
-          ) : null}
-          <HilosUserMergeSection section={mergeSection} />
-          {mergeSection && generation !== null ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary mb-4"
-              data-id="hilos-user-merge-view"
-              onClick={() => generation.mergeWindow.open()}
-            >
-              {mergeWindowCopy.view}
-            </button>
-          ) : null}
           {lifecycleSections.map((section) => (
             <section
               key={section.key}
@@ -1807,7 +1832,7 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
                     <h3 className="h6">{mergeCopy.parts}</h3>
                     <ul>
                       {mergeObservation.pendingParts.map((part) => (
-                        <li key={part.key}>
+                        <li key={part.key} data-id="hilos-user-merge-part">
                           {part.participant}
                           {part.account !== null ? ` · #${part.account}` : ''}
                         </li>
@@ -1820,7 +1845,7 @@ export function HilosUserPage({ context }: HilosUserPageProps) {
                     <h3 className="h6">{mergeCopy.waits}</h3>
                     <ul>
                       {mergeObservation.waits.map((wait) => (
-                        <li key={wait.key}>
+                        <li key={wait.key} data-id="hilos-user-merge-wait">
                           {wait.participant}
                           {wait.account !== null ? ` · #${wait.account}` : ''}
                         </li>

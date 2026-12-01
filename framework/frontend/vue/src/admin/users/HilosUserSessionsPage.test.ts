@@ -34,7 +34,10 @@ import {
   type RtStalenessStatus,
 } from '@hilos/core/base'
 import {
+  HILOS_USER_MERGE_SECTION,
   HILOS_USER_STANDING_SECTION,
+  SIGNAL_ACCOUNT_STANDING_STATE,
+  type HilosAccountMergeProgress,
   type HilosUsersContext,
 } from '@hilos/core/admin/users'
 
@@ -156,6 +159,7 @@ function sessionsWorld(
     scopes?: ScopeManager
     currentUserId?: number
     standing?: Record<string, unknown>
+    accountMerge?: HilosAccountMergeProgress
     answered?: boolean
   } = {},
 ) {
@@ -190,6 +194,7 @@ function sessionsWorld(
   if (options.answered !== false) {
     page.data.set('userSessionsEnabled', true)
     page.data.set(HILOS_USER_STANDING_SECTION, options.standing ?? standing())
+    page.data.set(HILOS_USER_MERGE_SECTION, options.accountMerge ?? null)
     page.entities.upsert(
       { type: 'user', id: 1 },
       { id: 1, name: 'Alice', lastActivity: null },
@@ -282,6 +287,7 @@ function sessionsWorld(
   return {
     context,
     sent,
+    projectListeners: () => listeners.get('projectSignal')?.size ?? 0,
     /** The endings sent, without the confirmation step's own requests. */
     endings: () =>
       sent.filter((entry) => !entry.action.startsWith('hilos_step_up_')),
@@ -364,11 +370,14 @@ function sessionsWorld(
       emit('rtStaleness', connection.rtStaleness)
     },
     /** The server says the person's standing changed. */
-    stand(accountStanding: Record<string, unknown>): void {
+    stand(
+      accountStanding: Record<string, unknown>,
+      accountMerge: unknown = null,
+    ): void {
       emit('projectSignal', {
         kind: 'project',
-        type: 'hilos_account_standing_state',
-        data: { userId: 1, accountStanding },
+        type: SIGNAL_ACCOUNT_STANDING_STATE,
+        data: { userId: 1, accountStanding, accountMerge },
       })
     },
   }
@@ -1189,6 +1198,135 @@ describe('HilosUserSessionsPage confirmation step', () => {
 })
 
 describe('HilosUserSessionsPage view mode and merged card', () => {
+  const progress: HilosAccountMergeProgress = {
+    operationId: 40,
+    survivorUserId: 1,
+    loserUserId: 9,
+    state: 'preparing',
+    stage: 'preparing',
+    outcome: null,
+    given: false,
+    received: false,
+    choice: null,
+    refusal: null,
+    parts: [{ participant: 'give', owner: 'user', userId: 9, done: false }],
+    waits: [{ participant: 'sessions', userId: 9 }],
+  }
+
+  it('observes snapshot and live merge details without actions and returns focus on close', async () => {
+    const scopes = signIn({ id: 99, admin: true }, true)
+    const world = sessionsWorld({ scopes, accountMerge: progress })
+    await mountTab({ ...world.context, accountMerge: true })
+    const live = el('hilos-user-merge-status-live')!
+    const opener = el('hilos-user-merge-view')!
+    const listenerCount = world.projectListeners()
+    expect(live.textContent?.trim()).toBe('Preparing merge')
+    expect(el('hilos-user-merge-status')?.textContent?.trim()).toBe(
+      'Preparing merge',
+    )
+    expect(dialog()).toBeNull()
+
+    await click(opener)
+    const observed = dialog()!
+    expect(observed.getAttribute('aria-label')).toBe('Account merge')
+    expect(document.activeElement).toBe(observed)
+    expect(observed.textContent).toContain('Transfer account data · #9')
+    expect(observed.textContent).toContain('Close source sessions · #9')
+    expect(el('hilos-user-merge-operation-cancel')).toBeNull()
+
+    const reason = 'The source account is reserved by another merge.'
+    world.stand(standing({ shown: 'erasing' }), {
+      ...progress,
+      state: 'refusal',
+      refusal: { code: 'occupied', reason },
+    })
+    await settle()
+    expect(el('hilos-user-merge-status-live')).toBe(live)
+    expect(live.getAttribute('aria-live')).toBe('off')
+    expect(live.textContent?.trim()).toBe('Merge refused')
+    expect(el('hilos-user-erasing')?.textContent?.trim()).toBe(
+      'This account is being deleted.',
+    )
+    expect(el('hilos-user-merge')?.textContent).not.toContain(reason)
+    expect(observed.textContent).toContain(reason)
+    expect(el('hilos-user-merge-operation-cancel')).toBeNull()
+    await click(el('hilos-user-merge-close'))
+    expect(dialog()).toBeNull()
+    expect(document.activeElement).toBe(opener)
+    expect(live.getAttribute('aria-live')).toBe('polite')
+
+    await click(opener)
+    expect(dialog()).not.toBeNull()
+    scopes.page()!.tables.delete('userDetail', 1)
+    await settle()
+    expect(dialog()).toBeNull()
+    expect(el('hilos-user-merge-view')).toBeNull()
+    expect(live.textContent?.trim()).toBe('')
+    expect(world.sent).toEqual([])
+    expect(world.projectListeners()).toBe(listenerCount)
+  })
+
+  it('fills both existing regions with the viewer’s permitted live words', async () => {
+    const scopes = signIn({ id: 5, admin: false }, true)
+    const world = sessionsWorld({ scopes })
+    await mountTab(world.context)
+    const mergeLive = el('hilos-user-merge-status-live')!
+    const accountLive = mergeLive.previousElementSibling!
+    for (const live of [accountLive, mergeLive]) {
+      expect(live.getAttribute('role')).toBe('status')
+      expect(live.getAttribute('aria-live')).toBe('polite')
+      expect(live.textContent?.trim()).toBe('')
+    }
+
+    world.stand(
+      standing({
+        shown: 'merged',
+        mergedInto: 9,
+        mergedIntoName: HIDDEN_VALUE,
+      }),
+      {
+        ...progress,
+        operationId: HIDDEN_VALUE,
+        survivorUserId: HIDDEN_VALUE,
+        loserUserId: HIDDEN_VALUE,
+        stage: HIDDEN_VALUE,
+        outcome: HIDDEN_VALUE,
+        choice: HIDDEN_VALUE,
+        refusal: HIDDEN_VALUE,
+        parts: progress.parts.map((part) => ({
+          ...part,
+          userId: HIDDEN_VALUE,
+        })),
+        waits: progress.waits.map((wait) => ({
+          ...wait,
+          userId: HIDDEN_VALUE,
+        })),
+      },
+    )
+    await settle()
+    expect(el('hilos-user-merge-status-live')).toBe(mergeLive)
+    expect(mergeLive.previousElementSibling).toBe(accountLive)
+    expect(accountLive.textContent?.trim()).toBe(
+      'This account was merged into Hidden (#9).',
+    )
+    expect(el('hilos-user-merged-link')?.getAttribute('href')).toBe(
+      '/hilos/user/9',
+    )
+    expect(mergeLive.textContent?.trim()).toBe('Preparing merge')
+    expect(el('hilos-user-merge-status')?.textContent?.trim()).toBe(
+      'Preparing merge',
+    )
+    expect(document.body.textContent).not.toContain('_hidden')
+    expect(dialog()).toBeNull()
+
+    await click(el('hilos-user-merge-view'))
+    expect(dialog()?.textContent).toContain('Transfer account data')
+    expect(dialog()?.textContent).toContain('Close source sessions')
+    expect(dialog()?.textContent).not.toMatch(/#\d/)
+    expect(el('hilos-user-merge-operation-cancel')).toBeNull()
+    expect(world.sent).toEqual([])
+  })
+
   it('shows a viewer the list hidden and the window for all without a code, its Confirm disabled by the mode', async () => {
     const scopes = signIn({ id: 5, admin: false }, true)
     const world = sessionsWorld({ scopes })

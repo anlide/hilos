@@ -93,7 +93,6 @@ import {
   HILOS_ACCOUNT_MERGE_CANCEL_COPY,
   HILOS_ACCOUNT_MERGE_WINDOW_COPY,
   HILOS_USER_MERGE_COPY,
-  hilosUserMergeSection,
   createHilosMergeCandidates,
   createHilosUserRename,
   HILOS_ACCOUNT_MERGE_PASSWORD_COPY,
@@ -126,7 +125,7 @@ import LoadingButton from '../../LoadingButton.vue'
 import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
-import HilosUserMergeSection from './HilosUserMergeSection.vue'
+import HilosUserMergeObservation from './HilosUserMergeObservation.vue'
 import HilosUserPageShell from './HilosUserPageShell.vue'
 
 const props = defineProps<{
@@ -203,18 +202,8 @@ const erasure = useSignal(
   ),
 )
 const erasureCopy = HILOS_USER_ERASURE_COPY
-// The progress of a begun merge. The card reads the standing it already holds;
-// an empty progress is the section's empty frame.
-const merge = useSignal(
-  computedSignal(() =>
-    hilosUserMergeSection(userStanding.merge.get(), userDetail.get()?.id),
-  ),
-)
 const mergeProgress = useSignal(userStanding.merge)
 const mergeAvailability = useSignal(userStanding.mergeAvailability)
-const mergeSection = computed(() =>
-  hilosUserMergeSection(mergeProgress.value, detail.value?.id),
-)
 const accountMerge = createHilosAccountMerge(props.context)
 const mergeWindow = createHilosAccountMergeWindow(
   userStanding.merge,
@@ -261,18 +250,6 @@ const mergeDraftBlocked = computed(
       mergeProgress.value.state !== 'end' &&
       mergeProgress.value.outcome !== 'not_started'),
 )
-const observedProtectionChoices = computed(() => {
-  const choice = mergeObservation.value?.progress.choice
-  if (
-    typeof choice?.expectedSurvivorHasSecondFactor !== 'boolean' ||
-    typeof choice.expectedLoserHasSecondFactor !== 'boolean'
-  )
-    return []
-  return hilosSecondFactorFateChoices(
-    { hasSecondFactor: choice.expectedSurvivorHasSecondFactor },
-    { hasSecondFactor: choice.expectedLoserHasSecondFactor },
-  ).filter((entry) => entry.value === choice.secondFactorFate)
-})
 const lifecycleNow = ref(Date.now())
 watch(
   [
@@ -848,9 +825,12 @@ function submit(): void {
 </script>
 
 <template>
-  <HilosUserPageShell :context="context" :page="HilosPages.USER">
+  <HilosUserPageShell
+    :context="context"
+    :page="HilosPages.USER"
+    :tab-merge-window="{ open: mergeWindow.open, opened: mergeObserved }"
+  >
     <div v-if="detail" data-id="hilos-user-detail">
-      <HilosUserMergeSection :section="merge" />
       <div class="row g-3 mb-4">
         <div class="col-sm-6 col-lg-4">
           <div class="card h-100">
@@ -1125,17 +1105,6 @@ function submit(): void {
           </div>
         </div>
       </section>
-      <div v-if="mergeSection" class="mb-4">
-        <p class="mb-1">{{ mergeSection.status }}</p>
-        <button
-          type="button"
-          class="btn btn-outline-secondary"
-          data-id="hilos-user-merge-view"
-          @click="mergeWindow.open()"
-        >
-          {{ mergeWindowCopy.view }}
-        </button>
-      </div>
       <slot
         v-if="$slots['project-overview']"
         name="project-overview"
@@ -1464,116 +1433,15 @@ function submit(): void {
             mergeCopy.preparing
           }}</span>
         </p>
-        <template v-if="mergeObserved">
-          <HilosFormError
-            :key="mergeObservation?.reason ?? ''"
-            :message="mergeObservation?.reason ?? null"
-            data-id="hilos-user-merge-operation-refusal"
-            :details-title="mergeCopy.refusalDetails"
-          />
+        <HilosUserMergeObservation
+          v-if="mergeObserved"
+          :observation="mergeObservation"
+        >
           <HilosFormError
             :message="cancelError"
             data-id="hilos-user-merge-cancel-refusal"
           />
-          <template v-if="mergeObservation">
-            <dl>
-              <dt>{{ mergeWindowCopy.survivor }}</dt>
-              <dd>
-                <template
-                  v-if="mergeObservation.progress.survivorUserId !== null"
-                  >#{{ mergeObservation.progress.survivorUserId }}</template
-                >
-                <HilosHiddenMark v-else />
-              </dd>
-              <dt>{{ mergeWindowCopy.loser }}</dt>
-              <dd>
-                <template v-if="mergeObservation.progress.loserUserId !== null"
-                  >#{{ mergeObservation.progress.loserUserId }}</template
-                >
-                <HilosHiddenMark v-else />
-              </dd>
-            </dl>
-            <p
-              v-if="
-                mergeObservation.progress.choice?.passwordFate !== null &&
-                mergeObservation.progress.choice?.passwordFate !== undefined
-              "
-            >
-              {{
-                HILOS_ACCOUNT_MERGE_PASSWORD_COPY[
-                  mergeObservation.progress.choice.passwordFate
-                ]
-              }}
-            </p>
-            <section>
-              <h3 class="h6">
-                {{ HILOS_ACCOUNT_MERGE_SECOND_FACTOR_COPY.legend }}
-              </h3>
-              <p>
-                {{ HILOS_ACCOUNT_MERGE_SECOND_FACTOR_COPY.survivor }}
-                <template
-                  v-if="
-                    typeof mergeObservation.progress.choice
-                      ?.expectedSurvivorHasSecondFactor === 'boolean'
-                  "
-                  >{{
-                    mergeObservation.progress.choice
-                      .expectedSurvivorHasSecondFactor
-                      ? 'Yes'
-                      : 'No'
-                  }}</template
-                >
-                <HilosHiddenMark v-else />.
-                {{ HILOS_ACCOUNT_MERGE_SECOND_FACTOR_COPY.loser }}
-                <template
-                  v-if="
-                    typeof mergeObservation.progress.choice
-                      ?.expectedLoserHasSecondFactor === 'boolean'
-                  "
-                  >{{
-                    mergeObservation.progress.choice
-                      .expectedLoserHasSecondFactor
-                      ? 'Yes'
-                      : 'No'
-                  }}</template
-                >
-                <HilosHiddenMark v-else />.
-              </p>
-              <div
-                v-for="choice in observedProtectionChoices"
-                :key="choice.value"
-              >
-                <p class="mb-1">{{ choice.label }}</p>
-                <p>{{ choice.consequence }}</p>
-              </div>
-            </section>
-            <section v-if="mergeObservation.pendingParts.length > 0">
-              <h3 class="h6">{{ mergeCopy.parts }}</h3>
-              <ul>
-                <li
-                  v-for="part in mergeObservation.pendingParts"
-                  :key="part.key"
-                >
-                  {{ part.participant
-                  }}<template v-if="part.account !== null">
-                    · #{{ part.account }}</template
-                  >
-                </li>
-              </ul>
-            </section>
-            <section v-if="mergeObservation.waits.length > 0">
-              <h3 class="h6">{{ mergeCopy.waits }}</h3>
-              <ul>
-                <li v-for="wait in mergeObservation.waits" :key="wait.key">
-                  {{ wait.participant
-                  }}<template v-if="wait.account !== null">
-                    · #{{ wait.account }}</template
-                  >
-                </li>
-              </ul>
-            </section>
-          </template>
-        </template>
+        </HilosUserMergeObservation>
         <template v-else>
           <HilosActionError
             :action="mergeAction"

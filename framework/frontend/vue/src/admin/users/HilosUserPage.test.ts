@@ -722,8 +722,15 @@ describe('HilosUserPage Overview', () => {
     mounted.push(wrapper)
     await nextTick()
     const overview = wrapper.get('[data-id="hilos-user-detail"]')
+    const tabs = wrapper.get('nav[aria-label="User pages"]').element
+    const strip = wrapper.get('[data-id="hilos-user-merge"]').element
+    expect(tabs.compareDocumentPosition(strip)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    )
+    expect(strip.compareDocumentPosition(overview.element)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    )
     expect(overview.findAll('h2').map((heading) => heading.text())).toEqual([
-      'Account merge',
       'Profile',
       'Rights',
       'Access to the product',
@@ -757,7 +764,6 @@ describe('HilosUserPage Overview', () => {
         .findAll('section')
         .map((section) => section.attributes('data-id')),
     ).toEqual([
-      'hilos-user-merge',
       undefined,
       'hilos-user-rights',
       'hilos-user-access',
@@ -1081,9 +1087,8 @@ describe('HilosUserPage Overview', () => {
     await nextTick()
     expect(
       wrapper.findAll('[data-id="hilos-user-detail"] section'),
-    ).toHaveLength(4)
+    ).toHaveLength(3)
     expect(wrapper.findAll('h2').map((heading) => heading.text())).toEqual([
-      'Account merge',
       'Profile',
       'Rights',
       'Access to the product',
@@ -1186,7 +1191,6 @@ describe('HilosUserPage Overview', () => {
     expect(wrapper.findAll('[data-id="hilos-user-merged"]')).toHaveLength(1)
     expect(overview.findAll('button')).toHaveLength(0)
     expect(overview.findAll('h2').map((heading) => heading.text())).toEqual([
-      'Account merge',
       'Profile',
       'Chat participant',
     ])
@@ -4855,6 +4859,11 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     return (modalEl('hilos-user-merge-status')?.textContent ?? '').trim()
   }
 
+  async function openMerge(): Promise<void> {
+    modalEl('hilos-user-merge-view')!.click()
+    await settle()
+  }
+
   it('shows the first snapshot beside the summary, the profile slot and the erasure', async () => {
     const { context } = userContext()
     const page = context.scopes.page()!
@@ -4885,6 +4894,10 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     await settle()
 
     expect(statusText()).toBe('Preparing merge')
+    expect(lines('hilos-user-merge-part')).toEqual([])
+    expect(lines('hilos-user-merge-wait')).toEqual([])
+    expect(modalEl('modal')).toBeNull()
+    await openMerge()
     expect(lines('hilos-user-merge-part')).toEqual([
       'Prepare receiving account · #9',
     ])
@@ -4909,9 +4922,17 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
 
   it('follows preparing, wait, refusal and end on the same card', async () => {
     const { context, standingFrame } = userContext()
-    context.scopes.page()!.data.set(HILOS_USER_MERGE_SECTION, mergeWire())
     await mountCard(context)
+    const live = modalEl('hilos-user-merge-status-live')!
+    expect(live.getAttribute('role')).toBe('status')
+    expect(live.getAttribute('aria-live')).toBe('polite')
+    expect(live.textContent?.trim()).toBe('')
+    expect(modalEl('hilos-user-merge-view')).toBeNull()
+
+    standingFrame({ userId: 1, accountMerge: mergeWire() })
+    await settle()
     expect(statusText()).toBe('Preparing merge')
+    expect(live.textContent?.trim()).toBe('Preparing merge')
 
     standingFrame({
       userId: 1,
@@ -4936,9 +4957,17 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     })
     await settle()
     expect(statusText()).toBe('Merge refused')
-    expect(modalEl('hilos-user-merge-refusal')?.textContent).toContain(
-      reservedReason,
-    )
+    expect(modalEl('hilos-user-merge-status-live')).toBe(live)
+    expect(live.textContent?.trim()).toBe('Merge refused')
+    expect(document.body.textContent).not.toContain(reservedReason)
+    await openMerge()
+    expect(live.getAttribute('aria-live')).toBe('off')
+    expect(
+      modalEl('hilos-user-merge-operation-refusal')?.textContent,
+    ).toContain(reservedReason)
+    modalEl('hilos-user-merge-close')!.click()
+    await settle()
+    expect(live.getAttribute('aria-live')).toBe('polite')
 
     standingFrame({
       userId: 1,
@@ -4975,7 +5004,13 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     })
     await settle()
     expect(statusText()).toBe('Merge finished')
-    expect(statusText()).not.toBe('Merge completed')
+    expect(live.textContent?.trim()).toBe('Merge finished')
+
+    standingFrame({ userId: 1, accountMerge: null })
+    await settle()
+    expect(modalEl('hilos-user-merge-status')).toBeNull()
+    expect(modalEl('hilos-user-merge-view')).toBeNull()
+    expect(live.textContent?.trim()).toBe('')
   })
 
   it('shows the progress already in the new scopes, not the card just left', async () => {
@@ -4983,6 +5018,7 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     stale.context.scopes.page()!.data.set(HILOS_USER_MERGE_SECTION, mergeWire())
     await mountCard(stale.context)
     expect(statusText()).toBe('Preparing merge')
+    await openMerge()
     expect(lines('hilos-user-merge-part')).toEqual([
       'Prepare receiving account · #9',
     ])
@@ -5003,6 +5039,8 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     await mountCard(current.context)
 
     expect(statusText()).toBe('Merge in progress')
+    expect(modalEl('modal')).toBeNull()
+    await openMerge()
     expect(lines('hilos-user-merge-wait')).toEqual([
       'Transfer account data · #8',
     ])
@@ -5020,12 +5058,16 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
       }),
     )
     await mountCard(context)
-    expect(modalEl('hilos-user-merge-refusal')?.textContent).toContain(
-      reservedReason,
-    )
+    expect(document.body.textContent).not.toContain(reservedReason)
+    await openMerge()
+    expect(
+      modalEl('hilos-user-merge-operation-refusal')?.textContent,
+    ).toContain(reservedReason)
     expect(lines('hilos-user-merge-part')).toEqual([
       'Prepare receiving account · #9',
     ])
+    modalEl('hilos-user-merge-close')!.click()
+    await settle()
 
     standingFrame({
       userId: 1,
@@ -5052,16 +5094,20 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
     await settle()
 
     expect(statusText()).toBe('Merge refused')
+    expect(modalEl('hilos-user-merge-status-live')?.textContent?.trim()).toBe(
+      'Merge refused',
+    )
+    const section = modalEl('hilos-user-merge')?.textContent ?? ''
+    expect(section).not.toContain(reservedReason)
+    expect(section).not.toMatch(/#\d/)
+    expect(section).not.toContain('_hidden')
+    await openMerge()
     expect(lines('hilos-user-merge-part')).toEqual([
       'Prepare receiving account',
     ])
     expect(lines('hilos-user-merge-wait')).toEqual(['Prepare source account'])
-    const section = modalEl('hilos-user-merge')?.textContent ?? ''
-    expect(section).not.toContain(reservedReason)
-    expect(section).not.toContain('#0')
-    expect(section).not.toMatch(/#\d/)
-    expect(section).not.toContain('40')
-    expect(section).not.toContain('_hidden')
+    expect(modalEl('modal')?.textContent).not.toContain(reservedReason)
+    expect(modalEl('modal')?.textContent).not.toMatch(/#\d/)
     expect(sent.map((entry) => entry.action)).not.toContain('hilos_user_merge')
   })
 
@@ -5087,6 +5133,12 @@ describe('HilosUserPage account merge section (HIL-2006)', () => {
       accountMerge: progress,
     })
     await settle()
+    expect(statusText()).toBe('Merge in progress')
+    const mergeLive = modalEl('hilos-user-merge-status-live')!
+    expect(mergeLive.previousElementSibling?.textContent?.trim()).toBe(
+      'This account was merged into Bob (#9).',
+    )
+    await openMerge()
     expect(lines('hilos-user-merge-wait')).toEqual([
       'Prepare source account · #8',
     ])
@@ -6053,13 +6105,11 @@ describe('HilosUserPage merge observation', () => {
     expect(dialog.textContent).not.toContain('No.')
     world.access(true)
     await nextTick()
-    expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe('')
+    expect(modalEl('hilos-user-merge-status')).toBeNull()
     expect(dialog.textContent).toContain('Merge progress is unavailable.')
     world.update(mergeProgress())
     await nextTick()
-    expect(modalEl('hilos-user-merge')?.textContent).toContain(
-      'Transfer account data · #2',
-    )
+    expect(dialog.textContent).toContain('Transfer account data · #2')
     expect(dialog.textContent).toContain('The other account password')
     world.update(
       mergeProgress({
@@ -6082,7 +6132,7 @@ describe('HilosUserPage merge observation', () => {
     ['session first', true],
     ['page first', true],
   ] as const)(
-    'clears private card text and open refusal details with %s and observation %s',
+    'keeps the card status-only and clears open refusal details with %s and observation %s',
     async (order, observe) => {
       const reason =
         'The source account is reserved by another private operation.'
@@ -6093,35 +6143,35 @@ describe('HilosUserPage merge observation', () => {
       const world = setup(true, privateProgress)
       await mountPage(world.context)
       const dialog = observe ? await openObservation() : null
-      expect(modalEl('hilos-user-merge')?.textContent).toContain(
-        'Transfer account data · #2',
-      )
-      expect(modalEl('hilos-user-merge')?.textContent).toContain(
-        'Close source sessions · #2',
-      )
-      const refusalId = observe
-        ? 'hilos-user-merge-operation-refusal'
-        : 'hilos-user-merge-refusal'
-      modalEl(`${refusalId}-details`)!.click()
-      await flushPromises()
-      expect(modalEl(`${refusalId}-full`)?.textContent).toBe(reason)
+      const strip = modalEl('hilos-user-merge')!
+      const live = modalEl('hilos-user-merge-status-live')!
+      const refusalId = 'hilos-user-merge-operation-refusal'
+      expect(strip.textContent).not.toContain('Transfer account data')
+      expect(strip.textContent).not.toContain('Close source sessions')
+      expect(strip.textContent).not.toContain(reason)
+      expect(live.textContent?.trim()).toBe('Merge refused')
+      if (dialog !== null) {
+        expect(dialog.textContent).toContain('Transfer account data · #2')
+        expect(dialog.textContent).toContain('Close source sessions · #2')
+        modalEl(`${refusalId}-details`)!.click()
+        await flushPromises()
+        expect(modalEl(`${refusalId}-full`)?.textContent).toBe(reason)
+      }
       if (order === 'page first') {
         world.update(hiddenMergeProgress())
         await flushPromises()
       }
       world.access(false)
       await flushPromises()
-      expect(modalEl('hilos-user-merge')?.textContent).not.toContain('#2')
+      expect(strip.textContent).not.toContain('#2')
       expect(document.body.textContent).not.toContain(reason)
-      expect(modalEl('hilos-user-merge-refusal-details')).toBeNull()
-      expect(modalEl('hilos-user-merge-refusal-full')).toBeNull()
       expect(modalEl('hilos-user-merge-operation-refusal-details')).toBeNull()
       expect(modalEl('hilos-user-merge-operation-refusal-full')).toBeNull()
       expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(
         observe ? 1 : 0,
       )
       if (order === 'session first') {
-        expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe('')
+        expect(modalEl('hilos-user-merge-status')).toBeNull()
         expect(dialog?.textContent ?? '').not.toContain('#2')
         world.update(hiddenMergeProgress())
         await flushPromises()
@@ -6129,36 +6179,43 @@ describe('HilosUserPage merge observation', () => {
       expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe(
         'Merge finished',
       )
-      expect(modalEl('hilos-user-merge-part')?.textContent?.trim()).toBe(
-        'Transfer account data',
-      )
-      expect(modalEl('hilos-user-merge-wait')?.textContent?.trim()).toBe(
-        'Close source sessions',
-      )
+      expect(live.textContent?.trim()).toBe('Merge finished')
+      if (dialog !== null) {
+        expect(modalEl('hilos-user-merge-part')?.textContent?.trim()).toBe(
+          'Transfer account data',
+        )
+        expect(modalEl('hilos-user-merge-wait')?.textContent?.trim()).toBe(
+          'Close source sessions',
+        )
+      }
       world.access(true)
       await flushPromises()
-      expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe('')
+      expect(modalEl('hilos-user-merge-status')).toBeNull()
+      expect(live.textContent?.trim()).toBe('')
       expect(document.body.textContent).not.toContain(reason)
       world.update(privateProgress)
       await flushPromises()
-      expect(modalEl('hilos-user-merge')?.textContent).toContain(reason)
-      expect(modalEl('hilos-user-merge')?.textContent).toContain(
-        'Transfer account data · #2',
-      )
+      expect(live.textContent?.trim()).toBe('Merge refused')
+      expect(strip.textContent).not.toContain(reason)
+      if (dialog !== null) {
+        expect(dialog.textContent).toContain(reason)
+        expect(dialog.textContent).toContain('Transfer account data · #2')
+      }
       expect(modalEl(`${refusalId}-full`)).toBeNull()
       world.scopes.session.data.set('adminViewMode', false)
       world.access(false)
       await flushPromises()
-      expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe('')
+      expect(modalEl('hilos-user-merge-status')).toBeNull()
       expect(document.body.textContent).not.toContain(reason)
       expect(document.querySelector('[role="dialog"]')).toBeNull()
       world.update(privateProgress)
       world.access(true)
       await flushPromises()
-      expect(modalEl('hilos-user-merge-status')?.textContent?.trim()).toBe('')
+      expect(modalEl('hilos-user-merge-status')).toBeNull()
       world.update(privateProgress)
       await flushPromises()
-      expect(modalEl('hilos-user-merge')?.textContent).toContain(reason)
+      expect(live.textContent?.trim()).toBe('Merge refused')
+      expect(document.body.textContent).not.toContain(reason)
     },
   )
 
