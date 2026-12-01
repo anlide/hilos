@@ -27,7 +27,7 @@ vi.mock('../../core/src/uploads/hilosUploads.js', async () => {
   return {
     hilosUploads: createSignal<readonly HilosUpload[]>([]),
     uploadFile: vi.fn(() => 'upload-1'),
-    cancelUpload: vi.fn(),
+    discardUploads: vi.fn(),
   }
 })
 

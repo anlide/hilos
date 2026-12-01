@@ -586,13 +586,19 @@ final class UploadsAgentIntegrationTest extends TestCase
     public function testStartingDropsWhatAPredecessorLeft(): void
     {
         $this->declare(self::GUEST, 'u1', size: 10);
-        $path = $this->path($this->upload(self::GUEST, 'u1'));
+        $this->declare(self::SIGNED_IN, 'u2', size: 10);
+        $guestPath = $this->path($this->upload(self::GUEST, 'u1'));
+        $signedInPath = $this->path($this->upload(self::SIGNED_IN, 'u2'));
+        $this->frames();
+        Hilos::$rt->connectionsSource()?->remove(self::GUEST);
 
         $successor = new UploadsAgent();
         $successor->onStart();
 
         $this->assertCount(0, Hilos::$rt->hilosUploads);
-        $this->assertFileDoesNotExist($path);
+        $this->assertFileDoesNotExist($guestPath);
+        $this->assertFileDoesNotExist($signedInPath);
+        $this->assertSame([[self::SIGNED_IN, 'u2', null, null]], $this->frames());
     }
 
     /**

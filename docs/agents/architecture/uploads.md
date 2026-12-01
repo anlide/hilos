@@ -508,8 +508,8 @@ An upload goes with its file when:
   bounded sweep (a new pass begins at most once a second); a project with no
   connections collection skips this comparison;
 - it has not changed for `UPLOAD_TTL_SECONDS` (an hour) — frame `gone`;
-- the agent starts (a predecessor's uploads cannot continue) or stops (every
-  connection still here gets `gone`).
+- the agent starts (a predecessor's uploads cannot continue) or stops — either
+  way, every connection still here gets `gone`.
 
 ## Not Here
 

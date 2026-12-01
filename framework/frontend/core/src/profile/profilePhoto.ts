@@ -15,7 +15,7 @@ import {
   type Unsubscribe,
 } from '../state/signal.js'
 import {
-  cancelUpload,
+  discardUploads,
   hilosUploads,
   uploadFile,
 } from '../uploads/hilosUploads.js'
@@ -212,11 +212,7 @@ export function createHilosProfilePhotoFlow(
   function close(): void {
     round += 1
     if (uploadId !== null) {
-      try {
-        cancelUpload(uploadId)
-      } catch {
-        // The upload client already let this connection go.
-      }
+      discardUploads([uploadId])
       forgetUpload()
       awaiting = null
       was = null

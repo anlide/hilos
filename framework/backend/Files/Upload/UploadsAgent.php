@@ -191,10 +191,12 @@ final class UploadsAgent extends AbstractAgent
     private ?Generator $holdSweep = null;
 
     /**
-     * Creates the targets and drops whatever a predecessor left: its chunks will not continue.
+     * Creates the targets, drops whatever a predecessor left and tells each live connection
+     * that its upload is gone.
      *
      * @throws FeatureNotDeclaredException When a target adds a check needing a feature the project did not declare
      * @throws HilosException Whatever wiping the collection and its files raises
+     * @throws InvalidArgumentException When the state frame cannot be named
      * @throws NativeLogicException When the runtime item factory rejects an upload
      */
     public function onStart(): void
@@ -206,7 +208,7 @@ final class UploadsAgent extends AbstractAgent
         }
 
         $this->lastSweepAt = microtime(true);
-        Hilos::$rt->hilosUploads->actions->clearAllWithFiles();
+        $this->dropAllAndNotify();
     }
 
     /**
@@ -410,12 +412,7 @@ final class UploadsAgent extends AbstractAgent
      */
     public function onStop(): void
     {
-        $connections = Hilos::$rt->connectionsSource();
-        foreach (Hilos::$rt->hilosUploads->actions->clearAllWithFiles() as $upload) {
-            if ($connections === null || $connections->get($upload->acceptKey) !== null) {
-                $this->sendState($upload->acceptKey, UploadStateSignalData::gone($upload->clientUploadId));
-            }
-        }
+        $this->dropAllAndNotify();
 
         $this->receivedBytes = [];
         $this->writtenAt = [];
@@ -1034,6 +1031,23 @@ final class UploadsAgent extends AbstractAgent
     {
         $upload->actions->forgetWithFile();
         $this->forgetMemory($upload);
+    }
+
+    /**
+     * Drops every upload with its file and tells each connection still here that its upload is gone.
+     *
+     * @throws HilosException Whatever wiping the collection and its files raises
+     * @throws InvalidArgumentException When the state frame cannot be named
+     * @throws NativeLogicException When the runtime item factory rejects an upload
+     */
+    private function dropAllAndNotify(): void
+    {
+        $connections = Hilos::$rt->connectionsSource();
+        foreach (Hilos::$rt->hilosUploads->actions->clearAllWithFiles() as $upload) {
+            if ($connections === null || $connections->get($upload->acceptKey) !== null) {
+                $this->sendState($upload->acceptKey, UploadStateSignalData::gone($upload->clientUploadId));
+            }
+        }
     }
 
     /**

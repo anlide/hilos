@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
-import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import {
+  ActionError,
+  type ActionHandle,
+  type ActionLifecycle,
+  type ActionResult,
+} from '../../src/connection/actionLifecycle.js'
+import {
+  type ConnectionState,
+  type HilosConnection,
+} from '../../src/connection/HilosConnection.js'
 import {
   PROFILE_PHOTO_KIND,
   SIGNAL_MODERATION_CHECK,
@@ -8,6 +16,7 @@ import {
 import {
   createHilosProfilePhotoFlow,
   HILOS_PROFILE_PHOTO_COPY,
+  HILOS_PROFILE_PHOTO_UPLOAD_TARGET,
   PROFILE_PHOTO_REMOVE_ACTION,
   PROFILE_PHOTO_SET_ACTION,
 } from '../../src/profile/profilePhoto.js'
@@ -15,20 +24,46 @@ import {
   openHilosPhoto,
   renderHilosPhotoSquare,
 } from '../../src/profile/photoPick.js'
+import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
+import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { createSignal, type WritableSignal } from '../../src/state/signal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import {
+  bindUploads,
+  discardUploads,
   hilosUploads,
   uploadFile,
   type HilosUpload,
 } from '../../src/uploads/hilosUploads.js'
+import {
+  SIGNAL_UPLOAD_STATE,
+  UPLOAD_ACTION_CANCEL,
+  UPLOAD_ACTION_INIT,
+  UPLOAD_PHASE_UPLOADING,
+} from '../../src/uploads/uploadProtocol.js'
 
-vi.mock('../../src/uploads/hilosUploads.js', async () => {
+const uploadMockState = vi.hoisted(() => ({ useReal: false }))
+
+vi.mock('../../src/uploads/hilosUploads.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/uploads/hilosUploads.js')>()
   const { createSignal } = await import('../../src/state/signal.js')
+  const mockedUploads = createSignal<readonly HilosUpload[]>([])
   return {
-    hilosUploads: createSignal<readonly HilosUpload[]>([]),
-    uploadFile: vi.fn(() => 'upload-1'),
-    cancelUpload: vi.fn(),
+    ...actual,
+    hilosUploads: {
+      get: () =>
+        uploadMockState.useReal
+          ? actual.hilosUploads.get()
+          : mockedUploads.get(),
+      set: (next: readonly HilosUpload[]) => mockedUploads.set(next),
+    },
+    uploadFile: vi.fn((target: string, file: File) =>
+      uploadMockState.useReal ? actual.uploadFile(target, file) : 'upload-1',
+    ),
+    discardUploads: vi.fn((clientUploadIds: Iterable<string>) => {
+      if (uploadMockState.useReal) actual.discardUploads(clientUploadIds)
+    }),
   }
 })
 
@@ -40,8 +75,10 @@ vi.mock('../../src/profile/photoPick.js', () => ({
 const uploads = hilosUploads as WritableSignal<readonly HilosUpload[]>
 
 beforeEach(() => {
+  uploadMockState.useReal = false
   uploads.set([])
   vi.mocked(uploadFile).mockClear()
+  vi.mocked(discardUploads).mockClear()
   vi.mocked(openHilosPhoto).mockReset()
   vi.mocked(renderHilosPhotoSquare).mockReset()
   vi.mocked(openHilosPhoto).mockResolvedValue({
@@ -240,5 +277,147 @@ describe('profile photo flow', () => {
     })
     expect(flow.checking.get()).toBe(false)
     flow.dispose()
+  })
+
+  it('discards an unfinished upload on close so a refused cancel does not replay it on reconnect', async () => {
+    uploadMockState.useReal = true
+    const pending: Array<{
+      readonly action: string
+      readonly data: unknown
+      readonly resolve: () => void
+      readonly reject: (error: unknown) => void
+    }> = []
+    const actions = {
+      dispatch(action: string, data: unknown): ActionHandle {
+        let resolve!: () => void
+        let reject!: (error: unknown) => void
+        const done = new Promise<ActionResult>(
+          (resolvePromise, rejectPromise) => {
+            resolve = () => resolvePromise({})
+            reject = rejectPromise
+          },
+        )
+        pending.push({ action, data, resolve, reject })
+        return {
+          requestId: String(pending.length),
+          loading: createSignal(false),
+          done,
+        }
+      },
+    }
+    const listeners = new Map<string, Set<(payload: unknown) => void>>()
+    const connection = {
+      bufferedAmount: 0,
+      on(event: string, listener: (payload: unknown) => void): () => void {
+        const set = listeners.get(event) ?? new Set()
+        set.add(listener)
+        listeners.set(event, set)
+        return () => {
+          set.delete(listener)
+        }
+      },
+      send(): boolean {
+        return true
+      },
+      sendBinary(): boolean {
+        return true
+      },
+      state(state: ConnectionState): void {
+        for (const listener of [...(listeners.get('state') ?? [])]) {
+          listener(state)
+        }
+      },
+      signal(type: string, data: unknown = {}): void {
+        const signal = {
+          kind: 'project',
+          type,
+          data,
+          envelope: {},
+        } as unknown as ProjectSignal
+        for (const listener of [...(listeners.get('projectSignal') ?? [])]) {
+          listener(signal)
+        }
+      },
+    }
+
+    const releaseUploads = bindUploads(
+      connection as unknown as HilosConnection,
+      actions as unknown as ActionLifecycle,
+      createSignal<number | null>(1),
+    )
+    const flow = createHilosProfilePhotoFlow(
+      {
+        connection: connection as unknown as HilosConnection,
+        actions: actions as unknown as ActionLifecycle,
+        scopes: new ScopeManager(),
+      },
+      createSignal<string | null>(null),
+    )
+
+    try {
+      connection.signal(SIGNAL_TYPE_PAGE_RESPONSE)
+
+      flow.open()
+      await flow.pick(new File(['a'], 'first.png', { type: 'image/png' }))
+      await flow.save()
+
+      expect(pending).toHaveLength(1)
+      expect(pending[0]).toMatchObject({
+        action: UPLOAD_ACTION_INIT,
+        data: { target: HILOS_PROFILE_PHOTO_UPLOAD_TARGET },
+      })
+      const firstUploadId = (pending[0]?.data as { clientUploadId: string })
+        .clientUploadId
+
+      connection.signal(SIGNAL_UPLOAD_STATE, {
+        clientUploadId: firstUploadId,
+        phase: UPLOAD_PHASE_UPLOADING,
+        receivedBytes: 1,
+      })
+
+      flow.close()
+
+      expect(hilosUploads.get()).toEqual([])
+      expect(pending).toHaveLength(2)
+      expect(pending[1]).toMatchObject({
+        action: UPLOAD_ACTION_CANCEL,
+        data: { clientUploadId: firstUploadId },
+      })
+
+      pending[1]?.reject(
+        new ActionError(UPLOAD_ACTION_CANCEL, 'fail', 'Cancel refused.'),
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+
+      connection.state('reconnecting')
+      connection.signal(SIGNAL_TYPE_PAGE_RESPONSE)
+
+      expect(pending).toHaveLength(2)
+      expect(hilosUploads.get()).toEqual([])
+
+      flow.open()
+      await flow.pick(new File(['b'], 'second.png', { type: 'image/png' }))
+      await flow.save()
+
+      expect(pending).toHaveLength(3)
+      expect(pending[2]).toMatchObject({
+        action: UPLOAD_ACTION_INIT,
+        data: { target: HILOS_PROFILE_PHOTO_UPLOAD_TARGET },
+      })
+      const secondUploadId = (pending[2]?.data as { clientUploadId: string })
+        .clientUploadId
+      expect(secondUploadId).not.toBe(firstUploadId)
+      expect(hilosUploads.get()).toMatchObject([
+        {
+          clientUploadId: secondUploadId,
+          target: HILOS_PROFILE_PHOTO_UPLOAD_TARGET,
+        },
+      ])
+    } finally {
+      flow.dispose()
+      releaseUploads()
+      uploadMockState.useReal = false
+    }
   })
 })
