@@ -82,6 +82,7 @@ const THEME_SPECS = [
 const GEOMETRY_STANDS = [
   'demo/pmd/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/solar-system-model/tests/e2e/tests/modal-geometry.spec.ts',
+  'demo/online-testing/tests/e2e/tests/modal-geometry.spec.ts',
   'demo/pmd/tests/e2e/tests/popup-geometry.spec.ts',
   'demo/ecommerce-shop/tests/e2e/tests/popup-geometry.spec.ts',
   'demo/online-testing/tests/e2e/tests/popup-geometry.spec.ts',

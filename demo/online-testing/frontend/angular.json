@@ -177,6 +177,33 @@
             }
           }
         },
+        "build-modal-geometry": {
+          "builder": "@angular/build:application",
+          "options": {
+            "browser": "tests/modalGeometry/main.ts",
+            "index": "tests/modalGeometry/index.html",
+            "tsConfig": "tests/modalGeometry/tsconfig.json",
+            "outputPath": {
+              "base": "dist/__modal_geometry",
+              "browser": ""
+            },
+            "baseHref": "./",
+            "assets": [],
+            "styles": [
+              "node_modules/@hilos/angular/src/bootstrap.bidi.min.css",
+              "node_modules/bootstrap-icons/font/bootstrap-icons.css",
+              "node_modules/@hilos/angular/src/hilos-styles.scss"
+            ],
+            "preserveSymlinks": true,
+            "allowedCommonJsDependencies": ["@vue/reactivity"],
+            "aot": true,
+            "optimization": {
+              "scripts": true,
+              "styles": { "minify": true, "inlineCritical": false },
+              "fonts": true
+            }
+          }
+        },
         "serve": {
           "builder": "@angular/build:dev-server",
           "options": {

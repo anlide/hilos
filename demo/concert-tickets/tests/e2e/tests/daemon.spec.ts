@@ -1390,11 +1390,9 @@ test.describe('daemon node pages', () => {
           await expect(
             page.getByTestId('hilos-daemon-restart-policy'),
           ).toHaveCount(0)
-          // Angular keeps the fixed modal inside the page DOM. The browser's
-          // intersection respects its viewport containing block; the page's
-          // scrolling ancestors do not clip this layer or its controls.
+          // The fixed layer is proved on the modal geometry stand. These
+          // controls stay fully in the viewport.
           for (const target of [
-            modal,
             page.getByTestId('hilos-daemon-restart-cli'),
             page.getByTestId('hilos-daemon-restart-cancel'),
             page.getByTestId('hilos-daemon-restart-confirm'),

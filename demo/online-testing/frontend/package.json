@@ -12,6 +12,7 @@
     "test:table-geometry:build": "ng run demo-online-testing:build-table-geometry",
     "test:date-time-picker:build": "ng run demo-online-testing:build-date-time-picker",
     "test:popup-geometry:build": "ng run demo-online-testing:build-popup-geometry",
+    "test:modal-geometry:build": "ng run demo-online-testing:build-modal-geometry",
     "postbuild": "node -e \"require('fs').writeFileSync('dist/build-timestamp.txt', new Date().toISOString())\"",
     "precheck": "node ../../../framework/frontend/scripts/generate-license-inventory.mjs",
     "check": "node ../../../framework/frontend/scripts/check-app-routes.mjs src/app/pages/routes.ts && npm run check:types && npm run check:templates",
