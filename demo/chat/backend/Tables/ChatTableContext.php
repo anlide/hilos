@@ -32,6 +32,7 @@ use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableColumnsTable;
@@ -87,6 +88,7 @@ use Hilos\Tables\Users\HilosMergeCandidatesTable;
  * @property-read HilosCommunicationsChannelsTable $hilosCommunicationsChannels
  * @property-read HilosCommunicationsChannelFieldsTable $hilosCommunicationsChannelFields
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries
+ * @property-read HilosIntegrationsServiceKeysTable $hilosIntegrationsServiceKeys
  * @property-read HilosLogKeysTable $hilosLogKeys
  * @property-read HilosLogNodesTable $hilosLogNodes
  * @property-read HilosLogRotationsTable $hilosLogRotations
@@ -152,6 +154,7 @@ final class ChatTableContext extends TableContext
     public const string hilosCommunicationsChannels = HilosCommunicationsChannelsTable::TABLE;
     public const string hilosCommunicationsChannelFields = HilosCommunicationsChannelFieldsTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosIntegrationsServiceKeys = HilosIntegrationsServiceKeysTable::TABLE;
     public const string hilosLogKeys = HilosLogKeysTable::TABLE;
     public const string hilosLogNodes = HilosLogNodesTable::TABLE;
     public const string hilosLogRotations = HilosLogRotationsTable::TABLE;

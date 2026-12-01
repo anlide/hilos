@@ -58,6 +58,7 @@ use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelFrameP
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\RobloxGameServer\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\RobloxGameServer\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\DashboardPage;
 use Demo\RobloxGameServer\Pages\Hilos\AnalyticsPage;
@@ -180,6 +181,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
@@ -327,6 +329,7 @@ class Hilos extends HilosFacade
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfileSessionsPage::PAGE => ProfileSessionsPage::class,
@@ -537,6 +540,7 @@ class Hilos extends HilosFacade
         RobloxGameServerTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         RobloxGameServerTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         RobloxGameServerTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        RobloxGameServerTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         RobloxGameServerTableContext::hilosAnalyticsActions => HilosAnalyticsActionsTable::class,
         RobloxGameServerTableContext::hilosAnalyticsBrowserSessions => HilosAnalyticsBrowserSessionsTable::class,
         RobloxGameServerTableContext::hilosAnalyticsBrowserSessionList => HilosAnalyticsBrowserSessionListTable::class,
@@ -707,6 +711,9 @@ class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             RobloxGameServerTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            RobloxGameServerTableContext::hilosIntegrationsServiceKeys => [],
         ],
         ModerationPage::PAGE => [
             RobloxGameServerTableContext::hilosModerationKinds => [],

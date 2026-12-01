@@ -142,7 +142,7 @@ does not read its mirror or wait for `page_response`.
 
 Integrations is a Mode-1 section that the project activates. The framework owns
 the catalog to which the project contributes its service keys.
-It provides the Service keys table (not in the code yet — HIL-2442).
+It provides the Service keys table.
 It also owns the dialog and actions to set or replace a key (not in the code yet — HIL-2444).
 Reset has its own framework dialog and action (not in the code yet — HIL-2445).
 Sections that use a key point to its row in Integrations as each frontend

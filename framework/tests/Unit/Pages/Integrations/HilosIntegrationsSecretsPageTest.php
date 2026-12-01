@@ -1,0 +1,271 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Pages\Integrations;
+
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
+use Hilos\Core\Page\PageAccessLevel;
+use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageReach;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogProviderInterface;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ServiceKeyCatalogConstants;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use PHPUnit\Framework\TestCase;
+
+final class HilosIntegrationsSecretsPageTest extends TestCase
+{
+    private ?HilosDbContext $previousDb;
+    private ?EnvAccessor $previousEnv;
+    private ?SignalRouter $previousRouter;
+    private ?BrowserContext $previousBrowser;
+    /** @var class-string<Hilos> Facade bound before the test */
+    private string $previousFacade;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->previousDb = Hilos::$db;
+        $this->previousEnv = Hilos::$env;
+        $this->previousRouter = Hilos::$sr;
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousFacade = Hilos::appClass();
+        Hilos::$db = null;
+        Hilos::$env = null;
+        Hilos::$sr = new ServiceKeysTestRouter();
+        ServiceKeysPageTestHilos::initBrowser(new ServiceKeysTestBrowser(false));
+    }
+
+    protected function tearDown(): void
+    {
+        Hilos::$db = $this->previousDb;
+        Hilos::$env = $this->previousEnv;
+        Hilos::$sr = $this->previousRouter;
+        $this->previousFacade::initBrowser($this->previousBrowser);
+        if ($this->previousBrowser === null) {
+            Hilos::resetBrowser();
+        }
+        parent::tearDown();
+    }
+
+    public function testPageDeclaresRouteAdminAccessSubscriptionAndProviderReads(): void
+    {
+        self::assertSame('hilos_integrations_secrets', ServiceKeysTestPage::PAGE);
+        self::assertSame(PageReach::ROUTE, ServiceKeysTestPage::REACH);
+        self::assertSame(PageAccessLevel::ADMIN, ServiceKeysTestPage::ACCESS_LEVEL);
+        self::assertSame([
+            BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
+        ], ServiceKeysTestPage::BROWSER);
+        self::assertSame([HilosDbContext::oauthProviders], ServiceKeysTestPage::READS_DB);
+        self::assertSame([], ServiceKeysTestPage::ACTIONS);
+    }
+
+    public function testPageAnswerHasItsIdentitySharedIntegrationsHeadAndOrderedSectionOptions(): void
+    {
+        $response = $this->subscribe();
+        $data = $response->payload->data;
+
+        self::assertSame('hilos_integrations_secrets', $response->pageKey);
+        self::assertSame('Service keys', $data[PageCatalogConstants::WIRE_PAGE_LABEL]);
+        self::assertSame('Keys the project holds for outside services.', $data[PageCatalogConstants::WIRE_PAGE_LEAD]);
+        self::assertSame(HilosPageConstants::HILOS_INTEGRATIONS, $data[PageCatalogConstants::WIRE_PAGE_HEAD_OWNER]['page']);
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+            ['page' => HilosPageConstants::HILOS_INTEGRATIONS, 'label' => 'Integrations'],
+        ], $data[PageCatalogConstants::WIRE_PAGE_BREADCRUMB]);
+        self::assertSame([
+            ['page' => HilosPageConstants::HILOS_INTEGRATIONS, 'label' => 'Overview'],
+            ['page' => 'hilos_integrations_secrets', 'label' => 'Service keys'],
+        ], $data[PageCatalogConstants::WIRE_PAGE_TABS]);
+
+        self::assertSame(['sections' => [
+            ['value' => HilosPageConstants::HILOS_SETTINGS, 'label' => 'Settings'],
+            ['value' => ServiceKeysPageTestCatalog::SECTION, 'label' => 'Project mail'],
+            ['value' => HilosPageConstants::HILOS_BACKUP, 'label' => 'Backups'],
+            ['value' => 'none', 'label' => 'Outside sections'],
+        ]], $data['integrationsServiceKeys']);
+    }
+
+    public function testOutsideSectionsIsOmittedWhenAllRowsHaveASection(): void
+    {
+        LinkedServiceKeysPageTestHilos::initBrowser(new ServiceKeysTestBrowser(false));
+
+        self::assertSame(['sections' => [
+            ['value' => HilosPageConstants::HILOS_SETTINGS, 'label' => 'Settings'],
+            ['value' => ServiceKeysPageTestCatalog::SECTION, 'label' => 'Project mail'],
+            ['value' => HilosPageConstants::HILOS_BACKUP, 'label' => 'Backups'],
+        ]], $this->subscribe()->payload->data['integrationsServiceKeys']);
+    }
+
+    public function testViewerReceivesTheSameSectionOptions(): void
+    {
+        $admin = $this->subscribe()->payload->data['integrationsServiceKeys'];
+
+        ServiceKeysPageTestHilos::initBrowser(new ServiceKeysTestBrowser(true));
+
+        self::assertSame($admin, $this->subscribe()->payload->data['integrationsServiceKeys']);
+    }
+
+    /** @return PageResponseSignalData First page response sent through the real subscription path */
+    private function subscribe(): PageResponseSignalData
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('integrations-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        (new ServiceKeysTestPage($agent))->onSubscribe('service-keys-reader', new PageRouteParams([]));
+
+        $frame = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frame->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
+        self::assertSame('service-keys-reader', $frame->data->targetAcceptKey);
+        self::assertInstanceOf(PageResponseSignalData::class, $frame->data->data);
+
+        return $frame->data->data;
+    }
+}
+
+abstract class LinkedServiceKeysPageTestHilos extends Hilos
+{
+    public const array PAGES = [
+        HilosPageConstants::HILOS_INTEGRATIONS => ServiceKeysTestOverviewPage::class,
+        ServiceKeysTestPage::PAGE => ServiceKeysTestPage::class,
+        HilosPageConstants::HILOS_SETTINGS => ServiceKeysTestPage::class,
+        HilosPageConstants::HILOS_BACKUP => ServiceKeysTestPage::class,
+        ServiceKeysPageTestCatalog::CHILD => ServiceKeysTestPage::class,
+    ];
+
+    protected const string PAGE_CATALOG = ServiceKeysPageTestCatalog::class;
+    protected const string SERVICE_KEY_CATALOG = LinkedServiceKeysTestCatalog::class;
+}
+
+abstract class ServiceKeysPageTestHilos extends LinkedServiceKeysPageTestHilos
+{
+    protected const string SERVICE_KEY_CATALOG = ServiceKeysTestCatalog::class;
+}
+
+final class ServiceKeysTestPage extends AbstractHilosIntegrationsSecretsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class ServiceKeysTestOverviewPage extends AbstractHilosIntegrationsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class ServiceKeysTestRouter extends SignalRouter
+{
+    /** @return class-string<Hilos> Facade bound for this subscription */
+    protected function hilosClass(): string
+    {
+        return Hilos::appClass();
+    }
+}
+
+final class ServiceKeysTestBrowser extends IdentityTestBrowser
+{
+    public function __construct(private readonly bool $viewer)
+    {
+        parent::__construct(1, !$viewer);
+    }
+
+    /**
+     * @param PageAccessLevel $level Access level of the subscribed page
+     * @param string $acceptKey Connection receiving the response
+     * @return bool Whether the subscription is viewed in admin view mode
+     */
+    public function isAdminViewModeViewer(PageAccessLevel $level, string $acceptKey): bool
+    {
+        return $this->viewer;
+    }
+}
+
+final class ServiceKeysPageTestCatalog implements PageCatalogProviderInterface
+{
+    public const string SECTION = 'project_mail';
+    public const string CHILD = 'project_mail_delivery';
+
+    /** @return array<string, array{label: string, lead: string, parent: string}> Project section and its child */
+    public static function pages(): array
+    {
+        return [
+            self::SECTION => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Project mail',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Mail sent by the project.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            ],
+            self::CHILD => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Delivery',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Outgoing mail delivery.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => self::SECTION,
+            ],
+        ];
+    }
+
+    /** @return list<array{title: string, description: string, items: list<string>}> Empty dashboard section list */
+    public static function dashboardSections(): array
+    {
+        return [];
+    }
+}
+
+class LinkedServiceKeysTestCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, array<string, string>> Keys linked to sections in fixture order */
+    public static function getCatalog(): array
+    {
+        return [
+            EnvConstants::MAIL_SMTP_USERNAME->name => self::entry('SMTP user name', HilosPageConstants::HILOS_SETTINGS),
+            EnvConstants::MAIL_SMTP_PASSWORD->name => self::entry('SMTP password', ServiceKeysPageTestCatalog::CHILD),
+            EnvConstants::LLM_EXTERNAL_API_KEY->name => self::entry('Model key', HilosPageConstants::HILOS_SETTINGS),
+            EnvConstants::BACKUP_SHIP_SSH_KEY->name => self::entry('Off-site copy SSH key', HilosPageConstants::HILOS_BACKUP),
+        ];
+    }
+
+    /**
+     * @param string $label Key label
+     * @param string $page Linked catalog page
+     * @return array<string, string> Service key declaration
+     */
+    private static function entry(string $label, string $page): array
+    {
+        return [
+            ServiceKeyCatalogConstants::ENTRY_LABEL => $label,
+            ServiceKeyCatalogConstants::ENTRY_SERVICE => 'Fixture service',
+            ServiceKeyCatalogConstants::ENTRY_PAGE => $page,
+        ];
+    }
+}
+
+final class ServiceKeysTestCatalog extends LinkedServiceKeysTestCatalog
+{
+    /** @return array<string, array<string, string>> Catalog with an unlinked key before the linked keys */
+    public static function getCatalog(): array
+    {
+        return [
+            EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name => [
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Watchdog SMTP password',
+                ServiceKeyCatalogConstants::ENTRY_SERVICE => 'Watchdog alert mail',
+            ],
+        ] + parent::getCatalog();
+    }
+}

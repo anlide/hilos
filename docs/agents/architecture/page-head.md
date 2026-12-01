@@ -23,10 +23,9 @@ with all five tabs served by Vue Chat and Binance, React Tasks and Ecommerce
 Shop, and Angular Polls and OnlineTesting. The context-bound Angular pages mount
 through project wrappers. Integrations uses the shared section head in Vue
 (`binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`) through the
-framework catalog's opt-in. Only Overview is served, so the tab row stays
-hidden until Service keys is served (HIL-2442). Other unadopted owners move in
-their own redraws after
-HIL-1606 has merged. Analytics Person is also opted into the shared head by Chat
+framework catalog's opt-in, with Overview and Service keys both served in the
+tab row. Other unadopted owners move in their own redraws after HIL-1606 has
+merged. Analytics Person is also opted into the shared head by Chat
 and Binance in Vue, Tasks, ecommerce-shop and Solar System Model in React, and
 Polls and OnlineTesting in Angular. The pages supply the permitted name and
 avatar plus a blank circular loading visual. This is separate from the User Overview adoption

@@ -23,6 +23,7 @@ import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
 import * as integrations from '../../src/admin/integrations/index.js'
 import * as integrationsOverview from '../../src/admin/integrations/hilosIntegrationsOverview.js'
+import * as integrationsServiceKeys from '../../src/admin/integrations/hilosIntegrationsServiceKeys.js'
 import * as legal from '../../src/admin/legal/index.js'
 import * as legalOverview from '../../src/admin/legal/hilosLegalOverview.js'
 import * as legalModel from '../../src/admin/legal/hilosLegal.js'
@@ -521,11 +522,26 @@ const daemonClockValues = [
 ]
 const daemonClockTypes = ['HilosDaemonNodeClock']
 /** Approved Integrations exports; keep the base graph unchanged. */
-const integrationsValues = [
+const integrationsOverviewValues = [
   'INTEGRATIONS_OVERVIEW_DATA',
   'createHilosIntegrationsOverview',
   'hilosServiceKeysTile',
   'integrationsOverviewSchema',
+]
+const integrationsServiceKeysValues = [
+  'HILOS_INTEGRATIONS_SERVICE_KEYS_COPY',
+  'INTEGRATIONS_SERVICE_KEYS_DATA',
+  'INTEGRATIONS_SERVICE_KEYS_TABLE',
+  'INTEGRATIONS_SERVICE_KEY_SLOT',
+  'SERVICE_KEY_FILTER_SECTION',
+  'SERVICE_KEY_FILTER_SOURCE',
+  'SERVICE_KEY_LABEL_FIELD',
+  'SERVICE_KEY_SECTION_NONE',
+  'SERVICE_KEY_SERVICE_FIELD',
+  'SERVICE_KEY_SOURCE_FIELD',
+  'createHilosIntegrationsServiceKeysTable',
+  'integrationsServiceKeysDataSchema',
+  'serviceKeyRowSchema',
 ]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
@@ -980,19 +996,26 @@ describe('core public entries', () => {
     })
   })
 
-  it('exports the Integrations overview only from the lazy Integrations section', () => {
+  it('exports the overview and Service keys table only from the lazy Integrations section', () => {
     expect(Object.keys(integrations).sort()).toEqual(
-      [...integrationsValues].sort(),
+      [...integrationsOverviewValues, ...integrationsServiceKeysValues].sort(),
     )
-    for (const name of integrationsValues) {
-      expect(base, name).not.toHaveProperty(name)
-      expect((integrations as Record<string, unknown>)[name], name).toBe(
-        (integrationsOverview as Record<string, unknown>)[name],
-      )
+    for (const [names, owner] of [
+      [integrationsOverviewValues, integrationsOverview],
+      [integrationsServiceKeysValues, integrationsServiceKeys],
+    ] as const) {
+      for (const name of names) {
+        expect(base, name).not.toHaveProperty(name)
+        expect((integrations as Record<string, unknown>)[name], name).toBe(
+          (owner as Record<string, unknown>)[name],
+        )
+      }
     }
     expectTypeOf<integrations.HilosIntegrationsOverview>().toEqualTypeOf<integrationsOverview.HilosIntegrationsOverview>()
     expectTypeOf<integrations.HilosIntegrationsOverviewContext>().toEqualTypeOf<integrationsOverview.HilosIntegrationsOverviewContext>()
     expectTypeOf<integrations.HilosServiceKeysTile>().toEqualTypeOf<integrationsOverview.HilosServiceKeysTile>()
+    expectTypeOf<integrations.HilosIntegrationsServiceKeysContext>().toEqualTypeOf<integrationsServiceKeys.HilosIntegrationsServiceKeysContext>()
+    expectTypeOf<integrations.HilosServiceKeyRow>().toEqualTypeOf<integrationsServiceKeys.HilosServiceKeyRow>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {

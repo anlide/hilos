@@ -882,10 +882,21 @@ catalog provider that extends the framework's entries with
 `SERVICE_KEY_CATALOG` on the project's Hilos facade.
 Mount `HilosIntegrationsPage` from `@hilos/vue/admin/integrations` through a
 thin wrapper with `:context="{ scopes }"` under `HilosPages.INTEGRATIONS`,
-outside the context-free default admin view map. `binance-btc-tracker`,
-`chat`, `pmd` and `roblox-game-server` register the page; `hilos-website` does
-not. React is not built yet (not in the code yet — HIL-2448). Angular is not
-built yet (not in the code yet — HIL-2449).
+outside the context-free default admin view map.
+
+For the Service keys tab, register a thin
+`IntegrationsSecretsPage extends Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage`
+in `Hilos::PAGES` with the project's index agent as `SUBSCRIPTION_AGENT_TYPE`.
+Declare `hilosIntegrationsServiceKeys` in the project's `TableContext`, map it
+to `Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable::class` in
+`Hilos::TABLES`, and bind it with `[]` under `IntegrationsSecretsPage::PAGE`
+in `Hilos::PAGE_TABLES`. Mount `HilosIntegrationsSecretsPage` from
+`@hilos/vue/admin/integrations` through a thin wrapper with
+`:context="{ scopes, connection }"` under `HilosPages.INTEGRATIONS_SECRETS`.
+
+`binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server` register both
+pages in Vue. React mounts the section (not in the code yet — HIL-2448).
+Angular mounts the section (not in the code yet — HIL-2449).
 For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)

@@ -77,7 +77,7 @@ keys when that section is built.
 
 Never send the stored or resolved value to a browser, even in part. This applies
 to every screen, table row and socket reply. Integrations shows whether the
-key is set and where it comes from (not in the code yet — HIL-2442).
+key is set and where it comes from.
 
 Keep service key values in env or the key owner's storage.
 Declare the env variable a key rests on as `sensitive` in the environment
@@ -212,10 +212,14 @@ Integrations is a framework-owned section with an Overview in
 [Mode 1](admin-features.md). There is no `Hilos::FEATURES` line. The dashboard
 card comes from the page catalog, and Overview shows the Service keys tile.
 
-The Service keys tab redraws its table when an administrator sets, replaces or
-resets a key on any node (not in the code yet — HIL-2442). The Connectors tab
-belongs to HIL-209. Daemon continues to show the whole environment of each
-node, including the masked entries for service keys.
+OAuth client secrets stored through Security are the only keys with a
+**Set here** source in the read-only Service keys table today. When an
+administrator sets, replaces or resets a secret on any node, the provider
+row change redraws its Service keys row. The future **Changed** column will
+show when and by whom a key changed using the R5 change log.
+
+The Connectors tab belongs to HIL-209. Daemon continues to show the whole
+environment of each node, including the masked entries for service keys.
 
 ## Anti-Patterns
 

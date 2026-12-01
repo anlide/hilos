@@ -101,6 +101,28 @@ final class PageCatalogResolver
     }
 
     /**
+     * @param string $page Page key
+     * @return ?string Ancestor directly below the dashboard, including the page itself when it is such a section
+     */
+    public static function topSection(string $page): ?string
+    {
+        $catalog = self::catalog();
+        $key = $page;
+        while (isset($catalog[$key])) {
+            $parent = $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT] ?? null;
+            if ($parent === HilosPageConstants::HILOS_DASHBOARD) {
+                return $key;
+            }
+            if ($parent === null) {
+                break;
+            }
+            $key = $parent;
+        }
+
+        return null;
+    }
+
+    /**
      * Resolves ownership before a facade is bound. Adoption never changes entity boundaries.
      *
      * @param string $page Page key

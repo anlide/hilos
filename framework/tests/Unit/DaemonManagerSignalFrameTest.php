@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -15,11 +18,13 @@ use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowRefusedSignalData;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
@@ -28,8 +33,12 @@ use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Status\DTO\StatusFilesChangedSignalData;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTableRow;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 
@@ -223,6 +232,79 @@ final class DaemonManagerSignalFrameTest extends TestCase
         }
         self::assertSame([], $restored->signal->data->data->payload->windows['empty'][TableWindowDescriptorDTO::FILTER]);
         self::assertInstanceOf(stdClass::class, $payload->windows['empty'][TableWindowDescriptorDTO::FILTER]);
+    }
+
+    /** @return iterable<string, array{string, SignalDataInterface}> Addressed browser frames carrying service key rows */
+    public static function serviceKeyRowFrames(): iterable
+    {
+        $page = HilosPageConstants::HILOS_INTEGRATIONS_SECRETS;
+        $table = HilosIntegrationsServiceKeysTable::TABLE;
+        $rows = [
+            'empty map' => self::serviceKeyWireRow('smtp', []),
+            'provider map' => self::serviceKeyWireRow('google', ['providerId' => 'google']),
+            'numeric map' => self::serviceKeyWireRow('numeric', ['0' => 'first', '1' => 'second']),
+            'list' => self::serviceKeyWireRow('list', []),
+            'missing field' => self::serviceKeyWireRow('missing', []),
+        ];
+        $rows['list'][PagePayload::slots][HilosIntegrationsServiceKeysTable::ROW_SLOT]
+            [HilosIntegrationsServiceKeysTableRow::sectionParams] = ['first'];
+        unset($rows['missing field'][PagePayload::slots][HilosIntegrationsServiceKeysTable::ROW_SLOT]
+            [HilosIntegrationsServiceKeysTableRow::sectionParams]);
+        $window = new TableWindowSignalData($page, $table, array_values($rows), count($rows), true, 20, rowsBefore: 0);
+
+        yield 'page response with flat filter' => [SignalTypeConstants::PAGE_RESPONSE, new PageResponseSignalData(
+            $page,
+            new PagePayload(windows: [$table => [
+                ...array_diff_key($window->toArray(), [TableWindowSignalData::page => true, TableWindowSignalData::tableKey => true]),
+                TableWindowDescriptorDTO::SORT => [],
+                TableWindowDescriptorDTO::FILTER => [HilosIntegrationsServiceKeysTable::FILTER_SOURCE => ServiceKeySource::ENV->value],
+            ]]),
+        )];
+        yield 'table window' => [SignalTypeConstants::TABLE_WINDOW, $window];
+        foreach ($rows as $shape => $row) {
+            yield "viewport delta with $shape" => [
+                SignalTypeConstants::TABLE_VIEWPORT_DELTA,
+                TableViewportDeltaDTO::rowUpdated($page, $table, $row[PagePayload::rowKey], $row),
+            ];
+        }
+        yield 'viewport delta without a row' => [
+            SignalTypeConstants::TABLE_VIEWPORT_DELTA,
+            TableViewportDeltaDTO::rowRemoved($page, $table, 'smtp', TableViewportDeltaDTO::REASON_DELETED),
+        ];
+    }
+
+    /**
+     * Compare the browser JSON so empty objects, numeric maps, lists and omitted members remain distinct.
+     *
+     * @param string $name Browser frame type
+     * @param SignalDataInterface $payload Typed browser frame before transport
+     */
+    #[DataProvider('serviceKeyRowFrames')]
+    public function testServiceKeyRowsKeepTheirShapeAcrossTransports(string $name, SignalDataInterface $payload): void
+    {
+        $acceptKey = 'ak';
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::WORKER),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName($name),
+            new WebSocketSignalData($payload, targetAcceptKey: $acceptKey),
+        );
+        $manager = new DaemonManagerSignalFrameTestManager();
+        $expected = $manager->encodeFrame($signal);
+        self::assertIsString($expected);
+
+        $worker = WorkerDTO::factoryWorkerDTO(new WorkerAgentMessageDTO(null, $signal)->toJson());
+        self::assertInstanceOf(WorkerAgentMessageDTO::class, $worker);
+        self::assertSame($expected, $manager->encodeFrame($worker->signal), 'After worker IPC');
+
+        $json = new PeerClientSignalDTO('node-a', 'node-b', $acceptKey, $worker->signal)->toJson();
+        $peer = PeerDTO::fromWire($json);
+        self::assertInstanceOf(PeerClientSignalDTO::class, $peer);
+        self::assertSame($expected, $manager->encodeFrame($peer->signal), 'After peer JSON decoding');
+
+        $peer = PeerDTO::fromWireData(json_decode($json, true, flags: JSON_THROW_ON_ERROR), $json);
+        self::assertInstanceOf(PeerClientSignalDTO::class, $peer);
+        self::assertSame($expected, $manager->encodeFrame($peer->signal), 'After decoded peer frame hydration');
     }
 
     /**
@@ -440,6 +522,31 @@ final class DaemonManagerSignalFrameTest extends TestCase
             self::assertNull($manager->encodeFrame($signal));
         }
         self::assertSame('', $this->written());
+    }
+
+    /**
+     * @param string $code Service key row identifier
+     * @param array<string, string> $sectionParams Parameters carried by the link
+     * @return array{rowKey: string, slots: array<string, mixed>, staleSources: list<string>} Browser row
+     */
+    private static function serviceKeyWireRow(string $code, array $sectionParams): array
+    {
+        $row = new HilosIntegrationsServiceKeysTableRow(
+            code: $code,
+            label: $code,
+            service: 'Example service',
+            sectionPage: $sectionParams === [] ? null : HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER,
+            sectionParams: $sectionParams,
+            sectionLabel: $sectionParams === [] ? null : 'Provider',
+            section: $sectionParams === [] ? HilosIntegrationsServiceKeysTable::SECTION_NONE : HilosPageConstants::HILOS_SECURITY,
+            source: ServiceKeySource::ENV->value,
+        );
+
+        return [
+            PagePayload::rowKey => $row->getRowKey(),
+            PagePayload::slots => [HilosIntegrationsServiceKeysTable::ROW_SLOT => $row->toArray()],
+            PagePayload::staleSources => [HilosIntegrationsServiceKeysTable::ROW_SLOT],
+        ];
     }
 
     /**

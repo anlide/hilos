@@ -1286,7 +1286,7 @@ final class PeerLink extends AbstractClient
                 if (!is_array($data)) {
                     throw new PeerTransportException('Peer frame is not a JSON object');
                 }
-                $frame = PeerDTO::fromWireData($data);
+                $frame = PeerDTO::fromWireData($data, $message);
                 $envelope = $this->incomingEnvelope($frame, $data, $message);
                 if ($envelope === null) {
                     $this->handleFrame($frame);

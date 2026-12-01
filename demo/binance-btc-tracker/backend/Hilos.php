@@ -55,6 +55,7 @@ use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelFrame
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\BinanceBtcTracker\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\DashboardPage;
 use Demo\BinanceBtcTracker\Pages\Hilos\AnalyticsPage;
@@ -189,6 +190,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
@@ -347,6 +349,7 @@ class Hilos extends HilosFacade
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -539,6 +542,7 @@ class Hilos extends HilosFacade
         BinanceBtcTrackerTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         BinanceBtcTrackerTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         BinanceBtcTrackerTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        BinanceBtcTrackerTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         BinanceBtcTrackerTableContext::hilosI18nLanguageNames => HilosI18nLanguageNamesTable::class,
         BinanceBtcTrackerTableContext::hilosI18nCountryNames => HilosI18nCountryNamesTable::class,
         BinanceBtcTrackerTableContext::hilosI18nLanguageLocales => HilosI18nLanguageLocalesTable::class,
@@ -718,6 +722,9 @@ class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             BinanceBtcTrackerTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            BinanceBtcTrackerTableContext::hilosIntegrationsServiceKeys => [],
         ],
         LanguagesListPage::PAGE => [
             BinanceBtcTrackerTableContext::hilosI18nLanguages => [],

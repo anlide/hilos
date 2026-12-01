@@ -205,6 +205,7 @@ use Demo\Chat\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityImpersonationPage;
 use Demo\Chat\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Chat\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Chat\Pages\Hilos\Security\SecuritySignInMethodsPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityPage;
 use Demo\Chat\Pages\Hilos\ProfileSecurityPage;
@@ -301,6 +302,7 @@ use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
@@ -525,6 +527,7 @@ final class Hilos extends HilosFacade
         SecuritySignInMethodsPage::PAGE => SecuritySignInMethodsPage::class,
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         BillingPage::PAGE => BillingPage::class,
         BillingProviderPage::PAGE => BillingProviderPage::class,
         BillingPaymentsPage::PAGE => BillingPaymentsPage::class,
@@ -763,6 +766,7 @@ final class Hilos extends HilosFacade
         ChatTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         ChatTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         ChatTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        ChatTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         ChatTableContext::hilosLogKeys => HilosLogKeysTable::class,
         ChatTableContext::hilosLogNodes => HilosLogNodesTable::class,
         ChatTableContext::hilosLogRotations => HilosLogRotationsTable::class,
@@ -1023,6 +1027,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             ChatTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            ChatTableContext::hilosIntegrationsServiceKeys => [],
         ],
         SecurityOAuthPage::PAGE => [
             ChatTableContext::hilosSecurityOauthRedirect => [],

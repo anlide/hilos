@@ -37,7 +37,7 @@ final class HilosPageCatalogTest extends TestCase
      * catalog is a name and a lead an administrator will read, so it arrives by somebody writing
      * it down here as well.
      */
-    private const int CATALOG_ENTRIES = 119;
+    private const int CATALOG_ENTRIES = 120;
 
     /** Number of dashboard sections: the six admin groups from the design system mockup. */
     private const int TRANSFERRED_SECTIONS = 6;
@@ -205,6 +205,16 @@ final class HilosPageCatalogTest extends TestCase
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Integrations',
             PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
         ], HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_INTEGRATIONS]);
+    }
+
+    public function testServiceKeysIsAnIntegrationsChildWithNoSeparateHead(): void
+    {
+        self::assertSame([
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Service keys',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Keys the project holds for outside services.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_INTEGRATIONS,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Service keys',
+        ], HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_INTEGRATIONS_SECRETS]);
     }
 
     public function testDocumentOwnsItsThreeTabsBelowDocumentsWithoutGlobalHeadAdoption(): void

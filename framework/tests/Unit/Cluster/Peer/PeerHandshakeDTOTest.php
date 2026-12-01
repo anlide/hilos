@@ -215,7 +215,7 @@ final class PeerHandshakeDTOTest extends TestCase
     {
         $welcome = new PeerWelcomeDTO(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, session: PeerTestSession::fresh());
         $this->expectException(PeerTransportException::class);
-        PeerDTO::fromWireData([...$welcome->toArray(), 'session' => $session]);
+        PeerDTO::fromWire(json_encode([...$welcome->toArray(), 'session' => $session], JSON_THROW_ON_ERROR));
     }
 
     public function testHandshakeRefusesMissingSessionField(): void
@@ -224,7 +224,7 @@ final class PeerHandshakeDTOTest extends TestCase
             $payload = new $type(1, 'a', 'A', NodeRole::Master, [], [], PeerTestStart::SAME, session: PeerTestSession::fresh())->toArray();
             unset($payload['session']);
             try {
-                PeerDTO::fromWireData($payload);
+                PeerDTO::fromWire(json_encode($payload, JSON_THROW_ON_ERROR));
                 self::fail('A handshake must carry its session field');
             } catch (PeerTransportException $failure) {
                 self::assertStringContainsString('session', $failure->getMessage());

@@ -435,6 +435,12 @@ final class HilosPageCatalog
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Integrations',
             PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
         ],
+        HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => [
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Service keys',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Keys the project holds for outside services.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_INTEGRATIONS,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Service keys',
+        ],
         HilosPageConstants::HILOS_BILLING => [
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Billing',
             PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Payment providers, payments, and refunds.',

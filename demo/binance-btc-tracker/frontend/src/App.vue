@@ -271,6 +271,11 @@ const pages: Record<string, PageView<Component>> = {
       (m) => m.default,
     ),
   ),
+  [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/IntegrationsSecrets.vue').then(
+      (m) => m.default,
+    ),
+  ),
   [HilosPages.PROFILE]: Profile,
   [HilosPages.PROFILE_DATA]: ProfileData,
   [HilosPages.PROFILE_NOTIFICATIONS]: ProfileNotifications,

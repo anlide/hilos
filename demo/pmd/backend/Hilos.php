@@ -64,6 +64,7 @@ use Demo\Pmd\Pages\Hilos\ProfileSessionsPage;
 use Demo\Pmd\Pages\Hilos\ProfileSignInPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityImpersonationPage;
 use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityPage;
@@ -126,6 +127,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Security\HilosSecurityImpersonationTable;
@@ -196,6 +198,7 @@ class Hilos extends HilosFacade
         SecurityTwoFactorPage::PAGE => SecurityTwoFactorPage::class,
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
         IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
     ];
 
     public const array GROUPS = [
@@ -312,6 +315,7 @@ class Hilos extends HilosFacade
         PmdTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         PmdTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         PmdTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        PmdTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         PmdTableContext::hilosSecurityOauthProviders => HilosSecurityOAuthProvidersTable::class,
         PmdTableContext::hilosSecurityOauthProviderFields => HilosSecurityOAuthProviderFieldsTable::class,
         PmdTableContext::hilosSecurityOauthRedirect => HilosSecurityOAuthRedirectTable::class,
@@ -418,6 +422,9 @@ class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             PmdTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            PmdTableContext::hilosIntegrationsServiceKeys => [],
         ],
         UsersPage::PAGE => [
             PmdTableContext::hilosUsers => [],

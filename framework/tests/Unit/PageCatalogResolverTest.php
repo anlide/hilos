@@ -40,6 +40,7 @@ require_once __DIR__ . '/../../../demo/chat/backend/Constants/PageConstants.php'
 require_once __DIR__ . '/../../../demo/chat/backend/Database/Pages/PageCatalog.php';
 require_once __DIR__ . '/../../../demo/binance-btc-tracker/backend/Database/Pages/PageCatalog.php';
 require_once __DIR__ . '/../../../demo/tasks/backend/Database/Pages/PageCatalog.php';
+require_once __DIR__ . '/../../../demo/ecommerce-shop/backend/Constants/PageConstants.php';
 require_once __DIR__ . '/../../../demo/ecommerce-shop/backend/Database/Pages/PageCatalog.php';
 require_once __DIR__ . '/../../../demo/polls/backend/Database/Pages/PageCatalog.php';
 require_once __DIR__ . '/../../../demo/online-testing/backend/Database/Pages/PageCatalog.php';
@@ -741,6 +742,23 @@ final class PageCatalogResolverTest extends TestCase
                 PageCatalogConstants::WIRE_CRUMB_PAGE,
             ),
         );
+    }
+
+    public function testTopSectionWalksThroughEntityOwnersToTheDashboard(): void
+    {
+        PageCatalogResolverTestHilos::initBrowser();
+
+        foreach ([
+            HilosPageConstants::HILOS_SETTINGS => HilosPageConstants::HILOS_SETTINGS,
+            HilosPageConstants::HILOS_COMMUNICATIONS_CHANNEL_CONFIGURATION => HilosPageConstants::HILOS_COMMUNICATIONS,
+            HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER => HilosPageConstants::HILOS_SECURITY,
+            PageCatalogResolverTestCatalog::MODERATION_QUEUE => PageCatalogResolverTestCatalog::MODERATION,
+            HilosPageConstants::HILOS_DASHBOARD => null,
+            HilosPageConstants::HILOS_PROFILE_SIGN_IN => null,
+            HilosPageConstants::HILOS_SUPERFANS => null,
+        ] as $page => $section) {
+            self::assertSame($section, PageCatalogResolver::topSection($page), $page);
+        }
     }
 
     /**

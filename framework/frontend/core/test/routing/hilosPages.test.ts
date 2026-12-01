@@ -622,6 +622,29 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
   })
 
+  it('addresses Integrations Service keys without parameters and tracks its unbuilt views', () => {
+    const page = HilosPages.INTEGRATIONS_SECRETS
+    const path = '/hilos/integrations/secrets'
+    const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
+    const php = readFileSync(
+      new URL(
+        '../../../../backend/Constants/HilosPageConstants.php',
+        import.meta.url,
+      ),
+      'utf8',
+    )
+
+    expect(page).toBe('hilos_integrations_secrets')
+    expect(php).toContain(`HILOS_INTEGRATIONS_SECRETS = '${page}';`)
+    expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({ path, admin: true })
+    expect(resolveHilosPath(page)).toBe(path)
+    expect(router.match(path)).toEqual({ page, params: {}, admin: true })
+    expect(router.match(`${path}/extra`).page).toBeNull()
+    expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
+    expect(hilosUnbuiltPages('react').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
+  })
+
   it('registers Subscribers with the Vue, React and Angular views built', () => {
     const page = HilosPages.STATUS_SUBSCRIBERS
     const path = '/hilos/status/subscribers'

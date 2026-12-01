@@ -575,8 +575,11 @@ export {
 
 export {
   INTEGRATIONS_PATH,
+  SERVICE_KEYS_PATH,
+  expectServiceKeySource,
   openIntegrationsFromDashboard,
   readServiceKeysTile,
+  serviceKeyRow,
 } from './integrations.js'
 
 export {

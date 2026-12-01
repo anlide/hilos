@@ -8,6 +8,7 @@ use Hilos\BaseDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Placement\PlacementRefusal;
+use Hilos\Socket\Transport\BrowserSignalJsonShape;
 
 /**
  * Thin envelope base for every framed message on the peer channel.
@@ -94,7 +95,8 @@ abstract class PeerDTO extends BaseDTO
     }
 
     /**
-     * Parses a newline-delimited JSON peer frame into its concrete DTO.
+     * Parses a newline-delimited JSON peer frame into its concrete DTO, preserving
+     * route parameter maps in addressed Service keys rows.
      *
      * @param string $json One JSON frame from the peer channel
      * @return self Parsed frame
@@ -107,18 +109,23 @@ abstract class PeerDTO extends BaseDTO
             throw new PeerTransportException('Peer frame is not a JSON object');
         }
 
-        return self::fromWireData($data);
+        return self::fromWireData($data, $json);
     }
 
     /**
-     * @param array<string, mixed> $data Decoded peer frame
+     * @param array<string, mixed> $data Associatively decoded peer frame
+     * @param string $json Original JSON of the same frame, used to recover object/list shapes
      * @return self Parsed frame
      * @throws PeerTransportException When the type is unknown or its payload is malformed
      */
-    public static function fromWireData(array $data): self
+    public static function fromWireData(array $data, string $json): self
     {
         $typeValue = $data[self::TYPE] ?? null;
         $type = is_string($typeValue) ? $typeValue : null;
+
+        if ($type === PeerClientSignalDTO::MESSAGE_TYPE) {
+            $data = BrowserSignalJsonShape::restore($data, $json, PeerClientSignalDTO::FIELD_SIGNAL);
+        }
 
         return match ($type) {
             PeerHelloDTO::MESSAGE_TYPE => PeerHelloDTO::fromArray($data),

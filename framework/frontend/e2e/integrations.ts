@@ -1,8 +1,13 @@
 // Shared Integrations checks. Navigation and the scenario stay in the spec.
-import type { Expect, Page } from '@playwright/test'
+import type { Expect, Locator, Page } from '@playwright/test'
+
+import { ROW_PREFIX } from './table.js'
 
 /** Address of the Integrations section. */
 export const INTEGRATIONS_PATH = '/hilos/integrations'
+
+/** Address of the Service keys tab. */
+export const SERVICE_KEYS_PATH = '/hilos/integrations/secrets'
 
 /**
  * An integer as the region writes it. Grouping marks are not digits, and the
@@ -80,4 +85,33 @@ export async function readServiceKeysTile(
     )
   }
   return counts
+}
+
+/**
+ * Locate a Service keys row by its catalog code.
+ *
+ * @param page The Service keys page.
+ * @param code The key's catalog code.
+ */
+export function serviceKeyRow(page: Page, code: string): Locator {
+  return page.getByTestId(`${ROW_PREFIX}${code}`)
+}
+
+/**
+ * Wait for a Service keys row to show its expected value source.
+ *
+ * @param expect The spec's expect.
+ * @param page The Service keys page.
+ * @param code The key's catalog code.
+ * @param source The visible source label.
+ */
+export async function expectServiceKeySource(
+  expect: Expect,
+  page: Page,
+  code: string,
+  source: 'Set here' | 'From env' | 'Not set',
+): Promise<void> {
+  await expect(
+    serviceKeyRow(page, code).getByTestId('integrations-service-key-source'),
+  ).toHaveText(source)
 }

@@ -15,6 +15,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Security\HilosSecurityImpersonationTable;
@@ -42,6 +43,7 @@ use Hilos\Tables\Users\HilosMergeCandidatesTable;
  * @property-read HilosCommunicationsChannelsTable $hilosCommunicationsChannels Registered table
  * @property-read HilosCommunicationsChannelFieldsTable $hilosCommunicationsChannelFields Registered table
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries Registered table
+ * @property-read HilosIntegrationsServiceKeysTable $hilosIntegrationsServiceKeys Registered table
  * @property-read HilosSecurityOAuthProvidersTable $hilosSecurityOauthProviders Registered table
  * @property-read HilosSecurityOAuthProviderFieldsTable $hilosSecurityOauthProviderFields Registered table
  * @property-read HilosSecurityOAuthRedirectTable $hilosSecurityOauthRedirect Registered table
@@ -65,6 +67,7 @@ final class PmdTableContext extends TableContext
     public const string hilosCommunicationsChannels = HilosCommunicationsChannelsTable::TABLE;
     public const string hilosCommunicationsChannelFields = HilosCommunicationsChannelFieldsTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosIntegrationsServiceKeys = HilosIntegrationsServiceKeysTable::TABLE;
     public const string hilosSecurityOauthProviders = HilosSecurityOAuthProvidersTable::TABLE;
     public const string hilosSecurityOauthProviderFields = HilosSecurityOAuthProviderFieldsTable::TABLE;
     public const string hilosSecurityOauthRedirect = HilosSecurityOAuthRedirectTable::TABLE;

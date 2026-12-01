@@ -134,6 +134,7 @@ export const HilosPages = {
   SECURITY_SIGN_IN_METHODS: 'hilos_security_sign_in_methods',
   SECURITY_IMPERSONATION: 'hilos_security_impersonation',
   INTEGRATIONS: 'hilos_integrations',
+  INTEGRATIONS_SECRETS: 'hilos_integrations_secrets',
   LEGAL: 'hilos_legal',
   LEGAL_DOCUMENTS: 'hilos_legal_documents',
   LEGAL_DOCUMENT: 'hilos_legal_document',
@@ -546,6 +547,10 @@ export const HILOS_ROUTE_DECLARATIONS: Record<
     path: '/hilos/integrations',
     admin: true,
     icon: 'bi-puzzle',
+  },
+  [HilosPages.INTEGRATIONS_SECRETS]: {
+    path: '/hilos/integrations/secrets',
+    admin: true,
   },
   [HilosPages.LEGAL]: {
     path: '/hilos/legal',

@@ -38,7 +38,7 @@ final class PeerSessionWireTest extends TestCase
 
         $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
         self::assertNull(PeerSessionWire::envelopeOf($data, $line));
-        $frame = PeerDTO::fromWireData($data);
+        $frame = PeerDTO::fromWireData($data, $line);
         self::assertInstanceOf(PeerSessionAckDTO::class, $frame);
         self::assertSame(7, $frame->acknowledged);
     }

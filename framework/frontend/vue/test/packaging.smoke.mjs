@@ -104,16 +104,17 @@ const typeFixture = join(packageDir, 'test/__packaging_types__.ts')
 const typeSource = `
   import { HilosProfileHead, HilosTableText } from '@hilos/vue/base'
   import { HilosStatusPage, HilosStatusComponentsPage, HilosStatusIncidentModal, HilosStatusSubscribersPage, HilosStatusRemoveSubscriberModal, HilosStatusWorksPage, HilosStatusWorkModal, HilosStatusCancelWorkModal } from '@hilos/vue/admin/status'
-  import { HilosIntegrationsPage } from '@hilos/vue/admin/integrations'
+  import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/vue/admin/integrations'
   import { HilosStatusPage as PublicStatusPage } from '@hilos/vue/status'
   import type { ActionLifecycle, HilosConnection, HilosProfileHeadStore, HilosProfilePageContext } from '@hilos/core/base'
   import { HilosModerationPage, HilosModerationKindRulesPage } from '@hilos/vue/admin/moderation'
   import type { HilosStatusContext, HilosStatusIncidentController, HilosStatusSubscribersContext, HilosStatusSubscriberController, HilosStatusWorksContext, HilosStatusWorksState, HilosStatusWorkCreate, HilosStatusWorkEdit, HilosStatusWorkCancel } from '@hilos/core/admin/status'
-  import type { HilosIntegrationsOverview, HilosIntegrationsOverviewContext } from '@hilos/core/admin/integrations'
+  import type { HilosIntegrationsOverview, HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
   import type { HilosModerationContext, HilosModerationRulesContext } from '@hilos/core/admin/moderation'
   import type { Hideable } from '@hilos/core/base'
   type StatusProps = InstanceType<typeof HilosStatusPage>['$props']
   type IntegrationsProps = InstanceType<typeof HilosIntegrationsPage>['$props']
+  type SecretsProps = InstanceType<typeof HilosIntegrationsSecretsPage>['$props']
   type ComponentsProps = InstanceType<typeof HilosStatusComponentsPage>['$props']
   type ModalProps = InstanceType<typeof HilosStatusIncidentModal>['$props']
   type SubscribersProps = InstanceType<typeof HilosStatusSubscribersPage>['$props']
@@ -146,8 +147,10 @@ const typeSource = `
   const exactValue: Same<Props['value'], Hideable<string>> = true
   const statusContext: Same<StatusProps['context'], HilosStatusContext> = true
   const integrationsContext: Same<IntegrationsProps['context'], HilosIntegrationsOverviewContext> = true
+  const secretsContext: Same<SecretsProps['context'], HilosIntegrationsServiceKeysContext> = true
   declare const integrationsOverview: HilosIntegrationsOverview
   void integrationsContext
+  void secretsContext
   void integrationsOverview
   const componentsContext: Same<ComponentsProps['context'], HilosStatusContext> = true
   const moderationContext: Same<ModerationProps['context'], HilosModerationContext> = true
