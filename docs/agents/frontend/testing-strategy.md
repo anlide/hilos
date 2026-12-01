@@ -682,7 +682,7 @@ polls (Angular) → online-testing (Angular).
 | Legal | polls: legal-admin, legal-reconsent, legal-terms, legal-consent | polls | HIL-1325 |
 | Data and privacy | polls: data-export, privacy-erase, impersonation-settings | polls | HIL-1325 |
 | Languages and countries — each kit | the i18n-* areas across binance-btc-tracker, file-gallery-manager and preferans; Preferans and File Gallery Manager carry the six transferred lifecycle specs | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular) | HIL-1504 |
-| Language choice — the guest's header menu and window on each kit; the profile row, the tab's language across tabs, sessions, sign-in, sign-up and a language address once | binance-btc-tracker: i18n-language-menu, i18n-language-choice, i18n-language-off, i18n-example-installation; file-gallery-manager: i18n-language-menu; preferans: i18n-language-menu; online-testing: i18n-connection-country | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular), online-testing (Angular) | HIL-2319 |
+| Language choice — the guest's header menu and window on each kit; the profile row, the tab's language across tabs, sessions, sign-in, sign-up and a language address once | binance-btc-tracker: i18n-language-menu, i18n-language-choice, i18n-language-off; file-gallery-manager: i18n-language-menu; preferans: i18n-language-menu; online-testing: i18n-connection-country | binance-btc-tracker (Vue), file-gallery-manager (React), preferans (Angular), online-testing (Angular) | HIL-2319 |
 
 tasks switched on Ways to sign in (`/profile/sign-in`) to carry them (HIL-1324);
 polls switched on Ways to sign in, Sessions and Agreements of the profile, and its

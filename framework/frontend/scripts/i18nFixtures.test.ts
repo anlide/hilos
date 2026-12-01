@@ -492,92 +492,188 @@ it('keeps scopes independent even when tests overlap', async () => {
 })
 
 it('creates roots before dependents and tears down in reverse order', async () => {
+  const langIds: Record<string, number> = Object.fromEntries(
+    I18N_EXAMPLE_INSTALLATION.languages.map((l, i) => [l.code, 10 + i]),
+  )
+  const countryIds: Record<string, number> = Object.fromEntries(
+    I18N_EXAMPLE_INSTALLATION.countries
+      .filter((c) => c.own)
+      .map((c, i) => [c.code, 20 + i]),
+  )
+  const localeIds: Record<string, number> = Object.fromEntries(
+    I18N_EXAMPLE_INSTALLATION.locales
+      .filter((l) => 'manual' in l && l.manual)
+      .map((l, i) => [l.code, 30 + i]),
+  )
+
   const events: string[] = []
+  let inTeardown = false
+
+  const createLanguageCalls: unknown[] = []
   vi.spyOn(commands, 'createLanguage').mockImplementation(async (options) => {
+    createLanguageCalls.push(options)
     events.push(`create:language:${options.code}`)
-    return { id: 10, code: options.code, enabled: options.enabled ?? false }
+    return {
+      id: langIds[options.code],
+      code: options.code,
+      enabled: options.enabled ?? false,
+    }
   })
+
+  const createCountryCalls: unknown[] = []
   vi.spyOn(commands, 'createCountry').mockImplementation(async (options) => {
+    createCountryCalls.push(options)
     events.push(`create:country:${options.code}`)
-    return { id: 20, code: options.code, enabled: options.enabled ?? false }
+    return {
+      id: countryIds[options.code],
+      code: options.code,
+      enabled: options.enabled ?? false,
+    }
   })
+
+  const createLocaleCalls: unknown[] = []
   vi.spyOn(commands, 'createLocale').mockImplementation(async (options) => {
+    createLocaleCalls.push(options)
     const code = options.countryId ? 'ru-KZ' : 'de'
     events.push(`create:locale:${code}`)
-    return { id: 30, code, enabled: options.enabled ?? false }
+    return {
+      id: localeIds[code],
+      code,
+      enabled: options.enabled ?? false,
+    }
   })
+
+  const switchLocaleOnCalls: string[] = []
   vi.spyOn(commands, 'switchLocaleOn').mockImplementation(async (code) => {
+    switchLocaleOnCalls.push(code)
     events.push(`switch:locale:${code}`)
   })
+
   vi.mocked(commands.clearLocale).mockImplementation(async (code) => {
-    events.push(`clear:locale:${code}`)
+    events.push(
+      inTeardown ? `teardown:locale:${code}` : `reserve-clear:locale:${code}`,
+    )
     return { code }
   })
   vi.mocked(commands.clearCountry).mockImplementation(async (code) => {
-    events.push(`clear:country:${code}`)
+    events.push(
+      inTeardown ? `teardown:country:${code}` : `reserve-clear:country:${code}`,
+    )
     return { code }
   })
   vi.mocked(commands.clearLanguage).mockImplementation(async (code) => {
-    events.push(`clear:language:${code}`)
+    events.push(
+      inTeardown
+        ? `teardown:language:${code}`
+        : `reserve-clear:language:${code}`,
+    )
     return { code }
   })
 
   await i18nFixtures({}, async (scope) => {
     await scope.exampleInstallation()
+    inTeardown = true
   })
 
-  const creationEvents = events.filter(
-    (e) => e.startsWith('create:') || e.startsWith('switch:'),
+  expect(createLanguageCalls).toEqual(
+    I18N_EXAMPLE_INSTALLATION.languages.map((l) => ({
+      code: l.code,
+      nativeName: l.nativeName,
+      enabled: l.enabled,
+    })),
   )
-  expect(creationEvents).toEqual([
-    'create:language:ru',
-    'create:language:de',
-    'create:language:pt',
-    'create:language:uk',
-    'create:country:by',
-    'create:country:kz',
-    'create:locale:de',
-    'switch:locale:de-AT',
-    'switch:locale:de-DE',
-    'switch:locale:ru',
-    'switch:locale:ru-BY',
-    'switch:locale:ru-RU',
-    'switch:locale:ru-UA',
-    'create:locale:ru-KZ',
-    'switch:locale:pt',
-    'switch:locale:pt-BR',
-    'switch:locale:pt-PT',
-    'switch:locale:en-GB',
-    'switch:locale:en-US',
-  ])
 
-  const teardownEvents = events.filter((e) => e.startsWith('clear:'))
-  const finalTeardowns = teardownEvents.slice(2)
-  expect(finalTeardowns).toEqual([
-    'clear:locale:pt-PT',
-    'clear:locale:pt-BR',
-    'clear:locale:pt',
-    'clear:locale:ru-KZ',
-    'clear:locale:ru-UA',
-    'clear:locale:ru-RU',
-    'clear:locale:ru-BY',
-    'clear:locale:ru',
-    'clear:locale:de-DE',
-    'clear:locale:de-AT',
-    'clear:locale:de',
-    'clear:locale:en-US',
-    'clear:locale:en-GB',
-    'clear:country:kz',
-    'clear:country:by',
-    'clear:language:uk',
-    'clear:language:pt',
-    'clear:language:de',
-    'clear:language:ru',
-  ])
+  expect(createCountryCalls).toEqual(
+    I18N_EXAMPLE_INSTALLATION.countries
+      .filter((c) => c.own)
+      .map((c) => ({
+        code: c.code,
+        currencySymbol: c.currencySymbol,
+        currencyCode: c.currencyCode,
+        enabled: c.enabled,
+      })),
+  )
+
+  expect(createLocaleCalls).toEqual(
+    I18N_EXAMPLE_INSTALLATION.locales
+      .filter((l) => 'manual' in l && l.manual)
+      .map((l) => {
+        const [langCode, countryPart] = l.code.split('-')
+        return {
+          languageId: langIds[langCode],
+          countryId: countryPart ? countryIds[countryPart.toLowerCase()] : null,
+          enabled: l.enabled,
+        }
+      }),
+  )
+
+  expect(switchLocaleOnCalls).toEqual(
+    I18N_EXAMPLE_INSTALLATION.locales
+      .filter((l) => !('manual' in l && l.manual) && l.enabled)
+      .map((l) => l.code),
+  )
+
+  const expectedSetup: string[] = []
+  for (const lang of I18N_EXAMPLE_INSTALLATION.languages) {
+    expectedSetup.push(`create:language:${lang.code}`)
+  }
+  for (const country of I18N_EXAMPLE_INSTALLATION.countries) {
+    if (country.own) {
+      expectedSetup.push(`create:country:${country.code}`)
+    }
+  }
+  for (const loc of I18N_EXAMPLE_INSTALLATION.locales) {
+    if ('manual' in loc && loc.manual) {
+      expectedSetup.push(`create:locale:${loc.code}`)
+    } else {
+      if ('reserved' in loc && loc.reserved) {
+        expectedSetup.push(`reserve-clear:locale:${loc.code}`)
+      }
+      if (loc.enabled) {
+        expectedSetup.push(`switch:locale:${loc.code}`)
+      }
+    }
+  }
+
+  const expectedTeardown: string[] = []
+  for (const lang of I18N_EXAMPLE_INSTALLATION.languages) {
+    expectedTeardown.push(`teardown:language:${lang.code}`)
+  }
+  for (const country of I18N_EXAMPLE_INSTALLATION.countries) {
+    if (country.own) {
+      expectedTeardown.push(`teardown:country:${country.code}`)
+    }
+  }
+  for (const loc of I18N_EXAMPLE_INSTALLATION.locales) {
+    if ('manual' in loc && loc.manual) {
+      expectedTeardown.push(`teardown:locale:${loc.code}`)
+    } else {
+      if ('reserved' in loc && loc.reserved) {
+        expectedTeardown.push(`teardown:locale:${loc.code}`)
+      }
+      if (loc.enabled && !('reserved' in loc && loc.reserved)) {
+        expectedTeardown.push(`teardown:locale:${loc.code}`)
+      }
+    }
+  }
+  expectedTeardown.reverse()
+
+  const setupEvents = events.filter(
+    (e) =>
+      e.startsWith('create:') ||
+      e.startsWith('switch:') ||
+      e.startsWith('reserve-clear:'),
+  )
+  const teardownEvents = events.filter((e) => e.startsWith('teardown:'))
+
+  expect(setupEvents).toEqual(expectedSetup)
+  expect(teardownEvents).toEqual(expectedTeardown)
 })
 
 it('reserves en-GB and en-US before switching them on', async () => {
   const events: string[] = []
+  let inTeardown = false
+
   vi.spyOn(commands, 'createLanguage').mockResolvedValue({
     id: 1,
     code: 'ru',
@@ -594,7 +690,7 @@ it('reserves en-GB and en-US before switching them on', async () => {
     enabled: true,
   })
   vi.mocked(commands.clearLocale).mockImplementation(async (code) => {
-    events.push(`clear:${code}`)
+    events.push(inTeardown ? `teardown:${code}` : `clear:${code}`)
     return { code }
   })
   vi.spyOn(commands, 'switchLocaleOn').mockImplementation(async (code) => {
@@ -603,19 +699,26 @@ it('reserves en-GB and en-US before switching them on', async () => {
 
   const scope = createI18nFixtureScope()
   await scope.exampleInstallation()
+  inTeardown = true
+  await scope.cleanup()
 
-  const enGbClearIndex = events.indexOf('clear:en-GB')
-  const enGbSwitchIndex = events.indexOf('switch:en-GB')
-  const enUsClearIndex = events.indexOf('clear:en-US')
-  const enUsSwitchIndex = events.indexOf('switch:en-US')
+  const reservedLocales = I18N_EXAMPLE_INSTALLATION.locales.filter(
+    (l) => 'reserved' in l && l.reserved,
+  )
 
-  expect(enGbClearIndex).toBeGreaterThanOrEqual(0)
-  expect(enGbSwitchIndex).toBeGreaterThanOrEqual(0)
-  expect(enGbClearIndex).toBeLessThan(enGbSwitchIndex)
+  for (const loc of reservedLocales) {
+    const clearIndex = events.indexOf(`clear:${loc.code}`)
+    const switchIndex = events.indexOf(`switch:${loc.code}`)
+    const teardownIndex = events.indexOf(`teardown:${loc.code}`)
 
-  expect(enUsClearIndex).toBeGreaterThanOrEqual(0)
-  expect(enUsSwitchIndex).toBeGreaterThanOrEqual(0)
-  expect(enUsClearIndex).toBeLessThan(enUsSwitchIndex)
+    expect(clearIndex).toBeGreaterThanOrEqual(0)
+    expect(switchIndex).toBeGreaterThanOrEqual(0)
+    expect(clearIndex).toBeLessThan(switchIndex)
+    expect(teardownIndex).toBeGreaterThan(switchIndex)
+
+    expect(events.filter((e) => e === `clear:${loc.code}`)).toHaveLength(1)
+    expect(events.filter((e) => e === `teardown:${loc.code}`)).toHaveLength(1)
+  }
 })
 
 it('cleans only successful setup and does not claim failed row when installation refuses', async () => {
@@ -640,7 +743,12 @@ it('cleans only successful setup and does not claim failed row when installation
 
   expect(commands.clearCountry).toHaveBeenCalledExactlyOnceWith('by')
   expect(commands.clearCountry).not.toHaveBeenCalledWith('kz')
-  expect(commands.clearLanguage).toHaveBeenCalledTimes(4)
+  expect(commands.clearLanguage).toHaveBeenCalledTimes(
+    I18N_EXAMPLE_INSTALLATION.languages.length,
+  )
+  for (const lang of I18N_EXAMPLE_INSTALLATION.languages) {
+    expect(commands.clearLanguage).toHaveBeenCalledWith(lang.code)
+  }
   expect(commands.clearLocale).not.toHaveBeenCalled()
 })
 
@@ -648,46 +756,48 @@ it('returns committed rows by code with example locales', async () => {
   const langRows: Record<
     string,
     { id: number; code: string; enabled: boolean }
-  > = {
-    ru: { id: 101, code: 'ru', enabled: true },
-    de: { id: 102, code: 'de', enabled: true },
-    pt: { id: 103, code: 'pt', enabled: true },
-    uk: { id: 104, code: 'uk', enabled: false },
-  }
+  > = Object.fromEntries(
+    I18N_EXAMPLE_INSTALLATION.languages.map((l, i) => [
+      l.code,
+      { id: 101 + i, code: l.code, enabled: l.enabled },
+    ]),
+  )
   const countryRows: Record<
     string,
     { id: number; code: string; enabled: boolean }
-  > = {
-    by: { id: 201, code: 'by', enabled: false },
-    kz: { id: 202, code: 'kz', enabled: false },
-  }
+  > = Object.fromEntries(
+    I18N_EXAMPLE_INSTALLATION.countries
+      .filter((c) => c.own)
+      .map((c, i) => [
+        c.code,
+        { id: 201 + i, code: c.code, enabled: c.enabled },
+      ]),
+  )
+
   vi.spyOn(commands, 'createLanguage').mockImplementation(
     async (options) => langRows[options.code],
   )
   vi.spyOn(commands, 'createCountry').mockImplementation(
     async (options) => countryRows[options.code],
   )
-  vi.spyOn(commands, 'createLocale').mockImplementation(async (options) => ({
-    id: 301,
-    code: options.countryId ? 'ru-KZ' : 'de',
-    enabled: options.enabled ?? false,
-  }))
+  vi.spyOn(commands, 'createLocale').mockImplementation(async (options) => {
+    if (options.countryId === null) {
+      expect(options.languageId).toBe(langRows.de.id)
+    } else {
+      expect(options.languageId).toBe(langRows.ru.id)
+      expect(options.countryId).toBe(countryRows.kz.id)
+    }
+    const code = options.countryId ? 'ru-KZ' : 'de'
+    return { id: 301, code, enabled: options.enabled ?? false }
+  })
   vi.spyOn(commands, 'switchLocaleOn').mockResolvedValue()
 
   const scope = createI18nFixtureScope()
   const installation = await scope.exampleInstallation()
 
   expect(installation).toEqual({
-    languages: {
-      ru: langRows.ru,
-      de: langRows.de,
-      pt: langRows.pt,
-      uk: langRows.uk,
-    },
-    countries: {
-      by: countryRows.by,
-      kz: countryRows.kz,
-    },
+    languages: langRows,
+    countries: countryRows,
     locales: I18N_EXAMPLE_INSTALLATION.locales,
   })
 })
