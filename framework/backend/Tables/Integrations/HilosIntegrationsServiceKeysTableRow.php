@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tables\Integrations;
 
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\Row\AbstractTableRow;
 
 /**
@@ -19,6 +20,7 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
     public const string sectionLabel = 'sectionLabel';
     public const string section = 'section';
     public const string source = 'source';
+    public const string settable = 'settable';
 
     /**
      * @param string $code Stable row key
@@ -29,6 +31,7 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
      * @param ?string $sectionLabel Link caption for that page
      * @param string $section Top-level section key or the outside-sections filter value
      * @param string $source Effective configuration source
+     * @param bool $settable Whether the key owner offers a write
      */
     public function __construct(
         public string $code,
@@ -39,6 +42,7 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
         public ?string $sectionLabel,
         public string $section,
         public string $source,
+        public bool $settable,
     ) {
     }
 
@@ -66,12 +70,14 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
             self::sectionLabel => $this->sectionLabel,
             self::section => $this->section,
             self::source => $this->source,
+            self::settable => $this->settable,
         ];
     }
 
     /**
      * @param array<string, mixed> $data Service key row payload
      * @return static Reconstructed row
+     * @throws InvalidFormatException When the settable flag is missing or invalid
      */
     public static function fromArray(array $data): static
     {
@@ -84,6 +90,7 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
             sectionLabel: $data[self::sectionLabel],
             section: $data[self::section],
             source: $data[self::source],
+            settable: self::requireBool($data, self::settable),
         );
     }
 }

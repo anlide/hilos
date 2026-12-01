@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
   integrationsServiceKeysDataSchema,
   serviceKeyRowSchema,
 } from '../../../src/admin/integrations/index.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
-import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../src/protocol/constants.js'
+import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import {
+  SIGNAL_TYPE_ACTION,
+  SIGNAL_TYPE_ACTION_SUCCESS,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+} from '../../../src/protocol/constants.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import {
@@ -24,6 +30,7 @@ const mailKey = {
   sectionLabel: null,
   section: 'none',
   source: 'env',
+  settable: false,
 }
 const providerKey = {
   code: 'GOOGLE_CLIENT_SECRET',
@@ -34,6 +41,7 @@ const providerKey = {
   sectionLabel: 'Google',
   section: HilosPages.SECURITY,
   source: 'here',
+  settable: true,
 }
 const sectionData = {
   sections: [
@@ -53,6 +61,9 @@ describe('Integrations Service keys wire data', () => {
 
   it.each([
     ['an extra display field', { ...mailKey, serviceLabel: 'Mail' }],
+    ['a secret value', { ...providerKey, value: 'sample' }],
+    ['no settable flag', { ...mailKey, settable: undefined }],
+    ['a non-boolean settable flag', { ...providerKey, settable: 'true' }],
     ['an unknown source', { ...providerKey, source: 'configured' }],
     ['route parameters sent as a list', { ...mailKey, sectionParams: [] }],
   ])('rejects a row with %s', (_description, row) => {
@@ -64,9 +75,11 @@ describe('Integrations Service keys table', () => {
   it('reads the Section options in server order and offers the three Source options', () => {
     const scopes = new ScopeManager()
     const page = scopes.openPage(HilosPages.INTEGRATIONS_SECRETS)
+    const connection = new HilosConnection({ url: 'ws://test/ws' })
     const table = createHilosIntegrationsServiceKeysTable({
       scopes,
-      connection: new HilosConnection({ url: 'ws://test/ws' }),
+      connection,
+      actions: new ActionLifecycle(connection),
     })
     const { frame } = table.controller
     const options = (key: string) => {
@@ -97,6 +110,7 @@ describe('Integrations Service keys table', () => {
         { key: 'label', label: 'Key' },
         { key: 'service', label: 'Used for' },
         { key: 'source', label: 'Value' },
+        { key: 'actions', label: '' },
       ])
       expect(
         frame.columns
@@ -123,6 +137,7 @@ describe('Integrations Service keys table', () => {
     const table = createHilosIntegrationsServiceKeysTable({
       connection,
       scopes,
+      actions: new ActionLifecycle(connection),
     })
 
     try {
@@ -183,5 +198,50 @@ describe('Integrations Service keys table', () => {
       notSet: 'Not set',
       sources: { here: 'Set here', env: 'From env', none: 'Not set' },
     })
+  })
+})
+
+describe('Integrations Service key actions', () => {
+  it('sends only the code and entered value and tracks their acknowledgement', async () => {
+    const socket = new Socket()
+    const connection = new HilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const { sendSet } = createHilosIntegrationsServiceKeyActions({
+      connection,
+      scopes: new ScopeManager(),
+      actions: new ActionLifecycle(connection),
+    })
+    const action = 'integrations_service_key_set'
+    const value = ' sample value '
+
+    try {
+      connection.connect()
+      socket.emit('open')
+      const handle = sendSet(providerKey.code, value)
+      expect(handle.requestId).not.toBe('')
+      expect(JSON.parse(String(socket.send.mock.lastCall?.[0]))).toEqual({
+        type: SIGNAL_TYPE_ACTION,
+        action,
+        data: { code: providerKey.code, value },
+        requestId: handle.requestId,
+      })
+
+      socket.emit('message', {
+        data: JSON.stringify({
+          type: SIGNAL_TYPE_ACTION_SUCCESS,
+          data: { action },
+          requestId: handle.requestId,
+          outcome: 'success',
+        }),
+      })
+      await expect(handle.done).resolves.toEqual({
+        message: undefined,
+        reply: undefined,
+      })
+    } finally {
+      connection.close()
+    }
   })
 })

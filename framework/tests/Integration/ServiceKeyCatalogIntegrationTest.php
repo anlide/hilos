@@ -4,12 +4,23 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Auth\Method\AuthMethodDirectory;
+use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
+use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChangeBus;
+use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\DbContext;
@@ -19,11 +30,13 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Integrations\ServiceKey\ServiceKeyOwnerInterface;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
+use Hilos\Integrations\ServiceKey\ServiceKeyWritableOwnerInterface;
 use ReflectionProperty;
 
-/** Integration coverage for OAuth secret source metadata in the service-key catalog. */
+/** Integration coverage for service-key sources and their writes. */
 final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCase
 {
     private const array TABLES = ['hilos_oauth_provider'];
@@ -71,6 +84,110 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         self::assertSame(ServiceKeySource::NONE, $row->source);
         self::assertFalse($row->isSet());
         $this->assertNoSecretValuesInRows($catalog);
+    }
+
+    public function testCatalogWritesThroughTheVisibleOwnerAndKeepsItsRefusal(): void
+    {
+        $source = new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX);
+        $stored = null;
+        $reader = $this->createStub(ServiceKeyOwnerInterface::class);
+        $reader->method('rows')->willReturn([
+            new ServiceKeyRow('read-only', 'Read-only key', 'Fixture', null, ServiceKeySource::ENV, null),
+        ]);
+        $writer = $this->createMock(ServiceKeyWritableOwnerInterface::class);
+        $writer->method('rows')->willReturnCallback(static function () use (&$stored): array {
+            return [
+                new ServiceKeyRow(
+                    'test-key',
+                    'Test key',
+                    'Fixture',
+                    null,
+                    $stored === null ? ServiceKeySource::NONE : ServiceKeySource::HERE,
+                    null,
+                    settable: true,
+                ),
+                new ServiceKeyRow('read-only', 'Hidden key', 'Fixture', null, ServiceKeySource::NONE, null, true),
+                new ServiceKeyRow('owner-read-only', 'Fixed key', 'Fixture', null, ServiceKeySource::NONE, null),
+            ];
+        });
+        $writer->expects(self::exactly(3))->method('set')->willReturnCallback(
+            static function (string $code, string $value, SignalSourceInterface $actualSource) use (&$stored, $source): void {
+                self::assertSame('test-key', $code);
+                self::assertSame($source, $actualSource);
+                if ($value === 'unsupported-format') {
+                    throw new TableActionException('Enter a key in the supported format.');
+                }
+
+                $stored = $value;
+            },
+        );
+        $catalog = new ServiceKeyCatalog([$reader, $writer]);
+
+        self::assertSame(['read-only', 'test-key', 'owner-read-only'], array_column($catalog->rows(), 'code'));
+        self::assertSame(ServiceKeySource::NONE, $catalog->row('test-key')->source);
+
+        $catalog->set('test-key', '  first-value  ', $source);
+        self::assertSame('first-value', $stored);
+        self::assertSame(ServiceKeySource::HERE, $catalog->row('test-key')->source);
+
+        $catalog->set('test-key', 'replacement-value', $source);
+        $this->assertSetRefused($catalog, $source, 'test-key', 'unsupported-format', 'Enter a key in the supported format.');
+        $this->assertSetRefused(
+            $catalog,
+            $source,
+            'test-key',
+            " \t\n",
+            'An empty value does not set the key. To return to the environment value, click ↺.',
+        );
+        $this->assertSetRefused($catalog, $source, 'missing-key', 'test-value', 'This service key is unknown.');
+        $this->assertSetRefused($catalog, $source, 'read-only', 'test-value', 'This service key cannot be set here.');
+        $this->assertSetRefused($catalog, $source, 'owner-read-only', 'test-value', 'This service key cannot be set here.');
+        self::assertSame('replacement-value', $stored);
+    }
+
+    public function testOAuthCatalogWriteCreatesAndThenReplacesTheEffectiveSecret(): void
+    {
+        putenv(EnvConstants::MAIL_SMTP_USERNAME->name . '=fixture-client-id');
+        putenv(EnvConstants::MAIL_SMTP_PASSWORD->name);
+        $code = OAuthProviderPreset::GITHUB->value;
+        $descriptor = ServiceKeyCatalogTestDirectory::get($code);
+        self::assertNotNull($descriptor);
+        $resolver = new OAuthConfigResolver();
+        $catalog = new ServiceKeyCatalog();
+        $source = new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX);
+        self::assertFalse(isset(Hilos::$db->oauthProviders[$code]));
+        $row = $catalog->row($code);
+        self::assertNotNull($row);
+        self::assertTrue($row->settable);
+        self::assertSame(ServiceKeySource::NONE, $row->source);
+        self::assertNull($resolver->providerConfig($descriptor));
+
+        $catalog->set($code, self::DATABASE_SECRET, $source);
+        $id = Hilos::$db->oauthProviders[$code]->id;
+        self::assertGreaterThan(0, $id);
+        self::assertSame(ServiceKeySource::HERE, $catalog->row($code)->source);
+        self::assertSame(self::DATABASE_SECRET, $resolver->providerConfig($descriptor)?->clientSecret);
+        $this->assertNoSecretValuesInRows($catalog);
+        $announcements = $this->drainMethodAnnouncements();
+        self::assertCount(1, $announcements);
+        $announcement = $announcements[0];
+        self::assertSame($source, $announcement->signalSource);
+        self::assertSame(SignalTypeConstants::WS_ALL_CONNECTED, $announcement->signalType->getType());
+        self::assertInstanceOf(WebSocketSignalData::class, $announcement->data);
+        self::assertInstanceOf(AuthMethodsSignalData::class, $announcement->data->data);
+        self::assertSame([
+            AuthMethodsSignalData::key => $code,
+            AuthMethodsSignalData::name => $descriptor->label,
+            AuthMethodsSignalData::ready => true,
+        ], $announcement->data->data->authMethods[0]);
+
+        $replacement = 'service-key-db-replacement';
+        $catalog->set($code, $replacement, $source);
+        self::assertSame($id, Hilos::$db->oauthProviders[$code]->id);
+        self::assertSame(ServiceKeySource::HERE, $catalog->row($code)->source);
+        self::assertSame($replacement, $resolver->providerConfig($descriptor)?->clientSecret);
+        self::assertStringNotContainsString($replacement, serialize($catalog->rows()));
+        self::assertSame([], $this->drainMethodAnnouncements());
     }
 
     /** Binds an isolated OAuth provider and database context for the catalog read. */
@@ -128,6 +245,34 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         self::assertStringNotContainsString(self::ENVIRONMENT_SECRET, $rows);
     }
 
+    private function assertSetRefused(
+        ServiceKeyCatalog $catalog,
+        SignalSourceInterface $source,
+        string $code,
+        string $value,
+        string $message,
+    ): void {
+        try {
+            $catalog->set($code, $value, $source);
+            self::fail('The requested key change should be refused.');
+        } catch (TableActionException $failure) {
+            self::assertSame($message, $failure->getMessage());
+        }
+    }
+
+    /** @return list<SignalDTO> Sign-in method updates queued since the last drain */
+    private function drainMethodAnnouncements(): array
+    {
+        $announcements = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === HilosSignalConstants::HILOS_AUTH_METHODS) {
+                $announcements[] = $signal;
+            }
+        }
+
+        return $announcements;
+    }
+
     /**
      * Creates or drops the OAuth provider test table.
      *
@@ -152,6 +297,7 @@ final class ServiceKeyCatalogTestDbContext extends HilosDbContext
 final class ServiceKeyCatalogTestHilos extends Hilos
 {
     protected const string OAUTH_PROVIDER_DIRECTORY = ServiceKeyCatalogTestDirectory::class;
+    protected const string AUTH_METHOD_DIRECTORY = ServiceKeyCatalogTestAuthMethodDirectory::class;
 
     /** @return HilosDbContext Framework provider collection used by the case */
     protected static function createDb(): HilosDbContext
@@ -160,7 +306,17 @@ final class ServiceKeyCatalogTestHilos extends Hilos
     }
 }
 
-/** The GitHub preset with a known environment key for its client secret. */
+/** Offers the OAuth provider whose readiness the test changes. */
+final class ServiceKeyCatalogTestAuthMethodDirectory extends AuthMethodDirectory
+{
+    /** @return list<string> Offered method keys */
+    protected static function methods(): array
+    {
+        return [OAuthProviderPreset::GITHUB->value];
+    }
+}
+
+/** The GitHub preset with known environment keys for its client credentials. */
 final class ServiceKeyCatalogTestDirectory extends OAuthProviderDirectory
 {
     /** @return array<string, OAuthProviderDescriptor> Descriptors keyed by provider key */
@@ -170,7 +326,7 @@ final class ServiceKeyCatalogTestDirectory extends OAuthProviderDirectory
             OAuthProviderPreset::GITHUB->value => OAuthProviderDescriptor::fromPreset(
                 OAuthProviderPreset::GITHUB,
                 'GitHub',
-                null,
+                EnvConstants::MAIL_SMTP_USERNAME,
                 EnvConstants::MAIL_SMTP_PASSWORD,
             ),
         ];

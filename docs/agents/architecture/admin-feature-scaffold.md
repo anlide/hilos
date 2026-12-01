@@ -892,7 +892,7 @@ to `Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable::class` in
 `Hilos::TABLES`, and bind it with `[]` under `IntegrationsSecretsPage::PAGE`
 in `Hilos::PAGE_TABLES`. Mount `HilosIntegrationsSecretsPage` from
 `@hilos/vue/admin/integrations` through a thin wrapper with
-`:context="{ scopes, connection }"` under `HilosPages.INTEGRATIONS_SECRETS`.
+`:context="{ scopes, connection, actions }"` under `HilosPages.INTEGRATIONS_SECRETS`.
 
 `binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server` register both
 pages in Vue. React mounts the section (not in the code yet — HIL-2448).

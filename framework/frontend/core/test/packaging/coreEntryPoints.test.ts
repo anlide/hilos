@@ -539,6 +539,7 @@ const integrationsServiceKeysValues = [
   'SERVICE_KEY_SECTION_NONE',
   'SERVICE_KEY_SERVICE_FIELD',
   'SERVICE_KEY_SOURCE_FIELD',
+  'createHilosIntegrationsServiceKeyActions',
   'createHilosIntegrationsServiceKeysTable',
   'integrationsServiceKeysDataSchema',
   'serviceKeyRowSchema',

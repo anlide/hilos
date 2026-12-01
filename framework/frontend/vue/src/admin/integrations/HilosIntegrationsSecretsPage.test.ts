@@ -5,20 +5,30 @@ import {
   type HilosServiceKeyRow,
 } from '@hilos/core/admin/integrations'
 import {
+  ActionError,
   bindAdminAccess,
   createAppPageRouter,
   createSignal,
   hilosAdminAccess,
   HilosPages,
+  hilosToasts,
+  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   resolveHilosPath,
   ScopeManager,
+  type ActionLifecycle,
+  type ActionResult,
   type HilosConnection,
   type HilosPageIdentity,
   type HilosRouter,
   type PageRouteMatch,
   type ParsedSignal,
 } from '@hilos/core/base'
-import { enableAutoUnmount, mount } from '@vue/test-utils'
+import {
+  DOMWrapper,
+  enableAutoUnmount,
+  flushPromises,
+  mount,
+} from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
@@ -34,6 +44,7 @@ const providerKey = {
   sectionLabel: 'Google',
   section: HilosPages.SECURITY,
   source: 'here',
+  settable: true,
 } satisfies HilosServiceKeyRow
 const unresolvedKey = {
   code: 'PROVIDER_API_KEY',
@@ -44,6 +55,7 @@ const unresolvedKey = {
   sectionLabel: 'Provider settings',
   section: HilosPages.SECURITY,
   source: 'env',
+  settable: false,
 } satisfies HilosServiceKeyRow
 const outsideKey = {
   code: 'REPORTS_API_KEY',
@@ -54,14 +66,23 @@ const outsideKey = {
   sectionLabel: null,
   section: SERVICE_KEY_SECTION_NONE,
   source: 'none',
+  settable: false,
 } satisfies HilosServiceKeyRow
 
 type TableWindow = Extract<ParsedSignal, { kind: 'tableWindow' }>
+const setAction = 'integrations_service_key_set'
+const rowSelector = (code: string) => `[data-id="hilos-table-row-${code}"]`
+const actionSelector = '[data-id="integrations-service-key-set"]'
+const modal = () => new DOMWrapper(document.body).get('[role="dialog"]')
+const password = () => modal().get<HTMLInputElement>('input[type="password"]')
+const confirmation = () =>
+  modal().get<HTMLButtonElement>('[data-id="integrations-service-key-submit"]')
 
 enableAutoUnmount(afterEach)
 const releases: Array<() => void> = []
 afterEach(() => {
   for (const release of releases.splice(0)) release()
+  hilosToasts.clear()
 })
 
 function harness(viewer: boolean) {
@@ -120,14 +141,17 @@ function harness(viewer: boolean) {
     HilosRouter,
     'currentRoute' | 'currentPath' | 'pageIdentity' | 'resolvePath' | 'navigate'
   >
+  const dispatch = vi.fn<ActionLifecycle['dispatch']>()
+  const actions = { dispatch } as unknown as ActionLifecycle
   const view = mount(HilosIntegrationsSecretsPage, {
-    props: { context: { scopes, connection } },
+    props: { context: { scopes, connection, actions } },
     attachTo: document.body,
     global: { provide: { [hilosRouterKey as symbol]: router } },
   })
 
   return {
     view,
+    dispatch,
     navigate: router.navigate,
     push(rows: readonly HilosServiceKeyRow[]) {
       pushWindow?.({
@@ -146,14 +170,29 @@ function harness(viewer: boolean) {
         },
       })
     },
+    nextReply() {
+      let resolve!: (result: ActionResult) => void
+      let reject!: (reason: ActionError) => void
+      const done = new Promise<ActionResult>((accept, refuse) => {
+        resolve = accept
+        reject = refuse
+      })
+      dispatch.mockReturnValueOnce({
+        requestId: 'request',
+        loading: createSignal(false),
+        done,
+      })
+
+      return { resolve, reject }
+    },
   }
 }
 
 describe('HilosIntegrationsSecretsPage', () => {
   it.each(['full', 'view'] as const)(
-    'shows the same read-only Service keys table for %s access',
+    'shows the same Service key metadata for %s access',
     async (access) => {
-      const { view, navigate, push } = harness(access === 'view')
+      const { view, navigate, push, dispatch } = harness(access === 'view')
       expect(hilosAdminAccess.get()).toBe(access)
       push([providerKey, unresolvedKey, outsideKey])
       await nextTick()
@@ -173,7 +212,7 @@ describe('HilosIntegrationsSecretsPage', () => {
         [unresolvedKey, 'Set', 'From env'],
         [outsideKey, 'Not set', 'Not set'],
       ] as const) {
-        const row = table.get(`[data-id="hilos-table-row-${key.code}"]`)
+        const row = table.get(rowSelector(key.code))
         const [label, service, status] = row.findAll('td')
         expect(label!.text()).toContain(key.label)
         expect(
@@ -186,11 +225,26 @@ describe('HilosIntegrationsSecretsPage', () => {
         expect(
           status!.get('[data-id="integrations-service-key-source"]').text(),
         ).toBe(source)
+        if (!key.settable) expect(row.find('button').exists()).toBe(false)
       }
-      expect(table.find('tbody td button').exists()).toBe(false)
+      const action = table
+        .get(rowSelector(providerKey.code))
+        .get<HTMLButtonElement>(actionSelector)
+      expect(action.attributes('aria-label')).toBe(
+        'Replace Google client secret',
+      )
+      expect(action.element.disabled).toBe(access === 'view')
+      if (access === 'view') {
+        expect(action.attributes('aria-describedby')).toBe(
+          HILOS_VIEW_MODE_STRIP_TEXT_ID,
+        )
+        await action.trigger('click')
+        expect(document.querySelector('[role="dialog"]')).toBeNull()
+        expect(dispatch).not.toHaveBeenCalled()
+      }
 
       const link = table
-        .get(`[data-id="hilos-table-row-${providerKey.code}"]`)
+        .get(rowSelector(providerKey.code))
         .get(sectionSelector)
         .get('a')
       const path = resolveHilosPath(
@@ -203,15 +257,117 @@ describe('HilosIntegrationsSecretsPage', () => {
       expect(navigate).toHaveBeenCalledWith(path)
 
       const plain = table
-        .get(`[data-id="hilos-table-row-${unresolvedKey.code}"]`)
+        .get(rowSelector(unresolvedKey.code))
         .get(sectionSelector)
       expect(plain.text()).toBe(unresolvedKey.sectionLabel)
       expect(plain.find('a').exists()).toBe(false)
-      const outside = table.get(
-        `[data-id="hilos-table-row-${outsideKey.code}"]`,
-      )
+      const outside = table.get(rowSelector(outsideKey.code))
       expect(outside.find(sectionSelector).exists()).toBe(false)
       expect(outside.find('a').exists()).toBe(false)
     },
   )
+
+  it('offers Set for an unset key and Replace for either configured source', async () => {
+    const { view, push, dispatch } = harness(false)
+    for (const [source, action] of [
+      ['none', 'Set'],
+      ['env', 'Replace'],
+      ['here', 'Replace'],
+    ] as const) {
+      push([{ ...providerKey, source }])
+      await nextTick()
+      const button = view.get(rowSelector(providerKey.code)).get(actionSelector)
+      expect(button.attributes('aria-label')).toBe(
+        `${action} ${providerKey.label}`,
+      )
+      await button.trigger('click')
+      expect(modal().attributes('aria-label')).toBe(
+        `${action} · ${providerKey.label}`,
+      )
+      expect(modal().text()).toContain(providerKey.service)
+      expect(modal().text()).toContain('takes precedence over the environment')
+      expect(confirmation().text()).toBe(action)
+      expect(password().element.value).toBe('')
+      await password().setValue('discard this')
+      await modal()
+        .get('[data-id="integrations-service-key-cancel"]')
+        .trigger('click')
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+    }
+    expect(dispatch).not.toHaveBeenCalled()
+  })
+
+  it('submits once, clears the draft only on acknowledgement and waits for the server row', async () => {
+    const { view, push, dispatch, nextReply } = harness(false)
+    push([{ ...providerKey, source: 'none' }])
+    await nextTick()
+    const action = view.get(rowSelector(providerKey.code)).get(actionSelector)
+    await action.trigger('click')
+    expect(password().element.value).toBe('')
+    expect(confirmation().element.disabled).toBe(true)
+    await password().setValue('new key value')
+    const reply = nextReply()
+    confirmation().element.click()
+    await modal().get('form').trigger('submit')
+
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(setAction, {
+      code: providerKey.code,
+      value: 'new key value',
+    })
+    expect(confirmation().attributes('aria-busy')).toBe('true')
+    expect(password().element.value).toBe('new key value')
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    reply.resolve({})
+    await flushPromises()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(hilosToasts.toasts.get().map((toast) => toast.message)).toEqual([
+      'Google client secret set.',
+    ])
+    const source = () =>
+      view
+        .get(rowSelector(providerKey.code))
+        .get('[data-id="integrations-service-key-source"]')
+        .text()
+    expect(source()).toBe('Not set')
+    push([providerKey])
+    await nextTick()
+    expect(source()).toBe('Set here')
+    await view
+      .get(rowSelector(providerKey.code))
+      .get(actionSelector)
+      .trigger('click')
+    expect(password().element.value).toBe('')
+  })
+
+  it('keeps the server refusal and draft in the form so the administrator can retry', async () => {
+    const { view, push, dispatch, nextReply } = harness(false)
+    push([providerKey])
+    await nextTick()
+    await view
+      .get(rowSelector(providerKey.code))
+      .get(actionSelector)
+      .trigger('click')
+    await password().setValue('first value')
+    const refusal = nextReply()
+    await modal().get('form').trigger('submit')
+    const reason = 'The OAuth client secret could not be saved.'
+    refusal.reject(new ActionError(setAction, 'fail', reason))
+    await flushPromises()
+    expect(modal().get('[role="alert"]').text()).toContain(reason)
+    expect(password().element.value).toBe('first value')
+    expect(confirmation().element.disabled).toBe(false)
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    await password().setValue('corrected value')
+    const retry = nextReply()
+    await modal().get('form').trigger('submit')
+    expect(dispatch).toHaveBeenLastCalledWith(setAction, {
+      code: providerKey.code,
+      value: 'corrected value',
+    })
+    retry.resolve({})
+    await flushPromises()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  })
 })

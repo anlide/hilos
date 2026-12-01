@@ -5,23 +5,38 @@ declare(strict_types=1);
 namespace Hilos\Integrations\ServiceKey;
 
 use Hilos\Auth\AuthMethodKey;
+use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
 use Hilos\Auth\OAuth\OAuthConfigField;
 use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthConfigSource;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Table\Exception\TableActionException;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\OAuthProvider;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\HilosException;
+use Hilos\Utils\Logger;
+use SensitiveParameter;
+use Throwable;
 
 /**
- * Lists each project's OAuth client secrets by provider.
+ * Lists and writes the client secret for each declared OAuth provider.
  */
-final class OAuthServiceKeys implements ServiceKeyOwnerInterface
+final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
 {
     private const string PROVIDER_ID = 'providerId';
+    private const int CLIENT_SECRET_MAX_LENGTH = 255;
 
     /**
      * @return list<ServiceKeyRow> Client secret rows in provider directory order
@@ -57,9 +72,63 @@ final class OAuthServiceKeys implements ServiceKeyOwnerInterface
                     OAuthConfigSource::DEFAULT => ServiceKeySource::NONE,
                 },
                 $envKey instanceof EnvConstants ? $envKey->name : $envKey,
+                settable: true,
             );
         }
 
         return $rows;
+    }
+
+    /**
+     * @param string $code Declared OAuth provider key
+     * @param string $value New client secret, trimmed by the catalog
+     * @param SignalSourceInterface $source Owning agent's signal source
+     * @throws TableActionException When the provider or value is refused, or the secret cannot be stored
+     * @throws InvalidArgumentException When the changed methods cannot be announced
+     */
+    public function set(string $code, #[SensitiveParameter] string $value, SignalSourceInterface $source): void
+    {
+        if (Hilos::oauthProviderDirectoryClass()::get($code) === null) {
+            throw new TableActionException('This OAuth provider is unknown.');
+        }
+        if (mb_strlen($value) > self::CLIENT_SECRET_MAX_LENGTH) {
+            throw new TableActionException('The OAuth client secret cannot be longer than ' . self::CLIENT_SECRET_MAX_LENGTH . ' characters.');
+        }
+
+        $methodsBefore = $this->offeredMethods();
+        try {
+            Database::transaction(OAuthProvider::getDatabaseName(), static function () use ($code, $value): void {
+                $row = Hilos::$db->oauthProviders[$code] ?? Hilos::$db->oauthProviders->actions->add($code);
+                $row->actions->writeClientSecret($value);
+            });
+        } catch (Throwable $failure) {
+            // The database driver can include the submitted value in a failed write's diagnostic.
+            Logger::error('OAuth client secret write failed.', ['exception' => $failure::class]);
+            throw new TableActionException('The OAuth client secret could not be saved.');
+        }
+
+        $methodsAfter = $this->offeredMethods();
+        if ($methodsBefore !== null && $methodsAfter !== null && $methodsBefore->toArray() !== $methodsAfter->toArray()) {
+            Hilos::$sr->queueSignal(
+                signalSource: $source,
+                signalType: new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
+                signalName: new SignalName(HilosSignalConstants::HILOS_AUTH_METHODS),
+                signalData: new WebSocketSignalData(data: $methodsAfter),
+            );
+        }
+    }
+
+    /**
+     * @return ?AuthMethodsSignalData Current sign-in methods, or null when their state cannot be read
+     */
+    private function offeredMethods(): ?AuthMethodsSignalData
+    {
+        try {
+            return AuthMethodsSignalData::current();
+        } catch (HilosException $failure) {
+            Logger::error('Sign-in method set could not be read.', ['exception' => $failure::class]);
+
+            return null;
+        }
     }
 }

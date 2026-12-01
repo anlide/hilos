@@ -1,10 +1,17 @@
 import { z } from 'zod'
 import { type HilosConnection } from '../../connection/HilosConnection.js'
+import {
+  type ActionHandle,
+  type ActionLifecycle,
+} from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
 import { type ScopeManager } from '../../state/ScopeManager.js'
 import { subscribeSignal } from '../../state/signal.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
-import { type HilosTableColumnOf } from '../../table/hilosTableColumn.js'
+import {
+  HILOS_TABLE_ACTIONS_KEY,
+  type HilosTableColumnOf,
+} from '../../table/hilosTableColumn.js'
 import { TableViewportController } from '../../table/TableViewportController.js'
 
 /** Page data containing the Section filter options in catalog order. */
@@ -14,6 +21,7 @@ export const INTEGRATIONS_SERVICE_KEY_SLOT = 'key'
 export const SERVICE_KEY_FILTER_SOURCE = 'source'
 export const SERVICE_KEY_FILTER_SECTION = 'section'
 export const SERVICE_KEY_SECTION_NONE = 'none'
+const SERVICE_KEY_SET_ACTION = 'integrations_service_key_set'
 
 /** Row payload key of the declared service key code. */
 const SERVICE_KEY_CODE_FIELD = 'code'
@@ -31,6 +39,8 @@ const SERVICE_KEY_SECTION_LABEL_FIELD = 'sectionLabel'
 const SERVICE_KEY_SECTION_FIELD = 'section'
 /** Row payload key of where the key is configured. */
 export const SERVICE_KEY_SOURCE_FIELD = 'source'
+/** Row payload key of whether the key owner offers a write. */
+const SERVICE_KEY_SETTABLE_FIELD = 'settable'
 
 const serviceKeySourceSchema = z.enum(['here', 'env', 'none'])
 
@@ -44,6 +54,7 @@ export interface HilosServiceKeyRow {
   readonly sectionLabel: string | null
   readonly section: string
   readonly source: z.infer<typeof serviceKeySourceSchema>
+  readonly settable: boolean
 }
 
 /** Exact shape of the inline key slot sent in every snapshot and update. */
@@ -56,6 +67,7 @@ export const serviceKeyRowSchema = z.strictObject({
   [SERVICE_KEY_SECTION_LABEL_FIELD]: z.string().nullable(),
   [SERVICE_KEY_SECTION_FIELD]: z.string(),
   [SERVICE_KEY_SOURCE_FIELD]: serviceKeySourceSchema,
+  [SERVICE_KEY_SETTABLE_FIELD]: z.boolean(),
 })
 
 /** Section facet options sent with the page response. */
@@ -75,10 +87,29 @@ export const HILOS_INTEGRATIONS_SERVICE_KEYS_COPY = {
   sources: { here: 'Set here', env: 'From env', none: 'Not set' },
 } as const
 
-/** Page scopes and connection used by the service keys table. */
+/** Project scopes, connection, and action lifecycle for the Service keys tab. */
 export interface HilosIntegrationsServiceKeysContext {
   readonly scopes: ScopeManager
   readonly connection: HilosConnection
+  readonly actions: ActionLifecycle
+}
+
+/**
+ * Dispatch a write-only value and track its acknowledgement. The table
+ * receives the committed source separately through its live subscription.
+ *
+ * @param context The project context providing the action lifecycle.
+ */
+export function createHilosIntegrationsServiceKeyActions(
+  context: HilosIntegrationsServiceKeysContext,
+): {
+  sendSet(code: string, value: string): ActionHandle
+} {
+  return {
+    sendSet(code, value) {
+      return context.actions.dispatch(SERVICE_KEY_SET_ACTION, { code, value })
+    },
+  }
 }
 
 /**
@@ -120,6 +151,19 @@ export function createHilosIntegrationsServiceKeysTable(
       key: SERVICE_KEY_SOURCE_FIELD,
       label: copy.value,
       source: INTEGRATIONS_SERVICE_KEY_SLOT,
+    },
+    {
+      key: HILOS_TABLE_ACTIONS_KEY,
+      label: '',
+      reads: [
+        SERVICE_KEY_CODE_FIELD,
+        SERVICE_KEY_LABEL_FIELD,
+        SERVICE_KEY_SERVICE_FIELD,
+        SERVICE_KEY_SOURCE_FIELD,
+        SERVICE_KEY_SETTABLE_FIELD,
+      ],
+      source: INTEGRATIONS_SERVICE_KEY_SLOT,
+      cellClass: 'text-end text-nowrap',
     },
   ]
   const controller = new TableViewportController<HilosServiceKeyRow>({

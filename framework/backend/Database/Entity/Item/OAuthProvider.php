@@ -71,6 +71,8 @@ class OAuthProvider extends Entity
     public const string _setVia = Entity::SET_STANDALONE;
     public const bool _setRoot = false;
 
+    public const array _journalSecrets = [self::client_secret];
+
     // The secret is the installation's credential with its provider, and a restored copy
     // has no business signing anyone in with it.
     public const array _pii = [

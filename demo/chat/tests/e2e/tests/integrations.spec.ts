@@ -3,7 +3,6 @@ import { expect, test } from '../test.js'
 import {
   ROWS,
   SERVICE_KEYS_PATH,
-  TABLE,
   borrowOAuthProvider,
   cleanupFixtures,
   clickSubmit,
@@ -25,7 +24,11 @@ import {
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 
+const standGitHubSecret = 'stand-github-secret'
+
 test.use({ timezoneId: 'Atlantic/Azores' })
+// Both write scenarios borrow the same provider and restore it during cleanup.
+test.describe.configure({ mode: 'default' })
 
 test('an admin opens Integrations from the dashboard and reads service-key counts', async ({
   page,
@@ -61,7 +64,6 @@ serviceKeysTest(
     })
     try {
       await gotoPage(expect, page, SERVICE_KEYS_PATH)
-      const rows = page.getByTestId(TABLE).locator(ROWS)
       for (const code of [github, 'oauth:google']) {
         await expect(
           serviceKeyRow(page, code).getByTestId(
@@ -76,10 +78,13 @@ serviceKeysTest(
         ),
       ).toHaveText('MAIL_SMTP_PASSWORD')
       await expect(
-        rows.getByRole('button', { includeHidden: true }),
+        serviceKeyRow(page, 'MAIL_SMTP_PASSWORD').getByRole('button', {
+          includeHidden: true,
+        }),
       ).toHaveCount(0)
 
       const total = await tableTotal(expect, page)
+      const rows = page.locator(ROWS)
       const filter = page.getByTestId('hilos-table-filter-source')
       const toggle = filter.getByTestId('hilos-dropdown-toggle')
       await toggle.click()
@@ -140,11 +145,7 @@ serviceKeysTest(
         await document.dispose()
       }
 
-      const secrets = [
-        'stand-github-secret',
-        'stand-google-secret',
-        replacement,
-      ]
+      const secrets = [standGitHubSecret, 'stand-google-secret', replacement]
       const dom = await page.content()
       expect(
         secrets.some((secret) => dom.includes(secret)),
@@ -155,6 +156,82 @@ serviceKeysTest(
         frames.some((frame) =>
           secrets.some((secret) => frame.includes(secret)),
         ),
+        'secret in a received WebSocket frame',
+      ).toBe(false)
+    } finally {
+      wire.stop()
+    }
+  },
+)
+
+serviceKeysTest(
+  'sets and replaces the GitHub secret in Integrations without reloading or exposing its values',
+  async ({ page, cleanup }) => {
+    const github = 'oauth:github'
+    const localValues = [
+      'integrations-github-first',
+      'integrations-github-next',
+    ]
+    const secrets = [standGitHubSecret, ...localValues]
+    const containsSecret = (text: string) =>
+      secrets.some((secret) => text.includes(secret))
+
+    await createTestAdmin(expect, page)
+    await borrowOAuthProvider(cleanup, github)
+
+    let sawIncomingFrame = false
+    let secretInIncomingFrame = false
+    const wire = watchSocketFrames(page, ({ raw }) => {
+      if (raw === undefined) return
+      sawIncomingFrame = true
+      secretInIncomingFrame ||= containsSecret(raw)
+    })
+    try {
+      await gotoPage(expect, page, SERVICE_KEYS_PATH)
+      await expectServiceKeySource(expect, page, github, 'From env')
+
+      const row = serviceKeyRow(page, github)
+      const edit = row.getByTestId('integrations-service-key-set')
+      const modal = page.getByTestId('modal')
+      const input = modal.getByTestId('integrations-service-key-input')
+      const submit = modal.getByTestId('integrations-service-key-submit')
+      const openEmptyEditor = async () => {
+        await edit.click()
+        await expect
+          .poll(async () => (await input.inputValue()) === '', {
+            message: 'the GitHub secret editor opens with an empty draft',
+          })
+          .toBe(true)
+      }
+
+      const document = await watchClientDocument(page)
+      try {
+        for (const value of localValues) {
+          await openEmptyEditor()
+          await typeInto(input, value)
+          await clickSubmit(expect, submit)
+
+          await expect(modal).toHaveCount(0)
+          await expectServiceKeySource(expect, page, github, 'Set here')
+          await expect(
+            row.getByTestId('integrations-service-key-value'),
+          ).toHaveText('Set')
+          await document.unchanged()
+          expect(containsSecret(await page.content()), 'secret in DOM').toBe(
+            false,
+          )
+        }
+
+        await openEmptyEditor()
+        await modal.getByTestId('integrations-service-key-cancel').click()
+        await expect(modal).toHaveCount(0)
+      } finally {
+        await document.dispose()
+      }
+
+      expect(sawIncomingFrame).toBe(true)
+      expect(
+        secretInIncomingFrame,
         'secret in a received WebSocket frame',
       ).toBe(false)
     } finally {

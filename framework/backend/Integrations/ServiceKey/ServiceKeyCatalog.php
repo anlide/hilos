@@ -6,14 +6,30 @@ namespace Hilos\Integrations\ServiceKey;
 
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\HilosException;
+use SensitiveParameter;
+use Throwable;
 
 /**
- * Reads the active project's service keys.
+ * Resolves the active project's service keys and their owners.
  */
 final class ServiceKeyCatalog
 {
+    /** @var list<ServiceKeyOwnerInterface> Sources in display order */
+    private readonly array $sources;
+
+    /**
+     * @param ?list<ServiceKeyOwnerInterface> $sources Explicit sources, or null for the built-in catalog
+     */
+    public function __construct(?array $sources = null)
+    {
+        $this->sources = $sources ?? [new CatalogServiceKeys(), new OAuthServiceKeys()];
+    }
+
     /**
      * @return list<ServiceKeyRow> Catalog order followed by OAuth provider order, with OAuth env keys represented once
      * @throws DatabaseException When a provider's row cannot be read
@@ -23,22 +39,7 @@ final class ServiceKeyCatalog
      */
     public function rows(): array
     {
-        $oauthRows = (new OAuthServiceKeys())->rows();
-        $oauthEnvKeys = [];
-        foreach ($oauthRows as $row) {
-            if ($row->envKey !== null) {
-                $oauthEnvKeys[$row->envKey] = true;
-            }
-        }
-
-        $rows = [];
-        foreach ((new CatalogServiceKeys())->rows() as $row) {
-            if (!isset($oauthEnvKeys[$row->code])) {
-                $rows[] = $row;
-            }
-        }
-
-        return [...$rows, ...$oauthRows];
+        return array_column($this->entries(), 0);
     }
 
     /**
@@ -51,12 +52,74 @@ final class ServiceKeyCatalog
      */
     public function row(string $code): ?ServiceKeyRow
     {
-        foreach ($this->rows() as $row) {
-            if ($row->code === $code) {
-                return $row;
+        return $this->entries()[$code][0] ?? null;
+    }
+
+    /**
+     * @param string $code Stable service key code
+     * @param string $value New value supplied by the administrator
+     * @param SignalSourceInterface $source Owning agent's signal source
+     * @throws TableActionException When the code is unknown, the row is read-only, or the value is refused
+     * @throws HilosException When a source cannot read or write its key
+     */
+    public function set(string $code, #[SensitiveParameter] string $value, SignalSourceInterface $source): void
+    {
+        $value = trim($value);
+        if ($value === '') {
+            throw new TableActionException('An empty value does not set the key. To return to the environment value, click ↺.');
+        }
+
+        $entry = $this->entries()[$code] ?? null;
+        if ($entry === null) {
+            throw new TableActionException('This service key is unknown.');
+        }
+
+        [$row, $owner] = $entry;
+        if (!$row->settable || !$owner instanceof ServiceKeyWritableOwnerInterface) {
+            throw new TableActionException('This service key cannot be set here.');
+        }
+
+        $owner->set($row->code, $value, $source);
+    }
+
+    /**
+     * @return array<string, array{ServiceKeyRow, ServiceKeyOwnerInterface}> Visible rows and their owners, keyed by code
+     * @throws DatabaseException When a provider's row cannot be read
+     * @throws EnvException When the environment configuration for a key is invalid
+     * @throws LogicException When the OAuth collections or provider declaration are misconfigured
+     * @throws InvalidArgumentException When a provider row lookup is invalid
+     */
+    private function entries(): array
+    {
+        $sourceRows = [];
+        $oauthEnvKeys = [];
+        foreach ($this->sources as $index => $owner) {
+            try {
+                $sourceRows[$index] = $owner->rows();
+            } catch (DatabaseException|EnvException|LogicException|InvalidArgumentException $failure) {
+                throw $failure;
+            } catch (Throwable $failure) {
+                throw new LogicException('A service key source could not read its rows.', previous: $failure);
+            }
+            if ($owner instanceof OAuthServiceKeys) {
+                foreach ($sourceRows[$index] as $row) {
+                    if ($row->envKey !== null) {
+                        $oauthEnvKeys[$row->envKey] = true;
+                    }
+                }
             }
         }
 
-        return null;
+        $entries = [];
+        foreach ($this->sources as $index => $owner) {
+            foreach ($sourceRows[$index] as $row) {
+                if ($owner instanceof CatalogServiceKeys && isset($oauthEnvKeys[$row->code])) {
+                    continue;
+                }
+                $entries[$row->code] ??= [$row, $owner];
+            }
+        }
+
+        return $entries;
     }
 }

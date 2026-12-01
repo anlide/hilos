@@ -22,6 +22,7 @@ export {
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
   serviceKeyRowSchema,
   integrationsServiceKeysDataSchema,
+  createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,

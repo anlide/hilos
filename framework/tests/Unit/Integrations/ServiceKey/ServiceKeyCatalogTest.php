@@ -206,6 +206,7 @@ final class ServiceKeyCatalogTest extends TestCase
             new ServiceKeySection(HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER, ['providerId' => 'google'], 'Security · OAuth providers'),
             ServiceKeySource::NONE,
             null,
+            settable: true,
         ), $catalog->row(OAuthProviderPreset::GOOGLE->value));
         $github = $catalog->row(OAuthProviderPreset::GITHUB->value);
         self::assertEquals(new ServiceKeyRow(
@@ -215,6 +216,7 @@ final class ServiceKeyCatalogTest extends TestCase
             new ServiceKeySection(HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER, ['providerId' => 'github'], 'Security · OAuth providers'),
             ServiceKeySource::ENV,
             EnvConstants::MAIL_SMTP_PASSWORD->name,
+            settable: true,
         ), $github);
         self::assertTrue($github?->isSet());
     }

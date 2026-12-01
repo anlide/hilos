@@ -8,7 +8,9 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Analytics\SecretPayloadMask;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
@@ -28,6 +30,7 @@ use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalogConstants;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
+use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 
@@ -75,7 +78,24 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
             BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
         ], ServiceKeysTestPage::BROWSER);
         self::assertSame([HilosDbContext::oauthProviders], ServiceKeysTestPage::READS_DB);
-        self::assertSame([], ServiceKeysTestPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosIntegrationsServiceKeySetActionDTO::class,
+        ], ServiceKeysTestPage::ACTIONS);
+        self::assertNotContains(HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET, ServiceKeysTestPage::READING_ACTIONS);
+    }
+
+    public function testSetActionKeepsTheValueInTheInboundPayloadOnly(): void
+    {
+        $payload = ['code' => 'example-key', 'value' => ' example-value '];
+        $dto = HilosIntegrationsServiceKeySetActionDTO::fromArray([SignalPayloadConstants::FIELD_DATA => $payload]);
+
+        self::assertSame('integrations_service_key_set', $dto->getAction());
+        self::assertSame(' example-value ', $dto->value);
+        self::assertSame(['code' => 'example-key'], $dto->toArray());
+        self::assertSame(
+            ['code' => 'example-key', 'value' => SecretPayloadMask::MASK],
+            SecretPayloadMask::apply($payload, HilosIntegrationsServiceKeySetActionDTO::SECRET_FIELDS),
+        );
     }
 
     public function testPageAnswerHasItsIdentitySharedIntegrationsHeadAndOrderedSectionOptions(): void

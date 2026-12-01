@@ -16,6 +16,7 @@ final readonly class ServiceKeyRow
      * @param ?ServiceKeySection $section Section that uses the key, or null
      * @param ServiceKeySource $source Effective configuration source
      * @param ?string $envKey Environment variable name, or null when none is declared
+     * @param bool $settable Whether the owner offers a write for this row
      */
     public function __construct(
         public string $code,
@@ -24,6 +25,7 @@ final readonly class ServiceKeyRow
         public ?ServiceKeySection $section,
         public ServiceKeySource $source,
         public ?string $envKey,
+        public bool $settable = false,
     ) {
     }
 

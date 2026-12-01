@@ -1950,10 +1950,17 @@ zero.
 `serviceKeyRow(page, code)` locates a row by its service key code.
 `expectServiceKeySource(expect, page, code, source)` waits for the row to
 show "Set here", "From env" or "Not set". Chat's `integrations.spec.ts`
-checks the overview counts, then in a separate scenario checks the read-only
-table, the Source filter and a same-user broadcast from an OAuth provider
-edit. The table tab stays open while the other tab saves. The test confirms
-its DOM and incoming socket frames omit the synthetic secret values.
+checks the overview counts. The Security scenario checks the Source filter
+and the absence of an action for an environment-only key. An OAuth provider
+edit in the Security tab reaches the open Service keys table in the other tab.
+
+The Integrations scenario saves a local GitHub secret over the environment
+value and sees "Set here" in the same document. It replaces that value through
+the same editor, which closes after each successful save and opens with an
+empty draft each time. Both scenarios check that the table's DOM and incoming
+WebSocket frames omit the synthetic secrets. Each restores the exact OAuth
+provider state it borrowed. The spec uses Playwright's `default` mode so the
+two scenarios take turns borrowing `oauth:github` and can retry independently.
 
 ### The Moderation section — names and checks
 

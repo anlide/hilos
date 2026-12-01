@@ -155,6 +155,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'hilos_user_session_end',
         'hilos_user_sessions_end_all',
         'hilos_user_update',
+        'integrations_service_key_set',
         'legal_acceptances_export',
         'legal_setting_set',
         'logs_takeout_confirm',

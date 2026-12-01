@@ -103,7 +103,7 @@ entry specifies `NULLIFY` for an anonymized restore. See
 Apply that boundary to every settable key. Declare its column Secret in
 `_journalSecrets` so the journal records neither its value nor the fact of
 its change, and use `NULLIFY` in `_pii` to clear the column in the restored
-database during an anonymized restore (not in the code yet — HIL-2444).
+database during an anonymized restore.
 See the [journal column modes](change-log.md#what-an-entity-declares) and
 [restore strategies](backup-anonymization.md#the-seven-strategies).
 The backup archive retains the value.
@@ -134,16 +134,20 @@ changes across the cluster (not in the code yet — HIL-2450).
 
 ## A Settable Key
 
-The agent that holds the table containing the value owns the key. The first
-owner is the agent serving the OAuth provider page. Its `OWNS_DB` claim covers
-the provider table, and the page writes through `handleSet()` and
-`handleReset()`. See [the OAuth provider page](../../../framework/backend/Pages/Security/AbstractHilosSecurityOAuthProviderPage.php).
+The agent that holds the table containing the value owns the write. For
+OAuth, the index agent serves the Integrations and Security pages and holds
+the `OWNS_DB` claim on the provider table. The `OAuthServiceKeys` catalog
+source implements `ServiceKeyWritableOwnerInterface`. It marks its rows
+settable, supplies their labels, consumers and effective sources, and writes
+the override through the provider's actions.
 
-The owner declares its row settable, stores the override and reports whether
-and when the key was set here (not in the code yet — HIL-2444). Reporting the
-time of the change does not require recording who made it. A client secret
-saved in Security before the upgrade counts as “Set here” in Integrations
-(not in the code yet — HIL-2444).
+The Integrations page accepts the administrator's key code and new value.
+`ServiceKeyCatalog` checks the value and routes the write to the matching
+settable row's owner. The page acknowledges after the write succeeds.
+The committed provider change refreshes the Service keys row through the
+table's existing window and filter rules. The inline slot includes the same
+`settable` capability for administrators and viewers. It reports presence
+and source. A client secret already saved in Security counts as “Set here”.
 
 The owner reads the effective key on each use without a private cache and
 makes a change take effect on the next use on every node without a restart.
@@ -159,10 +163,11 @@ and after the write and sends the changed set to all connections.
 
 Administrators set or replace a key only in Integrations after Security
 retires the old write path (not in the code yet — HIL-2451). The shared
-write-only “Set” or “Replace” dialog in Integrations names the consumer and
-always opens with an empty input (not in the code yet — HIL-2444).
-When HIL-2444 adds that path, keep the existing Security client secret write
-available to frontends that still use it.
+write-only Vue dialog in Integrations offers “Set” for an unset key and
+“Replace” for a configured key. It names the consumer and opens with an
+empty password field. The dialog closes on the write acknowledgement.
+Security's client secret write remains available to frontends that still use
+it during the move to Integrations.
 
 Reset a local override only in Integrations after Security retires the old
 reset path (not in the code yet — HIL-2451). For “Set here”, ↺ opens a shared
@@ -177,13 +182,11 @@ server (not in the code yet — HIL-2445). When HIL-2445 adds the Integrations r
 keep the existing Security client secret reset available to frontends that
 still use it.
 
-Each owner declares its row and supplies its text for the shared set or
-replace dialog (not in the code yet — HIL-2444). The owner also supplies the
-text for the shared reset dialog (not in the code yet — HIL-2445).
+The owner supplies the text for the shared reset dialog
+(not in the code yet — HIL-2445).
 In [admin view mode](admin-view-mode.md), the viewer sees the row with set and
-replace controls disabled, and the server refuses those writes
-(not in the code yet — HIL-2444). Apply the same gate to the reset control
-and action (not in the code yet — HIL-2445).
+replace controls disabled, and the server refuses those writes. Apply the
+same gate to the reset control and action (not in the code yet — HIL-2445).
 
 ## A Section That Uses A Key
 
@@ -212,11 +215,12 @@ Integrations is a framework-owned section with an Overview in
 [Mode 1](admin-features.md). There is no `Hilos::FEATURES` line. The dashboard
 card comes from the page catalog, and Overview shows the Service keys tile.
 
-OAuth client secrets stored through Security are the only keys with a
-**Set here** source in the read-only Service keys table today. When an
-administrator sets, replaces or resets a secret on any node, the provider
-row change redraws its Service keys row. The future **Changed** column will
-show when and by whom a key changed using the R5 change log.
+OAuth client secrets are the only settable keys today. A secret saved in
+Integrations or through Security during the move has the **Set here** source.
+When an administrator sets, replaces or resets a secret on any node, the
+provider row change refreshes its Service keys row. Reset in Integrations
+belongs to HIL-2445. The future **Changed** column will show when and by whom
+a key changed using the R5 change log.
 
 The Connectors tab belongs to HIL-209. Daemon continues to show the whole
 environment of each node, including the masked entries for service keys.

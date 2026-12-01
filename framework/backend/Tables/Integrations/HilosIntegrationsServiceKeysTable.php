@@ -101,6 +101,7 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
             HilosIntegrationsServiceKeysTableRow::sectionLabel => WireField::notPersonal(),
             HilosIntegrationsServiceKeysTableRow::section => WireField::notPersonal(),
             HilosIntegrationsServiceKeysTableRow::source => WireField::notPersonal(),
+            HilosIntegrationsServiceKeysTableRow::settable => WireField::notPersonal(),
         ];
     }
 
@@ -160,6 +161,7 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
             sectionLabel: $row->section?->label,
             section: self::sectionOf($row),
             source: $row->source->value,
+            settable: $row->settable,
         );
     }
 

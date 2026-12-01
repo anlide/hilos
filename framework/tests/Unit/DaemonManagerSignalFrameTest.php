@@ -241,7 +241,7 @@ final class DaemonManagerSignalFrameTest extends TestCase
         $table = HilosIntegrationsServiceKeysTable::TABLE;
         $rows = [
             'empty map' => self::serviceKeyWireRow('smtp', []),
-            'provider map' => self::serviceKeyWireRow('google', ['providerId' => 'google']),
+            'provider map' => self::serviceKeyWireRow('google', ['providerId' => 'google'], settable: true),
             'numeric map' => self::serviceKeyWireRow('numeric', ['0' => 'first', '1' => 'second']),
             'list' => self::serviceKeyWireRow('list', []),
             'missing field' => self::serviceKeyWireRow('missing', []),
@@ -527,9 +527,10 @@ final class DaemonManagerSignalFrameTest extends TestCase
     /**
      * @param string $code Service key row identifier
      * @param array<string, string> $sectionParams Parameters carried by the link
+     * @param bool $settable Whether the owner offers a write for the fixture
      * @return array{rowKey: string, slots: array<string, mixed>, staleSources: list<string>} Browser row
      */
-    private static function serviceKeyWireRow(string $code, array $sectionParams): array
+    private static function serviceKeyWireRow(string $code, array $sectionParams, bool $settable = false): array
     {
         $row = new HilosIntegrationsServiceKeysTableRow(
             code: $code,
@@ -540,6 +541,7 @@ final class DaemonManagerSignalFrameTest extends TestCase
             sectionLabel: $sectionParams === [] ? null : 'Provider',
             section: $sectionParams === [] ? HilosIntegrationsServiceKeysTable::SECTION_NONE : HilosPageConstants::HILOS_SECURITY,
             source: ServiceKeySource::ENV->value,
+            settable: $settable,
         );
 
         return [

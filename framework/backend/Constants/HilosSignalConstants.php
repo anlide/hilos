@@ -1513,6 +1513,9 @@ final class HilosSignalConstants
      */
     public const string COMMUNICATIONS_DELIVERY_RETRY = 'communications_delivery_retry';
 
+    /** Client → server: store an override for a service key on the Integrations page. */
+    public const string INTEGRATIONS_SERVICE_KEY_SET = 'integrations_service_key_set';
+
     // ── Hilos security admin: OAuth provider actions (client → server, HIL-286) ──
     /**
      * Client → server: write one field of one OAuth provider (client id, scope or secret).

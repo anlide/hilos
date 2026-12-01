@@ -107,6 +107,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
                         default => 'none',
                     },
                     'source' => $key->source->value,
+                    'settable' => $key->settable,
                 ]],
             ], $table->browserRow($row));
         }
@@ -125,12 +126,14 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
             self::assertInstanceOf(stdClass::class, $fields->sectionParams);
             if ($row->getRowKey() === OAuthProviderPreset::GOOGLE->value) {
                 self::assertSame(['providerId' => 'google'], (array) $fields->sectionParams);
+                self::assertTrue($fields->settable);
             }
             if ($row->getRowKey() === EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name) {
                 self::assertSame([], (array) $fields->sectionParams);
                 self::assertNull($fields->sectionPage);
                 self::assertNull($fields->sectionLabel);
                 self::assertSame('none', $fields->section);
+                self::assertFalse($fields->settable);
             }
         }
     }
@@ -225,6 +228,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
             self::assertSame(TableMutationType::Update, $mutation->type);
             self::assertSame(OAuthProviderPreset::GOOGLE->value, $mutation->rowKey);
             self::assertSame($source, $mutation->row->toArray()['source']);
+            self::assertTrue($mutation->row->toArray()['settable']);
         }
 
         self::assertNull($table->buildMutationForSourceEvent(SourceChange::dbUpdated(HilosDbContext::oauthProviders, '2', [
@@ -238,7 +242,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
     {
         self::assertEquals(
             array_fill_keys(
-                ['code', 'label', 'service', 'sectionPage', 'sectionParams', 'sectionLabel', 'section', 'source'],
+                ['code', 'label', 'service', 'sectionPage', 'sectionParams', 'sectionLabel', 'section', 'source', 'settable'],
                 WireField::notPersonal(),
             ),
             (new HilosIntegrationsServiceKeysTable())->wireFields(),
