@@ -34,6 +34,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 {
     private const string PROBE_TABLE = 'hilos_trigger_startup_probe';
+    private const string WRITE_TARGET = 'hilos_trigger_startup_target';
 
     private const array JOURNAL_CLEANUP_ORDER = [
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
@@ -82,6 +83,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     {
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         self::dropTriggers();
+        Database::sql('DROP TABLE IF EXISTS `' . self::WRITE_TARGET . '`');
         Database::sql('DROP TABLE IF EXISTS `' . self::PROBE_TABLE . '`');
         if ($this->fixtureMigration !== null) {
             Database::sql('DELETE FROM `migration` WHERE `index` = ?', [$this->fixtureMigration]);
@@ -132,10 +134,10 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             BEGIN
                 -- This comment and the spacing are part of the installed body.
                 /* /*! and ? are part of this ordinary comment. */
-                SET  @custom_before_setting_insert   = '/*! /*M! ?';
+                DO   '/*! /*M! ?';
             END
             SQL;
-        $afterBody = "BEGIN\n    SET @custom_after_setting_insert = 1;\nEND";
+        $afterBody = "BEGIN\n    DO 1;\nEND";
         $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $beforeBody);
         $this->writeCustomTrigger('custom_after_setting_insert', 'AFTER', $afterBody);
 
@@ -150,6 +152,83 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ]);
     }
 
+    /** Installs a qualified direct write and matching declarations for all three operation sets. */
+    public function testInstallsExactCustomTriggerDeclarationsAndRepeatsWithoutDdl(): void
+    {
+        $schema = Database::sql('SELECT DATABASE() AS schema_name')->field('schema_name');
+        $body = <<<SQL
+            BEGIN
+                SET NEW.value = 'Fixture setting';
+                UPDATE `{$schema}`.`bot` SET name = NEW.value WHERE id = NEW.id;
+                INSERT INTO `bot` (id, name) VALUES (NEW.id + 1, NEW.value);
+                DELETE FROM `bot` WHERE id = NEW.id;
+            END
+            SQL;
+        $this->writeCustomTrigger('custom_probe', 'BEFORE', $body, declarations: [
+            '-- writes hilos_setting: value',
+            '-- writes bot: name',
+            '-- inserts into bot',
+            '-- deletes from bot',
+        ]);
+
+        JournalTriggerInstaller::apply();
+        $catalog = self::catalog();
+        $rows = array_column($catalog, null, 'TRIGGER_NAME');
+        $this->assertCount(count($this->plan) + 1, $rows);
+        $this->assertSame('hilos_setting', $rows['custom_probe']['EVENT_OBJECT_TABLE']);
+        $this->assertSame('BEFORE', $rows['custom_probe']['ACTION_TIMING']);
+        $this->assertSame($body, $rows['custom_probe']['ACTION_STATEMENT']);
+
+        $before = self::ddlCounts();
+        JournalTriggerInstaller::apply();
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    /** Recreates an unchanged body once for each change to its stored installation context. */
+    public function testRecreatesCustomTriggerWhenItsInstallationContextChanges(): void
+    {
+        $mode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
+        $charset = Database::sql('SELECT @@SESSION.character_set_client AS charset')->field('charset');
+        $body = "BEGIN\n    DO 1;\nEND";
+        $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
+
+        try {
+            Database::sql("SET SESSION sql_mode = '', character_set_client = 'utf8mb4'");
+            JournalTriggerInstaller::apply();
+            $catalog = array_column(self::catalog(), null, 'TRIGGER_NAME');
+            $this->assertSame('', $catalog['custom_probe']['SQL_MODE']);
+            $this->assertSame('utf8mb4', $catalog['custom_probe']['CHARACTER_SET_CLIENT']);
+            $before = self::ddlCounts();
+
+            Database::sql("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
+            JournalTriggerInstaller::apply();
+            $catalog['custom_probe']['SQL_MODE'] = 'NO_BACKSLASH_ESCAPES';
+            $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
+            $afterMode = self::ddlCounts();
+            $this->assertSame([
+                'Com_create_trigger' => $before['Com_create_trigger'] + 1,
+                'Com_drop_trigger' => $before['Com_drop_trigger'] + 1,
+            ], $afterMode);
+            JournalTriggerInstaller::apply();
+            $this->assertSame($afterMode, self::ddlCounts());
+
+            Database::sql("SET SESSION character_set_client = 'latin1'");
+            JournalTriggerInstaller::apply();
+            $catalog['custom_probe']['CHARACTER_SET_CLIENT'] = 'latin1';
+            $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
+            $afterCharset = self::ddlCounts();
+            $this->assertSame([
+                'Com_create_trigger' => $afterMode['Com_create_trigger'] + 1,
+                'Com_drop_trigger' => $afterMode['Com_drop_trigger'] + 1,
+            ], $afterCharset);
+            JournalTriggerInstaller::apply();
+            $this->assertSame($afterCharset, self::ddlCounts());
+        } finally {
+            Database::sql('SET SESSION sql_mode = ?, character_set_client = ?', [$mode, $charset]);
+        }
+    }
+
     public function testCustomWritesKeepTheEntireServicePlanByteIdentical(): void
     {
         $beforeBody = <<<'SQL'
@@ -162,8 +241,8 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                 UPDATE `hilos_user` SET `name` = 'Fixture user' WHERE `id` = 0;
             END
             SQL;
-        $this->writeCustomTrigger('name_bot', 'BEFORE', $beforeBody, ['-- writes bot: name']);
-        $this->writeCustomTrigger('name_user', 'AFTER', $afterBody, ['-- writes hilos_user: name']);
+        $this->writeCustomTrigger('name_bot', 'BEFORE', $beforeBody, declarations: ['-- writes bot: name']);
+        $this->writeCustomTrigger('name_user', 'AFTER', $afterBody, declarations: ['-- writes hilos_user: name']);
 
         $plan = JournalTriggerGenerator::plan();
         $content = static fn(JournalTriggerFile $file): string => $file->content();
@@ -187,6 +266,8 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     #[DataProvider('customBodies')]
     public function testInstallsCustomBodyInThePrimarySessionMode(string $sqlMode, string $body): void
     {
+        // Install the journal triggers in the stand's mode before testing the custom trigger's mode.
+        JournalTriggerInstaller::apply();
         $mode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
         $table = self::PROBE_TABLE;
         $name = 'custom_mode_probe';
@@ -227,6 +308,11 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                 END IF;
             END
             SQL];
+        yield 'Oracle trigger row reference' => ['ORACLE', <<<'SQL'
+            BEGIN
+                DO :NEW.`mod`;
+            END
+            SQL];
         yield 'MSSQL identifier' => ['MSSQL', <<<'SQL'
             BEGIN
                 DECLARE marker INT;
@@ -262,16 +348,16 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** Changes only whitespace in one custom body and verifies the exact catalog change. */
     public function testRecreatesOnlyTheCustomTriggerWhoseFileChanged(): void
     {
-        $body = "BEGIN\n    SET @custom_probe = \"a\"\"b\";\nEND";
+        $body = "BEGIN\n    DO \"a\"\"b\";\nEND";
         $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $body);
-        $this->writeCustomTrigger('custom_after_setting_insert', 'AFTER', "BEGIN\n    SET @custom_probe = 2;\nEND");
+        $this->writeCustomTrigger('custom_after_setting_insert', 'AFTER', "BEGIN\n    DO 2;\nEND");
         JournalTriggerInstaller::apply();
         $catalog = array_column(self::catalog(), null, 'TRIGGER_NAME');
         $before = self::ddlCounts();
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts());
 
-        $updatedBody = str_replace('SET ', 'SET  ', $body);
+        $updatedBody = str_replace('DO ', 'DO  ', $body);
         $this->writeCustomTrigger('custom_before_setting_insert', 'BEFORE', $updatedBody);
         JournalTriggerInstaller::apply();
 
@@ -286,7 +372,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** Drops the live custom trigger once and leaves the reconciled catalog stable on a repeat. */
     public function testCustomTombstoneDropsItsTriggerOnlyOnce(): void
     {
-        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND");
         JournalTriggerInstaller::apply();
         $this->assertContains('custom_probe', array_column(self::catalog(), 'TRIGGER_NAME'));
         $before = self::ddlCounts();
@@ -307,7 +393,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** Refuses to reconcile a live custom trigger when its source file disappears. */
     public function testRemovingACustomFileWithoutATombstoneRefusesBeforeDdl(): void
     {
-        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND");
         JournalTriggerInstaller::apply();
         unlink($this->path . '/custom_probe.sql');
         $catalog = self::catalog();
@@ -321,6 +407,74 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         }
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
+    }
+
+    /**
+     * Checks every active file before any DDL, even if only its declarations changed.
+     *
+     * @param list<string> $declarations File header describing the direct writes
+     * @param string $statements Statements inside the compound body, already indented
+     * @param string $reason Exact report for the inconsistent or unsupported body
+     */
+    #[DataProvider('customBodyRefusals')]
+    public function testCustomBodyRefusesBeforeAnyDdl(array $declarations, string $statements, string $reason): void
+    {
+        $this->createCustomWriteTables();
+        $this->writeCustomTrigger('custom_probe', 'BEFORE', "BEGIN\n    DO 0;\nEND", self::PROBE_TABLE);
+        JournalTriggerInstaller::apply();
+        Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
+        $this->writeCustomTrigger('custom_probe', 'BEFORE', "BEGIN\n{$statements}\nEND", self::PROBE_TABLE, $declarations);
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+
+        try {
+            JournalTriggerInstaller::apply();
+            $this->fail('An inconsistent or unsupported body must refuse before the first trigger DDL');
+        } catch (DatabaseException $e) {
+            $this->assertSame("Trigger preflight failed: Custom trigger files refused: custom_probe.sql: {$reason}", $e->getMessage());
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
+    /** @return iterable<string, array{list<string>, string, string}> Header, body statements and exact refusal */
+    public static function customBodyRefusals(): iterable
+    {
+        $subject = self::PROBE_TABLE;
+        $target = self::WRITE_TARGET;
+        yield 'undeclared column' => [
+            ["-- writes {$subject}: value"],
+            '    SET NEW.value = 1, NEW.note = 2;',
+            "body writes {$subject}.note, but the header does not declare it",
+        ];
+        yield 'undeclared table' => [
+            ["-- writes {$subject}: value"],
+            "    SET NEW.value = 1;\n    UPDATE `{$target}` SET value = 1 WHERE id = NEW.id;",
+            "body writes {$target}.value, but the header does not declare it",
+        ];
+        yield 'undeclared insert' => [
+            [],
+            "    INSERT INTO `{$target}` (id, value) VALUES (NEW.id, 1);",
+            "body inserts into {$target}, but the header does not declare it",
+        ];
+        yield 'undeclared delete' => [
+            [],
+            "    DELETE FROM `{$target}` WHERE id = NEW.id;",
+            "body deletes from {$target}, but the header does not declare it",
+        ];
+        yield 'unused declarations on an installed body' => [
+            ["-- deletes from {$target}", "-- writes {$subject}: value, note", "-- inserts into {$target}"],
+            '    DO 0;',
+            "header declares a write to {$subject}.note, but the body does not write it, "
+            . "header declares a write to {$subject}.value, but the body does not write it, "
+            . "header declares inserts into {$target}, but the body does not insert into it, "
+            . "header declares deletes from {$target}, but the body does not delete from it",
+        ];
+        yield 'unsupported procedure call' => [
+            [],
+            '    CALL refresh_probe();',
+            'unsupported custom trigger body at body line 2, column 5: CALL is not supported',
+        ];
     }
 
     /**
@@ -449,6 +603,9 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         yield 'unbound parameter' => [
             'custom_probe.sql', str_replace('= 1;', '= ?;', $valid), 'parameter markers',
         ];
+        yield 'unbound Oracle parameter' => [
+            'custom_probe.sql', str_replace('SET @custom_probe = 1;', 'DO :message_count;', $valid), 'parameter markers', null, 'ORACLE',
+        ];
         yield 'parameter after a multibyte character ending in a backslash byte' => [
             'custom_probe.sql',
             str_replace('= 1;', "= '\x83\x5c';\n    DO ?;\n    -- '", $valid),
@@ -499,7 +656,11 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ];
         yield 'writes to a noisy column' => [
             'custom_probe.sql',
-            sprintf($trigger, 'writes hilos_user: last_activity', 'UPDATE `hilos_user` SET `last_activity` = CURRENT_TIMESTAMP WHERE `id` = 0;'),
+            sprintf(
+                $trigger,
+                'writes hilos_user: last_activity',
+                'UPDATE `hilos_user` SET `last_activity` = 1764547200000 WHERE `id` = 0;',
+            ),
             'writes hilos_user.last_activity, which _journalNoise excludes from the change log; a column a custom trigger writes cannot be excluded',
         ];
         yield 'writes to a secret column' => [
@@ -526,7 +687,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             'message_probe',
             'AFTER',
             "BEGIN\n    UPDATE `event_message` SET `message` = 'Fixture message' WHERE `event_id` = 0;\nEND",
-            ['-- writes event_message: message'],
+            declarations: ['-- writes event_message: message'],
         );
         $problem = "Custom trigger files refused: Hilos_probe.sql: a custom trigger name must not start with hilos, in any letter case; "
             . "the prefix is the framework's";
@@ -553,7 +714,12 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                 UPDATE `bot` SET `missing_column` = 'Fixture name' WHERE `id` = 0;
             END
             SQL;
-        $this->writeCustomTrigger('custom_probe', 'AFTER', $body, ['-- writes missing_table: name', '-- writes bot: missing_column']);
+        $this->writeCustomTrigger(
+            'custom_probe',
+            'AFTER',
+            $body,
+            declarations: ['-- writes missing_table: name', '-- writes bot: missing_column'],
+        );
 
         $problem = 'Custom trigger writes refused: custom_probe.sql: writes missing_table, which is not a table of the primary schema; '
             . 'custom_probe.sql: writes bot.missing_column, which bot does not have; spell the column as the schema does';
@@ -582,14 +748,14 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 
     public function testCollectsServerAndFileDiagnosticsBeforeChangingTheCatalog(): void
     {
-        $this->writeCustomTrigger('a_custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 1;\nEND");
+        $this->writeCustomTrigger('a_custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND");
         JournalTriggerInstaller::apply();
         Database::sql('DROP TRIGGER `' . $this->plan[0]->name . '`');
         $catalog = self::catalog();
         $before = self::ddlCounts();
 
         $this->writeCustomTrigger('a_custom_probe', 'AFTER', "BEGIN\n    DO OLD.id;\nEND");
-        $this->writeCustomTrigger('b_custom_probe', 'AFTER', "BEGIN\n    SET @custom_probe = 2;\nEND");
+        $this->writeCustomTrigger('b_custom_probe', 'AFTER', "BEGIN\n    DO 2;\nEND");
         file_put_contents($this->path . '/z_custom_probe.sql', "invalid header\n");
 
         try {
@@ -982,22 +1148,33 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath($this->path);
     }
 
+    /** Creates an isolated subject and target for direct row writes. */
+    private function createCustomWriteTables(): void
+    {
+        Database::sql('CREATE TABLE `' . self::PROBE_TABLE . '` (`id` INT PRIMARY KEY, `value` INT, `note` INT)');
+        Database::sql('CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY, `value` INT)');
+    }
+
     /**
-     * Writes an INSERT trigger on the journaled settings table.
-     *
      * @param string $name Trigger name and file stem
      * @param string $timing Trigger timing
      * @param string $body Compound SQL body without the statement terminator
-     * @param list<string> $declarations Header lines declaring the trigger's writes
+     * @param string $table Subject table
+     * @param list<string> $declarations Direct-write header lines
      */
-    private function writeCustomTrigger(string $name, string $timing, string $body, array $declarations = []): void
-    {
+    private function writeCustomTrigger(
+        string $name,
+        string $timing,
+        string $body,
+        string $table = 'hilos_setting',
+        array $declarations = [],
+    ): void {
         file_put_contents(
             $this->path . '/' . $name . '.sql',
             implode("\n", [
                 '-- valid from migration #0',
                 ...$declarations,
-                "CREATE TRIGGER `{$name}` {$timing} INSERT ON `hilos_setting`",
+                "CREATE TRIGGER `{$name}` {$timing} INSERT ON `{$table}`",
                 "FOR EACH ROW {$body};\n",
             ]),
         );
@@ -1023,7 +1200,8 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** @return list<array<string, mixed>> Primary database trigger metadata */
     private static function catalog(): array
     {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, DEFINER'
+        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, DEFINER,'
+            . ' SQL_MODE, CHARACTER_SET_CLIENT'
             . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
         return Database::rows();
     }

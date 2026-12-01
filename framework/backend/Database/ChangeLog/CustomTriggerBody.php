@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\ChangeLog;
 
 /**
- * Checks a custom trigger body in the installation session's SQL mode.
+ * Tokenizes and checks a custom trigger body in the installation session's SQL mode.
  *
  * @internal
  */
@@ -19,17 +19,21 @@ final class CustomTriggerBody
             (?<trivia>[%2$s]++|(?:\#|--(?=[%3$s]|\z))[^\n]*+|/\*(?!!|M!)(?>.*?\*/))
             | (?<executable>/\*(?:!|M!))
             | (?<parameter>%4$s)
-            | [XxBb]'[^']*+(?:'|\z)
+            | (?<binary>[XxBb]'[^']*+(?:'|\z))
+            | (?<null_shortcut>\\N)
             | (?<literal>(?<national>[Nn])?%5$s | %6$s)
-            | %7$s
+            | (?<identifier>%7$s)
             # Numeric dots and range delimiters do not qualify an identifier.
-            | (?:[0-9]++\.(?!\.)[0-9]*+|\.[0-9]++)(?:[Ee][+-]?[0-9]++)?
-            | [0-9]++[Ee][+-]?[0-9]++
-            | 0(?:x[0-9A-Fa-f]++|b[01]++)(?!%1$s)
+            | (?<number>
+                (?:[0-9]++\.(?!\.)[0-9]*+|\.[0-9]++)(?:[Ee][+-]?[0-9]++)?
+                | [0-9]++[Ee][+-]?[0-9]++
+                | 0(?:x[0-9A-Fa-f]++|b[01]++)(?!%1$s)
+            )
             | \.\.
             # Variable names and components after an adjacent dot cannot be introducers.
-            | @@%1$s(?:\.%1$s)*+ | @(?:\.|%1$s)++
-            | (?<word>%1$s)(?:\.%1$s)*+ | \.%1$s(?:\.%1$s)*+
+            | (?<variable>@@%1$s(?:\.%1$s)*+ | @(?:\.|%1$s)++)
+            | (?<word>%1$s)(?:\.%1$s)*+ | (?<qualification>\.%1$s(?:\.%1$s)*+)
+            | <=> | <= | >= | <> | != | && | \|\| | :=
             | (?!/\*)[^'"`]
         )~sx
         REGEX;
@@ -42,6 +46,7 @@ final class CustomTriggerBody
     private const string LATIN1 = 'latin1';
     private const string SWE7 = 'swe7';
     private const string UTF8MB4 = 'utf8mb4';
+    private const string QUALIFIER = '.';
     private const array UTF8_INTRODUCERS = ['utf8', 'utf8mb3', self::UTF8MB4];
     // The other primary charset names in MariaDB's bundled tables.
     private const array MULTIBYTE_INTRODUCERS = [
@@ -123,9 +128,76 @@ final class CustomTriggerBody
      */
     public static function installationProblem(string $body, string $sqlMode, string $clientCharset): ?string
     {
+        $tokens = self::tokens($body, $sqlMode, $clientCharset);
+        if ($tokens === null) {
+            return self::STATEMENT_PROBLEM;
+        }
+
+        $problem = null;
+        $introducer = null;
+        foreach ($tokens as $token) {
+            if ($token->kind === CustomTriggerTokenKind::ExecutableComment) {
+                return 'executable comments /*! … */ and /*M! … */ are not allowed in a custom trigger; write the code as plain SQL';
+            }
+            if ($problem !== null) {
+                continue;
+            }
+            if ($token->kind === CustomTriggerTokenKind::Parameter) {
+                $problem = 'parameter markers are not allowed in a custom trigger';
+                continue;
+            }
+            if ($token->rewritten !== null) {
+                $problem = match ($token->rewritten) {
+                    '\\"' => 'the MariaDB catalog rewrites backslash-escaped double quotes in string literals',
+                    '\\\\' => 'the MariaDB catalog rewrites escaped backslash pairs in string literals',
+                    default => 'the MariaDB catalog rewrites this string literal',
+                };
+                continue;
+            }
+            if ($token->nationalString !== null) {
+                // N strings use the national utf8mb3 decoder and leave the pending introducer alone.
+                $utf8Literal = $token->nationalString || $introducer === null
+                    ? $clientCharset === self::UTF8MB4
+                    : in_array($introducer, self::UTF8_INTRODUCERS, true);
+                if ($utf8Literal && preg_match(self::SUPPLEMENTARY_UTF8, $token->text) === 1) {
+                    $problem = 'the MariaDB catalog loses supplementary Unicode characters in string literals';
+                } elseif (!$token->nationalString && ($introducer ?? $clientCharset) === self::LATIN1
+                    && self::latin1LiteralExceedsCatalogBuffer(
+                        $token->text,
+                        self::CLIENT_CHARSET_PAIRS[$clientCharset] ?? null,
+                        self::backslashEscapes(explode(',', $sqlMode)),
+                    )
+                ) {
+                    $problem = 'the MariaDB catalog truncates string literals that exceed its utf8mb3 buffer';
+                }
+                if (!$token->nationalString) {
+                    $introducer = null;
+                }
+                continue;
+            }
+            $charset = self::literalIntroducer($token);
+            if ($charset !== null) {
+                $introducer = $charset;
+            }
+        }
+
+        return $problem;
+    }
+
+    /**
+     * Emits source tokens in order, skipping whitespace and ordinary comments.
+     * Any suffix where matching stopped is emitted as Unrecognized for the reader.
+     *
+     * @param string $body Verbatim trigger body
+     * @param string $sqlMode Comma-separated modes reported by MariaDB
+     * @param string $clientCharset MariaDB client character set for the statement
+     * @return list<CustomTriggerToken>|null Tokens by zero-based index, or null if matching failed
+     */
+    public static function tokens(string $body, string $sqlMode, string $clientCharset): ?array
+    {
         $modes = explode(',', $sqlMode);
         $pair = self::CLIENT_CHARSET_PAIRS[$clientCharset] ?? null;
-        $backslashEscapes = !in_array('NO_BACKSLASH_ESCAPES', $modes, true);
+        $backslashEscapes = self::backslashEscapes($modes);
         $ansiQuotes = in_array('ANSI_QUOTES', $modes, true);
         $wordBytes = self::SINGLE_BYTE_WORD_BYTES[$clientCharset] ?? '\x80-\xff';
         $wordPattern = $pair === null ? '[A-Za-z0-9_$' . $wordBytes . ']++'
@@ -164,63 +236,113 @@ final class CustomTriggerBody
             $matches,
             PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL,
         ) === false) {
-            return self::STATEMENT_PROBLEM;
+            return null;
         }
 
-        $problem = null;
-        $introducer = null;
+        $tokens = [];
+        $offset = 0;
         foreach ($matches as $match) {
-            if (isset($match['executable'])) {
-                return 'executable comments /*! … */ and /*M! … */ are not allowed in a custom trigger; write the code as plain SQL';
-            }
-            if ($problem !== null) {
+            $text = $match[0];
+            $start = $offset;
+            $offset += strlen($text);
+            if (isset($match['trivia']) && !isset($match['parameter'])) {
                 continue;
             }
-            if (isset($match['parameter'])) {
-                $problem = 'parameter markers are not allowed in a custom trigger';
-                continue;
-            }
-            if (isset($match['trivia'])) {
-                continue;
-            }
-            $rewritten = $match[self::REWRITTEN_SINGLE] ?? $match[self::REWRITTEN_DOUBLE] ?? null;
-            if ($rewritten !== null) {
-                $problem = match ($rewritten) {
-                    '\\"' => 'the MariaDB catalog rewrites backslash-escaped double quotes in string literals',
-                    '\\\\' => 'the MariaDB catalog rewrites escaped backslash pairs in string literals',
-                    default => 'the MariaDB catalog rewrites this string literal',
-                };
-                continue;
-            }
-            $literal = $match['literal'];
-            if ($literal !== null) {
-                $national = isset($match['national']);
-                // N strings use the national utf8mb3 decoder and leave the pending introducer alone.
-                $utf8Literal = $national || $introducer === null
-                    ? $clientCharset === self::UTF8MB4
-                    : in_array($introducer, self::UTF8_INTRODUCERS, true);
-                if ($utf8Literal && preg_match(self::SUPPLEMENTARY_UTF8, $literal) === 1) {
-                    $problem = 'the MariaDB catalog loses supplementary Unicode characters in string literals';
-                } elseif (!$national && ($introducer ?? $clientCharset) === self::LATIN1
-                    && self::latin1LiteralExceedsCatalogBuffer($literal, $pair, $backslashEscapes)
-                ) {
-                    $problem = 'the MariaDB catalog truncates string literals that exceed its utf8mb3 buffer';
+            if (isset($match['word']) || isset($match['qualification'])) {
+                $word = $match['word'];
+                if ($word !== null) {
+                    $tokens[] = new CustomTriggerToken(
+                        ctype_digit($word) ? CustomTriggerTokenKind::Literal : CustomTriggerTokenKind::Word,
+                        $word,
+                        $start,
+                    );
+                    $start += strlen($word);
                 }
-                if (!$national) {
-                    $introducer = null;
+                if ($start < $offset) {
+                    // No supported multibyte pair contains an ASCII dot.
+                    $suffix = substr($body, $start + 1, $offset - $start - 1);
+                    foreach (explode(self::QUALIFIER, $suffix) as $component) {
+                        $tokens[] = new CustomTriggerToken(CustomTriggerTokenKind::Symbol, self::QUALIFIER, $start);
+                        $tokens[] = new CustomTriggerToken(CustomTriggerTokenKind::Word, $component, $start + 1, qualified: true);
+                        $start += 1 + strlen($component);
+                    }
                 }
                 continue;
             }
-            $word = $match['word'];
-            if ($word !== null && $word[0] === '_') {
-                $charset = strtolower(substr($word, 1));
-                if (isset(self::SINGLE_BYTE_WORD_BYTES[$charset]) || in_array($charset, self::MULTIBYTE_INTRODUCERS, true)) {
-                    $introducer = $charset;
-                }
-            }
+            $tokens[] = new CustomTriggerToken(
+                match (true) {
+                    isset($match['executable']) => CustomTriggerTokenKind::ExecutableComment,
+                    isset($match['parameter']) => CustomTriggerTokenKind::Parameter,
+                    isset($match['identifier']) => CustomTriggerTokenKind::QuotedIdentifier,
+                    isset($match['literal']), isset($match['binary']), isset($match['number']), isset($match['null_shortcut'])
+                        => CustomTriggerTokenKind::Literal,
+                    isset($match['variable']) => CustomTriggerTokenKind::Variable,
+                    default => CustomTriggerTokenKind::Symbol,
+                },
+                $text,
+                $start,
+                nationalString: isset($match['literal']) ? isset($match['national']) : null,
+                rewritten: $match[self::REWRITTEN_SINGLE] ?? $match[self::REWRITTEN_DOUBLE] ?? null,
+            );
+        }
+        if ($offset < strlen($body)) {
+            $tokens[] = new CustomTriggerToken(CustomTriggerTokenKind::Unrecognized, substr($body, $offset), $offset);
         }
 
-        return $problem;
+        return $tokens;
+    }
+
+    /**
+     * @param CustomTriggerToken $token Source token
+     * @return ?string Character set named by an unqualified literal introducer
+     */
+    public static function literalIntroducer(CustomTriggerToken $token): ?string
+    {
+        if ($token->kind !== CustomTriggerTokenKind::Word || $token->qualified || $token->text[0] !== '_') {
+            return null;
+        }
+
+        $charset = strtolower(substr($token->text, 1));
+        return isset(self::SINGLE_BYTE_WORD_BYTES[$charset]) || in_array($charset, self::MULTIBYTE_INTRODUCERS, true)
+            ? $charset
+            : null;
+    }
+
+    /**
+     * Keeps the source encoding and decodes doubled identifier delimiters.
+     *
+     * @param CustomTriggerToken $token Source token
+     * @param string $clientCharset MariaDB client character set for the statement
+     * @return ?string Identifier name when the token can be decoded
+     */
+    public static function identifierName(CustomTriggerToken $token, string $clientCharset): ?string
+    {
+        if ($token->kind === CustomTriggerTokenKind::Word) {
+            return $token->text;
+        }
+        if ($token->kind !== CustomTriggerTokenKind::QuotedIdentifier) {
+            return null;
+        }
+
+        $close = substr($token->text, -1);
+        $name = substr($token->text, 1, -1);
+        $pair = self::CLIENT_CHARSET_PAIRS[$clientCharset] ?? null;
+        if ($pair === null) {
+            return str_replace($close . $close, $close, $name);
+        }
+
+        // A delimiter byte within a multibyte character never starts a doubled quote.
+        $quote = preg_quote($close, '~');
+        return preg_replace('~' . $pair . '(*SKIP)(*F)|' . $quote . $quote . '~', $close, $name);
+    }
+
+    /**
+     * @param list<string> $modes Modes reported by MariaDB
+     * @return bool Whether ordinary string literals interpret backslash escapes
+     */
+    private static function backslashEscapes(array $modes): bool
+    {
+        return !in_array('NO_BACKSLASH_ESCAPES', $modes, true);
     }
 
     /**

@@ -31,7 +31,8 @@ final class JournalTriggerInstaller
                 $session = null;
                 [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
                     static function (int $migrationIndex, array $liveTables) use (&$session): array {
-                        $baseTables = $liveTables;
+                        $tableNames = array_keys($liveTables);
+                        $baseTables = array_combine($tableNames, $tableNames);
                         return CustomTriggerFiles::readForInstallation(
                             $migrationIndex,
                             static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
@@ -42,9 +43,9 @@ final class JournalTriggerInstaller
                                         $baseTables = array_change_key_case($baseTables);
                                     }
                                 }
-                                [, $sqlMode, $clientCharset, $foldTableNames] = $session;
+                                [, $sqlMode, $clientCharset] = $session;
                                 return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
-                                    ?? self::checkCustomCreate($file, $baseTables, $foldTableNames);
+                                    ?? self::checkCustomCreate($file, $body, $baseTables, $session);
                             },
                         );
                     },
@@ -58,7 +59,6 @@ final class JournalTriggerInstaller
                 throw new DatabaseException('Trigger preflight failed: ' . $e->getMessage(), previous: $e);
             }
             $tryReconnect = $session === null;
-            $foldTableNames = $session[self::SESSION_FOLDS_TABLE_NAMES] ?? false;
             $live = self::catalog($tryReconnect);
             self::refuseUnfiledTriggers($files, $live);
             if ($session !== null && $session !== self::customTriggerSession(tryReconnect: false)) {
@@ -68,7 +68,7 @@ final class JournalTriggerInstaller
             foreach ($files as $name => $file) {
                 $row = $live[$name] ?? null;
                 try {
-                    if ($file->tombstone ? $row === null : ($row !== null && self::matches($file, $row, $database, $foldTableNames))) {
+                    if ($file->tombstone ? $row === null : ($row !== null && self::matches($file, $row, $database, $session))) {
                         continue;
                     }
                     if (!$file->tombstone && $row !== null) {
@@ -87,7 +87,7 @@ final class JournalTriggerInstaller
             self::refuseUnfiledTriggers($files, $live);
             foreach ($files as $name => $file) {
                 $row = $live[$name] ?? null;
-                if ($file->tombstone ? $row !== null : ($row === null || !self::matches($file, $row, $database, $foldTableNames))) {
+                if ($file->tombstone ? $row !== null : ($row === null || !self::matches($file, $row, $database, $session))) {
                     throw new DatabaseException(self::failurePrefix($file) . 'installed state differs from its file');
                 }
             }
@@ -98,38 +98,60 @@ final class JournalTriggerInstaller
 
     /**
      * @param bool $tryReconnect Whether to reconnect before taking the initial snapshot
-     * @return array{int, string, string, bool} Session id, SQL mode, client character set and whether table names ignore case
+     * @return array{int, string, string, bool, string} Session id, SQL mode, client charset, table-name folding and primary schema
      * @throws DatabaseException When the session cannot be read
      */
     private static function customTriggerSession(bool $tryReconnect): array
     {
         $row = Database::sql(
             'SELECT CONNECTION_ID() AS id, @@SESSION.sql_mode AS mode, @@SESSION.character_set_client AS charset,'
-            . ' @@GLOBAL.lower_case_table_names AS table_name_case',
+            . ' @@GLOBAL.lower_case_table_names AS table_name_case, DATABASE() AS schema_name',
             tryReconnect: $tryReconnect,
         )->row();
         if ($row === null) {
             throw new DatabaseException('The primary session returned no SQL mode');
         }
 
-        return [(int)$row['id'], $row['mode'], $row['charset'], (int)$row['table_name_case'] !== 0];
+        return [(int)$row['id'], $row['mode'], $row['charset'], (int)$row['table_name_case'] !== 0, $row['schema_name']];
     }
 
     /**
      * @param CustomTriggerFile $file Active custom trigger from the file reader
-     * @param array<string, true> $baseTables Primary-schema base table names
-     * @param bool $foldTableNames Whether the session resolves table names without regard to case
+     * @param string $body Verbatim compound body from BEGIN through END;
+     * @param array<array-key, string> $baseTables Exact base table names keyed for case-aware ON lookup
+     * @param array{int, string, string, bool, string} $session Primary installation session
      * @return ?string File problem or null when the source is ready for installation
      * @throws DatabaseException When the server cannot complete the prepare check
      */
-    private static function checkCustomCreate(CustomTriggerFile $file, array $baseTables, bool $foldTableNames): ?string
-    {
+    private static function checkCustomCreate(
+        CustomTriggerFile $file,
+        string $body,
+        array $baseTables,
+        array $session,
+    ): ?string {
+        [, $sqlMode, $clientCharset, $foldTableNames, $primarySchema] = $session;
         $table = (string)$file->table;
-        if (!isset($baseTables[$foldTableNames ? strtolower($table) : $table])) {
+        $onTable = $baseTables[$foldTableNames ? strtolower($table) : $table] ?? null;
+        if ($onTable === null) {
             return "the ON table {$table} is not a primary-schema base table";
         }
-
-        return self::prepareCustomTrigger($file->statement);
+        $problem = self::prepareCustomTrigger($file->statement);
+        if ($problem !== null) {
+            return $problem;
+        }
+        $problems = CustomTriggerWrites::problems(
+            $body,
+            $file->header,
+            $onTable,
+            (string)$file->timing,
+            (string)$file->event,
+            $primarySchema,
+            $baseTables,
+            $foldTableNames,
+            $sqlMode,
+            $clientCharset,
+        );
+        return $problems === [] ? null : implode(', ', $problems);
     }
 
     /**
@@ -167,19 +189,25 @@ final class JournalTriggerInstaller
      * @param JournalTriggerFile|CustomTriggerFile $file Active trigger file
      * @param array<string, mixed> $row Raw primary-schema catalog row
      * @param string $database Journal database name
-     * @param bool $foldTableNames Whether the session resolves table names without regard to case
+     * @param array{int, string, string, bool, string}|null $session Session used to preflight custom triggers
      * @return bool Whether the live trigger matches the active file
      * @throws DatabaseException When the journal database name is invalid
      */
-    private static function matches(JournalTriggerFile|CustomTriggerFile $file, array $row, string $database, bool $foldTableNames): bool
+    private static function matches(JournalTriggerFile|CustomTriggerFile $file, array $row, string $database, ?array $session): bool
     {
         if ($file instanceof JournalTriggerFile) {
             return $file->matches($row, $database);
         }
+        if ($session === null) {
+            return false;
+        }
+        [, $sqlMode, $clientCharset, $foldTableNames] = $session;
         if ($foldTableNames && $file->table !== null && strcasecmp($file->table, $row['EVENT_OBJECT_TABLE']) === 0) {
             $row['EVENT_OBJECT_TABLE'] = $file->table;
         }
-        return $file->matches($row);
+        return $file->matches($row)
+            && $row['CHARACTER_SET_CLIENT'] === $clientCharset
+            && array_fill_keys(explode(',', $row['SQL_MODE']), true) == array_fill_keys(explode(',', $sqlMode), true);
     }
 
     /**
@@ -201,7 +229,7 @@ final class JournalTriggerInstaller
     {
         try {
             Database::sql(
-                'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
+                'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, CHARACTER_SET_CLIENT'
                 . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME',
                 tryReconnect: $tryReconnect,
             );

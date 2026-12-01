@@ -18,7 +18,7 @@ not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
-same markers. Work on custom project triggers continues from HIL-2418 through
+same markers. Work on custom project triggers continues from HIL-2419 through
 HIL-2433, with the same markers.
 
 Four shared names are contracts here: the receipt variable, the journal database
@@ -1144,15 +1144,25 @@ original statement with zero parameters.
 After reading the initial trigger catalog, confirm that session and keep it
 through all trigger DDL and the final catalog read. A new installation attempt
 preflights the files and reads the actual catalog again.
-Check its header against its body under
-[The Header Is Checked Against The Body](#the-header-is-checked-against-the-body) (not in the code yet — HIL-2418).
+For every active custom trigger file, after its existing file and lexical checks,
+resolve the `ON` table and require a successful primary-session `PREPARE` before
+checking the body against the header under
+[The Header Is Checked Against The Body](#the-header-is-checked-against-the-body).
+The body check runs even when the live definition and its saved creation context
+already match the file. A malformed statement keeps MariaDB's `PREPARE` refusal;
+a failure of the primary session during prepare or release remains a session error.
 
 A matching live trigger stays untouched. An absent trigger is created, a changed
 one is dropped and recreated, and a tombstone removes its old trigger if present.
 The comparison reads the name, table, event, timing and verbatim `BEGIN` … `END`
 body from `INFORMATION_SCHEMA.TRIGGERS`. Service triggers use AFTER timing.
 Custom triggers use BEFORE or AFTER timing. The comparison ignores server-added
-DEFINER and SHOW CREATE formatting.
+DEFINER and SHOW CREATE formatting. For custom triggers it also compares the
+saved `SQL_MODE` as a set of flags and `CHARACTER_SET_CLIENT` exactly. A difference
+in either context value recreates the trigger; the same comparison applies to the
+final catalog read after installation. The file's new body is parsed under the
+current primary session's context; the saved context is used to decide whether a
+live trigger still matches.
 A final catalog read must match the active files exactly and contain none of the
 tombstones. MariaDB does not roll back trigger DDL: a failure names the trigger
 and refuses startup; the next start safely completes the set.
@@ -1243,15 +1253,6 @@ FOR EACH ROW BEGIN
 END;
 ```
 
-```sql
--- valid from migration #179
--- writes bot: message_count
-CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `event_message`
-FOR EACH ROW BEGIN
-    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`bot_id`;
-END;
-```
-
 ### Installing
 
 - Install custom triggers with the service ones through the same installer at
@@ -1271,15 +1272,112 @@ END;
 
 ### The Header Is Checked Against The Body
 
-- Compare each custom trigger's body with its header before installation and
-  refuse to start, naming the file and the difference, if the body writes a
-  table or column or inserts or deletes rows beyond the declaration (not in the code yet — HIL-2418).
-- By the owner's decision of 2026-11-29, also refuse a header that declares a
-  column the body does not write (not in the code yet — HIL-2418).
-  An extra declaration would mislead the [Triggers tab](#what-the-section-shows)
-  and cause the ORM to [leave the declared column alone](#one-writer-per-column).
-- Refuse a body the check does not understand, such as a procedure call, so
-  the header can be trusted to describe what every admitted body writes (not in the code yet — HIL-2418).
+The declaration lines in a custom trigger header have exactly these meanings:
+
+```text
+-- writes <table>: <column>[, <column>...]
+-- inserts into <table>
+-- deletes from <table>
+```
+
+`writes` declares the table-and-column pairs assigned by `UPDATE` or by
+`SET NEW.<column>`; each listed column is a column the body writes. `inserts`
+and `deletes` each declare only the table on which the body performs that
+operation. The columns named by an `INSERT` statement's column list are not
+`writes` declarations. Omitting a declaration line means that its set is empty.
+These declarations describe operations in the body, not the trigger's own event
+or timing.
+
+The checker accepts one complete compound body from `BEGIN` through `END;`.
+Nested blocks and `IF` / `ELSEIF` / `ELSE` branches are allowed; the possible
+writes, inserts and deletes are the union of every branch, without evaluating
+its conditions.
+`DECLARE` of a simple scalar variable (`INT` or `TEXT`), `SET` of a declared
+local variable, and `DO` with an allowed expression do not write rows. In a
+`BEFORE INSERT` or `BEFORE UPDATE` trigger, assigning `SET NEW.<column>` counts
+as a write to the trigger's resolved `ON` table.
+
+The admitted row operations are `UPDATE` of one base table with an explicit
+assignment list and an optional simple `WHERE`, `DELETE FROM` one base table
+with an optional simple `WHERE`, and `INSERT INTO` one base table with an
+explicit column list and `VALUES`. An `UPDATE` contributes every assigned
+column to `writes`; an `INSERT` contributes its table to `inserts`, and a
+`DELETE` contributes its table to `deletes`. Repeated writes or operations
+collapse to one set entry.
+
+Expressions may use constants, parentheses, arithmetic, comparisons, logical
+operators, `IS [NOT] NULL`, `CASE WHEN ... THEN ... ELSE ... END`, `NEW` / `OLD`
+fields, declared local variables, and—inside ordinary DML—columns of its target
+table. Resolve the trigger's `ON` name using the server's table-name case rules;
+body DML targets must resolve to base tables in the primary schema, not views or
+tables in another schema. A body column name must exactly match its header name;
+the journal rule separately checks header column spelling against the schema.
+SQL operator names are case-insensitive, and quoting and comments follow the
+same session context as `PREPARE`.
+
+The parser consumes every statement, expression and the rest of the body. It
+does not search for DML keywords or accept unchecked trailing text. Calls to
+procedures or functions, session-variable writes, subqueries, view targets,
+cross-schema writes, and mixed write forms in one statement are unsupported;
+this includes `INSERT ... ON DUPLICATE KEY UPDATE` and `REPLACE`. A form outside
+the stated grammar is refused. The parser reports the first unsupported
+construct, before comparing any partial write sets. Positions start at the
+body's `BEGIN` (line 1); columns are one-based byte positions. For example, the
+reason for a `CALL` is `CALL is not supported`. It does not include raw body text.
+
+After the entire body parses, compare the direct body writes and operations with
+the header in both directions. The sets must match exactly: no undeclared body
+operation and no declaration the body does not perform. An extra write
+declaration would mislead the [Triggers tab](#what-the-section-shows) and cause
+the ORM to [leave the declared column alone](#one-writer-per-column). The common
+refusal prefix is `Trigger preflight failed: Custom trigger files refused: <file>:`.
+For a recognized body, all differences are reported in stable order—writes,
+inserts, deletes, then names—and reasons for one entry are joined with a comma
+and a space:
+
+```text
+body writes <table>.<column>, but the header does not declare it
+header declares a write to <table>.<column>, but the body does not write it
+body inserts into <table>, but the header does not declare it
+header declares inserts into <table>, but the body does not insert into it
+body deletes from <table>, but the header does not declare it
+header declares deletes from <table>, but the body does not delete from it
+```
+
+An unsupported body has one refusal at the first construct's starting position,
+in this form:
+
+```text
+unsupported custom trigger body at body line <line>, column <column>: <reason>
+```
+
+An unsupported target is reported as `<table> is not a primary-schema base
+table`. Invalid SQL retains MariaDB's `PREPARE` message, and session failures
+remain session errors. The comparison attributes only direct row operations
+expressed by this trigger body; journal-trigger records and other effects
+created by the database are outside its sets.
+
+These examples are illustrative and are not files to install in a project. In a
+`BEFORE INSERT`, assigning `NEW` declares a write to the `ON` table:
+
+```sql
+-- writes purchase_line: line_total
+CREATE TRIGGER `purchase_line_total` BEFORE INSERT ON `purchase_line`
+FOR EACH ROW BEGIN
+    SET NEW.`line_total` = NEW.`quantity` * NEW.`unit_price`;
+END;
+```
+
+An `UPDATE` in a chat counter trigger declares the column it assigns, not the
+table and columns of the triggering `INSERT` event:
+
+```sql
+-- writes bot: message_count
+CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `event_message`
+FOR EACH ROW BEGIN
+    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`bot_id`;
+END;
+```
 
 ### The Journal Sees What It Writes
 
