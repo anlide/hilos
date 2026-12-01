@@ -1284,11 +1284,12 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $payload = str_pad($firstHop->toJson(), PeerSession::RESEND_LIMIT_BYTES, ' ');
                 $held->session->send($payload);
                 $held->session->send($payload);
+                $link->sendFrame(new PeerPlacementQueryDTO('query', 1));
+                self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
             }
             $placement->onPlacementView('socket', new PeerPlacementViewDTO('socket', $addresses, new PlacementSnapshot('socket', 1, 2, $records)));
             $relay->drain();
             if ($full) {
-                self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
                 self::assertSame($deliveryId, $refused?->deliveryId, 'The local relay owns its attempt when dispatch handles the refusal');
                 self::assertNull($relayIndex->get($acceptKey, $deliveryId), 'Ordinary refusal completion settles the attempt');
                 self::assertSame($other, $relayIndex->get($acceptKey, $other->deliveryId));

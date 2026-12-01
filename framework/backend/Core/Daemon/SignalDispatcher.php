@@ -1073,9 +1073,7 @@ class SignalDispatcher
         } elseif ($destination instanceof CommandReplyDestination) {
             yield from $this->host->deliverSignalCommandReply($dispatch, $destination, $commandServer, $peerServer);
         } elseif ($destination instanceof RemoteHttpReplyDestination) {
-            // Carry the agent reply to the node that parked the connection. Same
-            // best-effort contract as the client forward above: no live link drops and
-            // logs, and the browser is left to its own timeout.
+            // The origin session can hold the reply across a cut while the browser waits.
             if ($peerServer === null) {
                 Logger::error("Peer HTTP reply dropped: {$signalType}/{$signalName}"
                     . " -> node {$destination->nodeId} - no peer server");
@@ -1089,7 +1087,7 @@ class SignalDispatcher
                 });
             if (!$delivered) {
                 Logger::warning("Peer HTTP reply dropped: {$signalType}/{$signalName}"
-                    . " -> node {$destination->nodeId} - no live link");
+                    . " -> node {$destination->nodeId} - peer send refused");
             }
         } elseif ($destination instanceof HttpReplyDestination) {
             // Write the agent reply to the connection this node parked for it
@@ -1137,7 +1135,7 @@ class SignalDispatcher
      * @param RemoteClientDestination $destination Resolved socket address
      * @param SignalDTO $signal Addressed application signal
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal recovery
-     * @return Generator<int, void> Bounded link lookup and one best-effort send
+     * @return Generator<int, void> Bounded route lookup and one addressed send
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      */
     private function remoteClientSignalDelivery(
@@ -1162,7 +1160,7 @@ class SignalDispatcher
             $delivered = $peerServer->sendSignalToClientNode($destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId);
         });
         if (!$delivered && !$abandoned) {
-            Logger::warning("Peer client signal dropped: {$address} - no live link");
+            Logger::warning("Peer client signal dropped: {$address} - peer send refused");
         }
     }
 

@@ -74,9 +74,9 @@ router's ordinary 404.
    `refusal($request, $status)` — a JSON `{"error": …}` with `no-store`. The body
    is binary and travels base64; the reader refuses one that is not.
 5. `http_reply`, named by the correlation id, routes to the connection: here
-   when the request came from this node, over the peer link
-   (`peer_http_reply`) to the node named as its origin otherwise, which writes
-   it without routing again. The master writes status, headers and body, adds
+   when the request came from this node, or over the origin node's session
+   as `peer_http_reply`. During a link cut the session holds the reply until
+   it resumes. The origin writes the reply if the connection is still parked. The master writes status, headers and body, adds
    `Connection` by the keep-alive rule, records the completed request in the
    analytics journal with the reply's status and time since parking, counts it on
    its registered route ([daemon-section.md](daemon-section.md), *The HTTP Counters*),
@@ -92,11 +92,12 @@ stores and serves that copy without keeping a wait map of its own.
 ## When Nobody Answers
 
 - **The master cannot hand it over** — no agent declares it, the agent is not
-  placed, its node has no live link, its start was refused, or its worker died
-  before the start was reported: 503, from the same two methods that refuse an
-  undelivered command, so a new refusal site covers both. A worker that dies
-  after the request reached a running agent answers nothing; the client's
-  timeout below ends that one.
+  placed, the peer send was refused, its start was refused, or its worker died
+  before the start was reported. The master returns 503. A peer request can
+  also wait in its original session across a cut. If that session ends before
+  a writer takes the request, the master queues one 503 on `HTTP_REPLY` for
+  the original correlation and origin node. After a writer handoff the
+  delivery is uncertain and the caller keeps its ordinary timeout.
 - **The handler threw** an `AgentException`: the worker answers 500.
 - **The agent declared the address and never overrode the handler**: the
   default answers 500 and says so in the journal.

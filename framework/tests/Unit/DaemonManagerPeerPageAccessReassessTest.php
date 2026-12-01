@@ -4,6 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PendingPageDelivery;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
@@ -121,6 +129,43 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
 
         $this->assertSame('', (string)file_get_contents($this->logFile));
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    #[TestWith([PageHandoffIdentity::GRANTED])]
+    #[TestWith([PageHandoffIdentity::REFUSED])]
+    #[TestWith([PageHandoffIdentity::PROBE])]
+    public function testOnlyAnUnwrittenGrantRefusesTheOriginalHandoff(string $proof): void
+    {
+        $manager = new PeerPageAccessReassessTestManager();
+        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($manager, $proof): void {
+            $identity = new PageHandoffIdentity('connections', 7, null);
+            $pending = new PendingPageDelivery('ak', 'room', 'handoff', [], 'reader', 'b', handoff: true, identity: $identity);
+            SignalDispatcherFixture::owner($manager)->recordPendingPageDelivery($pending);
+            $request = new WebSocketPageSubscribeSignalDTO('ak', 'room', deliveryId: 'handoff');
+            $probe = $proof === PageHandoffIdentity::PROBE;
+            $peer->cut();
+            $peer->send(new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_UNSUBSCRIBE), new SignalName('room'),
+                new WebSocketPageUnsubscribeSignalDTO('ak'), [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => 'handoff'],
+            ));
+            $peer->send(new SignalDTO(
+                new SignalSource($probe ? SignalSource::AGENT : SignalSource::DAEMON),
+                new SignalType($probe ? SignalTypeConstants::WS_USER : SignalTypeConstants::PAGE_ACCESS_REASSESS),
+                new SignalName($probe ? SignalTypeConstants::PAGE_ACCESS_REASSESS : 'room'),
+                $probe ? new WebSocketSignalData($request, targetAcceptKey: 'ak') : $request,
+                [...$identity->toMeta(), PageHandoffIdentity::META_PROOF => $proof],
+            ));
+            $peer->end();
+            $peer->network->run();
+            if ($proof === PageHandoffIdentity::GRANTED) {
+                $error = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $error?->signalName->getName());
+                self::assertSame('handoff', $error->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]);
+                self::assertEquals($identity, PageHandoffIdentity::fromMeta($error->meta));
+            }
+            self::assertSame($proof === PageHandoffIdentity::GRANTED, $pending->awaitsRecovery);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
     }
 
     /**

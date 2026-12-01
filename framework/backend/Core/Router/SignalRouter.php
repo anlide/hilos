@@ -969,7 +969,7 @@ class SignalRouter
     public function subscribeToPage(string $page, WebSocketPageSubscribeSignalDTO $data): void
     {
         $deliveryId = $this->pageAgentIndexRoute($page)?->source?->followsConnectionIdentity() === true ? $data->deliveryId : null;
-        $this->subscriptions->subscribeToPage($data->acceptKey, $page, $data->params, $deliveryId);
+        $this->subscriptions->subscribeToPage($data->acceptKey, $page, $data->params, $deliveryId, $data->deliveryId);
         $this->indexNodePage($data->acceptKey);
     }
 

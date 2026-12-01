@@ -49,6 +49,10 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Cluster\Peer\Session\PeerSessionEnd;
+use Hilos\Cluster\Peer\Session\PeerSessionOutcomes;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
@@ -102,7 +106,6 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\DbSyncMesh;
-use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtSyncMesh;
 use Hilos\Cluster\RtSyncSink;
@@ -114,7 +117,9 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException as SessionLogicException;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -291,13 +296,24 @@ final class PeerServer extends AbstractTlsServer implements
 
     private ?int $deliverySlot = null;
 
+    /** Generation captured with the addressed roster slot. */
+    private ?PeerNodeSession $deliverySession = null;
+
     /** @var array<string, PeerLink> Certified links awaiting a ready verdict, one per remote node */
     private array $candidateLinks = [];
 
     /** @var array<string, PeerNodeSession> Sessions held by this master, indexed by certified node id */
     private array $sessions = [];
 
+    /** @var array<int, PeerNodeSession> Live generations in admission order, including disconnected peers */
+    private array $sessionsBySlot = [];
+    private int $sessionSequence = 0;
+    private ?SignalHoldIndex $sessionIndex = null;
+
     private PeerCleanup $peerCleanup;
+    private readonly PeerSessionOutcomes $sessionOutcomes;
+    /** @var ?Closure(PeerDTO): ?Closure Installed by the master that owns the application waiters */
+    private ?Closure $prepareRefusal = null;
     public private(set) bool $peerOwnersRetired = false;
     /** The outer manual tick owns the allowance through every observer on its stack. */
     private bool $inManualTick = false;
@@ -450,6 +466,32 @@ final class PeerServer extends AbstractTlsServer implements
         $this->agentRestartDoor = $agentRestartDoor;
         $this->nodeReaderMap = new SourceReaderMap();
         $this->peerCleanup = new PeerCleanup();
+        $this->sessionOutcomes = new PeerSessionOutcomes();
+    }
+
+    /** @param Closure(PeerSessionEnd, PeerFrameOutcome): void $listener Receives one unacknowledged position of its original generation */
+    public function onSessionFrameOutcome(Closure $listener): void
+    {
+        $this->sessionOutcomes->listen($listener);
+    }
+
+    /** @param Closure(PeerDTO): ?Closure $prepare Captures the refusal owed if this numbered frame never reaches a writer */
+    public function setPeerRefusalFactory(Closure $prepare): void
+    {
+        $this->prepareRefusal = $prepare;
+    }
+
+    /**
+     * @param PeerDTO $frame Original frame at packing, before an RT turn can wait
+     * @return string|PeerFrameReply|null Type and any waiter of a numbered frame, null for a link-local line
+     */
+    public function frameSlot(PeerDTO $frame): string|PeerFrameReply|null
+    {
+        if (!$frame->frameDelivery()->isNumbered()) {
+            return null;
+        }
+        $refuse = $this->prepareRefusal === null ? null : ($this->prepareRefusal)($frame);
+        return $refuse === null ? $frame->getType() : new PeerFrameReply($frame->getType(), $refuse);
     }
 
     /** @return PeerPlacementPrefix Packed ordered turn owned by this master */
@@ -719,6 +761,9 @@ final class PeerServer extends AbstractTlsServer implements
         try {
             $this->peerCleanup->beginTurn();
             $this->servicePeerTick($manual);
+            if ($this->dialLoop === null) {
+                $this->sessionOutcomes->advance();
+            }
         } finally {
             $this->inManualTick = false;
         }
@@ -777,7 +822,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->broadcastGracefulLeave();
 
         parent::prepareShutdown();
-        $this->closePendingDials();
+        $this->closePeerWaits();
     }
 
     /**
@@ -787,11 +832,11 @@ final class PeerServer extends AbstractTlsServer implements
      * after the links' write pass. Links remain open until master exit; a peer that stops
      * draining is bounded by the outbound cap or shutdown timeout (HIL-1207).
      *
-     * @return bool True when no peer link has queued output
+     * @return bool True once peer writes and pending session outcomes have drained
      */
     public function isReadyToShutdown(): bool
     {
-        return !array_any($this->clients, static fn(PeerLink $link): bool => $link->hasPendingWrite());
+        return !$this->sessionOutcomes->hasPending() && !array_any($this->clients, static fn(PeerLink $link): bool => $link->hasPendingWrite());
     }
 
     /**
@@ -856,11 +901,12 @@ final class PeerServer extends AbstractTlsServer implements
     public function stop(): void
     {
         $this->peerOwnersRetired = true;
+        $this->sessionOutcomes->retire();
         $this->preparingShutdown = true;
         $failure = null;
         $loop = $this->dialLoop;
         try {
-            $this->closePendingDials();
+            $this->closePeerWaits();
             $this->dialLoop = null;
         } catch (Throwable $raised) {
             $failure = $raised;
@@ -908,6 +954,7 @@ final class PeerServer extends AbstractTlsServer implements
     public function finishPeerCleanup(): void
     {
         $this->peerOwnersRetired = true;
+        $this->sessionOutcomes->retire();
         // A refused detach leaves this link and its native FIFO in the client roster.
         foreach ($this->getClients() as $link) {
             $link->discardUnsentTurns();
@@ -918,12 +965,15 @@ final class PeerServer extends AbstractTlsServer implements
             }
         }
         $this->sessions = [];
+        $this->sessionsBySlot = [];
+        $this->sessionIndex = null;
         $this->readerSessions = [];
         $this->waitingForReaders = [];
         $this->candidateLinks = [];
         $this->activeLinks = [];
         $this->placement?->retireStopOrders(terminal: true);
         $settle = $this->uploadMemory === null ? null : $this->uploadMemory->settlePeerTransfers(...);
+        $this->sessionOutcomes->finish();
         $this->peerCleanup->finish($settle);
     }
 
@@ -931,9 +981,10 @@ final class PeerServer extends AbstractTlsServer implements
     public function closeListener(): void
     {
         $this->peerOwnersRetired = true;
+        $this->sessionOutcomes->retire();
         $this->preparingShutdown = true;
         try {
-            $this->closePendingDials();
+            $this->closePeerWaits();
         } catch (Throwable $failure) {
             // The master's listener watch has already been removed.
         }
@@ -948,11 +999,11 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Binds dial work to the same base as accepted and promoted peer links.
+     * Binds dial work and disconnected sessions to the same base as accepted and promoted peer links.
      * Initial membership and seeds are reconciled once, never from the master tick.
      *
      * @param EventLoop $loop Master's existing event loop
-     * @throws EventLoopException When a native placement deadline cannot be armed
+     * @throws EventLoopException When a session or placement deadline cannot be armed
      * @throws EnvException When early placement-view authority configuration cannot be read
      */
     public function attachEventLoop(EventLoop $loop): void
@@ -972,6 +1023,10 @@ final class PeerServer extends AbstractTlsServer implements
         $this->detachEventLoop();
         $this->dialLoop = $loop;
         $this->peerCleanup->bind($loop);
+        $this->sessionOutcomes->bind($loop);
+        foreach ($this->sessions as $held) {
+            $this->armDisconnectTimer($held);
+        }
         $this->bindConsensusEventLoop();
         $this->reconcilePlacementEventLoop();
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
@@ -994,6 +1049,8 @@ final class PeerServer extends AbstractTlsServer implements
     /** Releases exact peer owners before base cleanup; established links retain their lifecycle. */
     public function detachEventLoop(): void
     {
+        $this->releaseDisconnectTimers(keepDeadline: true);
+        $this->sessionOutcomes->bind(null);
         $this->boundCoordinator?->detachEventLoop();
         $this->boundCoordinator = null;
         $this->boundPlacement?->detachEventLoop();
@@ -1075,9 +1132,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
     }
 
-    /** Releases every dial cue before closing pending sockets; established links keep their lifecycle. */
-    private function closePendingDials(): void
+    /** Releases disconnected session timers and dial cues before closing pending sockets. */
+    private function closePeerWaits(): void
     {
+        $this->releaseDisconnectTimers(keepDeadline: false);
         $failure = null;
         try {
             $this->releaseDialWork(closeSockets: true);
@@ -1117,7 +1175,7 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         try {
-            $this->driveDial($dial, self::dialNow());
+            $this->driveDial($dial, self::monotonicNow());
         } catch (RandomException $exception) {
             $this->discardFailedDial($dial);
             throw $exception;
@@ -1148,11 +1206,11 @@ final class PeerServer extends AbstractTlsServer implements
             }
             return;
         }
-        $this->abortDial($dial, self::dialNow());
+        $this->abortDial($dial, self::monotonicNow());
     }
 
-    /** @return float Monotonic seconds used only for process-local dial waits */
-    private static function dialNow(): float
+    /** @return float Monotonic seconds used for process-local peer deadlines */
+    private static function monotonicNow(): float
     {
         return hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
     }
@@ -1901,7 +1959,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($this->peerOwnersRetired || $plan === null || $link->remoteStart() === null || ($this->candidateLinks[$nodeId] ?? null) !== $link) {
             return false;
         }
-        $held = $this->sessions[$nodeId] ?? null;
+        $held = $this->sessionForAdmission($nodeId);
         if (!$plan->resume) {
             return $held?->id !== $plan->id;
         }
@@ -1932,23 +1990,99 @@ final class PeerServer extends AbstractTlsServer implements
             Logger::info("Peer session to {$nodeId} resumed with {$replay} frames to replay");
             return true;
         }
-        $session = new PeerNodeSession($nodeId, $plan->id, $start, $this->onSessionEnded(...), $this->peerCleanup);
+        $slot = ++$this->sessionSequence;
+        $session = new PeerNodeSession($nodeId, $plan->id, $start,
+            fn (PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover) =>
+                $this->onSessionEnded($slot, $ended, $reason, $leftover),
+            $this->peerCleanup,
+        );
+        $this->sessionsBySlot[$slot] = $session;
+        ($this->sessionIndex ??= new SignalHoldIndex())->add($slot);
         $this->sessions[$nodeId] = $session;
         $this->readerSessions[$nodeId] = $session;
         return $session->attachTo($link, 0);
     }
 
     /**
+     * @param PeerNodeSession $held Session whose last writer supplied the absolute deadline
+     * @throws EventLoopException When the disconnected session deadline cannot be armed
+     */
+    private function armDisconnectTimer(PeerNodeSession $held): void
+    {
+        if ($held->disconnectDeadline === null || $this->dialLoop === null) {
+            return;
+        }
+        $generation = $held->disconnectGeneration;
+        $held->disconnectTimer = $this->dialLoop->createTimer(fn () => $this->expireSession($held, $generation, self::monotonicNow()));
+        $held->disconnectTimer->armAt($held->disconnectDeadline);
+    }
+
+    /**
+     * @param PeerNodeSession $held Generation that lost its writer
+     * @param int $generation Exact disconnect and loop binding that armed this check
+     * @param float $now Current monotonic seconds
+     * @throws EventLoopException When an early wake cannot restore the pending deadline
+     */
+    private function expireSession(PeerNodeSession $held, int $generation, float $now): void
+    {
+        if ($this->preparingShutdown || $this->peerOwnersRetired || ($this->sessions[$held->nodeId] ?? null) !== $held
+            || $held->link() !== null || $held->disconnectGeneration !== $generation || $held->disconnectDeadline === null) {
+            return;
+        }
+        if ($this->sessionForAdmission($held->nodeId, $now) !== null) {
+            $held->disconnectTimer?->armAt($held->disconnectDeadline);
+        }
+    }
+
+    /**
+     * A ready candidate or sender can run ahead of the disconnect timer in the master's FIFO.
+     *
+     * @param string $nodeId Certified peer
+     * @param ?float $now Monotonic time already sampled by the timer
+     * @return ?PeerNodeSession Current generation while its disconnect window is open
+     */
+    private function sessionForAdmission(string $nodeId, ?float $now = null): ?PeerNodeSession
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        if ($held?->disconnectDeadline !== null && ($now ?? self::monotonicNow()) >= $held->disconnectDeadline) {
+            $held->session->end(PeerSessionEndReason::Silence);
+            return null;
+        }
+        return $held;
+    }
+
+    /** @param bool $keepDeadline Whether these sessions will be rebound after loop detach */
+    private function releaseDisconnectTimers(bool $keepDeadline): void
+    {
+        foreach ($this->sessions as $held) {
+            if ($held->disconnectDeadline !== null) {
+                $held->releaseDisconnectTimer($keepDeadline);
+            }
+        }
+    }
+
+    /**
+     * @param int $slot Local generation slot assigned once at the fresh handshake
      * @param PeerNodeSession $ended Session that relinquished its resend buffer
      * @param PeerSessionEndReason $reason First reason for its end
      * @param PeerSessionRemainder $leftover Unacknowledged payloads in sequence order
      */
-    private function onSessionEnded(PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
+    private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
+        $ended->releaseDisconnectTimer();
+        unset($this->sessionsBySlot[$slot]);
+        $this->sessionIndex?->remove($slot);
         if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
             unset($this->sessions[$ended->nodeId]);
         }
-        $leftover->discard();
+        if ($this->peerCleanup->terminal) {
+            // A writer's final offer can return after retiring its master. Only physical disposal survives.
+            $leftover->discard();
+        } else {
+            $end = new PeerSessionEnd($ended->nodeId, $ended->id, $reason);
+            $leaderId = $this->prepareRefusal !== null && count($leftover) > 0 ? $this->leaderAtSessionEnd() : null;
+            $this->sessionOutcomes->enqueue($leftover->releaseOutcomes($end, $leaderId));
+        }
         if (($this->readerSessions[$ended->nodeId] ?? null) === $ended) {
             if ($ended->boundLink() === null) {
                 unset($this->readerSessions[$ended->nodeId]);
@@ -1963,8 +2097,18 @@ final class PeerServer extends AbstractTlsServer implements
                 $link->dropForEndedSession();
             }
         }
-        $count = count($leftover);
-        Logger::warning("Peer session to {$ended->nodeId} ended: {$reason->value}, {$count} frames unacknowledged");
+    }
+
+    /** @return ?string Known leader for this generation's restart replies, including a slave's placing leader */
+    private function leaderAtSessionEnd(): ?string
+    {
+        try {
+            $placement = Hilos::$cluster?->placement();
+            return $placement !== null ? $placement->knownLeaderId() : Hilos::$cluster?->leadership()->leaderId();
+        } catch (EnvException $failure) {
+            Logger::warning("Could not read the leader at peer session end: {$failure->getMessage()}");
+            return null;
+        }
     }
 
     /**
@@ -3273,7 +3417,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link that closed
      * @throws RandomException When a departure observer encounters an entropy refusal
-     * @throws HilosException When upload accounting or a membership/quorum observer fails
+     * @throws HilosException When the disconnect deadline, upload accounting or a membership/quorum observer fails
      */
     public function onLinkClosed(PeerLink $link): void
     {
@@ -3314,6 +3458,15 @@ final class PeerServer extends AbstractTlsServer implements
             $held = $this->sessions[$remote->nodeId] ?? null;
             if ($held?->link() === $link) {
                 $held->detachFrom($link);
+                if (!$this->preparingShutdown && !$this->peerOwnersRetired && $held->session->endReason() === null) {
+                    try {
+                        $held->disconnectDeadline = $link->lastHeardAt()
+                            + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
+                        $this->armDisconnectTimer($held);
+                    } catch (Throwable $raised) {
+                        $failure ??= $raised;
+                    }
+                }
             }
             $readers = $this->readerSessions[$remote->nodeId] ?? null;
             if ($readers !== null && $readers->session->endReason() !== null && $readers->boundLink() === null) {
@@ -3416,10 +3569,8 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function notifyLeft(NodeIdentity $identity, float $now): void
     {
-        // What that node read goes with it (HIL-717). Here rather than at the link closing,
-        // because a dropped link is re-dialed and a node whose interest was forgotten meanwhile
-        // would be filtered out of every frame written during the gap - while a node that really
-        // left announces itself again on the handshake if it ever comes back.
+        // A departure withdraws collection interest even when the session can still resume.
+        // The peer announces what it reads again on its next handshake.
         $this->nodeReaderMap->release($identity->nodeId);
         unset($this->rtHandOversOwed[$identity->nodeId], $this->interestRepeatsDue[$identity->nodeId]);
 
@@ -3548,7 +3699,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->fanOutFrame(
             $frame,
-            static fn(PeerLink $link): bool => $link->remoteIdentity()?->role === NodeRole::Master,
+            static fn(NodeIdentity $node): bool => $node->role === NodeRole::Master,
         );
     }
 
@@ -3594,39 +3745,66 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function broadcastToAllPeers(PeerDTO $frame): void
     {
-        $this->fanOutFrame($frame, static fn(PeerLink $link): bool => $link->remoteIdentity() !== null);
+        $this->fanOutFrame($frame);
     }
 
     /**
-     * Sends a consensus frame to one master peer by node id, if it is linked.
+     * Sends a consensus frame through the addressed peer transport.
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send
      */
     public function sendToMaster(string $nodeId, PeerDTO $frame): void
     {
-        $this->activeLinkToNode($nodeId)?->sendFrame($frame);
+        $this->sendToNode($nodeId, $frame);
     }
 
     /**
-     * Delivers a placement frame to one node by id, over any handshaked link.
+     * Sends to the active route or admits numbered control to the addressed generation.
      *
      * Unlike {@see sendToMaster()}, placement addresses any node — a data-plane slave
      * hosts placed agents — so no role filter applies.
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
-     * @return bool True when a live link accepted the packed turn
+     * @return bool True when transport accepted the main frame or queued its RT turn
      */
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $link = $this->activeLinkToNode($nodeId);
         if ($link === null || $link->isDraining()) {
-            return false;
+            $held = $this->sessions[$nodeId] ?? null;
+            if ($this->peerOwnersRetired || $held === null || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)
+                || !$frame->frameDelivery()->isNumbered()) {
+                return false;
+            }
+            return $this->sendPackedToSession($held, $frame, $frame->toJson()) !== PeerSendAdmission::Refused;
         }
-        $refused = false;
-        $link->sendPackedFrame($frame, $frame->toJson(), $refused);
-        return !$refused;
+        return $link->sendPackedFrame($frame, $frame->toJson()) !== PeerSendAdmission::Refused;
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact generation receiving the frame
+     * @param PeerDTO $frame Main frame determining RT order and session numbering
+     * @param string $json Main frame encoded by the sender
+     * @return PeerSendAdmission Disposition of the frame on the current writer or in the resend buffer
+     */
+    private function sendPackedToSession(PeerNodeSession $held, PeerDTO $frame, string $json): PeerSendAdmission
+    {
+        $writer = $held->link();
+        if ($writer !== null && !$writer->shouldClose()) {
+            return $writer->sendPackedFrame($frame, $json);
+        }
+        try {
+            $turn = PeerPackedTurn::pack($this, $frame, $json);
+            if ($turn === null || $this->sessionForAdmission($held->nodeId) !== $held) {
+                return PeerSendAdmission::Refused;
+            }
+            return $turn->sendTo($held->session);
+        } catch (InvalidArgumentException | SessionLogicException $failure) {
+            Logger::warning("Peer session write refused: {$failure->getMessage()}");
+            return PeerSendAdmission::Refused;
+        }
     }
 
     /**
@@ -3634,16 +3812,14 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * The router already resolved the final target on this node; this wraps it in a
      * {@see PeerSignalDTO} stamped with the local node as origin and hands it to the target
-     * over a live link. Delivery is best-effort: a false return (no live link or local
-     * packing or admission refusal) is the caller's cue to drop and log, matching the local path that skips when no
-     * worker hosts the agent. Buffering and retry on an offline node are out of scope.
+     * through the addressed transport. A budgeted upload needs its active link and reservation.
      *
      * @param string $targetNodeId Id of the node hosting the target agent
      * @param string $agentType Resolved target agent type
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver on the target node
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
-     * @return bool True when a live peer queue accepted the frame, false otherwise
+     * @return bool True when the peer transport accepted the frame or queued its RT turn
      */
     public function sendSignalToNode(
         string $targetNodeId,
@@ -4131,10 +4307,9 @@ final class PeerServer extends AbstractTlsServer implements
      * Implements {@see DbSyncMesh}. The twin of {@see broadcastRtSync()}, and addressed by the
      * same map for a reason of its own: the row lives in the database all the nodes share, so
      * nobody is owed a copy of it - but a node holding none of that collection has nothing to
-     * apply the fact into, and its own announced interest is how it says so (HIL-750). Delivery
-     * is best-effort — a node that is not linked right now does not get this fact, and what
-     * covers the gap is that it stops trusting its rows when the link comes back
-     * ({@see DbSyncSink::reReadAfterLink()}) rather than any redelivery here.
+     * apply the fact into, and its own announced interest is how it says so (HIL-750). A live
+     * session that passes the filter keeps the fact across a cut. A departure clears interest,
+     * so collection-specific facts skip that peer until it announces the collection again.
      *
      * @param string $signalType DB sync signal type being announced
      * @param SignalDTO $signal DB sync signal the other nodes apply
@@ -4484,16 +4659,13 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Delivers one signal to a browser attached to another node.
      *
-     * Implements {@see ClientMesh}. The addressed twin of {@see sendSignalToNode()}, and
-     * best-effort in the same sense: a false return (no handshaked link to the node) is the
-     * caller's cue to drop and log, which is what the local path already does for a socket that
-     * has gone. Buffering and retry on an offline node are out of scope.
+     * The browser address names one node. Its session can hold the signal between connections.
      *
      * @param string $nodeId Id of the node holding the connection
      * @param string $acceptKey Accept key of the connection to deliver to
      * @param SignalDTO $signal Signal to deliver on that node
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
-     * @return bool True when a live link carried the frame, false when the node is unlinked
+     * @return bool True when the peer transport accepted the frame
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      */
     public function sendSignalToClientNode(
@@ -4557,14 +4729,11 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Carries an agent's HTTP reply to the node holding the parked connection.
      *
-     * The HTTP twin of {@see sendSignalToClientNode()}, and best-effort in the same sense: a
-     * false return (no handshaked link to the node) is the caller's cue to drop and log. The
-     * browser behind the connection is then left to its own timeout, which is what a node that
-     * cannot be reached costs every frame addressed to it.
+     * The origin session can hold the reply during a cut. The parked connection has its own deadline.
      *
      * @param string $nodeId Id of the node holding the parked connection
      * @param SignalDTO $signal HTTP_REPLY signal to write on that node
-     * @return bool True when a live link carried the frame, false when the node is unlinked
+     * @return bool True when the peer transport accepted the frame
      */
     public function sendHttpReplyToNode(string $nodeId, SignalDTO $signal): bool
     {
@@ -4574,7 +4743,7 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param string $nodeId Node holding the console connection
      * @param SignalDTO $signal COMMAND_REPLY signal to write there
-     * @return bool True when a live link carried the reply
+     * @return bool True when the peer transport accepted the reply or queued its RT turn
      */
     public function sendCommandReplyToNode(string $nodeId, SignalDTO $signal): bool
     {
@@ -4661,27 +4830,22 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Captures exact links now; a replacement never receives the remainder of an old fan-out.
-     * The retained master dispatcher consumes this cursor across portions.
+     * Captures recipients when the master dispatcher opens the browser fan-out.
      *
      * @param SignalDTO $signal Original browser fan-out
-     * @return Generator<int, void> Effect-free initial yield, then one physical link visit per step
+     * @return Generator<int, void> Effect-free initial yield, then one recipient visit per step
      */
     public function clientFanoutDelivery(SignalDTO $signal): Generator
     {
-        return $this->walkFanoutFrame(
-            $this->clientCandidates(),
-            new PeerClientFanoutDTO($this->localIdentity->nodeId, $signal),
-            static fn(PeerLink $link): bool => $link->remoteIdentity() !== null,
-        );
+        return $this->fanoutDelivery(new PeerClientFanoutDTO($this->localIdentity->nodeId, $signal));
     }
 
     /**
-     * Runs the existing announcement hook once, capturing its physical broadcasts at their
+     * Runs the existing announcement hook once, capturing its broadcasts at their
      * original call sites. It neither drives the event loop nor changes any peer wire frame.
      *
      * @param Closure(): void $announce Existing master announcement hook
-     * @return Generator<int, void> Captured broadcasts in their original FIFO, one link visit per step
+     * @return Generator<int, void> Captured broadcasts in their original FIFO, one candidate visit per step
      */
     public function captureBroadcastDelivery(Closure $announce): Generator
     {
@@ -4699,7 +4863,7 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Resolves the exact original roster slot before invoking the existing send door once.
-     * A missing or replaced route is still passed to that door as missing, preserving its refusal.
+     * A missing or replaced slot permits numbered control to use only the captured node session.
      *
      * @param string $nodeId Addressed node
      * @param Closure(): void $deliver Existing addressed delivery and its outcome handling
@@ -4708,7 +4872,8 @@ final class PeerServer extends AbstractTlsServer implements
     public function addressedDelivery(string $nodeId, Closure $deliver): Generator
     {
         $link = $this->activeLinks[$nodeId] ?? null;
-        return $this->walkAddressedDelivery($nodeId, $link, $link === null ? null : ($this->peerSlots[$link] ?? null), $deliver);
+        $slot = $link === null ? null : ($this->peerSlots[$link] ?? null);
+        return $this->walkAddressedDelivery($nodeId, $link, $slot, $this->sessions[$nodeId] ?? null, $deliver);
     }
 
     /**
@@ -4960,7 +5125,7 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function broadcastToNodes(PeerDTO $frame): void
     {
-        $this->fanOutFrame($frame, static fn(PeerLink $link): bool => $link->remoteIdentity() !== null);
+        $this->fanOutFrame($frame);
     }
 
     /**
@@ -4982,51 +5147,47 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function broadcastToNodesHolding(PeerDTO $frame, string $kind, string $collectionKey): void
     {
-        $this->fanOutFrame($frame, function (PeerLink $link) use ($kind, $collectionKey): bool {
-            $nodeId = $link->remoteIdentity()?->nodeId;
-
-            return $nodeId !== null && $this->nodeReaderMap->holds($nodeId, $kind, $collectionKey);
-        });
+        $this->fanOutFrame($frame, fn(NodeIdentity $node): bool => $this->nodeReaderMap->holds($node->nodeId, $kind, $collectionKey));
     }
 
     /**
-     * Writes one frame to every link a broadcast's own question lets through, packing it once.
-     *
-     * The single loop behind all five broadcasts of this class, which differ in nothing but
-     * whom they reach. The frame is the same object for all of them, so a second `json_encode`
-     * of it is work the master loop pays for nothing - and this loop is on the master, where
-     * every RT and DB sync fact passes. The same shape a floor below:
-     * {@see DaemonManager::writeFrameToWorkers()} for the worker links, and
-     * {@see DaemonManager::encodeSignalFrame()} with {@see DaemonManager::sendToAllClients()}
-     * for the WebSocket ones.
-     *
-     * One pass rather than the fix repeated five times, because five copies of a naive loop
-     * are how this cost spread here in the first place: a sixth broadcast written against this
-     * method cannot pack per link even by accident.
-     *
-     * Packing is lazy instead of unconditional before the loop because a filter is allowed to
-     * let nobody through - a node with no handshaked link yet, a mesh with no other master, a
-     * collection no peer reads - and then the frame is never packed at all.
+     * Captures this broadcast at its call site. A captured announcement drains its broadcasts
+     * in call order; a direct caller drains this one before returning.
      *
      * @param PeerDTO $frame Frame to fan out
-     * @param callable(PeerLink): bool $reaches Whether this broadcast reaches the given link
+     * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
      */
-    private function fanOutFrame(PeerDTO $frame, callable $reaches): void
+    private function fanOutFrame(PeerDTO $frame, ?callable $reaches = null): void
     {
-        $delivery = $this->walkFanoutFrame($this->clientCandidates(), $frame, $reaches);
+        $delivery = $this->fanoutDelivery($frame, $reaches);
         if ($this->capturedBroadcasts !== null) {
             $this->capturedBroadcasts->enqueue($delivery);
             return;
         }
-        // The legacy entry still drains completely; the retained dispatcher uses the same
-        // physical walk a portion at a time, without a second implementation of its filters.
         foreach ($delivery as $_) {
         }
     }
 
     /**
-     * @param SplQueue<Generator<int, void>> $broadcasts Physical walks captured by one announcement hook
-     * @return Generator<int, void> Original broadcast order, including filtered link visits
+     * @param PeerDTO $frame Shared broadcast frame
+     * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
+     * @return Generator<int, void> Finite walk bounded at this call, before the first yield
+     */
+    private function fanoutDelivery(PeerDTO $frame, ?callable $reaches = null): Generator
+    {
+        if ($frame->frameDelivery()->isNumbered()) {
+            return $this->walkSessionFanout(($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches);
+        }
+        return $this->walkFanoutFrame(
+            $this->clientCandidates(),
+            $frame,
+            static fn(PeerLink $link): bool => $reaches === null || $reaches($link->remoteIdentity()),
+        );
+    }
+
+    /**
+     * @param SplQueue<Generator<int, void>> $broadcasts Walks captured by one announcement hook
+     * @return Generator<int, void> Original broadcast order, including filtered visits
      */
     private function walkCapturedBroadcasts(SplQueue $broadcasts): Generator
     {
@@ -5099,38 +5260,43 @@ final class PeerServer extends AbstractTlsServer implements
      * @param string $nodeId Addressed node
      * @param ?PeerLink $link Original route, absent when the lookup began without a route
      * @param ?int $slot Exact original roster slot, absent without an attached route
+     * @param ?PeerNodeSession $session Generation present at capture
      * @param Closure(): void $deliver Existing send door
      * @return Generator<int, void> One membership check and one attempt, including the missing-route case
      */
-    private function walkAddressedDelivery(string $nodeId, ?PeerLink $link, ?int $slot, Closure $deliver): Generator
+    private function walkAddressedDelivery(string $nodeId, ?PeerLink $link, ?int $slot, ?PeerNodeSession $session, Closure $deliver): Generator
     {
         yield;
         $present = $link !== null && $slot !== null && $this->isCurrentClient($slot, $link)
             && ($this->activeLinks[$nodeId] ?? null) === $link;
         yield;
-        $this->invokeAddressedDelivery($nodeId, $present ? $link : null, $present ? $slot : null, $deliver);
+        $this->invokeAddressedDelivery($nodeId, $present ? $link : null, $present ? $slot : null, $session, $deliver);
     }
 
     /**
      * @param string $nodeId Addressed node
      * @param ?PeerLink $link Exact original live route, or null after absence/replacement
      * @param ?int $slot Original roster slot, or null without a route
+     * @param ?PeerNodeSession $session Generation eligible for numbered fallback
      * @param Closure(): void $deliver Existing send door, executed once without a second roster scan
      */
-    private function invokeAddressedDelivery(string $nodeId, ?PeerLink $link, ?int $slot, Closure $deliver): void
+    private function invokeAddressedDelivery(string $nodeId, ?PeerLink $link, ?int $slot, ?PeerNodeSession $session, Closure $deliver): void
     {
         $previousNode = $this->deliveryNodeId;
         $previousLink = $this->deliveryLink;
         $previousSlot = $this->deliverySlot;
+        $previousSession = $this->deliverySession;
         $this->deliveryNodeId = $nodeId;
         $this->deliveryLink = $link;
         $this->deliverySlot = $slot;
+        $this->deliverySession = $session;
         try {
             $deliver();
         } finally {
             $this->deliveryNodeId = $previousNode;
             $this->deliveryLink = $previousLink;
             $this->deliverySlot = $previousSlot;
+            $this->deliverySession = $previousSession;
         }
     }
 
@@ -5155,6 +5321,29 @@ final class PeerServer extends AbstractTlsServer implements
                 // writes streamed there before it goes behind them.
                 $client->sendPackedFrame($frame, $encoded);
             }
+            yield;
+        }
+    }
+
+    /**
+     * @param Generator<int, int> $slots Original generation slots, each assigned once
+     * @param PeerDTO $frame Shared numbered frame
+     * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
+     * @return Generator<int, void> One session visit per step after the initial yield
+     */
+    private function walkSessionFanout(Generator $slots, PeerDTO $frame, ?callable $reaches): Generator
+    {
+        $encoded = null;
+        yield;
+        foreach ($slots as $slot) {
+            $held = $this->sessionsBySlot[$slot] ?? null;
+            $node = $held?->identity;
+            if (!$this->peerOwnersRetired && $node !== null && ($this->sessions[$node->nodeId] ?? null) === $held
+                && ($reaches === null || $reaches($node))) {
+                $encoded ??= $frame->toJson();
+                $this->sendPackedToSession($held, $frame, $encoded);
+            }
+            unset($held);
             yield;
         }
     }
@@ -5302,9 +5491,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function broadcastAnnounce(PeerNodeEntry $entry, ?PeerLink $source = null): void
     {
+        $sourceNodeId = $source?->remoteIdentity()?->nodeId;
         $this->fanOutFrame(
             new PeerAnnounceDTO($entry),
-            static fn(PeerLink $link): bool => $link !== $source && $link->remoteIdentity() !== null,
+            static fn(NodeIdentity $node): bool => $node->nodeId !== $sourceNodeId,
         );
     }
 

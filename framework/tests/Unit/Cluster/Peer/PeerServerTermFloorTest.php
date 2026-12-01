@@ -141,6 +141,8 @@ final class PeerServerTermFloorTest extends TestCase
         $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
         $this->tickElection($coordinator, $now);
         self::assertTrue($coordinator->amLeader());
+        // The election's rebuild query waits in the disconnected session behind the full replay.
+        self::assertSame($last + 1, $sender->session->counters()->sent);
         $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
         $this->network->run();
 
@@ -150,9 +152,9 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($sender, $this->session('a', 's'));
         self::assertFalse($second->isCut());
         $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
-            'peer_roster', PeerPlacementReleaseDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
+            PeerPlacementQueryDTO::MESSAGE_TYPE, 'peer_roster', PeerPlacementReleaseDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
         ]);
-        self::assertContains((new PeerSessionAckDTO($last + 3))->toJson(), $second->deliveredFrames('s'));
+        self::assertContains((new PeerSessionAckDTO($last + 4))->toJson(), $second->deliveredFrames('s'));
     }
 
     /** Give the slave enough advertised capacity for the order from its former leader. */

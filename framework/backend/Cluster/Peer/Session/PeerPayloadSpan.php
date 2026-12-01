@@ -33,6 +33,7 @@ final class PeerPayloadSpan
         }
     }
     private int $largestPayloadBytes;
+    public readonly PeerFrameIndex $frameIndex;
 
     /**
      * @param int $frames Total positions
@@ -42,6 +43,7 @@ final class PeerPayloadSpan
      * @param ?self $left Earlier span of a branch
      * @param ?self $right Later span of a branch
      * @param ?int $blockMaximum Precomputed largest block of a deferred branch
+     * @param ?PeerFrameIndex $frameIndex Independent position metadata of a leaf or deferred branch
      */
     private function __construct(
         public readonly int $frames,
@@ -51,7 +53,11 @@ final class PeerPayloadSpan
         ?self $left = null,
         ?self $right = null,
         ?int $blockMaximum = null,
+        ?PeerFrameIndex $frameIndex = null,
     ) {
+        $this->frameIndex = $frameIndex ?? ($left === null
+            ? PeerFrameIndex::uniform($frames, null)
+            : PeerFrameIndex::join($left->frameIndex, $right->frameIndex));
         $this->left = $left;
         $this->right = $right;
         $this->largestBlockBytes = $blockMaximum ?? ($left === null ? $bytes : max($left->largestBlockBytes, $right->largestBlockBytes));
@@ -70,12 +76,14 @@ final class PeerPayloadSpan
      * @param int $bytes Total payload bytes
      * @param int $blockMaximum Exact largest leaf for prioritized reclamation
      * @param int $payloadBound Upper bound for pruning oversized frame searches
+     * @param PeerFrameIndex $frameIndex Frozen types covering this block interval
      * @return self Balanced branch whose children are needed only once a cursor reaches them
      */
     public static function deferred(
         PeerPayloadBlocks $blocks, int $first, int $count, int $frames, int $bytes, int $blockMaximum, int $payloadBound,
+        PeerFrameIndex $frameIndex,
     ): self {
-        $span = new self($frames, $bytes, strlen(decbin($count - 1)), [], blockMaximum: $blockMaximum);
+        $span = new self($frames, $bytes, strlen(decbin($count - 1)), [], blockMaximum: $blockMaximum, frameIndex: $frameIndex);
         $span->blocks = $blocks;
         $span->firstBlock = $first;
         $span->blockCount = $count;
@@ -88,26 +96,32 @@ final class PeerPayloadSpan
     {
         if ($this->blocks !== null) {
             $left = intdiv($this->blockCount, 2);
-            $this->left = $this->blocks->range($this->firstBlock, $left);
-            $this->right = $this->blocks->range($this->firstBlock + $left, $this->blockCount - $left);
+            [$firstTypes, $lastTypes] = $this->frameIndex->split($left * self::BLOCK_FRAMES);
+            $this->left = $this->blocks->range($this->firstBlock, $left, $firstTypes);
+            $this->right = $this->blocks->range($this->firstBlock + $left, $this->blockCount - $left, $lastTypes);
             $this->blocks = null;
         }
     }
 
-    /** @param string $payload One original packed frame */
-    public static function single(string $payload): self
+    /**
+     * @param string $payload One original packed frame
+     * @param string|PeerFrameReply|null $slot Packed type or compact reply of a numbered peer DTO
+     * @return self Single-position leaf
+     */
+    public static function single(string $payload, string|PeerFrameReply|null $slot = null): self
     {
-        return new self(1, strlen($payload), 0, [$payload]);
+        return new self(1, strlen($payload), 0, [$payload], frameIndex: PeerFrameIndex::uniform(1, $slot));
     }
 
     /**
      * @param list<string> $payloads One leaf of at most BLOCK_FRAMES positions
      * @param int $bytes Sum of their original sizes
+     * @param ?PeerFrameIndex $frameIndex Corresponding types from the producer
      * @return self Leaf sealed by the producer
      */
-    public static function block(array $payloads, int $bytes): self
+    public static function block(array $payloads, int $bytes, ?PeerFrameIndex $frameIndex = null): self
     {
-        return new self(count($payloads), $bytes, 0, $payloads);
+        return new self(count($payloads), $bytes, 0, $payloads, frameIndex: $frameIndex);
     }
 
     /**
@@ -127,7 +141,10 @@ final class PeerPayloadSpan
             return self::balance(self::join($left, $right->left), $right->right);
         }
         if ($left->height === 0 && $right->height === 0 && $left->frames + $right->frames <= self::BLOCK_FRAMES) {
-            return new self($left->frames + $right->frames, $left->bytes + $right->bytes, 0, [...$left->payloads, ...$right->payloads]);
+            return new self(
+                $left->frames + $right->frames, $left->bytes + $right->bytes, 0, [...$left->payloads, ...$right->payloads],
+                frameIndex: PeerFrameIndex::join($left->frameIndex, $right->frameIndex),
+            );
         }
         return self::branch($left, $right);
     }
@@ -255,9 +272,10 @@ final class PeerPayloadSpan
         }
         if ($this->left === null) {
             $bytes = $this->prefixBytes($frames);
+            [$firstTypes, $lastTypes] = $this->frameIndex->split($frames);
             return [
-                new self($frames, $bytes, 0, array_slice($this->payloads, 0, $frames)),
-                new self($this->frames - $frames, $this->bytes - $bytes, 0, array_slice($this->payloads, $frames)),
+                new self($frames, $bytes, 0, array_slice($this->payloads, 0, $frames), frameIndex: $firstTypes),
+                new self($this->frames - $frames, $this->bytes - $bytes, 0, array_slice($this->payloads, $frames), frameIndex: $lastTypes),
             ];
         }
         if ($frames <= $this->left->frames) {

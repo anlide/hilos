@@ -90,8 +90,9 @@ here.
 - **Lane** — `control` or `data` (`PeerLane`), declared on a peer frame type
   alongside its delivery class.
 - **Outcome** — what a sender is told, exactly once: `done`, `refused`,
-  `not_delivered`, `unknown`, `expired`
-  (not in the code yet — HIL-2359).
+  `not_delivered`, `unknown`, `expired`. The peer transport reports
+  `not_delivered` and `unknown` for unacknowledged positions when a session
+  ends. The full request outcome contract is pending HIL-2359.
 - **Refusal reason** — what comes with `refused` when a node cannot hand a
   message to its agent: `no_agent`, `agent_stopped`, `start_refused`,
   `hold_full`, and `busy` with the moment `until`
@@ -154,9 +155,10 @@ nothing to do with an answer.
   The peer link carries those numbers and receipts for control frames between the masters.
 - A link that was cut and dialed again carries what was not acknowledged, so
   the frame arrives once and in order within the session.
-- The sender hears nothing on success; it hears only the failure, when the
-  session ends
-  (not in the code yet — HIL-2355).
+- When a session ends, `PeerServer::onSessionFrameOutcome()` reports each
+  unacknowledged position to its listeners. A receipt removes the position
+  from that suffix. The master uses a position's delivery certainty to
+  [answer an existing waiter](#the-outcome-a-sender-is-owed).
 
 **Request with an outcome (`request`).** The sender acts on how it ended.
 
@@ -199,7 +201,7 @@ over; do not send it as a `reliable` frame and hope the session holds.
 
 Two masters keep one node session across ordinary link cuts. The link discards
 its pending bytes on close. The session retains the guaranteed control payloads
-the active link submitted until the peer acknowledges them. Losing the working
+accepted for the node until the peer acknowledges them. Losing the working
 link still marks the node offline and triggers the existing election and failover paths.
 
 **The start number.**
@@ -304,23 +306,45 @@ the remaining numbered positions on the replacement.
   suffix. The receiver skips positions it already accepted and dispatches the
   remaining frames once, in order. An unknown seed dial with a null claim
   starts a fresh session. Ordinary link departure still runs on a cut.
-- A frame sent while no link is up waits in the session, and its sender is
-  refused only when the session has ended
-  (not in the code yet — HIL-2355).
+- An addressed send uses the active link. If the route was cut or replaced,
+  numbered control can still enter the original live node session. A replacement
+  writer puts the frame through its usual RT ordering. Between connections,
+  the session assigns positions behind its outstanding suffix. A guarded RT
+  source build still requires its original transport slot.
+- A placement query and its ordered Stops pass packing together. An encoding
+  failure consumes no positions. Only the numbered part of a mixed prefix
+  survives a cut. An unnumbered frame or a reserved upload portion requires
+  a working link.
 
-Today the addressed send returns false when the route is unavailable, packing
-the turn fails, or admission exceeds the waiting limit during the call. A
-frame accepted into waiting returns true. A turn deferred by the RT stream
-returns before its admission is known. On synchronous refusal the relay owns
-its pending attempt through the ordinary dispatch refusal path. Broadcasts
-skip a node without an active link in silence.
+The addressed port reports acceptance when the main frame gets a session
+position or enters its writer's RT queue. The latter can return before
+numbering. On overflow, the first payload over the waiting limit owns the
+last position in the remainder. A query beyond that position is refused
+immediately. A missing session or a packing failure also returns false.
+
+A subscription, command, parked HTTP request or restart that owns the last
+position on overflow returns true, including when the send itself ends the
+session. The master answers for that position when it consumes the suffix.
+A caller receiving false still owns the immediate refusal.
+
+A numbered broadcast captures the generations live at the call. Each visit
+checks the generation and applies the filter to its latest certified identity.
+The first match encodes the frame once for all recipients. A matching session
+uses its current writer or queues the frame across a cut. Resuming the same
+generation preserves its place in the walk, and a fresh generation joins only
+later broadcasts. An unnumbered broadcast visits its original physical links.
+
+A DB sync fact without a collection key reaches every captured session still
+live at its visit. A keyed fact also requires current interest in the collection.
+Ordinary departure clears that interest, so keyed facts skip the peer until
+it announces the collection again.
 
 **The end of a session.** Each peer can end its session for the causes below.
 A fresh session offered by the other peer records an end that happened there.
 
 | Cause | Status |
 |---|---|
-| nothing was heard from the node for 5 seconds | the current writer's own silence timeout ends the session today. Measuring silence across all links is pending (not in the code yet — HIL-2358) |
+| silence on the current writer or after its connection is cut | both deadlines run from the last input on that writer. Measuring silence across all links is pending (HIL-2358) |
 | the node came back with a new start number | ends the old session immediately |
 | a control payload exceeds the resend limit, or the waiting queue exceeds its own limit | `PeerSession` ends with `ResendBufferFull` |
 | the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
@@ -331,11 +355,18 @@ A fresh session offered by the other peer records an end that happened there.
   `Silence` before close observers can start another handshake. Redial starts
   a fresh session. A timeout on a candidate or
   a draining predecessor leaves the current session running.
+- When the writer closes on an ordinary cut, the disconnected session has
+  until its last input on that writer plus `CLUSTER_LINK_TIMEOUT_MS` to
+  resume. At the deadline the session ends with `Silence` even if neither
+  node redials. A successful resume cancels the timer. Rebinding the event
+  loop preserves its absolute deadline, and a later cut takes its deadline
+  from the replacement writer. Once the old bindings are cleared, a fresh
+  generation can start while the old frame outcomes are still being reported.
 - Both byte limits are inclusive. The first end freezes the receipt, highest
   writer handoff and last position. The owner receives one remainder with
   an immediate count. Bounded reads return the original payloads in position
   order and indicate which reached a writer. On overflow the final position
-  holds the first refused payload. The session reserves that cause before
+  holds the first payload over the waiting limit. The session reserves that cause before
   offering the admitted prefix and reports the actual handoffs even if the
   writer ends the session or throws during the offer.
 - The master unpublishes the ended session and detaches its writer before
@@ -526,8 +557,8 @@ lets it conclude something different:
 |---|---|---|
 | `done` | the recipient's handler returned without throwing | (not in the code yet — HIL-2359) |
 | `refused` | the recipient's side said no and named a reason from the closed list below | (not in the code yet — HIL-2359) |
-| `not_delivered` | the recipient certainly never saw the message; sending it again cannot run it twice | (not in the code yet — HIL-2359) |
-| `unknown` | the message may have been seen, and may have been carried out; nobody can say | (not in the code yet — HIL-2359) |
+| `not_delivered` | the recipient certainly never saw the message | reported for an unacknowledged position never handed to a writer |
+| `unknown` | the recipient may have carried out the request | reported for a written position in the unacknowledged suffix. An acknowledged request still awaiting a reply is pending HIL-2359 |
 | `expired` | the recipient did not carry it out before its deadline and will not | (not in the code yet — HIL-2359) |
 
 `unknown` is the honest outcome, not a failure of the transport: after it only
@@ -555,8 +586,9 @@ outcome:
 
 | What happened to the message | Outcome | Status |
 |---|---|---|
-| it was never handed to any link | `not_delivered` | (not in the code yet — HIL-2355) |
-| it was handed to a link at least once, acknowledged or not, and the recipient gave no outcome | `unknown` | (not in the code yet — HIL-2355) |
+| it was never handed to any link | `not_delivered` | reported for each such position in the suffix |
+| it was handed to a link at least once and remains unacknowledged | `unknown` | reported for each such position in the suffix |
+| it was acknowledged and the request still lacks an answer | `unknown` | (not in the code yet — HIL-2359) |
 | the recipient accepted it and held it for its mark | `unknown` | (not in the code yet — HIL-2383) |
 | the recipient carried it out and the answer was lost with the session | `unknown`, though the fact is `done` | (not in the code yet — HIL-2359) |
 
@@ -575,7 +607,22 @@ again is in the second row.
   (not in the code yet — HIL-2359).
 
 `PeerSession` records whether each payload was ever handed to the link writer.
-That mark stays set across replay.
+That mark stays set across replay. The master publishes the frozen suffix in
+sequence order, with at most one block of positions per turn across all ended
+sessions. Each callback carries the old node and session IDs, the end reason,
+the assigned sequence, the packed type and the outcome. A new session can serve
+the same node while the old suffix is being reported. The final log groups its
+original count by outcome and type, including a summary for an empty suffix.
+
+A `not_delivered` position answers its original waiter once through the
+existing application channel. A still-current subscribe gets
+`node_unreachable` (503). A tracked update receives its internal completion.
+The master checks the exact attempt again at delivery, including whether it
+already entered recovery. A granted handoff can refuse only its subscription.
+A refused handoff, probe or unsubscribe has no waiting reply. Commands receive
+their correlated error, parked HTTP requests receive 503, and restarts return
+the error to the original command node. An `unknown` position leaves the
+application wait open.
 
 **Refusal reasons.** The list is the framework's and it is closed:
 
@@ -721,6 +768,7 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 |---|---|---|---|
 | link keepalive | 1 s | `CLUSTER_LINK_KEEPALIVE_INTERVAL_MS` | today |
 | silence that closes a link | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
+| disconnected session expiry from the last input on its writer | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
 | end of a session: nothing heard on any link | 5 s | — | (not in the code yet — HIL-2358) |
 | slave self-fence | 6 s | `CLUSTER_SLAVE_WORK_GRACE_MS` | today |
 | failover grace | 8 s | `CLUSTER_FAILOVER_GRACE_MS` | today |
@@ -840,7 +888,7 @@ queries and releases that still wait.
 | **Placement** | | | | | | |
 | `peer_place_agent` | the leader asks the node once after 16 s what it hosts, and places the agent again | `request` | `control` | yes | `agent`, `placement` | (not in the code yet — HIL-2372) |
 | `peer_stop_agent` | the leader sends the stop once more after 16 s, and again when the node rejoins | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
-| `peer_agent_restart` | the caller's wait runs out, the restart may or may not have happened, and the operator runs it again | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
+| `peer_agent_restart` | an unwritten position answers the original command. After a writer handoff the caller may time out | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
 | `peer_agent_status` | an answer to an order is found by the leader's one question after 16 s; a report that an agent stopped by itself is not, and the leader keeps it as started | `request` — the outcome of an order; an agent's own stop moves into the topic of what a node hosts | `control` | yes | `agent` | the outcome (not in the code yet — HIL-2372); the topic (not in the code yet — HIL-2375) |
 | `peer_placement_query` | asked again only when the node rejoins or the leader changes; on a live link nothing repeats it | `request`, until it leaves | `control` | no | `placement` | leaves with the topic of what a node hosts (not in the code yet — HIL-2375) |
 | `peer_placement_report` | as `peer_placement_query`: the leader's wait for it has no deadline | `state` — what a node hosts | `control` | yes | — | (not in the code yet — HIL-2375) |
@@ -848,12 +896,12 @@ queries and releases that still wait.
 | `peer_placement_request` | asked again after 5 s while a signal is held for the agent | `request`, by a mechanism of its own | `control` | no | `agent` | today |
 | `peer_placement_verdict` | as `peer_placement_request`: the asker asks again | `request`, by a mechanism of its own | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
-| `peer_signal` | the handler never runs and the sender is not told; a browser action shows "The action timed out" after 30 s | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | the outcome across nodes (not in the code yet — HIL-2363); the signal's delivery (not in the code yet — HIL-2364) |
+| `peer_signal` | an unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | the outcome across nodes (not in the code yet — HIL-2363); the signal's delivery (not in the code yet — HIL-2364) |
 | `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | `peer_client_signal` | the browser never gets it: the answer to an action shows as a timeout though the action ran, a push is gone | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
 | `peer_client_fanout` | the browsers on that node miss the broadcast for good | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
-| `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | (not in the code yet — HIL-2355) |
-| `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | (not in the code yet — HIL-2355) |
+| `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
+| `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
 | `peer_connections_snapshot` | the receiver lacks the node's connections until the next handshake | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
 | `peer_connections_delta` | as `peer_connections_snapshot` | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
 | `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
@@ -875,7 +923,7 @@ queries and releases that still wait.
 | `peer_source_interest` | peers send this node no changes of the new collections, and its copy waits, until the link closes or is replaced | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_source_interest_answered` | the copy stays awaited, and its workers get no first snapshot while the link lives | `state` — what a node reads | `control` | yes | — | (not in the code yet — HIL-2377) |
 | **DB** | | | | | | |
-| `peer_db_sync` | the cached row stays stale until the next handshake, a re-hydrate, or a later change of the same row | `reliable`; a new session re-reads the copies | `control` | no | — | (not in the code yet — HIL-2355); the re-read at the start of a session (not in the code yet — HIL-2378) |
+| `peer_db_sync` | a matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | session delivery today. Re-reading copies at the start of a new session (not in the code yet — HIL-2378) |
 | `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
 | `peer_db_rehydrated` | as `peer_db_rehydrate` | `request`, with a deadline of its own | `control` | no | — | today |
 | **Freeze** | | | | | | |

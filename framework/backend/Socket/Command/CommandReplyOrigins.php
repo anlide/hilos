@@ -37,12 +37,16 @@ final class CommandReplyOrigins
      *
      * @param string $correlationId Command correlation id
      * @param float $now Current time in seconds
+     * @param ?string $expectedNodeId Only consume a route still belonging to this queued reply's origin
      * @return ?string Node holding the connection, or null if no live entry exists
      */
-    public function take(string $correlationId, float $now): ?string
+    public function take(string $correlationId, float $now, ?string $expectedNodeId = null): ?string
     {
         $this->forgetExpired($now);
         $nodeId = $this->origins[$correlationId][self::NODE_ID] ?? null;
+        if ($expectedNodeId !== null && $expectedNodeId !== $nodeId) {
+            return null;
+        }
         unset($this->origins[$correlationId]);
 
         return $nodeId;

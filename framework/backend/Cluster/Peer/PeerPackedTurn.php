@@ -1,0 +1,79 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Peer;
+
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException;
+use Hilos\Utils\Logger;
+
+/** A validated main frame and the ordered prefix that must precede it. */
+final readonly class PeerPackedTurn
+{
+    /**
+     * @param string $json Packed main frame
+     * @param string|PeerFrameReply|null $slot Numbered type or compact refusal of the main frame, or null for a link-local line
+     * @param PeerPlacementPrefix|PeerMixedTurn|null $batch Complete ordered turn including the main frame, when it has a prefix
+     */
+    private function __construct(
+        public string $json,
+        public string|PeerFrameReply|null $slot,
+        public PeerPlacementPrefix|PeerMixedTurn|null $batch,
+    ) {
+    }
+
+    /**
+     * @param PeerServer $server Owner of the mixed turn's release queue
+     * @param PeerDTO $frame Main frame determining RT order and session numbering
+     * @param string $json Main frame packed by the sender
+     * @return ?self Complete turn, or null if any of its frames could not be packed
+     */
+    public static function pack(PeerServer $server, PeerDTO $frame, string $json): ?self
+    {
+        $prefix = $frame instanceof PeerPlacementQueryDTO ? $frame->orderedPrefix : [];
+        if ($json === PeerDTO::JSON_ENCODING_FAILURE || ($prefix instanceof PeerPlacementPrefix && !$prefix->valid)) {
+            Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
+            return null;
+        }
+        $slot = $server->frameSlot($frame);
+        if ($prefix instanceof PeerPlacementPrefix) {
+            return new self($json, $slot, $prefix->withQuery($json, $frame->getType()));
+        }
+        if ($prefix === []) {
+            return new self($json, $slot, null);
+        }
+        $turn = $server->newMixedTurn();
+        foreach ($prefix as $item) {
+            $line = $item->toJson();
+            if ($line === PeerDTO::JSON_ENCODING_FAILURE) {
+                Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
+                return null;
+            }
+            $turn->append($line, $server->frameSlot($item));
+        }
+        $turn->append($json, $slot);
+        return new self($json, $slot, $turn->hasLines() ? $turn : $turn->numbered);
+    }
+
+    /**
+     * @param PeerSession $session Exact generation taking the numbered subsequence in wire order
+     * @return PeerSendAdmission Disposition of the main frame
+     * @throws InvalidArgumentException When a retained position cannot form its envelope
+     * @throws LogicException When the session has ended
+     */
+    public function sendTo(PeerSession $session): PeerSendAdmission
+    {
+        if ($this->slot === null) {
+            return PeerSendAdmission::Refused;
+        }
+        if ($this->batch instanceof PeerMixedTurn) {
+            return $this->batch->numbered->sendTo($session);
+        }
+        return $this->batch?->sendTo($session) ?? $session->send($this->json, $this->slot);
+    }
+}

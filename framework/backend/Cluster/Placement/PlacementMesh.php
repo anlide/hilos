@@ -18,17 +18,17 @@ use Hilos\Cluster\Peer\PeerLink;
  * or the registry directly, it asks the mesh for a node's capabilities and hands it
  * frames to deliver. Unlike the consensus mesh — which only reaches the master set —
  * placement targets any node (a data-plane slave hosts placed agents), so delivery is
- * addressed by node id. The peer server implements it over its live links and the
+ * addressed by node id. The peer server implements it over node sessions and the
  * membership registry; a test supplies a fake so the coordinator runs in isolation.
  */
 interface PlacementMesh
 {
     /**
-     * Delivers a placement frame to one node by id, if a link to it exists.
+     * Sends an addressed placement turn to the target node.
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
-     * @return bool True when a link carried the frame, false when the node is unlinked
+     * @return bool True when the peer transport accepted the main frame or queued its RT turn
      */
     public function sendToNode(string $nodeId, PeerDTO $frame): bool;
 

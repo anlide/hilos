@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
-use Hilos\BaseDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
 use Generator;
@@ -96,7 +95,6 @@ use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
-use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\JsonFrameCursor;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\EnvConstants;
@@ -663,103 +661,68 @@ final class PeerLink extends AbstractClient
      * @param PeerDTO $frame Frame the fan-out sends
      * @param string $frameJson The same frame packed, without the newline delimiter
      * @param bool $refused Set on a local refusal known before this call returns
+     * @return PeerSendAdmission Disposition of the main frame at return, including a pending RT turn
      */
-    public function sendPackedFrame(PeerDTO $frame, string $frameJson, bool &$refused = false): void
+    public function sendPackedFrame(PeerDTO $frame, string $frameJson, bool &$refused = false): PeerSendAdmission
     {
-        $refused = $this->sessionEnded();
-        if ($refused) {
-            return;
+        $refused = true;
+        if ($this->sessionEnded()) {
+            return PeerSendAdmission::Refused;
         }
         if ($this->frameRoute->successor !== null && !$frame instanceof PeerDrainDTO) {
-            $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused);
-
-            return;
+            return $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused) ?? PeerSendAdmission::Refused;
         }
-        $prefix = $frame instanceof PeerPlacementQueryDTO ? $frame->orderedPrefix : [];
-        $packedFrames = [$frameJson, self::isNumbered($frame)];
-        $valid = $frameJson !== BaseDTO::JSON_ENCODING_FAILURE;
-        if ($prefix instanceof PeerPlacementPrefix) {
-            $valid = $valid && $prefix->valid;
-            if ($valid) {
-                $packedFrames = $prefix->withQuery($frameJson);
-            }
-        } elseif ($prefix !== []) {
-            $turn = $this->server->newMixedTurn();
-            foreach ($prefix as $item) {
-                $json = $item->toJson();
-                $valid = $valid && $json !== BaseDTO::JSON_ENCODING_FAILURE;
-                $turn->append($json, self::isNumbered($item));
-            }
-            $turn->append($frameJson, true);
-            $packedFrames = $turn->hasLines() ? $turn : $turn->numbered;
+        $turn = PeerPackedTurn::pack($this->server, $frame, $frameJson);
+        if ($turn === null) {
+            return PeerSendAdmission::Refused;
         }
-        if (!$valid) {
-            $refused = true;
-            Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
-            return;
-        }
-        if ($this->draining) {
-            $this->queueSent($packedFrames, false, $refused);
-
-            return;
-        }
-        $this->queueFrame($frame, $packedFrames, $refused);
+        $admission = $this->draining ? $this->queueSent($turn, false) : $this->queueFrame($frame, $turn);
+        $refused = $admission === PeerSendAdmission::Refused;
+        return $admission;
     }
 
     /**
-     * @param PeerDTO $frame Frame whose delivery is resolved before it waits for an RT turn
-     * @return bool Whether this frame travels with session positions
-     */
-    private static function isNumbered(PeerDTO $frame): bool
-    {
-        $delivery = $frame->frameDelivery();
-        return $delivery->lane === PeerLane::Control && $delivery->deliveryClass !== DeliveryClass::Unguaranteed;
-    }
-
-    /**
-     * @param array{string, bool}|PeerPlacementPrefix|PeerMixedTurn $packedFrames Frames and their numbering decisions in wire order
+     * @param PeerPackedTurn $turn Complete packed turn in wire order
      * @param bool $budgeted Whether the turn carries a single upload portion covered by both grants
-     * @param bool $refused Whether the session refused admission
+     * @return PeerSendAdmission Disposition of the main frame
      */
-    private function queueSent(array|PeerPlacementPrefix|PeerMixedTurn $packedFrames, bool $budgeted, bool &$refused): void
+    private function queueSent(PeerPackedTurn $turn, bool $budgeted): PeerSendAdmission
     {
         if ($this->sessionEnded()) {
-            $refused = true;
-            return;
+            return PeerSendAdmission::Refused;
         }
         $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
         try {
-            if ($packedFrames instanceof PeerMixedTurn) {
-                $this->queueMixedTurn($packedFrames, $session);
-            } elseif ($packedFrames instanceof PeerPlacementPrefix) {
-                if ($session !== null) {
-                    $packedFrames->sendTo($session);
-                } else {
-                    $span = $packedFrames->span();
-                    $end = $this->uploadQueuedPosition + $span->bytes + $span->frames;
-                    $this->lastFrameEnd = $end;
-                    $this->queueSegment(new PeerOutboundSegment('', $end, false, prefix: $span));
-                }
-            } elseif ($packedFrames[1] && $session !== null) {
-                $session->send($packedFrames[0]);
-            } else {
-                $this->queueOutbound($packedFrames[0], $budgeted);
+            if ($turn->batch instanceof PeerMixedTurn) {
+                return $this->queueMixedTurn($turn->batch, $session);
             }
-            $refused = $session?->endReason() !== null;
+            if ($session !== null && $turn->slot !== null) {
+                return $turn->sendTo($session);
+            }
+            if ($turn->batch instanceof PeerPlacementPrefix) {
+                $span = $turn->batch->span();
+                $end = $this->uploadQueuedPosition + $span->bytes + $span->frames;
+                $this->lastFrameEnd = $end;
+                $this->queueSegment(new PeerOutboundSegment('', $end, false, prefix: $span));
+            } else {
+                $this->queueOutbound($turn->json, $budgeted);
+            }
+            return $this->shouldClose || $this->sessionEnded() ? PeerSendAdmission::Refused : PeerSendAdmission::Accepted;
         } catch (InvalidArgumentException | SessionLogicException $failure) {
-            $refused = true;
             Logger::warning("Peer session write refused: {$failure->getMessage()}");
             $this->dropForEndedSession();
+            return PeerSendAdmission::Refused;
         }
     }
 
     /**
      * @param PeerMixedTurn $turn Packed ordered turn released by its RT stream
      * @param ?PeerSession $session Current writer's session, absent on an unnumbered transport
+     * @return PeerSendAdmission Disposition of the mixed turn's main frame
      * @throws InvalidArgumentException If an admitted position cannot form an envelope
      * @throws SessionLogicException If admission has already closed
      */
-    private function queueMixedTurn(PeerMixedTurn $turn, ?PeerSession $session): void
+    private function queueMixedTurn(PeerMixedTurn $turn, ?PeerSession $session): PeerSendAdmission
     {
         $span = $turn->numbered->packed();
         $ack = $session?->receivedThrough() ?? 0;
@@ -790,9 +753,9 @@ final class PeerLink extends AbstractClient
         };
         if ($session === null) {
             $reserve(0, $span->frames, $span->bytes, null);
-        } else {
-            $turn->numbered->sendTo($session, $reserve);
+            return $this->shouldClose || $this->sessionEnded() ? PeerSendAdmission::Refused : PeerSendAdmission::Accepted;
         }
+        return $turn->numbered->sendTo($session, $reserve);
     }
 
     /**
@@ -806,10 +769,10 @@ final class PeerLink extends AbstractClient
      * before the stream wakes; answers queued in the old generation are dropped on either kind of drain.
      *
      * @param PeerDTO $frame Main frame that determines the turn
-     * @param array{string, bool}|PeerPlacementPrefix|PeerMixedTurn $packedFrames Packed prefix and main frames with their numbering decisions
-     * @param bool $refused Updated when an immediately executed turn refuses admission
+     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @return PeerSendAdmission Synchronous admission or acceptance into the RT stream
      */
-    private function queueFrame(PeerDTO $frame, array|PeerPlacementPrefix|PeerMixedTurn $packedFrames, bool &$refused): void
+    private function queueFrame(PeerDTO $frame, PeerPackedTurn $turn): PeerSendAdmission
     {
         $agentId = self::agentIdOf($frame);
         $answers = $frame instanceof PeerSourceInterestAnsweredDTO;
@@ -817,9 +780,7 @@ final class PeerLink extends AbstractClient
         $inTurn = self::readsBehindRtWrites($frame) || ($agentId !== null && isset($this->waitingInTurn[$agentId]))
             || ($frame instanceof PeerStopAgentDTO && $this->waitingPlacementTurns > 0);
         if ($this->rtSyncStream === null || !$inTurn || $this->getSocket() === null) {
-            $this->queueSent($packedFrames, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $refused);
-
-            return;
+            return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null);
         }
         if ($agentId !== null) {
             $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
@@ -828,10 +789,11 @@ final class PeerLink extends AbstractClient
             ++$this->waitingPlacementTurns;
         }
         $route = $this->frameRoute;
-        $turnRefused = false;
-        $this->rtSyncStream->writeInTurn(static function () use ($route, $packedFrames, $agentId, $answers, $placementTurn, &$turnRefused): void {
+        $admission = PeerSendAdmission::Accepted;
+        $this->rtSyncStream->writeInTurn(static function () use ($route, $turn, $agentId, $answers, $placementTurn, &$admission): void {
             $owner = $route->current();
             if ($owner === null) {
+                $admission = PeerSendAdmission::Refused;
                 return;
             }
             if ($agentId !== null && --$owner->waitingInTurn[$agentId] === 0) {
@@ -845,9 +807,9 @@ final class PeerLink extends AbstractClient
 
                 return;
             }
-            $owner->queueSent($packedFrames, false, $turnRefused);
+            $admission = $owner->queueSent($turn, false);
         });
-        $refused = $turnRefused;
+        return $admission;
     }
 
     /**
@@ -1179,6 +1141,12 @@ final class PeerLink extends AbstractClient
         return $this->closedBySilence;
     }
 
+    /** @return float Monotonic seconds when this transport last received new bytes */
+    public function lastHeardAt(): float
+    {
+        return $this->lastHeardAt;
+    }
+
     /**
      * Silently closes this link after it lost the duplicate-link tie-break.
      *
@@ -1320,7 +1288,7 @@ final class PeerLink extends AbstractClient
     {
         $envelope = PeerSessionWire::envelopeOf($data, $message);
         if ($envelope !== null) {
-            if ($this->nodeSession === null || !self::isNumbered($frame)) {
+            if ($this->nodeSession === null || !$frame->frameDelivery()->isNumbered()) {
                 throw new PeerTransportException('Only guaranteed control frames on a peer session may carry a sequence');
             }
             return $envelope;
@@ -1334,7 +1302,7 @@ final class PeerLink extends AbstractClient
         if (array_key_exists(PeerSessionWire::FIELD_ACKNOWLEDGED, $data)) {
             throw new PeerTransportException('Only a standalone peer acknowledgment may carry ack without seq');
         }
-        if ($this->nodeSession !== null && self::isNumbered($frame)) {
+        if ($this->nodeSession !== null && $frame->frameDelivery()->isNumbered()) {
             throw new PeerTransportException('Guaranteed control frame arrived without peer session positions');
         }
         return null;
@@ -1413,7 +1381,7 @@ final class PeerLink extends AbstractClient
      * On an ordinary cut the node session keeps numbered payloads after this link discards its outbound FIFO.
      * First the successor inherits any earlier reader still holding this link. Otherwise it can parse on its next pass.
      *
-     * @throws HilosException When unused upload peer capacity cannot be canceled
+     * @throws HilosException When upload capacity cannot be canceled or the disconnected session deadline cannot be armed
      */
     protected function onClose(): void
     {

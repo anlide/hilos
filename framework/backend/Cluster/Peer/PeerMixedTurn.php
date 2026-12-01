@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer;
 
 use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 
@@ -41,14 +42,14 @@ final class PeerMixedTurn
 
     /**
      * @param string $json Already validated by the packer before dispatch
-     * @param bool $numbered Whether this DTO rides the session
+     * @param string|PeerFrameReply|null $slot Packed type or compact reply, null for an ordinary line
      */
-    public function append(string $json, bool $numbered): void
+    public function append(string $json, string|PeerFrameReply|null $slot): void
     {
-        if ($numbered) {
+        if ($slot !== null) {
             ++$this->numberedCount;
             $this->numberedBytes += strlen($json);
-            $this->numbered->append($json);
+            $this->numbered->append($json, $slot);
         } else {
             $this->lines->append($json, $this->numberedCount, $this->numberedBytes);
         }

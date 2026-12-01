@@ -1082,6 +1082,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 $packet->deliveryId,
                 $packet->recovery,
                 $fallback === null ? '' : $this->buildFrameHeader(strlen($fallback), self::OPCODE_TEXT) . $fallback,
+                $packet->reroute,
             ));
         }
         $this->queueWrite($bytes);
@@ -1097,7 +1098,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $frame = $this->scopedWrites->bottom();
             $before = $frame->offset - $this->writePosition;
             $current = $frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope();
-            if ($frame->deliveryId === $current) {
+            if ($frame->deliveryId === $current && ($frame->reroute === null || $frame->reroute->currentRegistration($this->acceptKey) !== null)) {
                 if ($frame->recovery || $this->hasCurrentPageDeliveryIdentity()) {
                     $limit = $this->scopedWrites->count() === 1 ? null : $this->scopedWrites[1]->offset - $this->writePosition;
                     break;

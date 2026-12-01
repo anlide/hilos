@@ -40,6 +40,7 @@ final class PageSubscription
      * @param ?string $agentNode Node hosting the serving replica, or null for placement routing
      * @param ?string $deliveryId Socket authority for an identity-routed subscription
      * @param ?string $handoffServingNode Historical peer retained for release by the socket master
+     * @param ?string $socketDeliveryId Original socket subscription, also valid after its initial answer completes
      */
     public function __construct(
         public readonly string $page,
@@ -49,6 +50,7 @@ final class PageSubscription
         public readonly ?string $agentNode = null,
         public readonly ?string $deliveryId = null,
         public ?string $handoffServingNode = null,
+        public readonly ?string $socketDeliveryId = null,
     ) {
     }
 
@@ -72,6 +74,7 @@ final class PageSubscription
             $this->agentNode,
             $this->deliveryId,
             $this->handoffServingNode,
+            $this->socketDeliveryId,
         );
         $updated->admittedIdentity = $this->admittedIdentity;
         $updated->retainedForRestart = $this->retainedForRestart;
@@ -90,7 +93,9 @@ final class PageSubscription
      */
     public function withPageAgent(string $agentType, ?string $agentIndex, ?string $agentNode = null): self
     {
-        $bound = new self($this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode);
+        $bound = new self(
+            $this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode, $this->socketDeliveryId,
+        );
         if ($this->deliveryId === null) {
             $bound->registration = $this->registration ?? $this;
             if ($this->agentType === null

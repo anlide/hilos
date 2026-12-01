@@ -24,16 +24,15 @@ interface AgentSignalMesh
     /**
      * Forwards one resolved signal to an agent running on another node.
      *
-     * Best-effort: a false answer is not an error but the caller's cue to drop and log, the
-     * same contract {@see ClientMesh::sendSignalToClientNode()} has. Buffering and retry on an
-     * offline node are out of scope.
+     * Numbered control uses the addressed session. A budgeted upload needs the link
+     * on which its reservation was granted.
      *
      * @param string $targetNodeId Id of the node hosting the target agent
      * @param string $agentType Resolved target agent type
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver on the target node
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
-     * @return bool True when a live peer queue accepted the frame, false otherwise
+     * @return bool True when the peer transport accepted the frame or queued its RT turn
      */
     public function sendSignalToNode(
         string $targetNodeId,

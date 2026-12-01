@@ -22,6 +22,7 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
@@ -87,10 +88,13 @@ use WeakReference;
  */
 final class PeerBroadcastEncodingTest extends TestCase
 {
-    private PeerTestSession $peerSession;
+    use PeerResendWindowScenario;
 
     /** @var string What {@see self::frameTypesOf()} names a stream part opening a snapshot of a collection */
     private const string SNAPSHOT_PART = PeerRtSyncStreamDTO::MESSAGE_TYPE . ' ' . RtSyncStreamSnapshot::SIGNAL_TYPE;
+
+    private ?ScriptedPeerNetwork $network = null;
+    private PeerTestSession $peerSession;
 
     /** @var ?EnvAccessor Previous env accessor to restore after the test */
     private ?EnvAccessor $previousEnv = null;
@@ -119,6 +123,7 @@ final class PeerBroadcastEncodingTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->network?->close();
         foreach ($this->sockets as $socket) {
             socket_close($socket);
         }
@@ -316,7 +321,104 @@ final class PeerBroadcastEncodingTest extends TestCase
         self::assertFalse($dispatch->hasWork());
     }
 
-    public function testAddressedLookupRejectsAReplacementAndRestoresTheOrdinarySendDoor(): void
+    public function testNumberedBroadcastVisitsOnlyCapturedGenerationsAndPacksOnceAcrossACut(): void
+    {
+        $network = $this->network = new ScriptedPeerNetwork();
+        $network->addNode('a');
+        $pipes = [];
+        foreach (['slave', 'visited', 'resumed', 'waiting', 'restarted'] as $peer) {
+            $network->addNode($peer, $peer === 'slave' ? NodeRole::Slave : NodeRole::Master);
+            $pipes[$peer] = $network->link('a', $peer);
+            $network->run();
+        }
+        $pipes['waiting']->cut();
+        $network->run();
+        $server = $network->server('a');
+        $fact = $this->fact('broadcast');
+        $encodes = 0;
+        $signal = $this->createStub(SignalDTO::class);
+        $signal->method('toArray')->willReturnCallback(static function () use ($fact, &$encodes): array {
+            ++$encodes;
+            return $fact->signal->toArray();
+        });
+        $frame = new PeerDbSyncDTO('a', $fact->signalType, $signal);
+        $walk = $server->captureBroadcastDelivery(static fn () => $server->broadcastToMasters($frame));
+        $dispatch = new SignalDispatch($fact->signal, static fn () => $walk);
+        $original = $this->session('a', 'restarted');
+        $network->restart('restarted');
+        $fresh = $network->link('a', 'restarted');
+        $network->addNode('late');
+        $late = $network->link('a', 'late');
+        $network->run();
+        self::assertNotSame($original, $this->session('a', 'restarted'));
+        self::assertNotNull($this->session('a', 'late')->link());
+
+        $network->within('a', static fn () => $dispatch->runPortion(2));
+        self::assertSame(0, $encodes, 'The first visit spends a step on the slave');
+        $visited = $this->session('a', 'visited')->session;
+        $before = $visited->counters()->sent;
+        $pipes['visited']->hold('a');
+        $network->within('a', static fn () => $dispatch->runPortion(1));
+        self::assertSame($before + 1, $visited->counters()->sent);
+        self::assertSame(1, $encodes);
+
+        $pipes['visited']->cut();
+        $pipes['resumed']->cut();
+        $network->run();
+        $resumed = $network->link('a', 'resumed');
+        $network->run();
+        $network->within('a', static fn () => $dispatch->runPortion(64));
+        self::assertFalse($dispatch->hasWork());
+        self::assertSame(1, $encodes, 'Live and disconnected writers share the encoded payload');
+        $replay = $network->link('a', 'visited');
+        $waiting = $network->link('a', 'waiting');
+        $network->run();
+        self::assertSame(['broadcast'], $this->dbFactIds($replay));
+        self::assertSame(['broadcast'], $this->dbFactIds($resumed));
+        self::assertSame(['broadcast'], $this->dbFactIds($waiting));
+        foreach ([$pipes['visited'], $pipes['resumed'], $pipes['slave'], $fresh, $late] as $excluded) {
+            self::assertSame([], $this->dbFactIds($excluded));
+        }
+    }
+
+    public function testDbBroadcastWaitsAcrossACutOnlyWhileItsFilterMatches(): void
+    {
+        $network = $this->network = new ScriptedPeerNetwork();
+        $network->addNode('a');
+        $network->addNode('b');
+        $pipe = $network->link('a', 'b');
+        $network->run();
+        $network->within('b', fn () => $network->server('b')->announceSourceInterest([], ['settings'], 1));
+        $network->run();
+        $server = $network->server('a');
+        $broadcast = function (string $id, ?string $collection) use ($server): void {
+            $fact = $this->fact($id);
+            $server->broadcastDbSync($fact->signalType, $fact->signal, $collection);
+        };
+        $network->within('a', static fn () => $broadcast('linked', 'settings'));
+        $network->run();
+        self::assertSame(['linked'], $this->dbFactIds($pipe));
+        $walk = $server->captureBroadcastDelivery(static fn () => $broadcast('captured', 'settings'));
+
+        $pipe->cut();
+        $network->run();
+        $held = $this->session('a', 'b');
+        self::assertNull($held->link());
+        $before = $held->session->counters()->sent;
+        $network->within('a', static function () use ($walk, $broadcast): void {
+            iterator_to_array($walk);
+            $broadcast('withdrawn', 'settings');
+            $broadcast('general', null);
+        });
+        self::assertSame($before + 1, $held->session->counters()->sent);
+        $redial = $network->link('a', 'b');
+        $network->run();
+        $network->within('a', static fn () => $broadcast('renewed', 'settings'));
+        $network->run();
+        self::assertSame(['general', 'renewed'], $this->dbFactIds($redial));
+    }
+
+    public function testAddressedLookupUsesTheResumedSessionAndRestoresTheOrdinarySendDoor(): void
     {
         $server = $this->makeServer();
         $first = $this->linkTo($server, 'node-b', NodeRole::Master);
@@ -338,8 +440,8 @@ final class PeerBroadcastEncodingTest extends TestCase
         $this->clearQueued($first, $replacement);
         $dispatch->runPortion(64);
         self::assertSame(1, $attempts);
-        self::assertFalse($delivered);
-        self::assertSame('', $this->sentTo($replacement));
+        self::assertTrue($delivered);
+        self::assertSame([PeerClientSignalDTO::MESSAGE_TYPE], $this->frameTypesOf($this->sentTo($replacement)));
         self::assertTrue($server->sendSignalToClientNode('node-c', 'browser', $signal));
         self::assertSame([PeerClientSignalDTO::MESSAGE_TYPE], $this->frameTypesOf($this->sentTo($replacement)));
     }
@@ -732,6 +834,22 @@ final class PeerBroadcastEncodingTest extends TestCase
         self::assertSame([PeerBroadcastEncodingTestFrame::MESSAGE_TYPE], $this->frameTypesOf($this->sentTo($first)));
         self::assertSame([PeerBroadcastEncodingTestFrame::MESSAGE_TYPE, PeerBroadcastEncodingTestFrame::MESSAGE_TYPE],
             $this->frameTypesOf($this->sentTo($last)));
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection carrying a broadcast from node a
+     * @return list<string> Row ids delivered over this connection, in wire order
+     */
+    private function dbFactIds(ScriptedPeerPipe $pipe): array
+    {
+        $ids = [];
+        foreach ($pipe->deliveredFrames('a') as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerDbSyncDTO) {
+                $ids[] = $frame->signal->data->idString;
+            }
+        }
+        return $ids;
     }
 
     /**

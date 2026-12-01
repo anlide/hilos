@@ -4,6 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
+use Hilos\Socket\Http\DTO\HttpReplyDTO;
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use PHPUnit\Framework\Attributes\TestWith;
+use WeakReference;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\AgentSignalMesh;
@@ -171,6 +180,51 @@ final class DaemonManagerAgentSignalPeerTest extends TestCase
             $manager->workerServer->deliveries,
         );
         $this->assertSame([AgentDeliveryOutcome::Delivered], $manager->outcomes);
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testSessionRefusesOnlyTheUnwrittenCommandOrParkedRequest(bool $http, bool $overflow): void
+    {
+        $manager = new DaemonManagerAgentSignalPeerTestManager();
+        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($http, $overflow): void {
+            $send = static function (string $id) use ($peer, $http): WeakReference {
+                $data = $http
+                    ? new HttpRequestDTO($id, HttpConstants::METHOD_GET, '/copy', [], null, 'origin')
+                    : new CommandRequestDTO($id, 'read:copy');
+                $peer->send(new SignalDTO(
+                    new SignalSource(SignalSource::DAEMON),
+                    new SignalType($http ? SignalTypeConstants::HTTP_REQUEST : SignalTypeConstants::COMMAND_REQUEST),
+                    new SignalName($http ? '/copy' : 'read:copy'),
+                    $data,
+                ));
+                return WeakReference::create($data);
+            };
+            if ($overflow) {
+                $peer->fillWindows();
+            } else {
+                $send('written');
+                self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
+                $peer->cut();
+            }
+            self::assertNull($send('waiting')->get());
+            $peer->end($overflow);
+            $peer->network->run();
+            $reply = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame('waiting', $reply?->signalName->getName());
+            self::assertSame($http ? SignalTypeConstants::HTTP_REPLY : SignalTypeConstants::COMMAND_REPLY, $reply->signalType->getType());
+            if ($http) {
+                $expected = HttpReplyDTO::refusal(
+                    new HttpRequestDTO('waiting', HttpConstants::METHOD_GET, '/copy', [], null, 'origin'), HttpConstants::HTTP_SERVICE_UNAVAILABLE,
+                );
+            } else {
+                $expected = CommandReplyDTO::error('waiting', 'The node running the agent for read:copy is unreachable');
+            }
+            self::assertEquals($expected, $reply->data);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
     }
 
     /**

@@ -352,8 +352,10 @@ statement about one library's set, not a database fact, and it is addressed to t
 one agent that owns that set. The signal is chosen because an agent signal already
 has a cross-node path: `SignalRouter::applyPlacement()` rewrites a destination that
 resolves to another node into a remote one, and `PeerServer::sendSignalToNode()`
-carries it. Today a signal for a node that is not linked is dropped and logged. The
-class of that signal is listed in
+carries it. A numbered library announcement can wait across a link cut in the
+original node session. An immediate send refusal is logged. If the session
+ends, its unacknowledged positions receive transport outcomes. The class of
+that signal is listed in
 [Delivery Class Of Every Message](transport.md#delivery-class-of-every-message). Its
 sender is owed one outcome across nodes, by the table in
 [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
@@ -361,8 +363,9 @@ sender is owed one outcome across nodes, by the table in
 
 **Cross-node database sync exists as of HIL-670**, and it is a different mechanism
 answering a different question: the four DB sync facts a worker raises after a write
-travel the mesh (`peer_db_sync`) so that every node's own in-memory copies stop being
-stale. It carries no library semantics and replaces nothing above — a holder learns
+travel the mesh (`peer_db_sync`). Only sessions passing the source-interest
+filter receive a keyed fact. Those sessions can carry it across a cut.
+Re-reading copies on a fresh session is pending HIL-2378. Sync carries no library semantics and replaces nothing above — a holder learns
 that its SET changed from the signal, and learns that a ROW it holds changed from the
 sync. The mechanism is precondition 3 below. It stands on what the project declares its
 database keeps — one logical database that reads back what was written
@@ -667,16 +670,18 @@ invisible until a second node exists. Three are now closed; the third is not.
    database, and a read fetches it. Which is exactly why a library's set, declared
    full by `preloadAll()`, is the copy that must take it.
 
-   **A missed frame.** A fact broadcast while a node has no working link does not
-   reach that node. On every completed peer
-   handshake it stops believing its database rows altogether and re-reads them —
+   **A missed frame.** A live session retains a broadcast DB fact that passes
+   the filter. An unscoped fact can wait across a cut. A collection-specific fact
+   skips a peer whose departure cleared its interest. On every completed peer
+   handshake the node stops believing its database rows altogether and re-reads them —
    the master its own, the workers through `db_re_read`. A lazy collection forgets
    and fetches on next access; an eager one, and one declared full, reloads at
    once. The price is named and accepted: a burst of queries after every
    reconnect, including a pointless one for a brand new node that missed nothing.
 
    - Inside one [node session](transport.md#the-node-session), a link dialed
-     after a cut carries the unacknowledged facts handed to the old writer.
+     after a cut carries the unacknowledged facts, including those admitted
+     while the session had no writer.
    - The re-read happens when a session starts, not on every completed handshake,
      so a link dialed again inside a live session costs no queries
      (not in the code yet — HIL-2378).

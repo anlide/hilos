@@ -12,7 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
  * This is the seam between the pure consensus state machine and the peer
  * transport: the coordinator never touches sockets or the registry directly, it
  * asks the mesh who is online and hands it frames to deliver. The peer server
- * implements it over its live links and the membership registry; a test supplies a
+ * implements it over its peer transport and the membership registry; a test supplies a
  * fake so the state machine can be driven in isolation with an injected clock.
  */
 interface ConsensusMesh
@@ -36,7 +36,7 @@ interface ConsensusMesh
     public function broadcastToMasters(PeerDTO $frame): void;
 
     /**
-     * Delivers a consensus frame to one master peer by node id, if it is linked.
+     * Sends to the addressed master. Its session can hold numbered control between connections.
      *
      * @param string $nodeId Target master node id
      * @param PeerDTO $frame Consensus frame to send

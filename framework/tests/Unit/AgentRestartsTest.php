@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementQueryFixture;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -453,6 +457,62 @@ final class AgentRestartsTest extends TestCase
         self::assertSame('The leader leader is unreachable', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
         self::assertFalse($peer->sendToNode('leader', new PeerAgentRestartDTO('probe', 'self', 'singleton', null, null, false)));
         self::assertSame([], $this->worker->restarted);
+    }
+
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    public function testUnwrittenRestartUsesTheOriginalCallerAndLeaderAtSessionEnd(bool $wasLeader, bool $overflow): void
+    {
+        $this->mountLogsRuntime();
+        try {
+            $this->publishLogNode('b', 'East');
+            $runtime = $this->createStub(RtContext::class);
+            $runtime->method('__get')->willReturnMap([[HilosClusterNode::RT_COLLECTION, Hilos::$rt->hilosClusterNodes]]);
+            Hilos::$rt = $runtime;
+            $manager = new PageAgentRestartTestManager();
+            PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $wasLeader, $overflow): void {
+                $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($manager);
+                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $overflow && $wasLeader ? 'b' : 'c'));
+                if ($overflow) {
+                    $peer->fillWindows();
+                } else {
+                    $peer->cut();
+                }
+                $before = $peer->session->counters()->sent;
+                self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('restart', 'console', 'reader', null, 'host', false)));
+                self::assertSame($before + 1, $peer->session->counters()->sent);
+                if (!$overflow) {
+                    Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $wasLeader ? 'b' : 'c'));
+                }
+                $peer->end($overflow);
+                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $wasLeader ? 'c' : 'b'));
+                self::assertNull($origins->take('restart', microtime(true)));
+                $peer->network->run();
+                $message = $wasLeader ? 'The leader East (b) is unreachable' : 'Node East (b) is silent';
+                $reply = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalTypeConstants::COMMAND_REPLY, $reply?->signalType->getType());
+                self::assertSame('restart', $reply->signalName->getName());
+                self::assertEquals(CommandReplyDTO::error('restart', $message), $reply->data);
+                self::assertSame('console', $origins->take('restart', microtime(true)));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            });
+        } finally {
+            $this->restoreLogsRuntime();
+        }
+    }
+
+    public function testWrittenRestartDoesNotQueueARefusalOrRegisterAReturnPath(): void
+    {
+        $manager = new PageAgentRestartTestManager();
+        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($manager): void {
+            self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('written', 'console', 'reader', null, null, false)));
+            self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
+            $peer->end();
+            $peer->network->run();
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($manager);
+            self::assertNull($origins->take('written', microtime(true)));
+        });
     }
 
     public function testLeaderRefusesPlacingAbsentAndWrongNodePolicyRecordsPrecisely(): void

@@ -343,6 +343,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->server->dropClient($link);
         $this->assertNull($this->get($link, 'livenessTimer'));
         $this->assertFalse($link->hasPendingWrite());
+        $this->assertFalse($this->server->isReadyToShutdown());
+        $this->server->onTick();
         $this->assertTrue($this->server->isReadyToShutdown());
         $this->assertSame([], $this->server->getClients());
         $this->assertSame([], $this->exchange->failures);

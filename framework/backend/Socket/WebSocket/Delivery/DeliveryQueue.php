@@ -389,11 +389,11 @@ final class DeliveryQueue
 
     /**
      * @param DeliveryFrame $frame Survivor about to be packed
-     * @return bool Whether it is a package of its own: opaque text or a batch already built
+     * @return bool Whether the frame is opaque, already packed, or needs its own publication check
      */
     private static function standsAlone(DeliveryFrame $frame): bool
     {
-        return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH || $frame->recovery;
+        return $frame->getType() === null || $frame->getType() === SignalTypeConstants::SIGNAL_BATCH || $frame->recovery || $frame->reroute !== null;
     }
 
     /**
@@ -418,7 +418,7 @@ final class DeliveryQueue
                         $count = $unscopedCount = 0;
                     }
                     $current = yield $frame->recovery || $frame->pageDeliveryId === null || $frame->pageDeliveryId === $current
-                        ? new DeliveryPacket($frame->json, $frame->pageDeliveryId, recovery: $frame->recovery)
+                        ? new DeliveryPacket($frame->json, $frame->pageDeliveryId, recovery: $frame->recovery, reroute: $frame->reroute)
                         : null;
                     continue;
                 }

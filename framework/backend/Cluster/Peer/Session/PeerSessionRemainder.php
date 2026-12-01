@@ -53,6 +53,18 @@ final class PeerSessionRemainder implements Countable
         return $items;
     }
 
+    /**
+     * @param PeerSessionEnd $end Identity of this frozen session
+     * @param ?string $leaderId Leader known when this generation ended
+     * @return PeerOutcomeCursor Independent type cursor, with the payload bytes surrendered to cleanup
+     */
+    public function releaseOutcomes(PeerSessionEnd $end, ?string $leaderId = null): PeerOutcomeCursor
+    {
+        $cursor = new PeerOutcomeCursor($end, $this->next, $this->writtenThrough, $this->span?->frameIndex, $leaderId);
+        $this->discard();
+        return $cursor;
+    }
+
     /** Give the unread suffix back to its release owner. */
     public function discard(): void
     {

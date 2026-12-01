@@ -7,6 +7,7 @@ namespace Hilos\Socket\WebSocket\Delivery;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\PageRerouteRefusalSource;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\WebSocket\DTO\PageSubscriptionProof;
 use JsonException;
@@ -27,6 +28,7 @@ final class DeliveryFrame
      * @param bool $urgent Explicit server-side response correlation
      * @param ?string $pageDeliveryId Exact subscription token, when stamped by the page producer
      * @param bool $recovery Whether the socket accepted this control under a recovery lifetime
+     * @param ?PageRerouteRefusalSource $reroute Registration owed a refusal while the frame waits for the socket
      */
     private function __construct(
         public readonly string $json,
@@ -35,6 +37,7 @@ final class DeliveryFrame
         private readonly bool $urgent,
         public readonly ?string $pageDeliveryId,
         public readonly bool $recovery = false,
+        public readonly ?PageRerouteRefusalSource $reroute = null,
     ) {
     }
 
@@ -83,11 +86,12 @@ final class DeliveryFrame
 
     /**
      * @param string $scope Socket-local scope of a terminal page answer
+     * @param ?PageRerouteRefusalSource $reroute Original registration when a synthetic subscribe is refused
      * @return self Prepared text with the scope admitted by the socket
      */
-    public function withPageScope(string $scope): self
+    public function withPageScope(string $scope, ?PageRerouteRefusalSource $reroute = null): self
     {
-        return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $scope);
+        return new self($this->json, $this->envelope, $this->subscriptionResponse, $this->urgent, $scope, reroute: $reroute);
     }
 
     /**

@@ -370,6 +370,20 @@ final class AgentRestarts
     }
 
     /**
+     * @param string $correlationId Original restart request
+     * @param string $originNodeId Node holding the command connection
+     * @return Closure(string, ?string): void Refusal using the destination and leadership at the end of the session
+     */
+    public function preparePeerRefusal(string $correlationId, string $originNodeId): Closure
+    {
+        return function (string $target, ?string $leaderId) use ($correlationId, $originNodeId): void {
+            $label = NodeName::label($target, Hilos::$rt?->hilosClusterNodes[$target]?->name);
+            $message = sprintf($target === $leaderId ? 'The leader %s is unreachable' : 'Node %s is silent', $label);
+            $this->replyTo($originNodeId, CommandReplyDTO::error($correlationId, $message), peerRefusal: true);
+        };
+    }
+
+    /**
      * Restarts a leader singleton here or coordinates a POLICY agent's current host.
      *
      * @param CommandRequestDTO $request Held operator request
@@ -828,18 +842,28 @@ final class AgentRestarts
      */
     private function reply(CommandRequestDTO $request, CommandReplyDTO $reply): void
     {
+        $this->replyTo($request->originNodeId, $reply);
+    }
+
+    /**
+     * @param ?string $originNodeId Node holding the original caller
+     * @param CommandReplyDTO $reply Correlated result for the held connection
+     * @param bool $peerRefusal Whether this reply settles an unwritten peer restart
+     */
+    private function replyTo(?string $originNodeId, CommandReplyDTO $reply, bool $peerRefusal = false): void
+    {
         try {
-            if ($request->correlationId === '') {
+            if ($reply->correlationId === '') {
                 return;
             }
-            $originNodeId = $request->originNodeId;
-            if ($originNodeId !== null && $originNodeId !== (Hilos::$cluster?->localNodeId() ?? HilosClusterNode::STANDALONE_NODE_ID)) {
-                $this->replyOrigins->note($request->correlationId, $originNodeId, microtime(true));
+            $remoteOrigin = $originNodeId === (Hilos::$cluster?->localNodeId() ?? HilosClusterNode::STANDALONE_NODE_ID) ? null : $originNodeId;
+            if ($remoteOrigin !== null) {
+                $this->replyOrigins->note($reply->correlationId, $remoteOrigin, microtime(true));
             }
             Hilos::$sr->queueSignal(
-                new SignalSource(SignalSource::DAEMON),
+                $peerRefusal ? new PeerCommandRefusalSource($remoteOrigin) : new SignalSource(SignalSource::DAEMON),
                 new SignalType(SignalTypeConstants::COMMAND_REPLY),
-                new SignalName($request->correlationId),
+                new SignalName($reply->correlationId),
                 $reply,
             );
         } catch (Throwable $failure) {

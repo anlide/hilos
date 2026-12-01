@@ -34,7 +34,7 @@ enum AgentDeliveryOutcome
     /** The daemon is shutting down and no worker was left to take the signal, so it was dropped */
     case ShutdownSkipped;
 
-    /** The agent lives on another node and that node could not be reached: no peer server, or no live link */
+    /** The agent lives on another node and that node could not be reached: no peer server, or the peer send was refused */
     case RemoteUnreachable;
 
     /** No node is known to host the agent, so there was no delivery to attempt - not even a local one */

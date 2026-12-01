@@ -27,4 +27,10 @@ final readonly class PeerFrameDelivery
         public array $orderGroups,
     ) {
     }
+
+    /** @return bool Whether a session assigns positions to frames with this delivery declaration */
+    public function isNumbered(): bool
+    {
+        return $this->lane === PeerLane::Control && $this->deliveryClass !== DeliveryClass::Unguaranteed;
+    }
 }

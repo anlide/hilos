@@ -9,11 +9,14 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\AbstractClient;
+use Hilos\Socket\Server\AbstractServer;
+use ReflectionProperty;
 use InvalidArgumentException;
 use PHPUnit\Framework\Assert;
 use Throwable;
@@ -142,18 +145,23 @@ final class ScriptedPeerNetwork
     public function run(): void
     {
         $readBufferReady = Closure::bind(static fn (PeerLink $link): bool => $link->readBufferReady, null, AbstractClient::class);
+        $outcomesPending = Closure::bind(
+            static fn (PeerServer $server): bool => $server->dialLoop === null && $server->sessionOutcomes->hasPending(), null, PeerServer::class,
+        );
         for ($round = 0; $round < self::MAX_ROUNDS; ++$round) {
             $bytes = $this->movedBytes();
             $events = count($this->events);
             $continuedRead = false;
+            $continuedOutcomes = false;
             foreach ($this->nodes as $node) {
                 $node->within(static function () use ($node, $readBufferReady, &$continuedRead): void {
                     // A buffered read spends this turn parsing. Its next transport probe can still find bytes or EOF.
                     $continuedRead = $continuedRead || array_any($node->server->getClients(), $readBufferReady);
                     $node->server->onTick();
                 });
+                $continuedOutcomes = $continuedOutcomes || $outcomesPending($node->server);
             }
-            if (!$continuedRead && $this->movedBytes() === $bytes && count($this->events) === $events) {
+            if (!$continuedRead && !$continuedOutcomes && $this->movedBytes() === $bytes && count($this->events) === $events) {
                 return;
             }
         }
@@ -178,6 +186,19 @@ final class ScriptedPeerNetwork
     public function server(string $nodeId): PeerServer
     {
         return $this->node($nodeId)->server;
+    }
+
+    /**
+     * @param string $nodeId Scripted process that continues to own its pipe lifecycle
+     * @param DaemonManager $master Master registering the production peer callbacks
+     */
+    public function registerMaster(string $nodeId, DaemonManager $master): void
+    {
+        $node = $this->node($nodeId);
+        $node->within(fn () => $master->registerServer($node->server));
+        $node->server->setClientSocketDetacher($node);
+        // A native socket attacher disables the manual I/O pass the scripted network drives.
+        new ReflectionProperty(AbstractServer::class, 'clientSocketAttacher')->setValue($node->server, null);
     }
 
     /**

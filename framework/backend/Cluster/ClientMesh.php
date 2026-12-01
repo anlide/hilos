@@ -30,16 +30,14 @@ interface ClientMesh
     /**
      * Delivers one signal to a browser attached to another node.
      *
-     * Addressed, because a browser hangs on exactly one node and this index knows which. The
-     * answer says whether a live link carried the frame — false is not an error but the
-     * caller's cue to drop and log, the same contract {@see PeerServer::sendSignalToNode()}
-     * has, and the same outcome the local path already produces for a socket that is gone.
+     * The browser index names one node. Its session holds numbered control across a link cut.
+     * A false answer reports an immediate send refusal.
      *
      * @param string $nodeId Id of the node holding the connection
      * @param string $acceptKey Accept key of the connection to deliver to
      * @param SignalDTO $signal Signal to deliver on that node
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
-     * @return bool True when a live link carried the frame, false when the node is unlinked
+     * @return bool True when the peer transport accepted the frame
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      */
     public function sendSignalToClientNode(

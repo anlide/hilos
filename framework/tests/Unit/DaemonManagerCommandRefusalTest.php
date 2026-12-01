@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HttpConstants;
@@ -31,8 +32,10 @@ use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use ReflectionProperty;
 
 /**
  * What the daemon answers an operator whose command reaches nobody (HIL-730).
@@ -155,6 +158,81 @@ final class DaemonManagerCommandRefusalTest extends TestCase
 
         $this->assertSame([DaemonManagerCommandRefusalTestRouter::AGENT_TYPE], $manager->deliveredTo());
         $this->assertSame([], $manager->deliveredCorrelationIds());
+    }
+
+    public function testARefusedRelayAnswersTheOriginalConsoleAfterItsRouteWasForgotten(): void
+    {
+        $console = new DaemonManagerCommandRefusalTestManager();
+        $consoleRouter = Hilos::$sr;
+        $relay = new DaemonManagerCommandRefusalTestManager();
+        PeerWaiterScenario::run($relay, static function (PeerWaiterScenario $peer) use ($console, $consoleRouter, $relay): void {
+            $peer->network->addNode('console', router: $consoleRouter);
+            $peer->network->within('console', static fn () => Hilos::$cluster->registerClientSignalSink($console));
+            $returnLink = $peer->network->link('console', 'a');
+            $peer->network->run();
+            $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($relay);
+            $command = DaemonManagerCommandRefusalTestRouter::REMOTE_COMMAND;
+            $forward = static function (string $id) use ($command, $peer, $origins): void {
+                $origins->note($id, 'console', microtime(true));
+                $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                    new SignalName($command), new CommandRequestDTO($id, $command, originNodeId: 'console'));
+                self::assertTrue($peer->server->sendSignalToNode('b', 'reader', null, $signal, placementRecoveryRelay: true));
+            };
+            $forward('written');
+            self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
+            $peer->cut();
+            $forward(self::CORRELATION_ID);
+            $returnLink->cut();
+            $peer->network->run();
+            $origins->forgetNode('console');
+            self::assertNull($origins->take(self::CORRELATION_ID, microtime(true)));
+            $peer->network->link('console', 'a');
+            $peer->network->run();
+
+            $peer->end();
+            $peer->network->run();
+            $relay->drainQueue();
+            $peer->network->run();
+            self::assertSame([], $relay->deliveredCorrelationIds());
+            self::assertSame([self::CORRELATION_ID], $console->deliveredCorrelationIds());
+            self::assertSame('The node running the agent for cluster:reload is unreachable', $console->refusalMessage());
+        });
+    }
+
+    public function testQueuedPeerRefusalsReachTheConsoleWhenItsSessionResumes(): void
+    {
+        $console = new DaemonManagerCommandRefusalTestManager();
+        $consoleRouter = Hilos::$sr;
+        $relay = new DaemonManagerCommandRefusalTestManager();
+        PeerWaiterScenario::run($relay, static function (PeerWaiterScenario $peer) use ($console, $consoleRouter, $relay): void {
+            $peer->network->addNode('console', router: $consoleRouter);
+            $peer->network->within('console', static fn () => Hilos::$cluster->registerClientSignalSink($console));
+            $returnLink = $peer->network->link('console', 'a');
+            $peer->network->run();
+            $peer->cut();
+            $command = DaemonManagerCommandRefusalTestRouter::REMOTE_COMMAND;
+            $peer->send(new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                new SignalName($command), new CommandRequestDTO(self::CORRELATION_ID, $command, originNodeId: 'console'),
+            ));
+            self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('restart', 'console', 'reader', null, 'b', false)));
+            $peer->end();
+            $peer->network->run();
+            self::assertSame(2, Hilos::$sr->getQueuedSignalCount());
+            Hilos::$cluster->registerMembershipObserver($relay);
+            $returnLink->cut();
+            $peer->network->run();
+            $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($relay);
+            self::assertNull($origins->take(self::CORRELATION_ID, microtime(true)));
+            self::assertNull($origins->take('restart', microtime(true)));
+            $relay->drainQueue();
+            self::assertSame([], $relay->deliveredCorrelationIds());
+            self::assertSame([], $console->deliveredCorrelationIds());
+            $peer->network->link('console', 'a');
+            $peer->network->run();
+            self::assertSame([self::CORRELATION_ID, 'restart'], $console->deliveredCorrelationIds());
+            self::assertSame('Node b is silent', $console->refusalMessage());
+        });
     }
 
     public function testAForwardedCommandReplyWritesToTheLocalHeldConnection(): void

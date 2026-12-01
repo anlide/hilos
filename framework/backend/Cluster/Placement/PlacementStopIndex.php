@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Placement;
 
 use Hilos\BaseDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
@@ -63,7 +64,7 @@ final class PlacementStopIndex
             return;
         }
         $this->invalid += (int)($order === BaseDTO::JSON_ENCODING_FAILURE) - (int)($previous === BaseDTO::JSON_ENCODING_FAILURE);
-        $this->orders = self::replace($this->orders, $low, $present, $order);
+        $this->orders = self::replace($this->orders, $low, $present, $order, PeerStopAgentDTO::MESSAGE_TYPE);
         if (!$present || $order === null) {
             $this->ordinals = self::replace($this->ordinals, $low, $present, $order === null ? null : (string)$ordinal);
         }
@@ -74,16 +75,17 @@ final class PlacementStopIndex
      * @param int $index Insertion or replacement position
      * @param bool $present Whether to remove the previous slot
      * @param ?string $value Replacement slot, absent for a removal
+     * @param ?string $frameType Known type of a Stop slot, absent for an ordinal
      * @return ?PeerPayloadSpan Updated sequence sharing untouched subtrees with older snapshots
      */
-    private static function replace(?PeerPayloadSpan $span, int $index, bool $present, ?string $value): ?PeerPayloadSpan
+    private static function replace(?PeerPayloadSpan $span, int $index, bool $present, ?string $value, ?string $frameType = null): ?PeerPayloadSpan
     {
         [$before, $after] = $span?->split($index) ?? [null, null];
         if ($present) {
             [, $after] = $after->split(1);
         }
         if ($value !== null) {
-            $before = PeerPayloadSpan::join($before, PeerPayloadSpan::single($value));
+            $before = PeerPayloadSpan::join($before, PeerPayloadSpan::single($value, $frameType));
         }
         return PeerPayloadSpan::join($before, $after);
     }

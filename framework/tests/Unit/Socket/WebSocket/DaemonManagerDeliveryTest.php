@@ -5,16 +5,27 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\WebSocket;
 
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Tests\Unit\PerInstanceNodePage;
+use Hilos\Tests\Unit\PerInstanceTestRouter;
 use Closure;
 use Generator;
+use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Placement\PlacementRecovery;
+use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
+use Hilos\Core\Daemon\AgentDeliveryOutcome;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\CommandSignalCancellation;
 use Hilos\Core\Daemon\BrowserDeliveryTarget;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -24,6 +35,7 @@ use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
@@ -60,6 +72,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -68,6 +81,7 @@ use Socket;
 use WeakReference;
 
 require_once __DIR__ . '/WebSocketClientDeliveryTest.php';
+require_once __DIR__ . '/../../SignalRouterPerInstancePageRoutingTest.php';
 
 /** The same immutable prepared frame must reach every recipient on every master delivery door. */
 final class DaemonManagerDeliveryTest extends TestCase
@@ -339,6 +353,200 @@ final class DaemonManagerDeliveryTest extends TestCase
         self::assertStringContainsString('subscription_page_error', $bytes);
         self::assertStringNotContainsString('signal_batch', $bytes);
         self::assertStringNotContainsString('hilos_delivery_complete', $bytes);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPeerRefusalFollowsTheAttemptAdmittedByTheSocket(bool $replaced): void
+    {
+        $client = $this->connect(null, 'g');
+        PeerWaiterScenario::run($this->manager, function (PeerWaiterScenario $peer) use ($client, $replaced): void {
+            $peer->cut();
+            $client->acceptJson('{"type":"page_subscribe","page":"p","params":{"id":1}}');
+            $request = Hilos::$sr->getNextQueuedSignal();
+            Hilos::$sr->subscribeToPage('p', $request->data);
+            self::assertSame(AgentDeliveryOutcome::Delivered, $this->manager->deliverSignalAgent(
+                SignalDispatcherFixture::direct($request), new DeliveryTestWorkerServer(), $peer->server,
+                new RemoteAgentDestination('b', 'reader'), $request,
+            ));
+            if ($replaced) {
+                $client->acceptJson('{"type":"page_subscribe","page":"p","params":{"id":2}}');
+                $next = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(['id' => 1], Hilos::$sr->pageSubscription($client->acceptKey)->params);
+            }
+            $peer->end();
+            $peer->network->run();
+            new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($this->manager);
+            if ($replaced) {
+                self::assertTrue($client->isDeliveryPending('p', $next->data->deliveryId));
+            }
+            $this->assertBrowserRefusal($client, !$replaced);
+        });
+    }
+
+    #[TestWith(['current'])]
+    #[TestWith(['rebound'])]
+    #[TestWith(['registered'])]
+    #[TestWith(['socket'])]
+    #[TestWith(['buffered'])]
+    #[TestWith(['reboundAfterPacking'])]
+    public function testReroutedPageRefusalFollowsItsOpenRegistration(string $replacement): void
+    {
+        Hilos::$sr = new PerInstanceTestRouter();
+        $client = $this->connect(null, 'g');
+        PeerWaiterScenario::run($this->manager, function (PeerWaiterScenario $peer) use ($client, $replacement): void {
+            $page = PerInstanceNodePage::PAGE;
+            $subscribe = json_encode([
+                'type' => SignalTypeConstants::PAGE_SUBSCRIBE, 'page' => $page, 'params' => ['nodeId' => 'b'],
+            ], JSON_THROW_ON_ERROR);
+            $client->acceptJson($subscribe);
+            $request = Hilos::$sr->getNextQueuedSignal()->data;
+            Hilos::$sr->subscribeToPage($page, $request);
+            Hilos::$sr->bindPageAgent($client->acceptKey, $page, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'former');
+            $client->completeDelivery($page, $request->deliveryId);
+            $peer->fillWindows();
+            $reroute = new ReflectionMethod(DaemonManager::class, 'nodePageReroute')->invoke(
+                $this->manager, SignalDispatcherFixture::direct(), Hilos::$sr, 'b', Hilos::$sr->nodePageCandidates('b'),
+            );
+            iterator_to_array($reroute);
+            $registration = Hilos::$sr->pageSubscription($client->acceptKey);
+            self::assertSame('b', $registration->agentNode);
+            self::assertNull($registration->deliveryId);
+            $peer->end(true);
+            $peer->network->run();
+            $error = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $error?->signalName->getName());
+            $dispatch = $this->createDispatch($error);
+            while (!$dispatch->framePrepared) {
+                self::assertTrue($dispatch->hasWork());
+                $this->advanceDispatch($dispatch, 1);
+            }
+            self::assertSame([], $client->prepared);
+            if ($replacement === 'rebound') {
+                Hilos::$sr->bindPageAgent($client->acceptKey, $page, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'a');
+                self::assertNotSame($registration, Hilos::$sr->pageSubscription($client->acceptKey));
+                self::assertTrue($client->isCurrentPageSubscription($page, $request->deliveryId));
+            } elseif ($replacement === 'socket' || $replacement === 'registered') {
+                $client->acceptJson($subscribe);
+                self::assertSame($registration, Hilos::$sr->pageSubscription($client->acceptKey));
+                if ($replacement === 'registered') {
+                    Hilos::$sr->subscribeToPage($page, Hilos::$sr->getNextQueuedSignal()->data);
+                }
+            }
+            while ($dispatch->hasWork()) {
+                $this->advanceDispatch($dispatch, 1);
+            }
+            if ($replacement === 'buffered' || $replacement === 'reboundAfterPacking') {
+                self::assertCount(1, $client->prepared);
+                new ReflectionMethod(WebSocketClient::class, 'drainDelivery')->invoke($client);
+                self::assertGreaterThan(0, $client->transportBytes());
+                if ($replacement === 'buffered') {
+                    $client->acceptJson($subscribe);
+                } else {
+                    Hilos::$sr->bindPageAgent($client->acceptKey, $page, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'a');
+                }
+                $client->write();
+                self::assertSame('', new PlainSocketTransport($this->connections[0][1])->read(4096));
+            } else {
+                $this->assertBrowserRefusal($client, $replacement === 'current');
+            }
+        });
+    }
+
+    #[TestWith([false, false, 'pending'])]
+    #[TestWith([false, true, 'pending'])]
+    #[TestWith([false, false, 'replaced'])]
+    #[TestWith([false, false, 'completed'])]
+    #[TestWith([true, false, 'pending'])]
+    #[TestWith([true, true, 'replaced'])]
+    public function testUndeliveredRecoveryRelayReturnsToTheBrowserOwner(bool $update, bool $overflow, string $attempt): void
+    {
+        $client = $this->connect(null, 'g');
+        $client->acceptJson('{"type":"page_subscribe","page":"p"}');
+        $request = Hilos::$sr->getNextQueuedSignal();
+        if ($update) {
+            $client->completeDelivery('p', $request->data->deliveryId);
+            $client->acceptJson('{"type":"page_update_subscription","page":"p","params":{"id":1}}');
+            $request = Hilos::$sr->getNextQueuedSignal();
+        }
+        $browserRouter = Hilos::$sr;
+        $relay = new DeliveryTestManager();
+        $workers = new DeliveryTestWorkerServer();
+        $relay->registerServer($workers);
+        PeerWaiterScenario::run($relay, function (PeerWaiterScenario $peer) use (
+            $browserRouter, $relay, $workers, $client, $request, $update, $overflow, $attempt,
+        ): void {
+            $peer->network->addNode('browser', router: $browserRouter);
+            $peer->network->within('browser', fn () => Hilos::$cluster->registerClientSignalSink($this->manager));
+            $peer->network->link('browser', 'a');
+            $peer->network->run();
+            $locations = new ClusterClientLocation('a');
+            $locations->applySnapshot('browser', [$client->acceptKey]);
+            Hilos::$cluster->registerClientLocation($locations);
+            $receiver = $this->createMock(AgentSignalSink::class);
+            $admission = null;
+            $receiver->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+                static function (string $type, ?string $index, SignalDTO $signal) use ($relay, $workers, $peer, &$admission): void {
+                    $dispatch = SignalDispatcherFixture::direct($signal);
+                    $dispatch->release = new ParkedAgentSignal($signal, $type, 0.0, false, localOnly: true,
+                        recovery: new PlacementRecovery(new PlacementId('a', 1, 1)));
+                    $admission = $relay->deliverSignalAgent(
+                        $dispatch, $workers, $peer->server, new RemoteAgentDestination('b', $type, $index), $signal,
+                    );
+                },
+            );
+            Hilos::$cluster->registerAgentSignalSink($receiver);
+            if ($overflow) {
+                $peer->fillWindows();
+            } else {
+                $peer->cut();
+            }
+            $peer->network->within('browser', function () use ($peer, $request, $workers): void {
+                self::assertSame(AgentDeliveryOutcome::Delivered, $this->manager->deliverSignalAgent(
+                    SignalDispatcherFixture::direct($request), $workers, $peer->network->server('browser'),
+                    new RemoteAgentDestination('a', 'reader'), $request,
+                ));
+            });
+            $peer->network->run();
+            self::assertSame(AgentDeliveryOutcome::Delivered, $admission);
+            self::assertNull(SignalDispatcherFixture::owner($relay)->pendingPageIndex()->get($client->acceptKey, $request->data->deliveryId));
+            self::assertSame($overflow ? PeerSessionEndReason::ResendBufferFull : null, $peer->session->endReason());
+            if (!$overflow) {
+                $peer->end();
+            }
+            if ($attempt === 'replaced') {
+                $next = $peer->network->within('browser', static function () use ($client): SignalDTO {
+                    $client->acceptJson('{"type":"page_subscribe","page":"p","params":{"id":2}}');
+                    return Hilos::$sr->getNextQueuedSignal();
+                });
+            } elseif ($attempt === 'completed') {
+                $client->completeDelivery('p', $request->data->deliveryId);
+            }
+            $peer->network->run();
+            new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($relay);
+            $peer->network->run();
+            self::assertFalse($client->isDeliveryPending('p', $request->data->deliveryId));
+            self::assertNull(SignalDispatcherFixture::owner($this->manager)->pendingPageIndex()->get($client->acceptKey, $request->data->deliveryId));
+            if ($attempt === 'replaced') {
+                self::assertTrue($client->isDeliveryPending('p', $next->data->deliveryId));
+            }
+            $this->assertBrowserRefusal($client, !$update && $attempt === 'pending');
+        });
+    }
+
+    private function assertBrowserRefusal(DeliveryTestClient $client, bool $expected): void
+    {
+        self::assertCount($expected ? 1 : 0, $client->prepared);
+        $client->write();
+        $bytes = new PlainSocketTransport($this->connections[0][1])->read(4096);
+        if ($expected) {
+            self::assertStringContainsString(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $bytes);
+            self::assertStringContainsString('"errorCode":"node_unreachable"', $bytes);
+            self::assertStringContainsString('"httpCode":' . HttpConstants::HTTP_SERVICE_UNAVAILABLE, $bytes);
+            self::assertStringNotContainsString('deliveryId', $bytes);
+        } else {
+            self::assertSame('', $bytes);
+        }
     }
 
     /** @return iterable<string, array{array<string, mixed>, array<string, mixed>, bool}> Structural recovery identities */

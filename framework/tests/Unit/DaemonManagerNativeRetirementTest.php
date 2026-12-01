@@ -137,7 +137,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
             }
             $server = array_find($this->servers, static fn ($owner) => $owner instanceof PeerServer);
             $prefix = $server->newPlacementPrefix();
-            $prefix->append((new PeerPlacementQueryDTO('retired', 0))->toJson());
+            $prefix->append((new PeerPlacementQueryDTO('retired', 0))->toJson(), PeerPlacementQueryDTO::MESSAGE_TYPE);
             $snapshot = $prefix->span();
             $block = WeakReference::create(new ReflectionProperty($snapshot, 'root')->getValue($snapshot));
             unset($prefix);
@@ -323,7 +323,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $channel = $link->rtSyncStream();
         $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'local');
         $prefix = $server->newPlacementPrefix();
-        $prefix->append((new PeerPlacementQueryDTO('before', 0))->toJson());
+        $prefix->append((new PeerPlacementQueryDTO('before', 0))->toJson(), PeerPlacementQueryDTO::MESSAGE_TYPE);
         $link->sendFrame(new PeerPlacementQueryDTO('waiting', 0, $prefix));
         $behind = new ReflectionProperty($channel, 'behind');
         $pending = WeakReference::create($behind->getValue($channel)->bottom()[1]);

@@ -1598,19 +1598,30 @@ final class RtSyncStreamTransportTest extends TestCase
         try {
             new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
             new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
-            [$here, $there, , $remote] = $this->peerLinks();
+            [$local, $remote, [$here, $there]] = $this->replacementServers();
+            $this->master->registerServer($local);
             Hilos::$cluster?->registerClientSignalSink($this->master);
-            new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($remote, $there);
-            new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($remote, ['node-a' => $there]);
             $this->reader->received = [];
 
-            $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            $there[0]->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
                 ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
             $remote->broadcastPageAccessReassess(new SignalDTO(new SignalSource(SignalSource::DAEMON),
                 new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
                 new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
                 new PageAccessReassessConnectionsSignalData(['accept-1'])));
-            $this->movePeerFrames($here, $there, 2);
+            $this->assertSame(
+                [PeerRtSyncStreamDTO::class],
+                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($there, $here)),
+                'Only the first RT part leaves the peer before Next',
+            );
+            $this->drain($here[0]->rtSyncStream());
+            $this->relayReplacement($here, $there);
+            $this->assertSame(
+                [PeerRtSyncStreamDTO::class, 'Hilos\\Cluster\\Peer\\DTO\\PeerPageAccessReassessDTO'],
+                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($there, $here)),
+                'The final RT part leaves the peer before the access re-decision',
+            );
+            $this->dispatchToReader(3);
 
             $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, WorkerPageAccessReassessConnectionsMessageDTO::class],
                 $this->reader->received, 'The reading worker gets both parts of the write before the re-decision sent after it');
@@ -1707,9 +1718,8 @@ final class RtSyncStreamTransportTest extends TestCase
      */
     public function testAClaimsReportLeavesANodeOnlyBehindTheLastPartOfItsWrite(): void
     {
-        [, $there, $socket, $remote] = $this->peerLinks();
-        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($remote, $there);
-        new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($remote, ['node-a' => $there]);
+        [, $remote, $ends] = $this->replacementServers();
+        [$there, $socket] = $ends[1];
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');

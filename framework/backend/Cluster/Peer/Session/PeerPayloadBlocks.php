@@ -18,13 +18,21 @@ final class PeerPayloadBlocks
     private int $bytes = 0;
     private int $frames = 0;
     private int $largestPayload = 0;
+    /** @var list<string|PeerFrameReply> Slots of the current payload block */
+    private array $types = [];
+    /** @var array<int, PeerFrameIndex> Completed power-of-two runs of blocks, oldest first */
+    private array $typeRuns = [];
 
-    /** @param string $payload Frame from the producer's packing pass */
-    public function append(string $payload): void
+    /**
+     * @param string $payload Frame from the producer's packing pass
+     * @param string|PeerFrameReply $slot Packed type or compact reply at the same position
+     */
+    public function append(string $payload, string|PeerFrameReply $slot): void
     {
         $block = intdiv($this->frames, PeerPayloadSpan::BLOCK_FRAMES);
         $this->offsets[$block] ??= $this->bytes;
         $this->blocks[$block][] = $payload;
+        $this->types[] = $slot;
         ++$this->frames;
         $size = strlen($payload);
         $this->bytes += $size;
@@ -45,6 +53,15 @@ final class PeerPayloadBlocks
         }
         $this->maxima[$block] = $maximum;
         $this->ends[$block] = $this->bytes;
+        $run = PeerFrameIndex::block($this->types);
+        $this->types = [];
+        $level = 0;
+        while (isset($this->typeRuns[$level])) {
+            $run = PeerFrameIndex::join($this->typeRuns[$level], $run);
+            unset($this->typeRuns[$level]);
+            ++$level;
+        }
+        $this->typeRuns[$level] = $run;
     }
 
     /** @return ?PeerPayloadSpan One frozen root over all blocks; the producer gives up this builder */
@@ -57,20 +74,26 @@ final class PeerPayloadBlocks
         if ($this->frames % PeerPayloadSpan::BLOCK_FRAMES !== 0) {
             $this->seal($count - 1);
         }
-        return $this->range(0, $count);
+        $types = null;
+        foreach ($this->typeRuns as $run) {
+            $types = $types === null ? $run : PeerFrameIndex::join($types, $run);
+        }
+        $this->typeRuns = [];
+        return $this->range(0, $count, $types);
     }
 
     /**
      * @param int $first First block still held by this branch
      * @param int $count Number of contiguous blocks
+     * @param PeerFrameIndex $types Corresponding interval in the frozen type index
      * @return PeerPayloadSpan A bounded leaf or the summary needed to split a deferred branch
      */
-    public function range(int $first, int $count): PeerPayloadSpan
+    public function range(int $first, int $count, PeerFrameIndex $types): PeerPayloadSpan
     {
         $end = $first + $count;
         $bytes = $this->ends[$end - 1] - $this->offsets[$first];
         if ($count === 1) {
-            $leaf = PeerPayloadSpan::block($this->blocks[$first], $bytes);
+            $leaf = PeerPayloadSpan::block($this->blocks[$first], $bytes, $types);
             unset($this->blocks[$first], $this->maxima[$first], $this->offsets[$first], $this->ends[$first]);
             return $leaf;
         }
@@ -86,6 +109,6 @@ final class PeerPayloadBlocks
             }
         }
         $frames = min($this->frames, $end * PeerPayloadSpan::BLOCK_FRAMES) - $first * PeerPayloadSpan::BLOCK_FRAMES;
-        return PeerPayloadSpan::deferred($this, $first, $count, $frames, $bytes, $maximum, min($bytes, $this->largestPayload));
+        return PeerPayloadSpan::deferred($this, $first, $count, $frames, $bytes, $maximum, min($bytes, $this->largestPayload), $types);
     }
 }

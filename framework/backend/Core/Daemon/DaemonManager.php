@@ -48,6 +48,8 @@ use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
@@ -379,8 +381,11 @@ abstract class DaemonManager extends BaseManager implements
     /** @var string Refusal an operator is answered with when nothing placed the agent owning the command: command */
     private const string COMMAND_UNPLACED_MESSAGE = 'No node of this cluster runs the agent that answers %s';
 
-    /** @var string Refusal an operator is answered with when the node holding the agent has no live link: command */
+    /** @var string Refusal an operator is answered with when the peer transport refuses the command */
     private const string COMMAND_NODE_UNREACHABLE_MESSAGE = 'The node running the agent for %s is unreachable';
+
+    /** Journal reason shared by unreachable command and HTTP requests. */
+    private const string AGENT_UNREACHABLE_REASON = 'the agent that answers it could not be reached';
 
     /** @var string Refusal an operator is answered with when the agent owning the command could not be started: command */
     private const string COMMAND_START_REFUSED_MESSAGE = 'The agent that answers %s could not be started on this node';
@@ -1175,7 +1180,7 @@ abstract class DaemonManager extends BaseManager implements
         SignalDispatch $dispatch, ?BrowserDeliveryTarget $target, DeliveryFrame $frame, ?WebSocketDestination $destination,
     ): Generator
     {
-        return $this->walkTargetClientFrame($target, $frame, $destination);
+        return $this->walkTargetClientFrame($dispatch, $target, $frame, $destination);
     }
 
     /**
@@ -3581,6 +3586,9 @@ abstract class DaemonManager extends BaseManager implements
 
         if ($server instanceof WorkerServer) {
             $server->registerProtectedModeSourceBinding($this->protectedModeSourceBinding);
+        }
+        if ($server instanceof PeerServer) {
+            $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
             $server->setRtSyncStreamWake($this->wakeRtSyncStream(...));
@@ -6470,8 +6478,15 @@ abstract class DaemonManager extends BaseManager implements
     {
         $signal = $dispatch->getSignal();
         $signalName = $signal->signalName->getName();
-        // The answering node remembers which node parked the console connection.
-        $originNodeId = $this->commandReplyOrigins->take($destination->correlationId, microtime(true));
+        $source = $signal->signalSource;
+        if ($source instanceof PeerCommandRefusalSource) {
+            $originNodeId = $source->remoteOrigin;
+            if ($originNodeId !== null) {
+                $this->commandReplyOrigins->take($destination->correlationId, microtime(true), $originNodeId);
+            }
+        } else {
+            $originNodeId = $this->commandReplyOrigins->take($destination->correlationId, microtime(true));
+        }
         if ($originNodeId !== null) {
             if ($peerServer === null) {
                 Logger::error("Peer command reply dropped: {$signalName} -> node {$originNodeId} - no peer server");
@@ -6482,7 +6497,7 @@ abstract class DaemonManager extends BaseManager implements
                         $delivered = $peerServer->sendCommandReplyToNode($originNodeId, $signal);
                     });
                 if (!$delivered) {
-                    Logger::warning("Peer command reply dropped: {$signalName} -> node {$originNodeId} - no live link");
+                    Logger::warning("Peer command reply dropped: {$signalName} -> node {$originNodeId} - peer send refused");
                 }
             }
             return;
@@ -10404,12 +10419,8 @@ abstract class DaemonManager extends BaseManager implements
      * Answers the browser when a page subscription could not be carried to the node that serves
      * it (HIL-668).
      *
-     * A subscription is the one dropped signal with somebody waiting on it: the browser has a
-     * loading flag up and nothing else will ever come. This node is also the only one that can
-     * say so — it holds that socket, and the node that would have answered is the one that could
-     * not be reached. So it sends the ordinary subscription error, the very frame a page raises
-     * by refusing a subscription, and the frontend clears its flag and shows a page it can
-     * retry. The alternative is a tab that spins forever.
+     * The browser waits for the page to answer. The sender queues the ordinary subscription
+     * error for the node holding that socket, where the original attempt can receive it.
      *
      * Everything else dropped here stays dropped with its log line. A late push has no addressee
      * to be answered on behalf of, and inventing an error for it would put a failure on screen
@@ -10428,11 +10439,25 @@ abstract class DaemonManager extends BaseManager implements
      */
     protected function answerUnreachableSubscription(SignalDTO $signal): void
     {
+        $this->refuseUnreachablePage(PageDeliveryRefusal::forSignal($signal));
+    }
+
+    /**
+     * @param ?PageDeliveryRefusal $page Address of the request owed a subscription refusal
+     * @param bool $relayed Whether the socket owner now holds the attempt
+     * @param ?PageRerouteRefusalSource $reroute Original registration of a synthetic subscribe
+     * @throws InvalidArgumentException When the subscription-error signal cannot be named
+     */
+    private function refuseUnreachablePage(
+        ?PageDeliveryRefusal $page, bool $relayed = false, ?PageRerouteRefusalSource $reroute = null,
+    ): void {
         $this->answerRefusedSubscription(
-            $signal,
+            $page,
             HttpConstants::HTTP_SERVICE_UNAVAILABLE,
             self::SUBSCRIPTION_NODE_UNREACHABLE_CODE,
             'the node serving it is unreachable',
+            $relayed,
+            $reroute,
         );
     }
 
@@ -10453,7 +10478,7 @@ abstract class DaemonManager extends BaseManager implements
     protected function answerStartRefusedSubscription(SignalDTO $signal): void
     {
         $this->answerRefusedSubscription(
-            $signal,
+            PageDeliveryRefusal::forSignal($signal),
             HttpConstants::HTTP_SERVICE_UNAVAILABLE,
             self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
             'the agent serving it could not be started on this node',
@@ -10473,11 +10498,86 @@ abstract class DaemonManager extends BaseManager implements
     protected function answerUnservedSubscription(SignalDTO $signal): void
     {
         $this->answerRefusedSubscription(
-            $signal,
+            PageDeliveryRefusal::forSignal($signal),
             HttpConstants::HTTP_NOT_FOUND,
             PageErrorCode::NOT_SERVED,
             'no page of this project serves it',
         );
+    }
+
+    /**
+     * @param PeerDTO $frame Numbered frame being packed for the peer session
+     * @return ?Closure(string, ?string): void Existing application refusal for a position never handed to a writer
+     */
+    private function preparePeerRefusal(PeerDTO $frame): ?Closure
+    {
+        if ($frame instanceof PeerAgentRestartDTO) {
+            return $this->agentRestarts->preparePeerRefusal($frame->correlationId, $frame->originNodeId);
+        }
+        if (!$frame instanceof PeerSignalDTO || $frame->uploadReservation !== null) {
+            return null;
+        }
+        $signal = $frame->signal;
+        $proof = $signal->meta[PageHandoffIdentity::META_PROOF] ?? null;
+        if ($proof === PageHandoffIdentity::GRANTED) {
+            return $this->preparePeerPageRefusal($signal);
+        }
+        if ($proof !== null || $signal->signalType->getType() === SignalTypeConstants::PAGE_UNSUBSCRIBE) {
+            return null;
+        }
+        $data = $signal->data;
+        if ($data instanceof CommandRequestDTO && $data->correlationId !== '') {
+            $id = $data->correlationId;
+            $command = $data->command;
+            $remoteOrigin = $data->originNodeId === $frame->originNodeId ? null : $data->originNodeId;
+            $source = $data->originNodeId === null ? null : new PeerCommandRefusalSource($remoteOrigin);
+            return fn () => $this->queueCommandRefusal($id, $command, self::COMMAND_NODE_UNREACHABLE_MESSAGE, $source);
+        }
+        if ($data instanceof HttpRequestDTO && $data->correlationId !== '') {
+            $reply = HttpReplyDTO::refusal($data, HttpConstants::HTTP_SERVICE_UNAVAILABLE);
+            $address = "{$data->method} {$data->path}";
+            return fn () => $this->queueHttpRefusal($reply, $address, self::AGENT_UNREACHABLE_REASON);
+        }
+        return $this->preparePeerPageRefusal($signal, $frame->placementRecoveryRelay);
+    }
+
+    /**
+     * @param SignalDTO $signal Subscription, update or granted handoff at its original send
+     * @param bool $relayed Whether an accepted recovery send releases this master's pending entry
+     * @return ?Closure(): void Refusal conditional on that exact attempt still being active
+     */
+    private function preparePeerPageRefusal(SignalDTO $signal, bool $relayed = false): ?Closure
+    {
+        $page = PageDeliveryRefusal::forSignal($signal);
+        if ($page === null) {
+            return null;
+        }
+        if ($page->deliveryId === null) {
+            $subscription = Hilos::$sr?->pageSubscription($page->acceptKey);
+            if ($page->update || $subscription === null || $subscription->page !== $page->page) {
+                return null;
+            }
+            $reroute = new PageRerouteRefusalSource($subscription);
+            return function () use ($reroute, $page): void {
+                if ($reroute->currentRegistration($page->acceptKey) !== null) {
+                    $this->refuseUnreachablePage($page, reroute: $reroute);
+                }
+            };
+        }
+        $pending = $this->pendingPageIndex()->get($page->acceptKey, $page->deliveryId);
+        if ($pending === null || $pending->page !== $page->page || $pending->identity != $page->identity || $pending->awaitsRecovery) {
+            return null;
+        }
+        $original = WeakReference::create($pending);
+        return function () use ($original, $page, $relayed): void {
+            $current = $this->pendingPageIndex()->get($page->acceptKey, $page->deliveryId);
+            if ($relayed && $current === null) {
+                // Admission released the relay's entry. The socket owner can still settle the original token.
+                $this->refuseUnreachablePage($page, relayed: true);
+            } elseif ($current !== null && $current === $original->get() && !$current->awaitsRecovery) {
+                $this->refuseUnreachablePage($page);
+            }
+        };
     }
 
     /**
@@ -10487,50 +10587,44 @@ abstract class DaemonManager extends BaseManager implements
      * the sentence and the reason the journal line gives. An undelivered tracked update ends
      * its service token without a new user-facing reply. Other signal types are left alone.
      *
-     * @param SignalDTO $signal Signal that could not be delivered, a subscribe or not
+     * @param ?PageDeliveryRefusal $data Address to refuse, absent for other signals
      * @param int $httpCode HTTP status of the refusal
      * @param string $errorCode Error code of the refusal, one of the SUBSCRIPTION_* codes
      * @param string $reason Why the subscription went unanswered, as the journal line ends
+     * @param bool $relayed Whether an accepted recovery relay already released its handoff entry
+     * @param ?PageRerouteRefusalSource $reroute Registration that must still hold at physical delivery
      * @throws InvalidArgumentException When the subscription-error signal cannot be named
      */
     private function answerRefusedSubscription(
-        SignalDTO $signal,
+        ?PageDeliveryRefusal $data,
         int $httpCode,
         string $errorCode,
         string $reason,
+        bool $relayed = false,
+        ?PageRerouteRefusalSource $reroute = null,
     ): void {
-        $data = $signal->data;
-        if ($signal->signalType->getType() === SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION
-            && $data instanceof WebSocketPageUpdateSubscriptionSignalDTO
-        ) {
-            $this->completeRefusedDelivery($data->acceptKey, $data->page ?? $signal->signalName->getName(), $data->deliveryId);
+        if ($data === null) {
             return;
         }
-        $handoffIdentity = $data instanceof WebSocketPageSubscribeSignalDTO && $data->deliveryId !== null
-            ? PageHandoffIdentity::fromMeta($signal->meta) : null;
-        if ($handoffIdentity === null && $signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE) {
+        $page = $data->page;
+        if ($data->update) {
+            $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId);
             return;
         }
-
-        if (!$data instanceof WebSocketPageSubscribeSignalDTO) {
-            return;
-        }
-
-        // The page name travels in the payload or, when the route named it, in the signal name -
-        // the same pair every other reader of a subscribe signal takes it from.
-        $page = $data->page ?? $signal->signalName->getName();
         Logger::warning("Page subscription to '{$page}' refused for '{$data->acceptKey}': {$reason}");
 
         $error = new WebSocketSignalData(
             data: PageSubscriptionErrorSignalData::forStatus(page: $page, httpCode: $httpCode, errorCode: $errorCode),
             targetAcceptKey: $data->acceptKey,
         );
-        if ($handoffIdentity !== null) {
-            $pending = $this->pendingPageIndex()->get($data->acceptKey, $data->deliveryId);
-            if ($pending === null || $pending->awaitsRecovery) {
-                return;
+        if ($data->identity !== null) {
+            if (!$relayed) {
+                $pending = $this->pendingPageIndex()->get($data->acceptKey, $data->deliveryId);
+                if ($pending === null || $pending->awaitsRecovery) {
+                    return;
+                }
+                $pending->awaitsRecovery = true;
             }
-            $pending->awaitsRecovery = true;
             Hilos::$sr->queueSignalEnvelope(new SignalDTO(
                 new SignalSource(SignalSource::DAEMON),
                 new SignalType(SignalTypeConstants::WS_USER),
@@ -10540,17 +10634,24 @@ abstract class DaemonManager extends BaseManager implements
                     WebSocketPageSubscribeSignalDTO::PAGE => $page,
                     WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $data->deliveryId,
                     PageHandoffIdentity::META_TERMINAL_REFUSAL => $data->deliveryId,
-                    ...$handoffIdentity->toMeta(),
+                    ...$data->identity->toMeta(),
                 ],
             ));
             return;
         }
-        Hilos::$sr->queueSignal(
-            signalSource: new SignalSource(SignalSource::DAEMON),
+        $queueError = static fn () => Hilos::$sr->queueSignal(
+            signalSource: $reroute ?? new SignalSource(SignalSource::DAEMON),
             signalType: new SignalType(SignalTypeConstants::WS_USER),
             signalName: new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
             signalData: $error,
         );
+        if ($data->deliveryId !== null && $errorCode === self::SUBSCRIPTION_NODE_UNREACHABLE_CODE) {
+            Hilos::$sr->withPageAnswerAuthority(
+                new WebSocketPageSubscribeSignalDTO($data->acceptKey, $page, deliveryId: $data->deliveryId), $queueError,
+            );
+        } else {
+            $queueError();
+        }
         $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId);
     }
 
@@ -10707,13 +10808,8 @@ abstract class DaemonManager extends BaseManager implements
      * Answers a command whose owning agent could not be reached.
      *
      * The delivery walk knows two ways an addressed agent goes missing, and both used to end the
-     * command's journey in a log line: nothing placed the agent anywhere, or the node holding it
-     * has no live link. Both leave the operator's terminal waiting, so both answer here.
-     *
-     * The message is the caller's because the two cases are fixed differently - one is a
-     * placement that never happened, the other a link that broke - and an operator who is told
-     * which one it is knows where to look. The road back is the same for both, which is why they
-     * share the method rather than the sentence.
+     * command's journey in a log line. The caller supplies the message for a missing placement
+     * or a peer send refusal so the operator knows which delivery step failed.
      *
      * A request carrying no correlation id is left alone, as in {@see refuseUnownedCommand()}, and
      * a parked HTTP request is answered here too ({@see refuseParkedHttpRequest()}).
@@ -10726,7 +10822,7 @@ abstract class DaemonManager extends BaseManager implements
     {
         $data = $signal->data;
         if ($data instanceof HttpRequestDTO) {
-            $this->refuseParkedHttpRequest($data, 'the agent that answers it could not be reached');
+            $this->refuseParkedHttpRequest($data, self::AGENT_UNREACHABLE_REASON);
 
             return;
         }
@@ -10735,13 +10831,27 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        Logger::warning("Command '{$data->command}' refused: the agent that answers it could not be reached");
+        $this->queueCommandRefusal($data->correlationId, $data->command, $message);
+    }
 
+    /**
+     * @param string $id Original command correlation
+     * @param string $command Command the caller is waiting on
+     * @param string $message Refusal format taking the command name
+     * @param ?PeerCommandRefusalSource $source Return address captured at the original peer send
+     * @throws InvalidArgumentException When the reply signal cannot be named
+     */
+    private function queueCommandRefusal(string $id, string $command, string $message, ?PeerCommandRefusalSource $source = null): void
+    {
+        Logger::warning("Command '{$command}' refused: " . self::AGENT_UNREACHABLE_REASON);
+        if ($source?->remoteOrigin !== null) {
+            $this->commandReplyOrigins->note($id, $source->remoteOrigin, microtime(true));
+        }
         Hilos::$sr->queueSignal(
-            signalSource: new SignalSource(SignalSource::DAEMON),
+            signalSource: $source ?? new SignalSource(SignalSource::DAEMON),
             signalType: new SignalType(SignalTypeConstants::COMMAND_REPLY),
-            signalName: new SignalName($data->correlationId),
-            signalData: CommandReplyDTO::error($data->correlationId, sprintf($message, $data->command)),
+            signalName: new SignalName($id),
+            signalData: CommandReplyDTO::error($id, sprintf($message, $command)),
         );
     }
 
@@ -10764,13 +10874,27 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        Logger::warning("HTTP {$request->method} {$request->path} refused: {$reason}");
+        $this->queueHttpRefusal(
+            HttpReplyDTO::refusal($request, HttpConstants::HTTP_SERVICE_UNAVAILABLE),
+            "{$request->method} {$request->path}",
+            $reason,
+        );
+    }
 
+    /**
+     * @param HttpReplyDTO $reply Ordinary 503 addressed to the parked connection
+     * @param string $address Request method and path for the journal
+     * @param string $reason Why the request was refused
+     * @throws InvalidArgumentException When the reply signal cannot be named
+     */
+    private function queueHttpRefusal(HttpReplyDTO $reply, string $address, string $reason): void
+    {
+        Logger::warning("HTTP {$address} refused: {$reason}");
         Hilos::$sr->queueSignal(
             signalSource: new SignalSource(SignalSource::DAEMON),
             signalType: new SignalType(SignalTypeConstants::HTTP_REPLY),
-            signalName: new SignalName($request->correlationId),
-            signalData: HttpReplyDTO::refusal($request, HttpConstants::HTTP_SERVICE_UNAVAILABLE),
+            signalName: new SignalName($reply->correlationId),
+            signalData: $reply,
         );
     }
 
@@ -11564,6 +11688,11 @@ abstract class DaemonManager extends BaseManager implements
             $client = $this->deliveryClient($dispatch, $acceptKey);
             $identity = PageHandoffIdentity::fromMeta($signal->meta);
             if (!is_string($page) || $client?->isCurrentPageSubscription($page, $deliveryId) !== true) {
+                return;
+            }
+            if ($signal->signalSource->getSource() === SignalSource::DAEMON && $target instanceof WebSocketSignalData
+                && $target->data instanceof PageSubscriptionErrorSignalData && $target->data->errorCode === self::SUBSCRIPTION_NODE_UNREACHABLE_CODE
+                && !$client->isDeliveryPending($page, $deliveryId)) {
                 return;
             }
             if ($client->isPageHandoffDue($deliveryId)) {
@@ -12392,7 +12521,7 @@ abstract class DaemonManager extends BaseManager implements
             $target = $dispatch->clientResolved && $dispatch->clientServer === $server
                 && $dispatch->clientAcceptKey === $acceptKey
                 ? $dispatch->clientTarget : $server->clientTarget($acceptKey);
-            return $this->walkTargetClientFrame($target, $message, $subscriptionDestination);
+            return $this->walkTargetClientFrame($dispatch, $target, $message, $subscriptionDestination);
         }
         return $this->walkClientFrame(
             $sessionTokenHash === null ? $server->clientCandidates() : $server->sessionClientCandidates($sessionTokenHash),
@@ -12406,17 +12535,28 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDispatch $dispatch Original signal and its local delivery authority
      * @param ?BrowserDeliveryTarget $target Exact bounded lookup result for this signal
      * @param DeliveryFrame $message Shared application frame
      * @param ?WebSocketDestination $destination Original subscription guard, if any
      * @return Generator<int, void> One O(1) target-lifetime check and at most one send
      */
-    private function walkTargetClientFrame(?BrowserDeliveryTarget $target, DeliveryFrame $message, ?WebSocketDestination $destination): Generator
-    {
+    private function walkTargetClientFrame(
+        SignalDispatch $dispatch, ?BrowserDeliveryTarget $target, DeliveryFrame $message, ?WebSocketDestination $destination,
+    ): Generator {
         yield;
         $client = $target?->getClient();
         if ($client === null || ($destination !== null && !Hilos::$sr->isCurrentClientDestination($destination))) {
             return;
+        }
+        $source = $dispatch->getSignal()?->signalSource;
+        if ($source instanceof PageRerouteRefusalSource) {
+            $registration = $source->currentRegistration($client->acceptKey);
+            if ($registration?->socketDeliveryId === null
+                || !$client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId)) {
+                return;
+            }
+            $message = $message->withPageScope($registration->socketDeliveryId, $source);
         }
         try {
             $client->sendDeliveryFrame($message);
@@ -13514,11 +13654,9 @@ abstract class DaemonManager extends BaseManager implements
      * through the worker server, an agent on another node is forwarded over the peer channel,
      * and an agent nobody can place is dropped with a line and no delivery attempt at all - not
      * even a local one, which is the defect that named {@see UnknownAgentDestination} (HIL-670).
-     * The cross-node forward is best-effort: an offline node or a missing peer server drops and
-     * logs, matching the local path that skips when no worker hosts the agent. A signal that
-     * cannot be carried is to end in one outcome at its sender, and the framework does not send
-     * it again on the sender's behalf: docs/agents/architecture/transport.md, "The Outcome A
-     * Sender Is Owed"; HIL-2363 builds it.
+     * The peer transport can queue numbered control across a cut. An immediate refusal is
+     * logged here and returned to the caller. A sender's handling outcome is described in
+     * docs/agents/architecture/transport.md, "The Outcome A Sender Is Owed" (HIL-2363).
      *
      * What it deliberately does NOT do is react. It answers no subscription and asks for no
      * placement, because the right reaction differs by caller: the walk owes an answer to a
@@ -13605,13 +13743,13 @@ abstract class DaemonManager extends BaseManager implements
             );
             if (!$delivered) {
                 Logger::warning("Peer signal dropped: {$signalType}/{$signalName}"
-                    . " -> node {$destination->nodeId} agent {$destination->agentType} - peer queue refused the send");
+                    . " -> node {$destination->nodeId} agent {$destination->agentType} - peer send refused");
 
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
             if ($relay && $pending !== null && $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) === $pending) {
-                // The serving node now owns this attempt. Completion still goes to the browser's node.
+                // The peer accepted the relay. Both the serving node and an unwritten position answer the socket owner.
                 $this->pendingPageIndex()->remove($pending->acceptKey, $pending->deliveryId);
             }
             return AgentDeliveryOutcome::Delivered;

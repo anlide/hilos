@@ -6,8 +6,10 @@ namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Exception\InvalidArgumentException;
 
 /**
@@ -19,8 +21,15 @@ use Hilos\Core\Exception\InvalidArgumentException;
 final class PeerNodeSession
 {
     public readonly PeerSession $session;
-    private ?PeerLink $link = null;
+    /** Last identity certified by a writer, kept across a cut for broadcast filters. */
+    public private(set) ?NodeIdentity $identity = null;
     public private(set) ?PeerLink $lastReader = null;
+    /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
+    public ?float $disconnectDeadline = null;
+    public ?EventLoopTimer $disconnectTimer = null;
+    /** Invalidates callbacks from both a previous cut and a previous loop binding. */
+    public private(set) int $disconnectGeneration = 0;
+    private ?PeerLink $link = null;
     private ?PeerSessionBinding $firstBinding = null;
     private ?PeerSessionBinding $lastBinding = null;
     /** @var ?Closure(): void Dispatches the already parsed frame on its source link during receive */
@@ -50,6 +59,7 @@ final class PeerNodeSession
     /** The master is leaving and has no successor transport for this session. */
     public function retire(): void
     {
+        $this->releaseDisconnectTimer();
         $this->session->retire();
         $this->link = null;
         $this->lastReader = null;
@@ -76,7 +86,9 @@ final class PeerNodeSession
         if (!$this->session->attach($link->writeSessionEnvelope(...), $peerReceivedThrough, $link->queueSessionRange(...))) {
             return false;
         }
+        $this->releaseDisconnectTimer();
         $this->link = $link;
+        $this->identity = $link->remoteIdentity();
         $link->bindSession($this);
         $this->lastReader = $link;
         return true;
@@ -105,6 +117,17 @@ final class PeerNodeSession
         if ($this->link === $link) {
             $this->session->detach();
             $this->link = null;
+        }
+    }
+
+    /** @param bool $keepDeadline Preserve the original cut's expiry for a new loop binding */
+    public function releaseDisconnectTimer(bool $keepDeadline = false): void
+    {
+        ++$this->disconnectGeneration;
+        $this->disconnectTimer?->close();
+        $this->disconnectTimer = null;
+        if (!$keepDeadline) {
+            $this->disconnectDeadline = null;
         }
     }
 

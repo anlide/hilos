@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\Session;
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Throwable;
@@ -115,12 +116,14 @@ final class PeerSession
 
     /**
      * @param string $payload Bytes to retain until the peer acknowledges their position
+     * @param string|PeerFrameReply|null $slot Packed type or compact reply of the peer DTO
+     * @return PeerSendAdmission Disposition of this position
      * @throws LogicException If the session already ended
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
-    public function send(string $payload): void
+    public function send(string $payload, string|PeerFrameReply|null $slot = null): PeerSendAdmission
     {
-        $this->sendSpan(PeerPayloadSpan::single($payload));
+        return $this->sendSpan(PeerPayloadSpan::single($payload, $slot));
     }
 
     /**
@@ -128,10 +131,11 @@ final class PeerSession
      * @param ?Closure(int, int, int, ?int): void $reserve Writer reserving interleaved lines at the exact admission boundary
      * @param ?PeerCleanup $packedBy Owner that already charged freshly packed input against retired capacity
      * @param int $indexedBytes Input borrowed from a prepared index and first admitted here
+     * @return PeerSendAdmission Disposition of the last payload in this turn
      * @throws LogicException If the session already ended
      * @throws InvalidArgumentException If an admitted position cannot form an envelope
      */
-    public function sendSpan(PeerPayloadSpan $span, ?Closure $reserve = null, ?PeerCleanup $packedBy = null, int $indexedBytes = 0): void
+    public function sendSpan(PeerPayloadSpan $span, ?Closure $reserve = null, ?PeerCleanup $packedBy = null, int $indexedBytes = 0): PeerSendAdmission
     {
         if ($this->retired || $this->endReason !== null || $this->overflowing) {
             throw new LogicException('Cannot send a payload after the peer session ended');
@@ -146,8 +150,10 @@ final class PeerSession
         $admitted = $span->prefixBytes($fit);
         $capacity = min(self::WAITING_LIMIT_BYTES, $this->resendLimitBytes) - $this->waitingBytes + $admitted;
         $overflow = $span->bytes > $capacity;
+        $admission = PeerSendAdmission::Accepted;
         if ($overflow) {
             [$span, $unused] = $span->split($span->fitting($capacity) + 1);
+            $admission = $unused === null ? PeerSendAdmission::RetainedOnOverflow : PeerSendAdmission::Refused;
             $this->cleanup->retire($unused);
         }
         $this->outstanding = PeerPayloadSpan::join($this->outstanding, $span);
@@ -175,6 +181,7 @@ final class PeerSession
                 throw $failure;
             }
         }
+        return $admission;
     }
 
     /**

@@ -894,11 +894,11 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->callOffFailoverOf($agentId, $nodeId, $failover);
             }
         } elseif ($this->registry->get($agentId) === $previous) {
-            $failure = new PlacementRefusalSnapshot($agentType, $agentIndex, "node '{$nodeId}' is not linked", []);
+            $failure = new PlacementRefusalSnapshot($agentType, $agentIndex, "peer send refused for node '{$nodeId}'", []);
             $this->recordUndeliveredOrder($order, $previous, $failure);
         }
         $this->noteRegistryChanged($agentId);
-        Logger::info("Placing agent '{$agentId}' on node '{$nodeId}'" . ($delivered ? '' : ' failed: node is not linked'));
+        Logger::info("Placing agent '{$agentId}' on node '{$nodeId}'" . ($delivered ? '' : ' failed: peer send refused'));
     }
 
     /**
@@ -4494,7 +4494,7 @@ final class ClusterPlacement implements WorkerPlacement
             }
             $ack = $armed->state === PlacementState::Stopped ? 'Stop' : 'Placement';
             Logger::info("{$ack} ack of '{$agentId}' timed out on node '{$armed->nodeId}'; asking what it hosts"
-                . ($delivered ? '' : ' failed: node is not linked'));
+                . ($delivered ? '' : ' failed: peer send refused'));
         }
         if (!$native && $this->isCurrentPass($generation)) {
             foreach ($this->placementAckDeadlines as $agentId => $armed) {
@@ -4561,7 +4561,7 @@ final class ClusterPlacement implements WorkerPlacement
                     if (!$indexed) {
                         // This mandatory correlation walk sees exactly the changes made before a synchronous mesh callback.
                         $prefix ??= $this->newStopPrefix();
-                        $prefix->append($stop->packedOrder);
+                        $prefix->append($stop->packedOrder, PeerStopAgentDTO::MESSAGE_TYPE);
                     }
                 }
             }
@@ -4670,7 +4670,8 @@ final class ClusterPlacement implements WorkerPlacement
     private function newStopPrefix(): PeerPlacementPrefix
     {
         $prefix = new PeerPlacementPrefix($this->peerCleanup);
-        $prefix->append($this->newPlacementQuery()->toJson());
+        $query = $this->newPlacementQuery();
+        $prefix->append($query->toJson(), $query->getType());
         return $prefix;
     }
 
@@ -4685,7 +4686,7 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($prefix === null) {
             $prefix = $this->newStopPrefix();
-            $prefix->append($stops[0]->packedOrder);
+            $prefix->append($stops[0]->packedOrder, PeerStopAgentDTO::MESSAGE_TYPE);
         }
         $query = new PeerPlacementQueryDTO(
             $rejoin?->queryId ?? RandomHelper::hex(self::QUERY_ID_BYTES), $this->leaderTerm, $prefix,

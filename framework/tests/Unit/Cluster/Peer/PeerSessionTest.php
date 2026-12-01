@@ -14,6 +14,10 @@ use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionCounters;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Session\PeerSessionEnd;
+use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionLeftover;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
@@ -431,7 +435,7 @@ final class PeerSessionTest extends TestCase
                 }
                 $index->appendTo($prefix);
                 for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
-                    $prefix->append($stop);
+                    $prefix->append($stop, PeerStopAgentDTO::MESSAGE_TYPE);
                 }
             })->markReady();
             $live = null;
@@ -622,6 +626,35 @@ final class PeerSessionTest extends TestCase
             new PeerSessionLeftover(2, 'ok', true), new PeerSessionLeftover(3, 'xy', true),
             new PeerSessionLeftover(4, 'ab', false), new PeerSessionLeftover(5, 'cd', false), new PeerSessionLeftover(6, '!', false),
         ], $this->leftover->take());
+    }
+
+    public function testOverflowOutcomesKeepOnlyTheTypedSuffixThroughTheFirstExcessPosition(): void
+    {
+        $cleanup = new PeerCleanup();
+        $session = new PeerSession(self::fail(...), function (PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void {
+            $this->leftover = $leftover;
+        }, 2, $cleanup);
+        $session->attach(self::fail(...), 0, static fn (PeerSession $owner, int $first) => $owner->takeNext($first, 0));
+        $session->send('a', 'confirmed');
+        $session->receive(PeerSessionEnvelope::acknowledgement(1));
+        $session->send('b', 'written');
+        $batch = PeerPayloadSpan::single('cc', 'waiting');
+        $reply = new PeerFrameReply('overflow', self::fail(...));
+        $batch = PeerPayloadSpan::join($batch, PeerPayloadSpan::single('d', $reply));
+        $batch = PeerPayloadSpan::join($batch, PeerPayloadSpan::single('e', 'outside'));
+        $session->sendSpan($batch);
+        self::assertSame(PeerSessionEndReason::ResendBufferFull, $session->endReason());
+        $payloads = Closure::bind(fn () => WeakReference::create($this->span), $this->leftover, PeerSessionRemainder::class)();
+        $cursor = $this->leftover->releaseOutcomes(new PeerSessionEnd('b', 'old', $session->endReason()));
+        unset($batch);
+        $cleanup->finish();
+        self::assertNull($payloads->get());
+        self::assertEquals(new PeerFrameOutcome(2, 'written', DeliveryOutcome::Unknown), $cursor->take());
+        self::assertEquals(new PeerFrameOutcome(3, 'waiting', DeliveryOutcome::NotDelivered), $cursor->take($record));
+        self::assertNull($record);
+        self::assertEquals(new PeerFrameOutcome(4, 'overflow', DeliveryOutcome::NotDelivered), $cursor->take($record));
+        self::assertSame($reply, $record);
+        self::assertFalse($cursor->hasNext());
     }
 
     /** Neither a skipped incoming sequence nor an impossible receipt can advance or end the session. */

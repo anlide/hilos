@@ -112,16 +112,16 @@ second status and no second key: `STATUS_ERROR` with the sentence under `FIELD_M
    → the CLI's `hasResult()` turns true.
 
 **For agent-owned commands, steps 3 and 4 can fail; then the master answers
-instead of the agent** (HIL-730). An empty destination list, an agent nothing
-placed, a node with no live link —
-in all three the master knows the work will not happen, and it queues the same
-`CommandReplyDTO::error()` an agent would have. A handler that threw is answered by the
-worker, out of the `AgentException` catch beside the payload one. All four keep their log
-line: the operator has a terminal, operations has a journal.
+instead of the agent** (HIL-730). An empty destination list, missing placement
+or an immediate peer refusal queues a correlated `CommandReplyDTO::error()`.
+An accepted request can wait in its peer session across a link cut. If the
+session ends before a writer takes it, the master queues the same unreachable
+error once. A handler that throws an `AgentException` gets its error reply
+from the worker. Each refusal keeps its journal entry.
 
-A parked command still times out (the client returns no reply) when the agent neither
-threw nor answered — the one silence nothing on the path can see. The held connection is
-forgotten on close.
+Once a writer has taken the request, session end alone cannot establish
+whether the command ran. The connection stays parked until a reply or the
+caller's timeout and is forgotten on close.
 
 ## Across nodes
 
@@ -138,15 +138,17 @@ replica's master or to a remote leader for a cluster-scoped agent. For an
 in-place POLICY restart, the leader may send the same frame to the current
 host. The master that finishes the restart returns its result by the existing
 `peer_command_reply` path to the held connection. The restart frame requires
-peer protocol version 19; the reply frame keeps its existing shape.
+peer protocol version 19. If a session ends with the restart still unwritten,
+the forwarding master returns an error using the original correlation and
+origin node. The error names the destination as the unreachable leader when
+it led at session end, or as a silent node otherwise.
 
-Today, if the link to the asking node is gone, the answering node logs a WARNING and
-drops the reply; the caller waits out its own window. `peer_command_reply` was added
-in peer protocol version 14; older nodes are refused on handshake.
-
-`peer_command_reply` is a [reliable](transport.md#four-delivery-classes) frame: a
-reply sent while the link is cut waits in the [node session](transport.md#the-node-session)
-(not in the code yet — HIL-2355).
+`peer_command_reply` is reliable. During a link cut, the original node session
+holds the reply and sends it when that session resumes. A replacement writer
+queues the reply behind prior RT writes. If the peer send is refused, the
+answering node logs a warning. The caller's own deadline still applies.
+The reply frame was introduced in peer protocol version 14.
+See [The node session](transport.md#the-node-session).
 
 ## Wiring a command
 

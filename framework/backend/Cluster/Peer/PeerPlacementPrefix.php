@@ -9,6 +9,7 @@ use Hilos\Core\Exception\LogicException;
 use Closure;
 use Throwable;
 use Hilos\BaseDTO;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerPayloadBlocks;
 use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
@@ -38,13 +39,16 @@ final class PeerPlacementPrefix
         }
     }
 
-    /** @param string $payload Packed authority announcement or Stop in placement order */
-    public function append(string $payload): void
+    /**
+     * @param string $payload Packed authority announcement or Stop in placement order
+     * @param string|PeerFrameReply $slot Packed type or compact reply of this numbered frame
+     */
+    public function append(string $payload, string|PeerFrameReply $slot): void
     {
         $this->cleanup->reuse(strlen($payload), PeerSession::RESEND_LIMIT_BYTES);
         $this->valid = $this->valid && $payload !== BaseDTO::JSON_ENCODING_FAILURE;
         $this->blocks ??= new PeerPayloadBlocks();
-        $this->blocks->append($payload);
+        $this->blocks->append($payload, $slot);
     }
 
     /**
@@ -72,13 +76,17 @@ final class PeerPlacementPrefix
         return new PeerPayloadSnapshot($this->packed(), $this->cleanup, $this->indexedBytes);
     }
 
-    /** @param string $query Packed main query, validated before the turn can take session positions */
-    public function withQuery(string $query): self
+    /**
+     * @param string $query Packed main query, validated before the turn can take session positions
+     * @param string|PeerFrameReply $slot Packed type or compact reply of the main query
+     * @return self Numbered prefix and query
+     */
+    public function withQuery(string $query, string|PeerFrameReply $slot): self
     {
         $this->cleanup->reuse(strlen($query), PeerSession::RESEND_LIMIT_BYTES);
         $turn = new self($this->cleanup);
         $this->freezeBlocks();
-        $turn->root = PeerPayloadSpan::join($this->root, PeerPayloadSpan::single($query));
+        $turn->root = PeerPayloadSpan::join($this->root, PeerPayloadSpan::single($query, $slot));
         $turn->indexedBytes = $this->indexedBytes;
         return $turn;
     }
@@ -86,10 +94,11 @@ final class PeerPlacementPrefix
     /**
      * @param PeerSession $session Logical writer taking ownership of this numbered turn
      * @param ?Closure(int, int, int, ?int): void $reserve Writer reserving mixed lines at admission
+     * @return PeerSendAdmission Disposition of the final numbered frame
      * @throws InvalidArgumentException When a retained position cannot form its envelope
      * @throws LogicException When the session has ended
      */
-    public function sendTo(PeerSession $session, ?Closure $reserve = null): void
+    public function sendTo(PeerSession $session, ?Closure $reserve = null): PeerSendAdmission
     {
         $this->freezeBlocks();
         $span = $this->root;
@@ -98,12 +107,13 @@ final class PeerPlacementPrefix
         $this->indexedBytes = 0;
         if ($span !== null) {
             try {
-                $session->sendSpan($span, $reserve, $this->cleanup, $indexedBytes);
+                return $session->sendSpan($span, $reserve, $this->cleanup, $indexedBytes);
             } catch (Throwable $failure) {
                 $this->cleanup->retire($span);
                 throw $failure;
             }
         }
+        return PeerSendAdmission::Accepted;
     }
 
     /** @return PeerPayloadSnapshot Complete version transferred to the next reader */

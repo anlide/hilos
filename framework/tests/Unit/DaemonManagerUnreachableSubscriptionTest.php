@@ -4,6 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Core\Daemon\PendingPageDelivery;
+use Hilos\Core\Feature\HilosFeature;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
+use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use PHPUnit\Framework\Attributes\TestWith;
+use WeakReference;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -125,6 +132,123 @@ final class DaemonManagerUnreachableSubscriptionTest extends TestCase
         new DaemonManagerUnreachableSubscriptionTestManager()->answer($signal);
 
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAcceptedSubscriptionAnswersOnceWithoutUploads(bool $overflow): void
+    {
+        self::assertFalse(Hilos::hasFeature(HilosFeature::UPLOADS));
+        $manager = new DaemonManagerUnreachableSubscriptionTestManager();
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $overflow): void {
+            if ($overflow) {
+                $peer->fillWindows();
+            } else {
+                $peer->cut();
+            }
+            $this->sendTrackedPage($manager, $peer, 'sub');
+            $peer->end($overflow);
+            $peer->network->run();
+
+            $refusal = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $refusal?->signalName->getName());
+            self::assertSame('ak-1', $refusal->data->targetAcceptKey);
+            self::assertSame('room', $refusal->data->data->page);
+            self::assertSame('node_unreachable', $refusal->data->data->errorCode);
+            self::assertSame(HttpConstants::HTTP_SERVICE_UNAVAILABLE, $refusal->data->data->httpCode);
+            $completion = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
+            self::assertSame('sub', $completion->data->data->deliveryId);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    public function testWrittenSubscriptionReceivesNoRefusalAndUnwrittenUpdateOnlyCompletes(): void
+    {
+        $manager = new DaemonManagerUnreachableSubscriptionTestManager();
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager): void {
+            $this->sendTrackedPage($manager, $peer, 'sub');
+            self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
+            $peer->cut();
+            $this->sendTrackedPage($manager, $peer, 'update', update: true);
+            $peer->end();
+            $peer->network->run();
+            $completion = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
+            self::assertSame('update', $completion->data->data->deliveryId);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    #[TestWith(['replaced'])]
+    #[TestWith(['recovering'])]
+    #[TestWith(['completed'])]
+    public function testOldSessionCannotRefuseAReboundOrFinishedAttempt(string $state): void
+    {
+        $manager = new DaemonManagerUnreachableSubscriptionTestManager();
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $state): void {
+            $peer->cut();
+            $pending = $this->sendTrackedPage($manager, $peer, 'same-id');
+            $original = WeakReference::create($pending);
+            $peer->end();
+            $owner = SignalDispatcherFixture::owner($manager);
+            if ($state === 'recovering') {
+                $pending->awaitsRecovery = true;
+            } elseif ($state === 'replaced') {
+                $replacement = clone $pending;
+                $owner->recordPendingPageDelivery($replacement);
+            } else {
+                $owner->pendingPageIndex()->remove($pending->acceptKey, $pending->deliveryId);
+            }
+            unset($pending);
+            if ($state !== 'recovering') {
+                self::assertNull($original->get());
+            }
+            $peer->network->run();
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            if ($state === 'replaced') {
+                self::assertSame($replacement, $owner->pendingPageIndex()->get('ak-1', 'same-id'));
+                self::assertFalse($replacement->awaitsRecovery);
+            }
+        });
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testUntokenedResubscribeAnswersOnlyItsOriginalPageRegistration(bool $rebound): void
+    {
+        $manager = new DaemonManagerUnreachableSubscriptionTestManager();
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($rebound): void {
+            $request = $this->subscribeSignal('room', 'ak-1');
+            Hilos::$sr->subscribeToPage('room', $request->data);
+            $peer->cut();
+            $peer->send($request);
+            $peer->end();
+            if ($rebound) {
+                Hilos::$sr->subscribeToPage('room', $request->data);
+            }
+            $peer->network->run();
+            if (!$rebound) {
+                self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, Hilos::$sr->getNextQueuedSignal()?->signalName->getName());
+            }
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    private function sendTrackedPage(DaemonManager $manager, PeerWaiterScenario $peer, string $id, bool $update = false): PendingPageDelivery
+    {
+        $pending = new PendingPageDelivery('ak-1', 'room', $id, [], 'reader', 'b');
+        SignalDispatcherFixture::owner($manager)->recordPendingPageDelivery($pending);
+        $data = $update
+            ? new WebSocketPageUpdateSubscriptionSignalDTO('ak-1', deliveryId: $id)
+            : new WebSocketPageSubscribeSignalDTO('ak-1', deliveryId: $id);
+        $peer->send(new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType($update ? SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION : SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName('room'),
+            $data,
+        ));
+        return $pending;
     }
 
     /**
