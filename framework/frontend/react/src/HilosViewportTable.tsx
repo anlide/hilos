@@ -638,9 +638,18 @@ export function HilosViewportTable<R>({
         ? declaredFields
         : declaredFields.filter((field) => ordinaryKeys.has(field.key))
     const bar = rowBar(rowKey)
+    const tile = projection === 'tiles'
+    // Keep the order supplied by the page inside the action column (Flow F2).
+    const actions = hasCell(layout.actions) ? (
+      <div className={`d-flex flex-column gap-2${tile ? ' mt-auto' : ''}`}>
+        {cells?.[layout.actions.key]?.(record, rowKey)}
+      </div>
+    ) : null
 
     return (
-      <div className="card-body py-2 px-3">
+      <div
+        className={`card-body py-2 px-3${tile ? ' d-flex flex-column' : ''}`}
+      >
         <div className="d-flex flex-wrap align-items-start gap-2 mb-1">
           {selectionEdge === 'start' ? selectBox : null}
           {hasCell(layout.title) ? (
@@ -720,18 +729,10 @@ export function HilosViewportTable<R>({
           </div>
         ) : null}
 
-        {/* The controls of the row, a column at the foot of the card.
-            Which of them comes first is the markup the page hands over, and
-            the framework neither reorders them nor takes one away (Flow F2). */}
-        {hasCell(layout.actions) ? (
-          <div className="d-flex flex-column gap-2">
-            {cells?.[layout.actions.key]?.(record, rowKey)}
-          </div>
-        ) : null}
+        {tile ? null : actions}
 
-        {/* Work running over this one record, at the very bottom of the card and
-            across its whole width: which columns a bar stretches under says
-            nothing here, a card having no columns standing in a row (Flow F7). */}
+        {/* Work uses the full width of this record (Flow F7). Its live strip
+            and reserve both sit above the actions in a tile. */}
         {bar !== undefined ? (
           <div
             ref={(node) =>
@@ -765,6 +766,7 @@ export function HilosViewportTable<R>({
             }
           />
         ) : null}
+        {tile ? actions : null}
       </div>
     )
   }
@@ -788,7 +790,7 @@ export function HilosViewportTable<R>({
           picture
         ) : (
           <div className="d-flex flex-column align-items-center justify-content-center text-body-secondary gap-1">
-            <i className="bi bi-file-earmark-text" aria-hidden="true" />
+            <i className="bi bi-file-earmark-text fs-2" aria-hidden="true" />
             <span className="small">{TABLE_VIEW_COPY.noImage}</span>
           </div>
         )}
@@ -808,7 +810,11 @@ export function HilosViewportTable<R>({
   ): ReactNode {
     const tint = cardClass(view)
     const placeholder = hilosTablePlaceholder(view.removal)
-    const shell = projection === 'tiles' ? 'card hilos-table-tile' : 'card mb-2'
+    const departed = view.placeholder || view.row === null
+    const shell =
+      projection === 'tiles'
+        ? `card hilos-table-tile${departed ? '' : ' h-100'}`
+        : 'card mb-2'
 
     return (
       <div
@@ -825,7 +831,7 @@ export function HilosViewportTable<R>({
         }
       >
         {/* Only a reason and the numeric full record allocation survive. */}
-        {view.placeholder || view.row === null ? (
+        {departed ? (
           <div
             className="card-body py-2 px-3 text-center text-body-secondary fst-italic small"
             data-id="hilos-table-placeholder"

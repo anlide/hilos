@@ -175,12 +175,14 @@ function numericDOM() {
       if (id === 'hilos-table-tile-a') return new DOMRect(0, 300, 240, 420)
       if (id === 'hilos-table-row-detail-a')
         return new DOMRect(0, this.tagName === 'TR' ? 100 : 360, 400, 60)
+      const inTile = this.closest('[data-id="hilos-table-tile-a"]') !== null
+      const workTop = inTile ? 420 : 430
       if (id === 'hilos-table-progress-row-a')
-        return new DOMRect(0, this.tagName === 'TR' ? 80 : 430, 400, 24)
+        return new DOMRect(0, this.tagName === 'TR' ? 80 : workTop, 400, 24)
       if (this.classList.contains('hilos-table-work-reserve'))
         return new DOMRect(
           0,
-          430,
+          workTop,
           400,
           Number(this.style.getPropertyValue('--hilos-table-work-px')),
         )
@@ -229,7 +231,7 @@ describe('HilosTableRecordCard inside the real viewport table', () => {
       expect(tile().element.parentElement?.getAttribute('role')).toBe(
         'listitem',
       )
-      expect(tile().classes()).toEqual(['card', 'hilos-table-tile'])
+      expect(tile().classes()).toEqual(['card', 'hilos-table-tile', 'h-100'])
       const image = tile().get('[data-id="hilos-table-tile-image-a"]')
       expect(image.classes()).toEqual([
         'ratio',

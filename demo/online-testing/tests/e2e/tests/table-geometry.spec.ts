@@ -1235,7 +1235,25 @@ test.describe('declared Tiles view with synthetic ingress', () => {
       await settleTableLayout(page)
     })
 
+    await test.step('the live tile takes less space after work completes', async () => {
+      await observed(
+        page,
+        info,
+        'tiles-live-work-release',
+        await watchTableAllocation(expect, page, 'a', 'tiles'),
+        async (working) => {
+          await press(page, 'geometry-complete')
+          await expect(page.getByTestId('geometry-work-a')).toHaveCount(0)
+          await settleTableLayout(page)
+          await working.changed('extent', 'shrank')
+        },
+      )
+    })
+
     await test.step('foreign removal and Apply keep its used place and every neighbor on each frame', async () => {
+      await press(page, 'geometry-work')
+      await expect(shownByTestId(page, 'geometry-work-a')).toBeVisible()
+      await settleTableLayout(page)
       const identities = (await state.getAttribute('data-identities'))!
       await observed(
         page,
@@ -1266,7 +1284,7 @@ test.describe('declared Tiles view with synthetic ingress', () => {
       )
     })
 
-    await test.step('work completed before its tile leaves releases only its own room', async () => {
+    await test.step('a second tile can finish work and leave while its neighbor keeps its place', async () => {
       await page.getByTestId('geometry-target').selectOption('b')
       await press(page, 'geometry-work')
       await expect(shownByTestId(page, 'geometry-work-b')).toBeVisible()
@@ -1282,11 +1300,10 @@ test.describe('declared Tiles view with synthetic ingress', () => {
             info,
             'tiles-finished-work',
             await watchTableAllocation(expect, page, 'b', 'tiles'),
-            async (working) => {
+            async () => {
               await press(page, 'geometry-complete')
               await expect(page.getByTestId('geometry-work-b')).toHaveCount(0)
               await settleTableLayout(page)
-              await working.changed('extent', 'shrank')
               await press(page, 'geometry-own')
               await tileGone(page, 'b')
             },

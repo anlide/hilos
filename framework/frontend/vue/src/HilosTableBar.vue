@@ -556,36 +556,9 @@ function onSearchInput(event: Event): void {
       </button>
 
       <div
-        v-if="views"
-        class="btn-group btn-group-sm ms-auto flex-shrink-0"
-        role="group"
-        :aria-label="TABLE_VIEW_COPY.group"
-        data-id="hilos-table-view"
-      >
-        <button
-          v-for="choice in views.order"
-          :key="choice"
-          type="button"
-          class="btn btn-outline-secondary"
-          :class="{ active: tableView === choice }"
-          :aria-pressed="tableView === choice"
-          :data-id="`hilos-table-view-${choice}`"
-          @click="controller.setView(choice)"
-        >
-          <i
-            :class="[
-              'bi me-1',
-              choice === 'table' ? 'bi-list-ul' : 'bi-grid-3x2-gap',
-            ]"
-            aria-hidden="true"
-          ></i
-          >{{ TABLE_VIEW_COPY[choice] }}
-        </button>
-      </div>
-
-      <div
         v-if="auxiliaryActions.length > 0"
-        class="d-flex flex-wrap gap-2 ms-auto"
+        class="d-flex flex-wrap gap-2"
+        :class="views ? 'mw-100 toast-body p-0' : 'ms-auto'"
         role="group"
         aria-label="List actions"
         data-id="hilos-table-actions"
@@ -595,6 +568,7 @@ function onSearchInput(event: Event): void {
           :key="action.key"
           type="button"
           class="btn btn-sm btn-outline-secondary"
+          :class="{ 'mw-100': views }"
           :data-id="`hilos-table-action-${action.key}`"
           @click="action.press()"
         >
@@ -607,8 +581,49 @@ function onSearchInput(event: Event): void {
         </button>
       </div>
 
+      <!-- Bootstrap's toast body provides word wrapping in both directions. -->
+      <div
+        v-if="views"
+        class="d-flex flex-wrap align-items-center justify-content-end gap-2 ms-auto mw-100 toast-body p-0"
+      >
+        <div
+          class="btn-group btn-group-sm flex-shrink-0"
+          role="group"
+          :aria-label="TABLE_VIEW_COPY.group"
+          data-id="hilos-table-view"
+        >
+          <button
+            v-for="choice in views.order"
+            :key="choice"
+            type="button"
+            class="btn btn-outline-secondary"
+            :class="{ active: tableView === choice }"
+            :aria-pressed="tableView === choice"
+            :data-id="`hilos-table-view-${choice}`"
+            @click="controller.setView(choice)"
+          >
+            <i
+              :class="[
+                'bi me-1',
+                choice === 'table' ? 'bi-list-ul' : 'bi-grid-3x2-gap',
+              ]"
+              aria-hidden="true"
+            ></i
+            >{{ TABLE_VIEW_COPY[choice] }}
+          </button>
+        </div>
+        <button
+          v-if="mainAction"
+          type="button"
+          class="btn btn-sm btn-primary mw-100"
+          data-id="hilos-table-main-action"
+          @click="mainAction.press()"
+        >
+          {{ mainAction.label }}
+        </button>
+      </div>
       <button
-        v-if="mainAction"
+        v-else-if="mainAction"
         type="button"
         class="btn btn-sm btn-primary ms-auto"
         data-id="hilos-table-main-action"

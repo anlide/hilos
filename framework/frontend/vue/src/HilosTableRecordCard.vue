@@ -148,6 +148,10 @@ function onSelectRow(rowKey: string, event: Event): void {
     :class="[
       cardClass(view),
       projection === 'tiles' ? 'hilos-table-tile' : 'mb-2',
+      {
+        'h-100':
+          projection === 'tiles' && !view.placeholder && view.row !== null,
+      },
     ]"
     :role="projection === 'tiles' ? undefined : 'listitem'"
     :data-id="
@@ -196,12 +200,15 @@ function onSelectRow(rowKey: string, event: Event): void {
           <div
             class="d-flex flex-column align-items-center justify-content-center text-body-secondary gap-1"
           >
-            <i class="bi bi-file-earmark-text" aria-hidden="true"></i>
+            <i class="bi bi-file-earmark-text fs-2" aria-hidden="true"></i>
             <span class="small">{{ TABLE_VIEW_COPY.noImage }}</span>
           </div>
         </slot>
       </div>
-      <div class="card-body py-2 px-3">
+      <div
+        class="card-body py-2 px-3"
+        :class="{ 'd-flex flex-column': projection === 'tiles' }"
+      >
         <div class="d-flex flex-wrap align-items-start gap-2 mb-1">
           <!-- The mark sits on the edge the installation chose, the same
         edge it sits on in the row: one product disagreeing with itself
@@ -450,7 +457,10 @@ function onSelectRow(rowKey: string, event: Event): void {
       Which of them comes first is the markup the page
       hands over, and the framework neither reorders them nor takes one
       away (Flow F2). -->
-        <div v-if="hasCell(card.actions)" class="d-flex flex-column gap-2">
+        <div
+          v-if="projection !== 'tiles' && hasCell(card.actions)"
+          class="d-flex flex-column gap-2"
+        >
           <slot
             :name="`cell-${card.actions!.key}`"
             :row="view.row"
@@ -458,10 +468,8 @@ function onSelectRow(rowKey: string, event: Event): void {
           />
         </div>
 
-        <!-- Work running over this one record, at the very bottom of the
-      card and across its whole width: which columns a bar stretches under
-      says nothing here, a card having no columns standing in a row (Flow
-      F7). -->
+        <!-- Work uses the full width of this record (Flow F7). In a tile,
+        its live strip and its reserve both sit above the actions. -->
         <div
           v-if="progress !== undefined"
           :ref="
@@ -511,6 +519,17 @@ function onSelectRow(rowKey: string, event: Event): void {
             ),
           }"
         ></div>
+
+        <div
+          v-if="projection === 'tiles' && hasCell(card.actions)"
+          class="d-flex flex-column gap-2 mt-auto"
+        >
+          <slot
+            :name="`cell-${card.actions!.key}`"
+            :row="view.row"
+            :row-key="view.rowKey"
+          />
+        </div>
       </div>
     </template>
   </div>

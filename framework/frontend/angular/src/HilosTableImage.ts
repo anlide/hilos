@@ -99,7 +99,7 @@ function inspectionCallback(ticket: { inspect: (() => void) | null }) {
           #fallback
           class="d-flex flex-column align-items-center justify-content-center text-body-secondary gap-1"
         >
-          <i class="bi bi-file-earmark-text" aria-hidden="true"></i>
+          <i class="bi bi-file-earmark-text fs-2" aria-hidden="true"></i>
           <span class="small">{{ copy.noImage }}</span>
         </div>
       }

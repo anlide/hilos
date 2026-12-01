@@ -64,7 +64,8 @@ import type { HilosDropdownOption } from './hilosDropdownOption.js'
       <ng-template #viewGroup>
         @if (views(); as declared) {
           <div
-            class="btn-group btn-group-sm ms-auto flex-shrink-0"
+            class="btn-group btn-group-sm flex-shrink-0"
+            [class.ms-auto]="selectionEnabled()"
             role="group"
             [attr.aria-label]="viewGroupLabel"
             data-id="hilos-table-view"
@@ -483,11 +484,10 @@ import type { HilosDropdownOption } from './hilosDropdownOption.js'
             </button>
           }
 
-          <ng-container [ngTemplateOutlet]="viewGroup" />
-
           @if (auxiliaryActions().length > 0) {
             <div
-              class="d-flex flex-wrap gap-2 ms-auto"
+              class="d-flex flex-wrap gap-2"
+              [class]="views() ? 'mw-100 toast-body p-0' : 'ms-auto'"
               role="group"
               aria-label="List actions"
               data-id="hilos-table-actions"
@@ -496,6 +496,7 @@ import type { HilosDropdownOption } from './hilosDropdownOption.js'
                 <button
                   type="button"
                   class="btn btn-sm btn-outline-secondary"
+                  [class.mw-100]="views()"
                   [attr.data-id]="'hilos-table-action-' + action.key"
                   (click)="action.press()"
                 >
@@ -508,15 +509,30 @@ import type { HilosDropdownOption } from './hilosDropdownOption.js'
             </div>
           }
 
-          @if (mainAction(); as mainAction) {
-            <button
-              type="button"
-              class="btn btn-sm btn-primary ms-auto"
-              data-id="hilos-table-main-action"
-              (click)="mainAction.press()"
+          <ng-template #mainButton>
+            @if (mainAction(); as mainAction) {
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                [class.ms-auto]="!views()"
+                [class.mw-100]="views()"
+                data-id="hilos-table-main-action"
+                (click)="mainAction.press()"
+              >
+                {{ mainAction.label }}
+              </button>
+            }
+          </ng-template>
+          @if (views()) {
+            <!-- Bootstrap's toast body provides word wrapping in both directions. -->
+            <div
+              class="d-flex flex-wrap align-items-center justify-content-end gap-2 ms-auto mw-100 toast-body p-0"
             >
-              {{ mainAction.label }}
-            </button>
+              <ng-container [ngTemplateOutlet]="viewGroup" />
+              <ng-container [ngTemplateOutlet]="mainButton" />
+            </div>
+          } @else {
+            <ng-container [ngTemplateOutlet]="mainButton" />
           }
         </div>
       }

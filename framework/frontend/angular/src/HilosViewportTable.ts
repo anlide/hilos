@@ -1018,6 +1018,7 @@ class HilosViewportTableRecord {
           [class]="cardClass(view)"
           [class.mb-2]="projection !== 'tiles'"
           [class.hilos-table-tile]="projection === 'tiles'"
+          [class.h-100]="projection === 'tiles' && !view.placeholder"
           [attr.role]="projection === 'tiles' ? null : 'listitem'"
           [attr.data-id]="recordDataId(projection, view.rowKey)"
         >
@@ -1063,7 +1064,11 @@ class HilosViewportTableRecord {
                 }"
               />
             }
-            <div class="card-body py-2 px-3">
+            <div
+              class="card-body py-2 px-3"
+              [class.d-flex]="projection === 'tiles'"
+              [class.flex-column]="projection === 'tiles'"
+            >
               <div class="d-flex flex-wrap align-items-start gap-2 mb-1">
                 <!-- The mark sits on the edge the installation chose, the
                 same edge it sits on in the row: one product disagreeing
@@ -1298,22 +1303,28 @@ class HilosViewportTableRecord {
               card. Which of them comes first is the markup the page
               hands over, and the framework neither reorders them nor
               takes one away (Flow F2). -->
-              @if (cellFor(layout.actions); as actions) {
-                <div class="d-flex flex-column gap-2">
-                  <ng-container
-                    [ngTemplateOutlet]="actions"
-                    [ngTemplateOutletContext]="{
-                      $implicit: view.row,
-                      rowKey: view.rowKey,
-                    }"
-                  />
-                </div>
+              <ng-template #recordActions>
+                @if (cellFor(layout.actions); as actions) {
+                  <div
+                    class="d-flex flex-column gap-2"
+                    [class.mt-auto]="projection === 'tiles'"
+                  >
+                    <ng-container
+                      [ngTemplateOutlet]="actions"
+                      [ngTemplateOutletContext]="{
+                        $implicit: view.row,
+                        rowKey: view.rowKey,
+                      }"
+                    />
+                  </div>
+                }
+              </ng-template>
+              @if (projection !== 'tiles') {
+                <ng-container [ngTemplateOutlet]="recordActions" />
               }
 
-              <!-- Work running over this one record, at the very bottom of
-              the card and across its whole width: which columns a bar
-              stretches under says nothing here, a card having no columns
-              standing in a row (Flow F7). -->
+              <!-- Work spans the full width of the record (Flow F7).
+              In a tile both the live strip and its reserve precede the actions. -->
               @if (rowBar(view.rowKey); as bar) {
                 <div
                   class="mt-2"
@@ -1356,6 +1367,9 @@ class HilosViewportTableRecord {
                     geometry()?.workPixels(view.rowKey, projection)
                   "
                 ></div>
+              }
+              @if (projection === 'tiles') {
+                <ng-container [ngTemplateOutlet]="recordActions" />
               }
             </div>
           }

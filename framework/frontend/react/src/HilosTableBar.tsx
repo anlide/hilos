@@ -171,10 +171,10 @@ export function HilosTableBar<R>({
   // nothing, so it stays enabled while the window's own controls wait for recovery
   // (tableView.ts, TableViewportController.setView). The core ignores a press on the
   // layout already shown, so nothing here guards it.
-  const renderViewButtons = () =>
+  const renderViewButtons = (standalone: boolean) =>
     views ? (
       <div
-        className="btn-group btn-group-sm ms-auto flex-shrink-0"
+        className={`btn-group btn-group-sm flex-shrink-0${standalone ? ' ms-auto' : ''}`}
         role="group"
         aria-label={TABLE_VIEW_COPY.group}
         data-id="hilos-table-view"
@@ -196,6 +196,18 @@ export function HilosTableBar<R>({
           </button>
         ))}
       </div>
+    ) : null
+
+  const renderMainAction = (standalone: boolean) =>
+    mainAction ? (
+      <button
+        type="button"
+        className={`btn btn-sm btn-primary ${standalone ? 'ms-auto' : 'mw-100'}`}
+        data-id="hilos-table-main-action"
+        onClick={() => mainAction.press()}
+      >
+        {mainAction.label}
+      </button>
     ) : null
 
   const renderControls = (inStack: boolean) => (
@@ -343,14 +355,9 @@ export function HilosTableBar<R>({
         </button>
       ) : null}
 
-      {/* Inside the controls only when they are the whole strip. With the
-          selection panel stacked over them they would go invisible and
-          aria-hidden with the controls, and the choice has to stay reachable. */}
-      {inStack ? null : renderViewButtons()}
-
       {auxiliaryActions.length > 0 ? (
         <div
-          className="d-flex flex-wrap gap-2 ms-auto"
+          className={`d-flex flex-wrap gap-2${inStack || views === undefined ? ' ms-auto' : ' mw-100 toast-body p-0'}`}
           role="group"
           aria-label="List actions"
           data-id="hilos-table-actions"
@@ -359,7 +366,7 @@ export function HilosTableBar<R>({
             <button
               key={action.key}
               type="button"
-              className="btn btn-sm btn-outline-secondary"
+              className={`btn btn-sm btn-outline-secondary${!inStack && views !== undefined ? ' mw-100' : ''}`}
               data-id={`hilos-table-action-${action.key}`}
               onClick={() => action.press()}
             >
@@ -372,16 +379,17 @@ export function HilosTableBar<R>({
         </div>
       ) : null}
 
-      {mainAction ? (
-        <button
-          type="button"
-          className="btn btn-sm btn-primary ms-auto"
-          data-id="hilos-table-main-action"
-          onClick={() => mainAction.press()}
-        >
-          {mainAction.label}
-        </button>
-      ) : null}
+      {/* Keep the view choice outside the stack so it stays reachable when
+          the selection panel hides the ordinary controls.
+          Bootstrap's toast body provides word wrapping in both directions. */}
+      {!inStack && views !== undefined ? (
+        <div className="d-flex flex-wrap align-items-center justify-content-end gap-2 ms-auto mw-100 toast-body p-0">
+          {renderViewButtons(false)}
+          {renderMainAction(false)}
+        </div>
+      ) : (
+        renderMainAction(true)
+      )}
     </div>
   )
 
@@ -419,7 +427,7 @@ export function HilosTableBar<R>({
             />
           </div>
 
-          {renderViewButtons()}
+          {renderViewButtons(true)}
         </div>
       ) : hasControls || views !== undefined ? (
         renderControls(false)
