@@ -1,4 +1,11 @@
-import type { Expect, Page, Request, Response, Route } from '@playwright/test'
+import type {
+  Expect,
+  Frame,
+  Page,
+  Request,
+  Response,
+  Route,
+} from '@playwright/test'
 import {
   publicStatusFileSchema,
   publicStatusHeartbeatSchema,
@@ -74,16 +81,33 @@ export interface DisplayedStatusPair extends PublicStatusPair {
 export function watchPublicStatus(page: Page) {
   const wire = watchDeliveryFrames(page)
   const reads: [FileRead[], FileRead[]] = [[], []]
+  const attempts: [FileRead, FileRead][] = []
+  let openStatus: FileRead | null = null
   const requests = new Map<Request, FileRead>()
   const pending = new Set<Promise<void>>()
   const displayed: DisplayedStatusPair[] = []
+  const isMainFrame = (frame: Frame | undefined): boolean =>
+    typeof page.mainFrame === 'function'
+      ? frame === undefined || frame === page.mainFrame()
+      : (frame?.parentFrame?.() ?? null) === null
   const requested = (request: Request) => {
+    if (!isMainFrame(request.frame?.())) return
+    if (request.isNavigationRequest?.() === true) {
+      openStatus = null
+      return
+    }
     const path = new URL(request.url()).pathname
     const kind = PUBLIC_STATUS_FILES.findIndex((file) => path === file)
     if (kind < 0 || request.method() !== 'GET') return
-    const read = { path, requestedAt: performance.now() }
+    const read: FileRead = { path, requestedAt: performance.now() }
     reads[kind].push(read)
     requests.set(request, read)
+    if (kind === 0) {
+      openStatus = read
+    } else if (openStatus !== null) {
+      attempts.push([openStatus, read])
+      openStatus = null
+    }
   }
   const responded = (response: Response) => {
     const read = requests.get(response.request())
@@ -116,13 +140,21 @@ export function watchPublicStatus(page: Page) {
     reads,
     displayed,
     pairs(): PublicStatusPair[] {
-      return reads[0].flatMap((read, index) => {
-        const other = reads[1][index]
-        if (read.status !== 200 || other?.status !== 200) return []
-        const status = publicStatusFileSchema.safeParse(read.body)
-        const heartbeat = publicStatusHeartbeatSchema.safeParse(other.body)
+      return attempts.flatMap(([statusRead, heartbeatRead]) => {
+        if (
+          statusRead.status !== 200 ||
+          heartbeatRead.status !== 200 ||
+          statusRead.completedAt === undefined ||
+          heartbeatRead.completedAt === undefined
+        )
+          return []
+        const status = publicStatusFileSchema.safeParse(statusRead.body)
+        const heartbeat = publicStatusHeartbeatSchema.safeParse(
+          heartbeatRead.body,
+        )
         return status.success &&
           heartbeat.success &&
+          status.data.schemaVersion === heartbeat.data.schemaVersion &&
           status.data.revision === heartbeat.data.revision
           ? [{ status: status.data, heartbeat: heartbeat.data }]
           : []
@@ -133,6 +165,7 @@ export function watchPublicStatus(page: Page) {
       page.off('response', responded)
       page.off('requestfailed', failed)
       wire.stop()
+      openStatus = null
       await Promise.all(pending)
       requests.clear()
     },

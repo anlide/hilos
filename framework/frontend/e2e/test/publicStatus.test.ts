@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import type { Page, Request, Response } from '@playwright/test'
+import type { Frame, Page, Request, Response } from '@playwright/test'
 import { describe, expect, it } from 'vitest'
 import {
   PUBLIC_STATUS_FILES,
@@ -67,6 +67,305 @@ describe('public Status body capture completion', () => {
     expect(read.completedAt).toEqual(expect.any(Number))
     expect(read.failure).toContain('SyntaxError')
     expect(read.body).toBeUndefined()
+  })
+})
+
+function buildStatusBody(
+  revision: string,
+  options: {
+    schemaVersion?: 3 | 4
+    generatedAt?: number
+    openPeriodId?: string
+  } = {},
+) {
+  const schemaVersion = options.schemaVersion ?? 4
+  const generatedAt = options.generatedAt ?? 100
+  const component = {
+    componentKey: 'service',
+    name: 'Service',
+    description: null,
+    state:
+      options.openPeriodId === undefined
+        ? ('operational' as const)
+        : ('maintenance' as const),
+  }
+  return {
+    schemaVersion,
+    revision,
+    generatedAt,
+    config: { pollIntervalSeconds: 30, staleAfterSeconds: 120 },
+    components: [
+      schemaVersion === 4 ? { ...component, observedSince: 0 } : component,
+    ],
+    candidates: [],
+    outages: [],
+    scheduledWorks: [],
+    maintenancePeriods:
+      options.openPeriodId === undefined
+        ? []
+        : [
+            {
+              id: options.openPeriodId,
+              workId: null,
+              announcementKnown: true,
+              title: 'Maintenance',
+              componentKeys: [],
+              startedAt: generatedAt - 10,
+              lastObservedAt: generatedAt,
+              endedAt: null,
+              completionObservedAt: null,
+            },
+          ],
+    silencePeriods: [],
+  }
+}
+
+function buildHeartbeatBody(
+  revision: string,
+  aliveAt: number,
+  schemaVersion: 3 | 4 = 4,
+) {
+  return { schemaVersion, revision, aliveAt }
+}
+
+/** Drive passive request/response events of a single public Status reader. */
+function observeReader() {
+  const page = new EventEmitter()
+  const mainFrame = { parentFrame: () => null } as unknown as Frame
+  Object.assign(page, { mainFrame: () => mainFrame })
+  const log = watchPublicStatus(page as unknown as Page)
+  const start = (kind: 0 | 1, frame: Frame = mainFrame) => {
+    const request = {
+      url: () => `https://example.test${PUBLIC_STATUS_FILES[kind]}`,
+      method: () => 'GET',
+      isNavigationRequest: () => false,
+      frame: () => frame,
+    } as unknown as Request
+    page.emit('request', request)
+    return {
+      request,
+      respond(body: unknown, status = 200) {
+        const text = JSON.stringify(body)
+        page.emit('response', {
+          request: () => request,
+          status: () => status,
+          headers: () => ({ 'cache-control': 'no-store' }),
+          text: async () => text,
+          json: async () => JSON.parse(text),
+        } as unknown as Response)
+      },
+      respondAsync(text: () => Promise<string>, status = 200) {
+        page.emit('response', {
+          request: () => request,
+          status: () => status,
+          headers: () => ({ 'cache-control': 'no-store' }),
+          text,
+          json: async () => JSON.parse(await text()),
+        } as unknown as Response)
+      },
+      fail(errorText = 'net::ERR_ABORTED') {
+        Object.assign(request, { failure: () => ({ errorText }) })
+        page.emit('requestfailed', request)
+      },
+    }
+  }
+  const navigate = (frame: Frame = mainFrame) => {
+    page.emit('request', {
+      url: () => 'https://example.test/status',
+      method: () => 'GET',
+      isNavigationRequest: () => true,
+      frame: () => frame,
+    } as unknown as Request)
+  }
+  return { page, mainFrame, log, start, navigate }
+}
+
+describe('public Status read attempt pairing', () => {
+  it.each([
+    {
+      label: 'first captured freeze sequence',
+      initialRevision: 'efa49eaa5e25542c65ddcdc5ef4ce73b',
+      initialAliveAt: 1795956314362,
+      freezeRevision: '710b40d33addfb5fa4ff578e7f063c85',
+      openPeriodId: 'fec3011139cbee2e3e237e55bada2da0',
+      earlierAliveAt: 1795956314998,
+      restoredAliveAt: 1795956315254,
+    },
+    {
+      label: 'second captured freeze sequence',
+      initialRevision: 'dcbf6c60cf45bdbed35d53bc6e632b7b',
+      initialAliveAt: 1796060077967,
+      freezeRevision: '2798d04870988fdfaacb2ab962102bf2',
+      openPeriodId: 'a30b8f1a92225d88ec860d81f51c5cce',
+      earlierAliveAt: 1796060078708,
+      restoredAliveAt: 1796060079117,
+    },
+  ])(
+    'recovers the next valid pair after a lone unanswered status request when responses finish in reverse order ($label)',
+    async (sample) => {
+      const { log, start } = observeReader()
+
+      const status0 = start(0)
+      const heartbeat0 = start(1)
+      status0.respond(
+        buildStatusBody(sample.initialRevision, {
+          generatedAt: sample.initialAliveAt,
+        }),
+      )
+      heartbeat0.respond(
+        buildHeartbeatBody(sample.initialRevision, sample.initialAliveAt),
+      )
+
+      const status1 = start(0)
+      const heartbeat1 = start(1)
+      status1.respond(
+        buildStatusBody(sample.freezeRevision, {
+          generatedAt: sample.earlierAliveAt,
+          openPeriodId: sample.openPeriodId,
+        }),
+      )
+      heartbeat1.respond(
+        buildHeartbeatBody(sample.freezeRevision, sample.earlierAliveAt),
+      )
+
+      // Unanswered status[2] without a companion heartbeat request.
+      start(0)
+
+      const status3 = start(0)
+      const heartbeat2 = start(1)
+      const status3Body = Promise.withResolvers<string>()
+      const heartbeat2Body = Promise.withResolvers<string>()
+      heartbeat2.respondAsync(() => heartbeat2Body.promise)
+      heartbeat2Body.resolve(
+        JSON.stringify(
+          buildHeartbeatBody(sample.freezeRevision, sample.restoredAliveAt),
+        ),
+      )
+      await Promise.resolve()
+      expect(log.pairs().map((pair) => pair.heartbeat.aliveAt)).toEqual([
+        sample.initialAliveAt,
+        sample.earlierAliveAt,
+      ])
+
+      status3.respondAsync(() => status3Body.promise)
+      status3Body.resolve(
+        JSON.stringify(
+          buildStatusBody(sample.freezeRevision, {
+            generatedAt: sample.earlierAliveAt,
+            openPeriodId: sample.openPeriodId,
+          }),
+        ),
+      )
+      await log.stop()
+
+      expect(log.reads[0]).toHaveLength(4)
+      expect(log.reads[1]).toHaveLength(3)
+      expect(log.reads[0][2]?.path).toBe(PUBLIC_STATUS_FILES[0])
+      expect(log.reads[0][2]?.status).toBeUndefined()
+      expect(log.reads[0][2]?.body).toBeUndefined()
+      expect(log.pairs().map((pair) => pair.heartbeat.aliveAt)).toEqual([
+        sample.initialAliveAt,
+        sample.earlierAliveAt,
+        sample.restoredAliveAt,
+      ])
+      expect(log.pairs().at(-1)?.status.maintenancePeriods.at(-1)?.id).toBe(
+        sample.openPeriodId,
+      )
+    },
+  )
+
+  it('never forms a false pair across aborted or lone reads or across documents when revision repeats', async () => {
+    const revision = '710b40d33addfb5fa4ff578e7f063c85'
+    const { log, start, navigate } = observeReader()
+
+    // A lone heartbeat does not open an attempt.
+    start(1).respond(buildHeartbeatBody(revision, 1001))
+
+    // Adjacent broken attempts with the same revision cannot cross-pair.
+    const statusAttemptA = start(0)
+    const heartbeatAttemptA = start(1)
+    statusAttemptA.respond(buildStatusBody(revision, { generatedAt: 1000 }))
+    heartbeatAttemptA.fail()
+
+    const statusAttemptB = start(0)
+    const heartbeatAttemptB = start(1)
+    statusAttemptB.fail()
+    heartbeatAttemptB.respond(buildHeartbeatBody(revision, 1002))
+
+    // An unfinished attempt does not carry across a document navigation.
+    start(0).respond(buildStatusBody(revision, { generatedAt: 1000 }))
+    navigate()
+    start(1).respond(buildHeartbeatBody(revision, 1003))
+
+    await Promise.resolve()
+    expect(log.pairs()).toEqual([])
+
+    // Heartbeat-only publications repeat revision while advancing aliveAt per attempt.
+    const validStatus1 = start(0)
+    const validHeartbeat1 = start(1)
+    validStatus1.respond(buildStatusBody(revision, { generatedAt: 1000 }))
+    validHeartbeat1.respond(buildHeartbeatBody(revision, 1004))
+
+    // Extra lone heartbeat and replaced status start stay diagnostic-only.
+    start(1).respond(buildHeartbeatBody(revision, 1005))
+    start(0)
+
+    const validStatus2 = start(0)
+    const validHeartbeat2 = start(1)
+    validStatus2.respond(buildStatusBody(revision, { generatedAt: 1000 }))
+    validHeartbeat2.respond(buildHeartbeatBody(revision, 1006))
+
+    await log.stop()
+
+    expect(log.reads[0]).toHaveLength(6)
+    expect(log.reads[1]).toHaveLength(7)
+    expect(log.pairs().map((pair) => pair.heartbeat.aliveAt)).toEqual([
+      1004, 1006,
+    ])
+  })
+
+  it('rejects mixed revisions or mixed schema versions within the same read attempt', async () => {
+    const { log, start } = observeReader()
+
+    const mixedRevisionStatus = start(0)
+    const mixedRevisionHeartbeat = start(1)
+    mixedRevisionStatus.respond(buildStatusBody('rev-a', { schemaVersion: 4 }))
+    mixedRevisionHeartbeat.respond(buildHeartbeatBody('rev-b', 2001, 4))
+
+    const mixedV3Status = start(0)
+    const mixedV4Heartbeat = start(1)
+    mixedV3Status.respond(buildStatusBody('rev-upgrade', { schemaVersion: 3 }))
+    mixedV4Heartbeat.respond(buildHeartbeatBody('rev-upgrade', 2002, 4))
+
+    const mixedV4Status = start(0)
+    const mixedV3Heartbeat = start(1)
+    mixedV4Status.respond(buildStatusBody('rev-upgrade', { schemaVersion: 4 }))
+    mixedV3Heartbeat.respond(buildHeartbeatBody('rev-upgrade', 2003, 3))
+
+    const coherentStatus = start(0)
+    const coherentHeartbeat = start(1)
+    coherentStatus.respond(
+      buildStatusBody('rev-coherent', { schemaVersion: 4 }),
+    )
+    coherentHeartbeat.respond(buildHeartbeatBody('rev-coherent', 2004, 4))
+
+    await log.stop()
+
+    expect(log.reads[0]).toHaveLength(4)
+    expect(log.reads[1]).toHaveLength(4)
+    expect(
+      log.pairs().map((pair) => ({
+        schemaVersion: pair.status.schemaVersion,
+        revision: pair.status.revision,
+        aliveAt: pair.heartbeat.aliveAt,
+      })),
+    ).toEqual([
+      {
+        schemaVersion: 4,
+        revision: 'rev-coherent',
+        aliveAt: 2004,
+      },
+    ])
   })
 })
 
