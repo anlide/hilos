@@ -1947,6 +1947,112 @@ class AccountOperationRunTest(unittest.TestCase):
             self.assertFalse(run.restored_sender_stopped(sender, marks, replayed_at, {}))
             self.assertFalse(run.sender_stopped(sender, marks, placement))
 
+    def test_restored_sender_timeout_keeps_the_last_poll_separate_from_late_journals(self):
+        for node in ("m2", "m3", "s2"):
+            self.logs[node] = self.logs["m1"].with_name(node)
+            self.logs[node].mkdir()
+            self.containers[node] = f"{node}-container true"
+            self.run.s.ALL_NODES.append(node)
+        run, sender, marks, replayed_at = self.restored_sender_fixture()
+        run.s.placement_row = lambda views, _: views
+        fault = scenarios.ScenarioTimeout("original restored sender timeout")
+        restore_started_at = int(scenarios.log_time("2026-01-01T00:00:03.000Z").timestamp() * 1000)
+        related_worker = f"Agent {sender} stopped (idle for 1s)"
+        worker_exit = "Worker #3: daemon connection closed, worker exits"
+        self.log("s1", "worker-regular-3", related_worker, seconds=6)
+        self.log("s1", "worker-regular-3.error", worker_exit, seconds=7)
+        self.log("s1", "worker-regular-2", "Worker #2 stopped", seconds=7)
+        self.log("s1", "agent-hilos_user_1", "Agent stopped on worker [workerIndex=3]", seconds=6)
+        self.log("s1", "agent-hilos_user_1", "private fixture envelope", seconds=6)
+
+        def wait(predicate, _description):
+            self.assertFalse(predicate({"nodeId": "m1", "state": "starting"}))
+            self.assertFalse(predicate({"nodeId": "s1", "state": "started", "private": "private placement field"}))
+            self.log("s1", "daemon", f"Agent '{sender}' stopped on worker #3", seconds=6)
+            self.log("s1", "daemon", f"Worker #3 died hosting 2 agent(s): {sender}, other-fixture-agent", seconds=7)
+            self.rotate("s1", "daemon", 8)
+            self.rotate("s1", "worker-regular-3", 8)
+            self.rotate("s1", "worker-regular-3.error", 8)
+            archived = self.rotate("s1", "agent-hilos_user_1", 8)
+            archive = self.logs["s1"] / "archive" / archived.parent.name
+            archive.mkdir(parents=True)
+            archived.rename(archive / archived.name)
+            self.log("s1", "daemon", "Daemon started with epoll", seconds=8)
+            self.log("s1", "worker-regular-3", "Worker #3 started", seconds=8)
+            self.log("s1", "worker-regular-3.error", "Worker #3: daemon parent gone, worker exits", seconds=9)
+            raise fault
+
+        with patch.object(run, "wait", side_effect=wait), patch("builtins.print") as output:
+            with self.assertRaises(scenarios.ScenarioTimeout) as raised:
+                run.wait_restored_sender(sender, marks, replayed_at, restore_started_at)
+
+        self.assertIs(raised.exception, fault)
+        messages = "\n".join(entry.args[0] for entry in output.call_args_list)
+        snapshot, tails = messages.split("m1 late journal read at", 1)
+        self.assertIn(f"merge 61 restored sender timeout: FULL replayed at {replayed_at}", snapshot)
+        self.assertIn("'nodeId': 's1', 'state': 'started'", snapshot)
+        self.assertIn("s1: first A start after FULL replay has no paired stop", snapshot)
+        self.assertIn("A started on worker #3", snapshot)
+        self.assertIn("worker generation=2026-01-01T00:00:00.000Z", snapshot)
+        self.assertIn("no A stop observed after replay", snapshot)
+        self.assertNotIn("A stopped on worker #3", snapshot)
+        for node in run.nodes:
+            self.assertIn(f"{node} daemon.log restore mark", snapshot)
+            self.assertIn(f"{node} late journal read at", messages)
+        self.assertIn("daemon.log: journal changed since mark", tails)
+        self.assertIn("staging/2026-01-01-00-00-08Z/daemon.log (late source)", tails)
+        self.assertIn(f"Agent '{sender}' stopped on worker #3", tails)
+        self.assertIn("Worker #3 died hosting A", tails)
+        self.assertIn("\n        worker-regular-3.log (late source):\n"
+                      "          [2026-01-01T00:00:08.000Z] Worker #3 started", tails)
+        self.assertIn("\n        worker-regular-3.error.log (late source):\n"
+                      "          [2026-01-01T00:00:09.000Z] Worker #3: daemon parent gone, worker exits", tails)
+        self.assertIn("\n        staging/2026-01-01-00-00-08Z/worker-regular-3.log (late source):\n"
+                      f"          [2026-01-01T00:00:06.000Z] {related_worker}", tails)
+        self.assertIn("\n        staging/2026-01-01-00-00-08Z/worker-regular-3.error.log (late source):\n"
+                      f"          [2026-01-01T00:00:07.000Z] {worker_exit}", tails)
+        self.assertNotIn("Worker #2 stopped", tails)
+        self.assertIn("archive/2026-01-01-00-00-08Z/agent-hilos_user_1.log (late source)", tails)
+        self.assertIn("Agent stopped on worker [workerIndex=3]", tails)
+        self.assertIn("journal missing at late read", tails)
+        self.assertNotIn("private", messages)
+        self.assertNotIn("other-fixture-agent", tails)
+        self.assertTrue(all(entry.kwargs.get("flush") for entry in output.call_args_list))
+
+    def test_restored_sender_timeout_keeps_its_identity_when_late_collection_fails(self):
+        run, sender, marks, replayed_at = self.restored_sender_fixture()
+        fault = scenarios.ScenarioTimeout("original timeout before predicate")
+        with (patch.object(run, "wait", side_effect=fault),
+              patch.object(run, "restored_sender_tails", side_effect=[OSError("private diagnostic detail"), None]) as tails,
+              patch("builtins.print") as output):
+            with self.assertRaises(scenarios.ScenarioTimeout) as raised:
+                run.wait_restored_sender(sender, marks, replayed_at, 0)
+
+        self.assertIs(raised.exception, fault)
+        self.assertEqual([entry.args[1] for entry in tails.call_args_list], run.nodes)
+        messages = "\n".join(entry.args[0] for entry in output.call_args_list)
+        self.assertIn("no placement observed; wait did not reach the predicate", messages)
+        self.assertIn("missing m1 late journal evidence (OSError)", messages)
+        self.assertNotIn("private diagnostic detail", messages)
+
+    def test_restored_sender_wait_passes_without_late_collection(self):
+        run, sender, marks, replayed_at = self.restored_sender_fixture()
+        run.s.placement_row = lambda views, _: views
+        self.log("s1", "daemon", f"Agent '{sender}' stopped on worker #3", seconds=6)
+        views = {}
+
+        def wait(predicate, _description):
+            self.assertTrue(predicate(views))
+            return views
+
+        with (patch.object(run, "wait", side_effect=wait), patch.object(run, "restored_sender_tails") as tails,
+              patch("builtins.print") as output):
+            self.assertIs(run.wait_restored_sender(sender, marks, replayed_at, 0), views)
+
+        tails.assert_not_called()
+        output.assert_called_once_with(ANY, flush=True)
+        self.assertIn("restored sender lifecycle:", output.call_args.args[0])
+
     def test_equal_millisecond_successor_requires_order_in_the_same_journal(self):
         for order in ("stop first", "start first", "other node", "reused worker"):
             with self.subTest(order=order):

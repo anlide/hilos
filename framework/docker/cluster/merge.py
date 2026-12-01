@@ -9,11 +9,14 @@ import re
 import signal
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import control
-from account_operations import HOLDER, AccountOperationRun, StandUnusable, journal_segment, log_entries, payload
+from account_operations import (
+    BATCH_NAME, BATCH_TIME_FORMAT, HOLDER, AccountOperationRun, StandUnusable,
+    journal_file, journal_segment, log_entries, payload,
+)
 
 
 USERS_LIBRARY = "hilos_users_library"
@@ -23,6 +26,11 @@ WORKER_AGENTS_LOST = re.compile(r"Worker #(\d+) died hosting \d+ agent\(s\): (.*
 FULL_FREEZE = "Protected mode: froze this node for hilos_backup,"
 DAEMON_BOOT = "Daemon started with epoll"
 PLACEMENT_RELEASE = "Placement release: this node no longer leads,"
+LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
+SENDER_TAIL_BYTES = 64 * 1024
+SENDER_TAIL_LINES = 12
+SENDER_TAIL_BATCHES = 3
+SENDER_TAIL_WORKER_STREAMS = 8
 FIXTURE_PASSWORD_HASH = "$2y$10$abcdefghijklmnopqrstuuCj7fyLDJytXL.TfOiOeiv0fQvSOK1/2"
 TRANSFER_TABLES = {
     "identities": "hilos_identity",
@@ -65,6 +73,26 @@ class LifecycleHistory:
     last_unknown: int
 
 
+@dataclass
+class RestoredSenderJournal:
+    since_mark: control.LogMark | None = None
+    full_mark: control.LogMark | None = None
+    freezes: list[str] = field(default_factory=list)
+    events: list[tuple[str, int | None, tuple[str, int], tuple[str, int] | None]] = field(default_factory=list)
+
+
+@dataclass
+class RestoredSenderPoll:
+    placement: dict
+    reason: str = "predicate did not finish"
+    journals: dict[str, RestoredSenderJournal] = field(default_factory=dict)
+    recheck: tuple[str, RestoredSenderJournal] | None = None
+
+    def refuse(self, reason):
+        self.reason = reason
+        return False
+
+
 @dataclass(frozen=True)
 class LibraryPlacement:
     leader: str
@@ -96,6 +124,10 @@ def utc_millisecond(epoch_ms):
     return datetime.fromtimestamp(epoch_ms / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def journal_stamp(stamp):
+    return stamp if LOG_STAMP.fullmatch(stamp) else "invalid timestamp"
+
+
 class MergeRun(AccountOperationRun):
     """One pair, its untouched neighbour, and one exact FULL archive."""
 
@@ -106,6 +138,7 @@ class MergeRun(AccountOperationRun):
         self.loser = self.survivor = self.neighbour = None
         self.operation = None
         self.duties = {}
+        self.restored_sender_poll = None
 
     def fixture_name(self, suffix):
         return f"{self.prefix}-{suffix}"
@@ -592,20 +625,22 @@ class MergeRun(AccountOperationRun):
         evidence = ". ".join(reports)
         return f"limit: {'; '.join(limits)}. {evidence}" if limits else evidence
 
-    def restored_sender_lifecycles(self, agent, node, mark, replayed_at):
+    # F-129 / HIL-2461: remove the poll evidence and late tails when the scenario is unparked.
+    def restored_sender_lifecycles(self, agent, node, mark, replayed_at, journal):
         path = control.node_log_path(self.stand.node(node))
-        _, since_mark = journal_segment(path, mark)
-        freezes = [stamp for stamp, line in since_mark if line.startswith(FULL_FREEZE)]
+        journal.since_mark, since_mark = journal_segment(path, mark)
+        freezes = journal.freezes = [stamp for stamp, line in since_mark if line.startswith(FULL_FREEZE)]
         if len(freezes) != 1 or freezes[0] >= replayed_at:
+            self.restored_lifecycles(agent, node, since_mark, replayed_at, events=journal.events)
             return None
-        _, entries = journal_segment(path, control.LogMark(mark.inode, 0))
-        history = self.restored_lifecycles(agent, node, entries, replayed_at)
+        journal.full_mark, entries = journal_segment(path, control.LogMark(mark.inode, 0))
+        history = self.restored_lifecycles(agent, node, entries, replayed_at, events=journal.events)
         if any(instance.worker_started is None for instance in history.instances):
             return None
         return history.instances, history.workers
 
     @staticmethod
-    def restored_lifecycles(agent, node, entries, replayed_at=None, *, overlap_from=None):
+    def restored_lifecycles(agent, node, entries, replayed_at=None, *, overlap_from=None, events=None):
         workers = {}
         instances = []
         running = {}
@@ -629,11 +664,13 @@ class MergeRun(AccountOperationRun):
                     workers.pop(int(match[1]), None)
             if (replayed_at is not None and stamp <= replayed_at) or not (match := lifecycle.fullmatch(line)):
                 continue
+            worker = None if match[2] == "unknown" else int(match[2])
+            generation = workers.get(worker)
+            if events is not None:
+                events.append((match[1], worker, event, generation))
             if match[2] == "unknown":
                 last_unknown = position
                 continue
-            worker = int(match[2])
-            generation = workers.get(worker)
             if match[1] == "started":
                 instance = SenderLifecycle(node, worker, generation, event)
                 if overlap_from is not None and position >= overlap_from and overlap is None:
@@ -654,55 +691,229 @@ class MergeRun(AccountOperationRun):
 
     def restored_sender_stopped(self, agent, marks, replayed_at, views):
         placement = self.s.placement_row(views, agent)
+        poll = self.restored_sender_poll = RestoredSenderPoll({
+            key: placement.get(key) for key in ("nodeId", "state", "workerStarted")
+        } if placement else {})
         if placement and placement.get("state") != "started":
-            return False
+            return poll.refuse("A placement is not started")
         lifecycles = []
         workers = {}
         for node, mark in marks.items():
-            observed = self.restored_sender_lifecycles(agent, node, mark, replayed_at)
+            journal = poll.journals[node] = RestoredSenderJournal()
+            observed = self.restored_sender_lifecycles(agent, node, mark, replayed_at, journal)
             if observed is None:
-                return False
+                if len(journal.freezes) != 1:
+                    return poll.refuse(f"{node}: expected one FULL freeze, observed {len(journal.freezes)}")
+                if journal.freezes[0] >= replayed_at:
+                    return poll.refuse(f"{node}: FULL freeze did not precede replay")
+                return poll.refuse(f"{node}: A started with an unknown worker generation")
             instances, workers[node] = observed
             lifecycles.extend(instances)
         lifecycles.sort(key=lambda instance: instance.started[0])
-        if not lifecycles or lifecycles[0].stopped is None:
-            return False
+        if not lifecycles:
+            return poll.refuse("no A start after FULL replay")
+        if lifecycles[0].stopped is None:
+            return poll.refuse(f"{lifecycles[0].node}: first A start after FULL replay has no paired stop")
         restored = lifecycles[0]
         if any(instance.node != restored.node and instance.started[0] == restored.started[0]
                for instance in lifecycles[1:]):
-            return False
+            return poll.refuse("first A start after FULL replay overlaps on two nodes")
         running = [instance for instance in lifecycles if instance.stopped is None]
         successor = None
         if placement:
             if len(running) != 1:
-                return False
+                return poll.refuse(f"started placement requires one unpaired A lifecycle, observed {len(running)}")
             current, = running
             if current.node != placement["nodeId"]:
-                return False
+                return poll.refuse(f"unpaired A lifecycle on {current.node} disagrees with placement")
             start_stamp = current.started[0]
             stop_stamp = restored.stopped[0]
             if start_stamp < stop_stamp:
-                return False
+                return poll.refuse("successor A started before the restored A stopped")
             if start_stamp == stop_stamp and (current.node != restored.node or current.started <= restored.stopped):
-                return False
+                return poll.refuse("successor A does not follow the restored stop in the same journal")
             process, start_line = self.incarnation(agent, placement)
             if (process.index != current.worker or list(log_entries([start_line])) != [
                     (start_stamp, f"Agent '{agent}' started on worker #{current.worker}")]):
-                return False
+                return poll.refuse(f"{current.node}: successor A start did not match worker #{process.index} "
+                                   f"PID {process.pid} (expected worker #{current.worker})")
             # Re-read after resolving the PID so index reuse cannot bind an old
             # start report to the replacement process in that slot.
-            if self.restored_sender_lifecycles(agent, current.node, marks[current.node], replayed_at) != (
+            recheck = RestoredSenderJournal()
+            poll.recheck = current.node, recheck
+            if self.restored_sender_lifecycles(agent, current.node, marks[current.node], replayed_at, recheck) != (
                     [instance for instance in lifecycles if instance.node == current.node], workers[current.node]):
-                return False
+                return poll.refuse(f"{current.node}: successor A lifecycle or workers changed on re-read")
             if workers[current.node].get(current.worker) != current.worker_started:
-                return False
+                return poll.refuse(f"{current.node}: successor A worker #{current.worker} changed generation")
             successor = (process, start_stamp)
         elif running:
-            return False
+            return poll.refuse(f"no placement for {len(running)} unpaired A lifecycle(s)")
         print(f"    merge 61 restored sender lifecycle: FULL replayed at {replayed_at}; "
               f"A on {restored.node} worker #{restored.worker} (worker started {restored.worker_started[0]}), "
               f"started {restored.started[0]}, stopped {restored.stopped[0]}; successor {successor}", flush=True)
         return True
+
+    def wait_restored_sender(self, agent, marks, replayed_at, restore_started_at):
+        self.restored_sender_poll = None
+        try:
+            return self.wait(lambda views: self.restored_sender_stopped(agent, marks, replayed_at, views),
+                             "restored sender finished and stopped before replay placement")
+        except self.s.ScenarioTimeout:
+            try:
+                self.report_restored_sender_timeout(agent, marks, replayed_at, restore_started_at)
+            except Exception as error:
+                # Exception messages can carry the output of a command or log read.
+                print(f"      missing restored sender evidence ({type(error).__name__})", flush=True)
+            raise
+
+    def report_restored_sender_timeout(self, agent, marks, replayed_at, restore_started_at):
+        print(f"    merge 61 restored sender timeout: FULL replayed at {journal_stamp(replayed_at)}; A={agent}", flush=True)
+        poll = self.restored_sender_poll
+        if poll is None:
+            print("      last poll: no placement observed; wait did not reach the predicate", flush=True)
+        else:
+            print(f"      last poll: placement={poll.placement or 'no row'}; reason: {poll.reason}", flush=True)
+        latest_marks = {}
+        related_workers = {}
+        for node in self.nodes:
+            mark = latest_marks[node] = marks[node]
+            related_workers[node] = set()
+            print(f"      {node} daemon.log restore mark: inode={mark.inode} offset={mark.size}", flush=True)
+            observations = []
+            if poll and node in poll.journals:
+                observations.append(("poll", poll.journals[node]))
+            if poll and poll.recheck and poll.recheck[0] == node:
+                observations.append(("successor re-read", poll.recheck[1]))
+            if not observations:
+                print(f"        {node}: poll did not read this journal; no A start or stop observed", flush=True)
+            for source, journal in observations:
+                latest_marks[node] = journal.full_mark or journal.since_mark or latest_marks[node]
+                freezes = [journal_stamp(stamp) for stamp in journal.freezes]
+                print(f"        {source}: after mark={journal.since_mark}; from beginning={journal.full_mark}; "
+                      f"FULL freezes={freezes}", flush=True)
+                for action, event_name in (("started", "start"), ("stopped", "stop")):
+                    if not any(event[0] == action for event in journal.events):
+                        print(f"          no A {event_name} observed after replay", flush=True)
+                for action, worker, (stamp, position), generation in journal.events:
+                    if worker is not None:
+                        related_workers[node].add(worker)
+                    worker_index = worker if worker is not None else "unknown"
+                    worker_start = f"{journal_stamp(generation[0])} entry={generation[1]}" if generation else "unknown"
+                    print(f"          [{journal_stamp(stamp)}] A {action} on worker #{worker_index} entry={position}; "
+                          f"worker generation={worker_start}", flush=True)
+
+        first_batch = datetime.fromtimestamp(restore_started_at / 1000, timezone.utc).strftime(BATCH_TIME_FORMAT)
+        for node in self.nodes:
+            read_at = utc_millisecond(time.time_ns() // 1_000_000)
+            print(f"      {node} late journal read at {read_at} (rotation batches since {first_batch})", flush=True)
+            try:
+                self.restored_sender_tails(agent, node, latest_marks[node], first_batch, related_workers[node])
+            except Exception as error:
+                print(f"        missing {node} late journal evidence ({type(error).__name__})", flush=True)
+
+    def restored_sender_tails(self, agent, node, mark, first_batch, workers):
+        daemon = control.node_log_path(self.stand.node(node))
+        directory = daemon.parent
+        batches = {}
+        for root in (directory / "staging", directory / "archive"):
+            for batch in root.iterdir() if root.is_dir() else ():
+                if batch.name >= first_batch and re.fullmatch(BATCH_NAME, batch.name) and batch.is_dir():
+                    batches.setdefault(batch.name, []).append(batch)
+        batch_names = sorted(batches)
+        if len(batch_names) > SENDER_TAIL_BATCHES:
+            print(f"        showing the last {SENDER_TAIL_BATCHES} of {len(batch_names)} rotation batches", flush=True)
+        if not batch_names:
+            print("        no rotation batches in the restore window", flush=True)
+        sources = [directory, *(batch for name in batch_names[-SENDER_TAIL_BATCHES:] for batch in batches[name])]
+        escaped = re.escape(agent)
+        daemon_agent = re.compile(rf"Agent '{escaped}' (?:started|stopped) on worker #(\d+|unknown)")
+        worker_file = re.compile(r"worker-(?:regular|monopolistic)-([0-9]+)(?:\.error)?\.log")
+        stop_reason = r"(?:idle for \d+s|self-requested)"
+        worker_agent = re.compile(rf"Agent (?:'{escaped}' started|{escaped} stopped"
+                                  rf"(?: during cleanup| \({stop_reason}\))?)")
+        agent_type = re.escape(agent.partition(":")[0])
+        agent_lifecycle = re.compile(rf"Agent (?:(?:started|stopped) '{agent_type}'|"
+                                     rf"started on worker \[workerIndex=\d+\]|stopped(?: \({stop_reason}\))? "
+                                     r"(?:on worker|during worker cleanup) \[workerIndex=\d+\])")
+        agent_stream = "agent-" + re.sub(r"[^a-zA-Z0-9_-]", "_", agent)
+
+        def read(path, expected=None):
+            source = path.relative_to(directory)
+            try:
+                with path.open("rb") as stream:
+                    opened = journal_file(path, stream)
+                    offset = max(0, opened.size - SENDER_TAIL_BYTES)
+                    stream.seek(offset)
+                    content = stream.read(SENDER_TAIL_BYTES)
+                latest = journal_file(path)
+            except FileNotFoundError:
+                print(f"        {source}: journal missing at late read", flush=True)
+                return []
+            except OSError as error:
+                print(f"        {source}: journal unreadable ({type(error).__name__})", flush=True)
+                return []
+            if expected and (expected.inode != opened.identity[1] or expected.size > opened.size):
+                print(f"        {source}: journal changed since mark {expected}; late inode={opened.identity[1]}",
+                      flush=True)
+            if (latest is None or latest.identity != opened.identity or latest.size < opened.size
+                    or len(content) != opened.size - offset):
+                print(f"        {source}: journal missing or changed during late read", flush=True)
+            if offset:
+                print(f"        {source}: showing tail from byte {offset}", flush=True)
+            # Only complete lines, followed by an allowlist for each stream.
+            lines = content.decode("utf-8", errors="replace").split("\n")[:-1]
+            if offset:
+                lines = lines[1:]
+            return [(stamp, line) for stamp, line in log_entries(lines) if LOG_STAMP.fullmatch(stamp)]
+
+        def emit(path, entries):
+            if entries:
+                print(f"        {path.relative_to(directory)} (late source):", flush=True)
+                for stamp, line in entries[-SENDER_TAIL_LINES:]:
+                    print(f"          [{stamp}] {line}", flush=True)
+
+        daemon_reads = []
+        for source in sources:
+            path = source / daemon.name
+            rows = []
+            for stamp, line in read(path, mark if source == directory else None):
+                if match := daemon_agent.fullmatch(line):
+                    if match[1] != "unknown":
+                        workers.add(int(match[1]))
+                    rows.append((stamp, line, None))
+                elif (match := WORKER_AGENTS_LOST.fullmatch(line)) and agent in match[2].split(", "):
+                    workers.add(int(match[1]))
+                    rows.append((stamp, f"Worker #{match[1]} died hosting A", None))
+                elif match := WORKER_LIFECYCLE.fullmatch(line):
+                    rows.append((stamp, line, int(match[1])))
+                elif line.startswith(FULL_FREEZE):
+                    rows.append((stamp, FULL_FREEZE.removesuffix(","), None))
+                elif line == DAEMON_BOOT:
+                    rows.append((stamp, line, None))
+            daemon_reads.append((path, rows))
+        for path, rows in daemon_reads:
+            emit(path, [(stamp, line) for stamp, line, worker in rows if worker is None or worker in workers])
+
+        for source in sources:
+            worker_paths = [(int(match[1]), path) for path in source.glob("worker-*.log")
+                            if (match := worker_file.fullmatch(path.name))]
+            worker_paths.sort(key=lambda item: (item[0] not in workers, item[1].name))
+            if len(worker_paths) > SENDER_TAIL_WORKER_STREAMS:
+                print(f"        {source.relative_to(directory)}: reading {SENDER_TAIL_WORKER_STREAMS} worker streams "
+                      f"of {len(worker_paths)}, prioritizing A's observed workers", flush=True)
+            for worker, path in worker_paths[:SENDER_TAIL_WORKER_STREAMS]:
+                entries = read(path)
+                if worker not in workers and not any(worker_agent.fullmatch(line) for _, line in entries):
+                    continue
+                worker_state = re.compile(rf"Worker #{worker}(?: (?:started|stopped)|"
+                                          r": daemon (?:connection closed|parent gone), worker exits)")
+                emit(path, [(stamp, line) for stamp, line in entries
+                            if worker_agent.fullmatch(line) or worker_state.fullmatch(line)])
+            for suffix in (".log", ".error.log"):
+                path = source / (agent_stream + suffix)
+                if suffix == ".log" or path.is_file():
+                    emit(path, [(stamp, line) for stamp, line in read(path) if agent_lifecycle.fullmatch(line)])
 
     def completed(self):
         return self.sql("SELECT outcome = 'completed' AND finished_at IS NOT NULL FROM hilos_account_operation "
@@ -867,8 +1078,7 @@ def scenario_61_merge_survives_sender_death_and_full_restore(s):
         phase = "finished replay"
         # Recovery can place A again after its restored cleanup stops it. Require
         # that stop even if the leader already has a later, fully started A.
-        views = run.wait(lambda views: run.restored_sender_stopped(sender, restore_marks, replayed_at, views),
-                         "restored sender finished and stopped before replay placement")
+        views = run.wait_restored_sender(sender, restore_marks, replayed_at, restore_started_at)
         evidence = (run.users_library_restore_evidence(library_before, replayed_at, views)
                     if library_before else f"limit: {library_limit}; FULL imported at {replayed_at}")
         print(f"    merge 61 UsersLibrary after FULL: {evidence}", flush=True)
