@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Action\ActionFailureReason;
@@ -24,6 +25,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
@@ -74,6 +76,7 @@ final class PageSubscriptionRefusalTextTest extends TestCase
         $this->assertSame('unauthorized', $frame->errorCode);
         $this->assertNull($frame->transitionMessage);
         $this->assertArrayNotHasKey('transitionMessage', $frame->toArray());
+        $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $frame->toArray());
         $this->assertStringNotContainsString('Authentication required', $frame->toJson());
     }
 
@@ -127,19 +130,21 @@ final class PageSubscriptionRefusalTextTest extends TestCase
         );
 
         $router->dispatchPageSubscribe(
-            new WebSocketPageSubscribeSignalDTO('ak-1', 'unserved_page'),
+            new WebSocketPageSubscribeSignalDTO('ak-1', HilosPageConstants::HILOS_USERS),
             'websocket',
-            'unserved_page',
+            HilosPageConstants::HILOS_USERS,
         );
 
         $frame = $this->takeSubscriptionError();
-        $this->assertSame('unserved_page', $frame->page);
+        $this->assertSame(HilosPageConstants::HILOS_USERS, $frame->page);
         $this->assertSame(HttpConstants::HTTP_NOT_FOUND, $frame->httpCode);
         $this->assertSame(PageErrorCode::NOT_SERVED, $frame->errorCode);
         $this->assertSame('Page Not Found', $frame->title);
         $this->assertSame('The page you are looking for does not exist.', $frame->message);
         $this->assertNull($frame->transitionMessage);
         $this->assertArrayNotHasKey('transitionMessage', $frame->toArray());
+        $this->assertNull($frame->pageBreadcrumb);
+        $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $frame->toArray());
         $this->assertStringNotContainsString('Unknown page', $frame->toJson());
         $this->assertStringNotContainsString('Page not found:', $frame->toJson());
     }
@@ -208,10 +213,11 @@ final class PageSubscriptionRefusalTextTest extends TestCase
 
 /**
  * Page only an administrator may open, so an anonymous subscriber is refused by the access gate.
+ * It stands under an admin catalog key, so the refusal is judged on a page the catalog places.
  */
 final class SubscriptionRefusalTextTestAdminPage extends AbstractPage
 {
-    public const string PAGE = 'subscription_refusal_text_admin_page';
+    public const string PAGE = HilosPageConstants::HILOS_SETTINGS;
 
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::ADMIN;
 

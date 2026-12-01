@@ -10,6 +10,7 @@ use Demo\Chat\Pages\Hilos\I18n\Details\CountryNamesPage;
 use Demo\Chat\Pages\Hilos\I18n\Lists\CountriesListPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -40,6 +41,7 @@ use Hilos\Database\Entity\Item\CountryName as EntityCountryName;
 use Hilos\Database\Entity\Item\Locale as EntityLocale;
 use Hilos\Database\Exception\SqlRuntime\ForeignKeyConstraintException;
 use Hilos\Database\Object\Item\Country as ObjectCountry;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\View\Item\Country;
 use Hilos\Database\View\Item\Locale;
 use Hilos\HilosException;
@@ -342,8 +344,8 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
         self::assertNull($success->reply);
         self::assertNull(Hilos::$sr?->pageResource('delete-ak'));
         self::assertFalse(Hilos::$sr?->hasPageDeliveryFailure('delete-ak'));
-        $this->assertLiveDeletion($byKey['delete-second'] ?? [], CountryDetailPage::PAGE);
-        $this->assertLiveDeletion($byKey['delete-names'] ?? [], CountryNamesPage::PAGE);
+        $this->assertLiveDeletion($byKey['delete-second'] ?? [], CountryDetailPage::PAGE, 'Country');
+        $this->assertLiveDeletion($byKey['delete-names'] ?? [], CountryNamesPage::PAGE, 'Names');
         self::assertNull(Hilos::$sr?->pageResource('delete-second'));
         self::assertNull(Hilos::$sr?->pageResource('delete-names'));
         self::assertTrue(Hilos::$sr?->hasPageDeliveryFailure('delete-second'));
@@ -356,7 +358,7 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
         self::assertCount(1, $errors);
         self::assertInstanceOf(WebSocketSignalData::class, $errors[0]->data);
         self::assertInstanceOf(PageSubscriptionErrorSignalData::class, $errors[0]->data->data);
-        $this->assertPlainNotFound($errors[0]->data->data, CountryDetailPage::PAGE);
+        $this->assertPlainNotFound($errors[0]->data->data, CountryDetailPage::PAGE, 'Country');
     }
 
     /** @throws HilosException When the fixture or removal raises an unexpected failure */
@@ -415,7 +417,7 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
 
         $byKey = $this->drainByAcceptKey();
-        $this->assertLiveDeletion($byKey['delete-ak'] ?? [], CountryDetailPage::PAGE);
+        $this->assertLiveDeletion($byKey['delete-ak'] ?? [], CountryDetailPage::PAGE, 'Country');
         self::assertNull(Hilos::$sr?->pageResource('delete-ak'));
         $recreated = $byKey['delete-second'] ?? [];
         self::assertSame([], $this->framesNamed($recreated, SignalConstants::SUBSCRIPTION_PAGE_ERROR));
@@ -659,8 +661,9 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
     /**
      * @param list<SignalDTO> $signals Frames addressed to one connection
      * @param string $page Page the refusal names
+     * @param string $pageCrumb Caption of the refused page, the last link of its trail
      */
-    private function assertLiveDeletion(array $signals, string $page): void
+    private function assertLiveDeletion(array $signals, string $page, string $pageCrumb): void
     {
         self::assertCount(1, $signals);
         self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signals[0]->signalName->getName());
@@ -675,14 +678,46 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
             'title' => $text->title,
             'message' => $text->message,
             PageSubscriptionErrorSignalData::transitionMessage => PageErrorMessages::RESOURCE_DELETED_MESSAGE,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => $this->refusalTrail($page, $pageCrumb),
         ], $signals[0]->data->data->toArray());
+    }
+
+    /**
+     * The same links a reload of the refused page shows: the sections above the country
+     * entity, then the page itself.
+     *
+     * @param string $page Refused page
+     * @param string $pageCrumb Caption of the refused page
+     * @return list<array<string, string>> Trail links, root first
+     */
+    private function refusalTrail(string $page, string $pageCrumb): array
+    {
+        return [
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_DASHBOARD,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Hilos',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_I18N,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Internationalization',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_I18N_COUNTRIES,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Countries',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => $page,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => $pageCrumb,
+            ],
+        ];
     }
 
     /**
      * @param PageSubscriptionErrorSignalData $error Refusal of a subscribe to a missing country
      * @param string $page Page the refusal names
+     * @param string $pageCrumb Caption of the refused page, the last link of its trail
      */
-    private function assertPlainNotFound(PageSubscriptionErrorSignalData $error, string $page): void
+    private function assertPlainNotFound(PageSubscriptionErrorSignalData $error, string $page, string $pageCrumb): void
     {
         $missing = new PageResourceNotFoundException();
         $text = PageErrorMessages::forStatus($missing->httpCode);
@@ -692,6 +727,7 @@ final class I18nCountryDeleteTest extends IntegrationTestCase
             'errorCode' => $missing->errorCode,
             'title' => $text->title,
             'message' => $text->message,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => $this->refusalTrail($page, $pageCrumb),
         ], $error->toArray());
     }
 

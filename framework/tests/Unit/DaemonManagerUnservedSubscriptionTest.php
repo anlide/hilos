@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -20,6 +21,8 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -43,6 +46,8 @@ final class DaemonManagerUnservedSubscriptionTest extends TestCase
 
     protected function tearDown(): void
     {
+        Hilos::initBrowser();
+        Hilos::resetBrowser();
         Hilos::$sr = $this->previousRouter;
 
         parent::tearDown();
@@ -64,6 +69,53 @@ final class DaemonManagerUnservedSubscriptionTest extends TestCase
         $this->assertSame(PageErrorCode::NOT_SERVED, $signal->data->data->errorCode);
         $this->assertSame('Page Not Found', $signal->data->data->title);
         $this->assertSame('The page you are looking for does not exist.', $signal->data->data->message);
+        $this->assertNull($signal->data->data->pageBreadcrumb);
+        $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $signal->data->data->toArray());
+    }
+
+    /**
+     * A key the project's catalog places outside the admin tree, with no page serving it, is
+     * answered with its static trail from the master's in-memory catalog.
+     */
+    public function testAnUnservedCatalogPageOutsideTheAdminTreeCarriesItsTrail(): void
+    {
+        DaemonManagerUnservedSubscriptionTestHilos::initBrowser();
+
+        new DaemonManagerUnservedSubscriptionTestManager()->answer(
+            $this->subscribeSignal(DaemonManagerUnservedSubscriptionTestCatalog::ARCHIVE_ISSUE, 'ak-1'),
+        );
+
+        $error = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(WebSocketSignalData::class, $error);
+        $this->assertInstanceOf(PageSubscriptionErrorSignalData::class, $error->data);
+        $this->assertSame(PageErrorCode::NOT_SERVED, $error->data->errorCode);
+        $this->assertSame([
+            ['page' => DaemonManagerUnservedSubscriptionTestCatalog::ARCHIVE, 'label' => 'Archive'],
+            ['page' => DaemonManagerUnservedSubscriptionTestCatalog::ARCHIVE_ISSUE, 'label' => 'Issue'],
+        ], $error->data->toArray()[PageCatalogConstants::WIRE_PAGE_BREADCRUMB]);
+    }
+
+    /**
+     * The dashboard and every page under one of its sections - framework or project - are answered
+     * without a trail when no page serves them, so the admin tree is not named to that client.
+     */
+    public function testAnUnservedAdminPageCarriesNoTrail(): void
+    {
+        DaemonManagerUnservedSubscriptionTestHilos::initBrowser();
+
+        foreach ([
+            HilosPageConstants::HILOS_DASHBOARD,
+            HilosPageConstants::HILOS_SETTINGS,
+            DaemonManagerUnservedSubscriptionTestCatalog::REPORTS_QUEUE,
+        ] as $page) {
+            new DaemonManagerUnservedSubscriptionTestManager()->answer($this->subscribeSignal($page, 'ak-1'));
+
+            $error = Hilos::$sr->getNextQueuedSignal()?->data;
+            $this->assertInstanceOf(WebSocketSignalData::class, $error, $page);
+            $this->assertInstanceOf(PageSubscriptionErrorSignalData::class, $error->data, $page);
+            $this->assertSame(PageErrorCode::NOT_SERVED, $error->data->errorCode, $page);
+            $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $error->data->toArray(), $page);
+        }
     }
 
     public function testThePageNameFallsBackToTheSignalName(): void
@@ -202,4 +254,64 @@ final class DaemonManagerUnservedSubscriptionTestAgentManagerDaemon extends Agen
     {
         throw new AgentDaemonCreationFailedException('not used in test');
     }
+}
+
+/**
+ * Project catalog fixture: a branch of its own outside the admin tree, and a project section with
+ * a page under the dashboard.
+ */
+final class DaemonManagerUnservedSubscriptionTestCatalog implements PageCatalogProviderInterface
+{
+    public const string ARCHIVE = 'archive';
+
+    public const string ARCHIVE_ISSUE = 'archive_issue';
+
+    public const string REPORTS = 'reports';
+
+    public const string REPORTS_QUEUE = 'reports_queue';
+
+    /**
+     * @return array<string, array{
+     *     label: string, lead: string, parent?: string,
+     *     breadcrumb?: string, entity?: bool, pageHead?: bool
+     * }> Pages of the fixture project
+     */
+    public static function pages(): array
+    {
+        return [
+            self::ARCHIVE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Archive',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Past issues of the newsletter.',
+            ],
+            self::ARCHIVE_ISSUE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Issue',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'One past issue.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => self::ARCHIVE,
+            ],
+            self::REPORTS => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Reports',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Reported messages.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            ],
+            self::REPORTS_QUEUE => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Queue',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Reports waiting for a moderator.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => self::REPORTS,
+            ],
+        ];
+    }
+
+    /**
+     * @return list<array{title: string, description: string, items: list<string>}> No dashboard sections
+     */
+    public static function dashboardSections(): array
+    {
+        return [];
+    }
+}
+
+/** Facade binding the fixture catalog; it serves no page, so every subscription is unserved. */
+abstract class DaemonManagerUnservedSubscriptionTestHilos extends Hilos
+{
+    protected const string PAGE_CATALOG = DaemonManagerUnservedSubscriptionTestCatalog::class;
 }

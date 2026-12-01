@@ -398,9 +398,9 @@ final class I18nCountryCardTest extends IntegrationTestCase
             $this->worker->recordCommittedSync();
             self::assertSame([], Hilos::$browser->flushToSignalRouter());
             $byKey = $this->drainByAcceptKey();
-            $this->assertLiveDeletion($byKey['card-one'] ?? [], CountryDetailPage::PAGE);
-            $this->assertLiveDeletion($byKey['card-two'] ?? [], CountryDetailPage::PAGE);
-            $this->assertLiveDeletion($byKey['card-viewer'] ?? [], CountryDetailPage::PAGE);
+            $this->assertLiveDeletion($byKey['card-one'] ?? [], CountryDetailPage::PAGE, 'Country');
+            $this->assertLiveDeletion($byKey['card-two'] ?? [], CountryDetailPage::PAGE, 'Country');
+            $this->assertLiveDeletion($byKey['card-viewer'] ?? [], CountryDetailPage::PAGE, 'Country');
             self::assertNull(Hilos::$sr?->pageResource('card-one'));
             self::assertNull(Hilos::$sr?->pageResource('card-two'));
             self::assertNull(Hilos::$sr?->pageResource('card-viewer'));
@@ -563,8 +563,8 @@ final class I18nCountryCardTest extends IntegrationTestCase
         $this->worker->recordCommittedSync();
         self::assertSame([], Hilos::$browser->flushToSignalRouter());
         $byKey = $this->drainByAcceptKey();
-        $this->assertLiveDeletion($byKey['card-detail'] ?? [], CountryDetailPage::PAGE);
-        $this->assertLiveDeletion($byKey['card-names'] ?? [], CountryNamesPage::PAGE);
+        $this->assertLiveDeletion($byKey['card-detail'] ?? [], CountryDetailPage::PAGE, 'Country');
+        $this->assertLiveDeletion($byKey['card-names'] ?? [], CountryNamesPage::PAGE, 'Names');
         self::assertNull(Hilos::$sr?->pageResource('card-detail'));
         self::assertNull(Hilos::$sr?->pageResource('card-names'));
     }
@@ -808,8 +808,9 @@ final class I18nCountryCardTest extends IntegrationTestCase
     /**
      * @param list<SignalDTO> $signals Frames addressed to one connection
      * @param string $page Page the refusal names
+     * @param string $pageCrumb Caption of the refused page, the last link of its trail
      */
-    private function assertLiveDeletion(array $signals, string $page): void
+    private function assertLiveDeletion(array $signals, string $page, string $pageCrumb): void
     {
         self::assertCount(1, $signals);
         self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signals[0]->signalName->getName());
@@ -824,7 +825,38 @@ final class I18nCountryCardTest extends IntegrationTestCase
             'title' => $text->title,
             'message' => $text->message,
             PageSubscriptionErrorSignalData::transitionMessage => PageErrorMessages::RESOURCE_DELETED_MESSAGE,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => $this->refusalTrail($page, $pageCrumb),
         ], $signals[0]->data->data->toArray());
+    }
+
+    /**
+     * The same links a reload of the refused page shows: the sections above the country
+     * entity, then the page itself.
+     *
+     * @param string $page Refused page
+     * @param string $pageCrumb Caption of the refused page
+     * @return list<array<string, string>> Trail links, root first
+     */
+    private function refusalTrail(string $page, string $pageCrumb): array
+    {
+        return [
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_DASHBOARD,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Hilos',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_I18N,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Internationalization',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => HilosPageConstants::HILOS_I18N_COUNTRIES,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => 'Countries',
+            ],
+            [
+                PageCatalogConstants::WIRE_CRUMB_PAGE => $page,
+                PageCatalogConstants::WIRE_CRUMB_LABEL => $pageCrumb,
+            ],
+        ];
     }
 
     /** @return list<PageResponseSignalData> Responses queued since the last call */

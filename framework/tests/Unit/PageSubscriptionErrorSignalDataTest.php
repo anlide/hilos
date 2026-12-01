@@ -15,6 +15,7 @@ use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\Exception\PageSubscriptionException;
 use Hilos\Core\Page\Exception\PageUnauthorizedException;
 use Hilos\Core\Page\PageErrorMessages;
+use Hilos\Database\Pages\PageCatalogConstants;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -107,6 +108,12 @@ final class PageSubscriptionErrorSignalDataTest extends TestCase
             'title' => 'Page Not Found',
             'message' => 'The page you are looking for does not exist.',
             'transitionMessage' => 'It was deleted just now.',
+            'pageBreadcrumb' => [
+                ['page' => 'hilos', 'label' => 'Hilos'],
+                ['page' => 'hilos_i18n', 'label' => 'Internationalization'],
+                ['page' => 'hilos_i18n_countries', 'label' => 'Countries'],
+                ['page' => 'hilos_i18n_country', 'label' => 'Country'],
+            ],
         ], $live->toArray());
         $names = PageSubscriptionErrorSignalData::forStatus(
             'hilos_i18n_country_names',
@@ -132,6 +139,71 @@ final class PageSubscriptionErrorSignalDataTest extends TestCase
 
         $this->assertNull($data->transitionMessage);
         $this->assertArrayNotHasKey(PageSubscriptionErrorSignalData::transitionMessage, $data->toArray());
+    }
+
+    /**
+     * The refusal trail survives the wire beside the deletion line, and an ordinary frame without it stays valid.
+     */
+    public function testPageBreadcrumbRoundTripsBesideTheTransitionMessage(): void
+    {
+        $trail = [
+            ['page' => 'hilos', 'label' => 'Hilos'],
+            ['page' => 'admin_products', 'label' => 'Products'],
+            ['page' => 'admin_product', 'label' => 'Product'],
+        ];
+        $data = new PageSubscriptionErrorSignalData(
+            page: 'admin_product',
+            httpCode: 404,
+            errorCode: 'not_found',
+            title: 'A server title',
+            message: 'A server description',
+            transitionMessage: 'It was deleted just now.',
+            pageBreadcrumb: $trail,
+        );
+
+        $this->assertSame($trail, $data->toArray()['pageBreadcrumb']);
+        $this->assertSame('It was deleted just now.', $data->toArray()['transitionMessage']);
+        $this->assertSame($data->toArray(), PageSubscriptionErrorSignalData::fromArray($data->toArray())->toArray());
+        $this->assertSame($data->toArray(), PageSubscriptionErrorSignalData::fromJson($data->toJson())->toArray());
+
+        $ordinary = PageSubscriptionErrorSignalData::fromArray([
+            'page' => 'test_page',
+            'httpCode' => 404,
+            'errorCode' => 'not_found',
+            'title' => 'Server title',
+            'message' => 'Server description',
+        ]);
+        $this->assertNull($ordinary->pageBreadcrumb);
+        $this->assertArrayNotHasKey(PageCatalogConstants::WIRE_PAGE_BREADCRUMB, $ordinary->toArray());
+    }
+
+    #[DataProvider('malformedPageBreadcrumb')]
+    public function testRejectsMalformedPageBreadcrumb(mixed $value): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        PageSubscriptionErrorSignalData::fromArray([
+            'page' => 'admin_product',
+            'httpCode' => 404,
+            'errorCode' => 'not_found',
+            'title' => 'Server title',
+            'message' => 'Server description',
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB => $value,
+        ]);
+    }
+
+    /** @return iterable<string, array{mixed}> Present null, non-list, short lists and malformed links */
+    public static function malformedPageBreadcrumb(): iterable
+    {
+        $root = ['page' => 'hilos', 'label' => 'Hilos'];
+        yield 'null' => [null];
+        yield 'text' => ['hilos'];
+        yield 'empty list' => [[]];
+        yield 'single link' => [[$root]];
+        yield 'keyed links' => [['root' => $root, 'page' => ['page' => 'admin_product', 'label' => 'Product']]];
+        yield 'link without label' => [[$root, ['page' => 'admin_product']]];
+        yield 'link with empty page' => [[$root, ['page' => '', 'label' => 'Product']]];
+        yield 'link with empty label' => [[$root, ['page' => 'admin_product', 'label' => '']]];
+        yield 'link not an object' => [[$root, 'admin_product']];
     }
 
     #[DataProvider('malformedTransitionMessage')]

@@ -15,6 +15,8 @@ test('unbuilt pages refuse guests and stay out of the admin dashboard', async ({
     await expect(error).toBeVisible()
     await expect(error).toHaveAttribute('data-error-code', '404')
     await expect(error).toContainText('Page Not Found')
+    // A guest is not led into the admin catalog from a page nobody serves.
+    await expect(error.getByTestId('hilos-breadcrumb')).toHaveCount(0)
   })
 
   await test.step('draws no card for a page the view layer has not built', async () => {

@@ -1,6 +1,9 @@
 import { test, expect } from '../test.js'
 import {
+  expectBreadcrumbLabels,
+  expectPageReady,
   gotoPage,
+  grantAdminToSelf,
   PAGE_REFUSED,
 } from '../../../../../framework/frontend/e2e/index.js'
 
@@ -42,4 +45,36 @@ test('a missing user shows 404 and returning home clears the error in place', as
     await expect(page.getByTestId('page-error')).toHaveCount(0)
     expect(fullLoads).toBe(loadsAfterColdLoad)
   })
+})
+
+test('a missing admin user card shows its catalog trail and Users opens the list in place', async ({
+  page,
+}) => {
+  await grantAdminToSelf(expect, page)
+  let fullLoads = 0
+  page.on('load', () => {
+    fullLoads += 1
+  })
+
+  await gotoPage(expect, page, '/hilos/user/999999', PAGE_REFUSED)
+  const error = page.getByTestId('page-error')
+  await expect(error).toHaveAttribute('data-error-code', '404')
+  const trail = error.getByTestId('hilos-breadcrumb')
+  await expectBreadcrumbLabels(expect, trail.locator('li'), [
+    'Hilos',
+    'Users',
+    'User',
+  ])
+  await expectBreadcrumbLabels(expect, trail.locator('[aria-current="page"]'), [
+    'User',
+  ])
+  await expect(trail.locator('[aria-current="page"] a')).toHaveCount(0)
+  const loadsAfterColdLoad = fullLoads
+
+  await trail.getByTestId('hilos-breadcrumb-hilos_users').click()
+  await expectPageReady(expect, page)
+  expect(new URL(page.url()).pathname).toBe('/hilos/users')
+  await expect(page.getByTestId('hilos-viewport-table')).toBeVisible()
+  await expect(page.getByTestId('page-error')).toHaveCount(0)
+  expect(fullLoads).toBe(loadsAfterColdLoad)
 })

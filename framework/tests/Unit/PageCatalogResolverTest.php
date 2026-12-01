@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Demo\BinanceBtcTracker\Database\Pages\PageCatalog as BinancePageCatalog;
 use Demo\Chat\Database\Pages\PageCatalog as ChatPageCatalog;
 use Demo\Tasks\Database\Pages\PageCatalog as TasksPageCatalog;
+use Demo\EcommerceShop\Constants\PageConstants as EcommercePageConstants;
 use Demo\EcommerceShop\Database\Pages\PageCatalog as EcommercePageCatalog;
 use Demo\Polls\Database\Pages\PageCatalog as PollsPageCatalog;
 use Demo\OnlineTesting\Database\Pages\PageCatalog as OnlineTestingPageCatalog;
@@ -34,6 +35,7 @@ use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalRevision;
 use Hilos\Legal\LegalSignificance;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 require_once __DIR__ . '/../../../demo/chat/backend/Constants/PageConstants.php';
@@ -758,6 +760,56 @@ final class PageCatalogResolverTest extends TestCase
             HilosPageConstants::HILOS_SUPERFANS => null,
         ] as $page => $section) {
             self::assertSame($section, PageCatalogResolver::topSection($page), $page);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{class-string<Hilos>, array<string, ?list<array{page: string, label: string}>>}>
+     *     Facade and the refusal trail expected per requested page
+     */
+    public static function refusalTrails(): iterable
+    {
+        yield 'missing product' => [EcommerceRefusalTrailTestHilos::class, [
+            EcommercePageConstants::ADMIN_PRODUCT => [
+                ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+                ['page' => EcommercePageConstants::ADMIN_PRODUCTS, 'label' => 'Products'],
+                ['page' => EcommercePageConstants::ADMIN_PRODUCT, 'label' => 'Product'],
+            ],
+        ]];
+        yield 'stock tab under the product entity' => [EcommerceRefusalTrailTestHilos::class, [
+            EcommercePageConstants::ADMIN_PRODUCT_STOCK => [
+                ['page' => HilosPageConstants::HILOS_DASHBOARD, 'label' => 'Hilos'],
+                ['page' => EcommercePageConstants::ADMIN_PRODUCTS, 'label' => 'Products'],
+                ['page' => EcommercePageConstants::ADMIN_PRODUCT_STOCK, 'label' => 'Stock'],
+            ],
+        ]];
+        yield 'catalog branch outside the admin tree' => [RefusalTrailTestHilos::class, [
+            RefusalTrailTestCatalog::STOREFRONT_OFFERS => [
+                ['page' => RefusalTrailTestCatalog::STOREFRONT, 'label' => 'Storefront'],
+                ['page' => RefusalTrailTestCatalog::STOREFRONT_OFFERS, 'label' => 'Offers'],
+            ],
+        ]];
+        yield 'no ancestor, no linked ancestor or no catalog key' => [EcommerceRefusalTrailTestHilos::class, [
+            HilosPageConstants::HILOS_DASHBOARD => null,
+            HilosPageConstants::HILOS_PROFILE_SIGN_IN => null,
+            HilosPageConstants::HILOS_SUPERFANS => null,
+        ]];
+    }
+
+    /**
+     * A refusal names the static trail from its own branch root: the instance branch is left out
+     * whole, an explicit empty caption drops its link, and the requested page closes the chain.
+     *
+     * @param class-string<Hilos> $facade Facade whose provider is merged
+     * @param array<string, ?list<array{page: string, label: string}>> $expectations Expected trail per requested page
+     */
+    #[DataProvider('refusalTrails')]
+    public function testARefusalTrailStopsBeforeTheInstanceBranchAndEndsAtTheRequestedPage(string $facade, array $expectations): void
+    {
+        $facade::initBrowser();
+
+        foreach ($expectations as $page => $trail) {
+            self::assertSame($trail, PageCatalogResolver::refusalBreadcrumb($page), $page);
         }
     }
 
@@ -2568,6 +2620,67 @@ final class PageCatalogResolverTestCatalog implements PageCatalogProviderInterfa
 abstract class PageCatalogResolverTestHilos extends Hilos
 {
     protected const string PAGE_CATALOG = PageCatalogResolverTestCatalog::class;
+}
+
+/** The ecommerce-shop provider as its running facade binds it, with no page served. */
+abstract class EcommerceRefusalTrailTestHilos extends Hilos
+{
+    protected const string PAGE_CATALOG = EcommercePageCatalog::class;
+}
+
+/**
+ * Catalog fixture with a branch of its own outside the admin tree: a root, a section whose
+ * explicit empty caption omits its link, and a leaf whose empty caption falls back to its label.
+ */
+final class RefusalTrailTestCatalog implements PageCatalogProviderInterface
+{
+    public const string STOREFRONT = 'storefront';
+
+    public const string STOREFRONT_SHELF = 'storefront_shelf';
+
+    public const string STOREFRONT_OFFERS = 'storefront_offers';
+
+    /**
+     * @return array<string, array{
+     *     label: string, lead: string, parent?: string,
+     *     breadcrumb?: string, entity?: bool, pageHead?: bool
+     * }> Pages of the fixture project
+     */
+    public static function pages(): array
+    {
+        return [
+            self::STOREFRONT => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Storefront',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'What buyers see.',
+            ],
+            self::STOREFRONT_SHELF => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Shelf',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Products on display.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => self::STOREFRONT,
+                PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => '',
+            ],
+            self::STOREFRONT_OFFERS => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Offers',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Products on sale this week.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => self::STOREFRONT_SHELF,
+                PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => '',
+            ],
+        ];
+    }
+
+    /**
+     * @return list<array{title: string, description: string, items: list<string>}> No dashboard sections
+     */
+    public static function dashboardSections(): array
+    {
+        return [];
+    }
+}
+
+/** Facade binding the fixture with a branch outside the admin tree. */
+abstract class RefusalTrailTestHilos extends Hilos
+{
+    protected const string PAGE_CATALOG = RefusalTrailTestCatalog::class;
 }
 
 /** Chat-like fixture: Security and its OAuth provider opt into the shared head locally. */

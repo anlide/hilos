@@ -4561,6 +4561,11 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
         title: 'Page Not Found',
         message: 'The page you are looking for does not exist.',
         transitionMessage: 'It was deleted just now.',
+        pageBreadcrumb: [
+          { page: HilosPages.DASHBOARD, label: 'Hilos' },
+          { page: HilosPages.USERS, label: 'Users' },
+          { page: HilosPages.USER, label: 'User' },
+        ],
       }
       subscription.handleSubscriptionError(deletedElsewhere)
       await settle()
@@ -4569,6 +4574,20 @@ describe('HilosUserPage erasing account (HIL-1957)', () => {
       expect(view.get('[data-id="page-error-transition-message"]').text()).toBe(
         'It was deleted just now.',
       )
+      const trail = view.get(
+        '[data-id="page-error"] nav[aria-label="breadcrumb"]',
+      )
+      expect(
+        trail
+          .findAll('a')
+          .map((link) => [link.text(), link.attributes('href')]),
+      ).toEqual([
+        ['Hilos', '/hilos'],
+        ['Users', '/hilos/users'],
+      ])
+      const place = trail.get('li[aria-current="page"]')
+      expect(place.find('a').exists()).toBe(false)
+      expect(place.text().replace('/', '').trim()).toBe('User')
       for (const gone of [
         'user-standing-badge',
         'hilos-user-erasing',

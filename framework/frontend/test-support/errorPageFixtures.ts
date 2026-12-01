@@ -6,7 +6,10 @@ import {
   type PageSubscriptionError,
 } from '@hilos/core/base'
 
-import { PAGE_ERROR_NOT_FOUND } from '../core/src/protocol/pageError.js'
+import {
+  PAGE_ERROR_NOT_FOUND,
+  PAGE_ERROR_NOT_SERVED,
+} from '../core/src/protocol/pageError.js'
 
 export const NOT_FOUND: PageSubscriptionError = {
   page: 'user',
@@ -28,6 +31,20 @@ export const FORBIDDEN: PageSubscriptionError = {
 export const DELETED: PageSubscriptionError = {
   ...NOT_FOUND,
   transitionMessage: 'It was deleted just now.',
+}
+
+/** A server 404 for a page nothing serves, carrying its static catalog trail. */
+export const NOT_SERVED_TRAIL: PageSubscriptionError = {
+  page: 'user',
+  httpCode: 404,
+  errorCode: PAGE_ERROR_NOT_SERVED,
+  title: 'Page Not Found',
+  message: 'The page you are looking for does not exist.',
+  pageBreadcrumb: [
+    { page: 'home', label: 'Home' },
+    { page: 'section', label: 'Section' },
+    { page: 'missing', label: 'Missing' },
+  ],
 }
 
 export const UNAUTHORIZED: PageSubscriptionError = {

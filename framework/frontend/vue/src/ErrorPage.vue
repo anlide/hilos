@@ -10,14 +10,32 @@ the description, as plain text. The key's presence in the current error is the
 only thing that draws it: no status, code or phrase is checked, and the next
 error without the key takes the line away. An opted-in page shell draws this
 surface in place of its content and returns focus to its Back to home link, which
-it reads through the exposed homeLink(). -->
+it reads through the exposed homeLink().
+
+A server 404 that carries the optional pageBreadcrumb draws it above the code
+through the shared HilosBreadcrumb: ancestors as ordinary in-place links resolved
+by the provided router without the refused page's params, the requested place
+last as text. Like the transition line, only the current error draws the row —
+never the address or the page that stood open before — and a trail without a
+single working ancestor link draws nothing. Without a provided router no link
+resolves, so no row is drawn. -->
 <script setup lang="ts">
-import type { PageError } from '@hilos/core/base'
-import { ref } from 'vue'
+import { hilosRefusalCrumbLinks, type PageError } from '@hilos/core/base'
+import { computed, inject, ref } from 'vue'
 
+import HilosBreadcrumb from './HilosBreadcrumb.vue'
 import HilosLink from './HilosLink.vue'
+import { hilosRouterKey } from './hilosRouterKey.js'
 
-defineProps<{ error: PageError }>()
+const props = defineProps<{ error: PageError }>()
+
+const router = inject(hilosRouterKey, undefined)
+const crumbs = computed(() =>
+  hilosRefusalCrumbLinks(
+    props.error.pageBreadcrumb ?? [],
+    router?.resolvePath ?? (() => undefined),
+  ),
+)
 
 const home = ref<InstanceType<typeof HilosLink> | null>(null)
 
@@ -34,6 +52,7 @@ defineExpose({
     data-id="page-error"
     :data-error-code="error.httpCode"
   >
+    <HilosBreadcrumb :crumbs="crumbs" />
     <h1 class="display-4 fw-bold text-body-secondary">{{ error.httpCode }}</h1>
     <p class="lead mb-1">{{ error.title }}</p>
     <p

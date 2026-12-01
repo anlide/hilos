@@ -139,6 +139,31 @@ export function hilosCrumbLinks(
 }
 
 /**
+ * Resolve the trail a server 404 carries to links. The refused page's params
+ * belong to the place that is not there, so every ancestor is resolved without
+ * any: a link leads to a section or a list, never back into the missing record.
+ * An ancestor the route map has no address for stays text in its place — no
+ * other address stands in for it — and the requested page, last, is always
+ * text. A trail without a single working ancestor link resolves to nothing, so
+ * no row is drawn.
+ *
+ * @param crumbs The trail the refusal carried, root first, or none.
+ * @param resolvePath Resolves a page key to its path.
+ */
+export function hilosRefusalCrumbLinks(
+  crumbs: readonly HilosPageCrumb[],
+  resolvePath: HilosPathResolver,
+): HilosCrumb[] {
+  const requested = crumbs.at(-1)
+  if (requested === undefined) return []
+
+  const ancestors = hilosCrumbLinks(crumbs.slice(0, -1), {}, resolvePath)
+  if (!ancestors.some((crumb) => crumb.to !== undefined)) return []
+
+  return [...ancestors, { page: requested.page, label: requested.label }]
+}
+
+/**
  * Resolve subsection cards to links, dropping every card the route map has no
  * address for. A card is a target and nothing else, so one without a path is not
  * a card — this is where a child whose route needs a param the current route

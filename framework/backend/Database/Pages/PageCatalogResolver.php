@@ -196,6 +196,62 @@ final class PageCatalogResolver
     }
 
     /**
+     * Static trail of a refused page: its ancestors from the branch root, then the page itself as text.
+     *
+     * The ancestors stop before the first entity boundary, so an instance's whole branch - its tabs
+     * included - is left out: a refusal names no instance and links to none. Ancestor captions are
+     * breadcrumb captions, and an explicit empty one omits its link without breaking the chain. The
+     * last link is the requested page's own non-empty breadcrumb caption or, failing that, its label.
+     * Only the in-memory catalog is read, so the master may call this on its refusal path.
+     *
+     * @param string $page Requested page key
+     * @return ?list<array{page: string, label: string}> Links root first, or null without an entry or a linked ancestor
+     */
+    public static function refusalBreadcrumb(string $page): ?array
+    {
+        $catalog = self::catalog();
+        if (!isset($catalog[$page])) {
+            return null;
+        }
+
+        $ancestors = [];
+        $key = $catalog[$page][PageCatalogConstants::CATALOG_ENTRY_PARENT] ?? null;
+        while ($key !== null) {
+            $ancestors[] = $key;
+            $key = $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT] ?? null;
+        }
+
+        $crumbs = [];
+        foreach (array_reverse($ancestors) as $ancestor) {
+            $entry = $catalog[$ancestor];
+            if ($entry[PageCatalogConstants::CATALOG_ENTRY_ENTITY] ?? false) {
+                break;
+            }
+
+            $label = $entry[PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB] ?? $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL];
+            if ($label !== '') {
+                $crumbs[] = [
+                    PageCatalogConstants::WIRE_CRUMB_PAGE => $ancestor,
+                    PageCatalogConstants::WIRE_CRUMB_LABEL => $label,
+                ];
+            }
+        }
+        if ($crumbs === []) {
+            return null;
+        }
+
+        $caption = $catalog[$page][PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB] ?? null;
+        $crumbs[] = [
+            PageCatalogConstants::WIRE_CRUMB_PAGE => $page,
+            PageCatalogConstants::WIRE_CRUMB_LABEL => $caption === null || $caption === ''
+                ? $catalog[$page][PageCatalogConstants::CATALOG_ENTRY_LABEL]
+                : $caption,
+        ];
+
+        return $crumbs;
+    }
+
+    /**
      * Builds a fresh head for this subscription without retaining params or applicability results.
      *
      * @param string $page Subscribing page key

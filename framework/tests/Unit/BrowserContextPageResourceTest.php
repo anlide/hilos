@@ -60,6 +60,8 @@ use Hilos\Core\Table\DTO\TableSnapshotDTO;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\RtState;
@@ -108,7 +110,7 @@ final class BrowserContextPageResourceTest extends TestCase
         $this->router = new PageSignalRouter($this->pages, new ActionRouteConfig());
         $this->context = new PageResourceBrowser();
         $this->context->bindPageResender(new PageResourceRouterPort($this->router));
-        Hilos::$browser = $this->context;
+        PageResourceHilos::initBrowser($this->context);
     }
 
     protected function tearDown(): void
@@ -120,6 +122,7 @@ final class BrowserContextPageResourceTest extends TestCase
         Hilos::$sr = null;
         Hilos::$rt = $this->previousRt;
         Hilos::$table = null;
+        Hilos::initBrowser();
         Hilos::resetBrowser();
 
         parent::tearDown();
@@ -703,6 +706,11 @@ final class BrowserContextPageResourceTest extends TestCase
         $this->assertSame(404, $error->httpCode);
         $this->assertSame('not_found', $error->errorCode);
         $this->assertSame(PageErrorMessages::RESOURCE_DELETED_MESSAGE, $error->transitionMessage);
+        $this->assertNotNull($error->pageBreadcrumb);
+        $this->assertSame(
+            PageSubscriptionErrorSignalData::forStatus($page, HttpConstants::HTTP_NOT_FOUND, 'not_found')->pageBreadcrumb,
+            $error->pageBreadcrumb,
+        );
     }
 
     /**
@@ -1333,4 +1341,53 @@ final class PageResourceNoteItem extends RtItem
     {
         return $this->getState()->toArray();
     }
+}
+
+/**
+ * Catalog fixture placing both country cards under a list of their own, the country an entity,
+ * so a deletion refusal and an ordinary 404 of the same card have a trail to compare.
+ */
+final class PageResourceCatalog implements PageCatalogProviderInterface
+{
+    /**
+     * @return array<string, array{
+     *     label: string, lead: string, parent?: string,
+     *     breadcrumb?: string, entity?: bool, pageHead?: bool
+     * }> Pages of the fixture project
+     */
+    public static function pages(): array
+    {
+        return [
+            PageResourceBrowser::LIST => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Countries',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Every country of the fixture.',
+            ],
+            PageResourceBrowser::OVERVIEW => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Country',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'One country.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageResourceBrowser::LIST,
+                PageCatalogConstants::CATALOG_ENTRY_ENTITY => true,
+            ],
+            PageResourceBrowser::NAMES => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Country names',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'How this country is named.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageResourceBrowser::OVERVIEW,
+                PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Names',
+            ],
+        ];
+    }
+
+    /**
+     * @return list<array{title: string, description: string, items: list<string>}> No dashboard sections
+     */
+    public static function dashboardSections(): array
+    {
+        return [];
+    }
+}
+
+/** Facade binding the fixture catalog beside the page resource browser. */
+abstract class PageResourceHilos extends Hilos
+{
+    protected const string PAGE_CATALOG = PageResourceCatalog::class;
 }

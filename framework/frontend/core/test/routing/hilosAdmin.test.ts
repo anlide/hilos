@@ -3,6 +3,7 @@ import {
   hilosChildLinks,
   hilosCrumbLinks,
   hilosDashboardLinks,
+  hilosRefusalCrumbLinks,
   hilosTabLinks,
   resolveHilosPath,
 } from '../../src/routing/hilosAdmin.js'
@@ -198,4 +199,54 @@ describe('admin route links', () => {
       expect(router.match(logs).params).toEqual({ nodeId, source: 'live' })
     },
   )
+})
+
+describe('hilosRefusalCrumbLinks', () => {
+  it('links ancestors without the refused params and keeps the requested page text', () => {
+    const router = createAppPageRouter({ main: { path: '/', admin: false } })
+
+    expect(
+      hilosRefusalCrumbLinks(
+        [
+          { page: HilosPages.DASHBOARD, label: 'Hilos' },
+          { page: HilosPages.USERS, label: 'Users' },
+          { page: HilosPages.USER, label: 'User' },
+        ],
+        router.path,
+      ),
+    ).toStrictEqual([
+      { page: HilosPages.DASHBOARD, label: 'Hilos', to: '/hilos' },
+      { page: HilosPages.USERS, label: 'Users', to: '/hilos/users' },
+      { page: HilosPages.USER, label: 'User' },
+    ])
+    expect(
+      hilosRefusalCrumbLinks(
+        [
+          { page: HilosPages.DASHBOARD, label: 'Hilos' },
+          { page: HilosPages.ROLES, label: 'Roles' },
+        ],
+        router.path,
+      ),
+    ).toStrictEqual([
+      { page: HilosPages.DASHBOARD, label: 'Hilos', to: '/hilos' },
+      { page: HilosPages.ROLES, label: 'Roles' },
+    ])
+  })
+
+  it('keeps an unresolvable ancestor as text and draws no trail without a link', () => {
+    const router = createAppPageRouter({ main: { path: '/', admin: false } })
+    const workers = [
+      { page: HilosPages.DAEMON, label: 'Daemon' },
+      { page: HilosPages.DAEMON_NODE, label: 'Node' },
+      { page: HilosPages.DAEMON_WORKERS, label: 'Workers' },
+    ]
+
+    expect(hilosRefusalCrumbLinks(workers, router.path)).toStrictEqual([
+      { page: HilosPages.DAEMON, label: 'Daemon', to: '/hilos/daemon' },
+      { page: HilosPages.DAEMON_NODE, label: 'Node' },
+      { page: HilosPages.DAEMON_WORKERS, label: 'Workers' },
+    ])
+    expect(hilosRefusalCrumbLinks(workers, () => undefined)).toStrictEqual([])
+    expect(hilosRefusalCrumbLinks([], router.path)).toStrictEqual([])
+  })
 })

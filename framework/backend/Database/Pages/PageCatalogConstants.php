@@ -51,7 +51,7 @@ final class PageCatalogConstants
     /** @var string Wire: the subscribing page's own lead */
     public const string WIRE_PAGE_LEAD = 'pageLead';
 
-    /** @var string Wire: breadcrumb chain, root first, ending at the adopted owner or the legacy subscribing page */
+    /** @var string Wire: breadcrumb chain, root first, ending at the adopted owner, the legacy subscribing page or a refused page */
     public const string WIRE_PAGE_BREADCRUMB = 'pageBreadcrumb';
 
     /** @var string Wire: the subscribing page's own children, in catalog order; empty on a leaf */
