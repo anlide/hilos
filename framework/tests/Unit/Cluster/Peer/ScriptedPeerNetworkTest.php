@@ -12,6 +12,8 @@ use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
@@ -85,7 +87,9 @@ final class ScriptedPeerNetworkTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
         $announce = new PeerAnnounceDTO(new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
-        $pipe->dialerEnd()->write(str_repeat(new PeerPongDTO()->toJson() . "\n", 192) . $announce->toJson() . "\n");
+        $next = $this->network->server('b')->sessionClaimFor('a')->receivedThrough + 1;
+        $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($next, 0, $announce->toJson()));
+        $pipe->dialerEnd()->write(str_repeat(new PeerPongDTO()->toJson() . "\n", 192) . $line . "\n");
         $this->network->within('b', $this->network->server('b')->onTick(...));
         $pipe->cut();
         $this->network->run();
@@ -105,7 +109,10 @@ final class ScriptedPeerNetworkTest extends TestCase
         $this->network->run();
         $before = count($this->network->journal());
         $announce = new PeerAnnounceDTO(new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
-        $pipe->dialerEnd()->write($announce->toJson() . "\n" . '{"type":"peer_announce"}' . "\n");
+        $next = $this->network->server('b')->sessionClaimFor('a')->receivedThrough + 1;
+        $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($next, 0, $announce->toJson()));
+        $missingNode = PeerSessionWire::line(PeerSessionEnvelope::numbered($next + 1, 0, '{"type":"peer_announce"}'));
+        $pipe->dialerEnd()->write($line . "\n" . $missingNode . "\n");
         $this->network->run();
 
         self::assertContains('c', $this->network->within('b', static fn () => array_column(Hilos::$cluster->registry()->snapshot(), 'nodeId')));

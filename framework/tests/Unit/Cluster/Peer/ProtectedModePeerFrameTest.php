@@ -26,8 +26,11 @@ use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementId;
@@ -250,17 +253,17 @@ final class ProtectedModePeerFrameTest extends TestCase
             $old = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
             $this->protectedModePeerFrames($old);
             $warm = new PeerPlacementQueryDTO('warm', 8);
-            socket_write($old[1], $warm->toJson() . "\n");
+            socket_write($old[1], $this->peerSession->lines($old[0], $warm));
             $old[0]->read();
             self::assertEquals([new PeerPlacementReportDTO([], queryId: $warm->queryId)], $this->protectedModePeerFrames($old));
 
             $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
             $first = new PeerPlacementQueryDTO('first', 8);
             $second = new PeerPlacementQueryDTO('second', 8);
-            socket_write($old[1], $stop->toJson() . "\n" . $first->toJson() . "\n" . $second->toJson() . "\n");
+            socket_write($old[1], $this->peerSession->lines($old[0], $stop, $first, $second));
             $old[0]->read();
             self::assertNotNull($finish);
-            self::assertSame([], $this->protectedModePeerFrames($old));
+            self::assertEquals([new PeerSessionAckDTO(4)], $this->protectedModePeerFrames($old));
 
             $finish();
             self::assertEquals([$stop->stoppedStatus()], $this->protectedModePeerFrames($old));
@@ -293,14 +296,14 @@ final class ProtectedModePeerFrameTest extends TestCase
         );
         Hilos::$cluster->registerRtClaimSink($sink);
         $first = $this->protectedModePeerLink($server, 'source', NodeRole::Slave);
-        $report = (new PeerRtClaimsDTO('source', []))->toJson() . "\n";
-        socket_write($first[1], $report);
+        $report = new PeerRtClaimsDTO('source', []);
+        socket_write($first[1], $this->peerSession->lines($first[0], $report));
         $first[0]->read();
         self::assertTrue($reports[0]());
 
         $this->dropProtectedModePeer($server, $first[0]);
         $rejoined = $this->protectedModePeerLink($server, 'source', NodeRole::Slave);
-        socket_write($rejoined[1], $report);
+        socket_write($rejoined[1], $this->peerSession->lines($rejoined[0], $report));
         $rejoined[0]->read();
         self::assertFalse($reports[0]());
         self::assertTrue($reports[1]());
@@ -313,7 +316,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertCount(1, $fresh);
         socket_write($rejoined[1], (new PeerDrainDTO())->toJson() . "\n");
         $rejoined[0]->read();
-        socket_write($replacement[1], $report);
+        socket_write($replacement[1], $this->peerSession->lines($replacement[0], $report));
         $replacement[0]->read();
         self::assertFalse($reports[1]());
         self::assertTrue($reports[2]());
@@ -337,26 +340,25 @@ final class ProtectedModePeerFrameTest extends TestCase
         $new = $this->protectedModePeerLink($server, 'successor', NodeRole::Master);
         $first = new PlacementId('previous', 1, 1);
         $second = new PlacementId('successor', 2, 1);
-        socket_write($old[1], new PeerPlaceAgentDTO('render', '9', $first)->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlaceAgentDTO('render', '9', $first)));
         $old[0]->read();
         self::assertTrue($first->equals($placement->localPlacementId('render:9')));
         $oldStop = new PeerStopAgentDTO('render', '9', 1, 'old-stop', $first);
-        socket_write($old[1], $oldStop->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], $oldStop));
         $old[0]->read();
 
-        socket_write($new[1], new PeerPlaceAgentDTO('render', '9', $second)->toJson() . "\n");
+        socket_write($new[1], $this->peerSession->lines($new[0], new PeerPlaceAgentDTO('render', '9', $second)));
         $new[0]->read();
         $placement->beginLocalPlacementRecovery('render:9', $second);
         $recovery = $placement->placementRecovery('render:9');
         self::assertNotNull($recovery);
         $stop = new PeerStopAgentDTO('render', '9', 2, 'new-stop', $second);
-        $commands = $refused->toJson() . "\n" . $stop->toJson() . "\n";
-        socket_write($old[1], $commands);
+        socket_write($old[1], $this->peerSession->lines($old[0], $refused, $stop));
         $old[0]->read();
         self::assertTrue($second->equals($placement->localPlacementId('render:9')));
         self::assertFalse($recovery->canceled);
 
-        socket_write($new[1], $commands);
+        socket_write($new[1], $this->peerSession->lines($new[0], $refused, $stop));
         $new[0]->read();
         self::assertNull($placement->localPlacementId('render:9'));
         self::assertTrue($recovery->canceled);
@@ -390,8 +392,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $order = new PlacementId('leader', 7, 1);
         $other = new PlacementId('leader', 7, 2);
-        socket_write($peer[1], new PeerPlaceAgentDTO('render', '9', $order)->toJson() . "\n"
-            . new PeerPlaceAgentDTO('render', '10', $other)->toJson() . "\n");
+        socket_write($peer[1], $this->peerSession->lines($peer[0],
+            new PeerPlaceAgentDTO('render', '9', $order), new PeerPlaceAgentDTO('render', '10', $other)));
         $peer[0]->read();
         $placement->requirePlacement('lookup', null);
         $oldAsk = $mesh->sent[array_key_last($mesh->sent)][1];
@@ -407,7 +409,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         }
         $source = $oldLink ?? $peer;
-        socket_write($source[1], $oldRefusal->toJson() . "\n" . $oldStop->toJson() . "\n" . $oldVerdict->toJson() . "\n");
+        socket_write($source[1], $this->peerSession->lines($source[0], $oldRefusal, $oldStop, $oldVerdict));
         $source[0]->read();
         self::assertTrue($order->equals($placement->localPlacementId('render:9')));
         $address = new ReflectionMethod($placement, 'hostingNode');
@@ -420,7 +422,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $refusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 8);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'current-stop', $order);
         $verdict = PeerPlacementVerdictDTO::placed('lookup', null, 'current-host')->forRequest($ask);
-        socket_write($peer[1], $refusal->toJson() . "\n" . $stop->toJson() . "\n" . $verdict->toJson() . "\n");
+        socket_write($peer[1], $this->peerSession->lines($peer[0], $refusal, $stop, $verdict));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:9'));
         self::assertSame('current-host', $address->invoke($placement, 'lookup'));
@@ -429,8 +431,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $term = 8;
 
         $stop = new PeerStopAgentDTO('render', '10', 8, 'after-query', $other);
-        socket_write($peer[1], new PeerPlacementQueryDTO('takeover', 8)->toJson() . "\n"
-            . $refusal->toJson() . "\n" . $stop->toJson() . "\n");
+        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $refusal, $stop));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:10'));
     }
@@ -559,7 +560,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $port->expects($this->never())->method('onSync');
         $server->registerProtectedMode($port);
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        socket_write($leader[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
         $leader[0]->read();
         $this->protectedModePeerFrames($leader);
         $before = Hilos::$rt->hilosProtectedModeRuntime->toArray();
@@ -580,7 +581,8 @@ final class ProtectedModePeerFrameTest extends TestCase
             }
             $this->fail('An impossible direct window must be refused at the DTO boundary');
         } catch (PeerTransportException) {
-            socket_write($leader[1], $wire . "\n");
+            $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(2, 0, $wire));
+            socket_write($leader[1], $line . "\n");
             $leader[0]->read();
             $this->assertTrue($leader[0]->shouldClose(), 'The authenticated transport refuses the malformed snapshot before dispatch');
             $this->assertSame($before, Hilos::$rt->hilosProtectedModeRuntime->toArray());
@@ -658,14 +660,14 @@ final class ProtectedModePeerFrameTest extends TestCase
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $slave = $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
         $candidate = $this->protectedModePeerLink($server, 'candidate', NodeRole::Master, ready: false);
-        socket_write($leader[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
         $leader[0]->read();
         $port = $this->createMock(ProtectedModeCoordinator::class);
         $port->expects($this->once())->method('onSync')->with('leader', $this->isInstanceOf(PeerProtectedModeSyncDTO::class));
         $server->registerProtectedMode($port);
         $frame = new PeerProtectedModeSyncDTO('sync', ProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []);
         foreach ([$old, $slave, $leader] as [$link, $far]) {
-            socket_write($far, $frame->toJson() . "\n");
+            socket_write($far, $this->peerSession->lines($link, $frame));
             $link->read();
         }
         $server->onProtectedModeSyncReceived($candidate[0], $frame);
@@ -716,7 +718,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $nextFrame = new PeerProtectedModeSyncDTO('new-sync', ProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []);
         $server->sendProtectedModeSync('slave', $nextFrame);
         $server->onProtectedModeSyncedReceived($replacement[0], $ack);
-        socket_write($replacement[1], new PeerProtectedModeSyncedDTO('new-sync', $ack->phase)->toJson() . "\n");
+        socket_write($replacement[1], $this->peerSession->lines($replacement[0], new PeerProtectedModeSyncedDTO('new-sync', $ack->phase)));
         $replacement[0]->read();
     }
 

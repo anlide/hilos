@@ -81,8 +81,11 @@ final class PeerServerRtHandOverTest extends TestCase
     /** @var list<Socket> Both ends of the pair the ordering cases read their frames back from */
     private array $pair = [];
 
+    private PeerTestSession $peerSession;
+
     protected function setUp(): void
     {
+        $this->peerSession = new PeerTestSession();
         $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
         $this->previousCluster = Hilos::$cluster;
 
@@ -873,7 +876,7 @@ final class PeerServerRtHandOverTest extends TestCase
      */
     private function feed(PeerLink $link, Socket $far, PeerDTO $frame): void
     {
-        socket_write($far, $frame->toJson() . "\n");
+        socket_write($far, $this->peerSession->lines($link, $frame));
         $link->read();
     }
 

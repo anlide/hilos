@@ -15,7 +15,6 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\ClientInterface;
-use Throwable;
 
 /** A peer server and the process-local state it reads while the network gives it a turn. */
 final class ScriptedPeerNode implements ClientSocketDetacher
@@ -142,7 +141,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         foreach ($this->connections as [$pipe]) {
             $pipe->vanish($this->id);
         }
-        $this->dropClients();
+        $this->server->stop();
     }
 
     /** Cut every connection before dropping the local ends of this incarnation. */
@@ -151,22 +150,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         foreach ($this->connections as [$pipe]) {
             $pipe->cut();
         }
-        $this->dropClients();
+        $this->server->stop();
     }
 
-    /** Drop every local link before propagating the first departure failure. */
-    private function dropClients(): void
-    {
-        $failure = null;
-        foreach ($this->server->getClients() as $link) {
-            try {
-                $this->server->dropClient($link);
-            } catch (Throwable $raised) {
-                $failure ??= $raised;
-            }
-        }
-        if ($failure !== null) {
-            throw $failure;
-        }
-    }
 }

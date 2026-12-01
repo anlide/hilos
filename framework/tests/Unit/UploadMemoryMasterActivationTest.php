@@ -9,6 +9,9 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerPipe;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReserveDTO;
@@ -62,10 +65,8 @@ use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use ReflectionClass;
 use ReflectionMethod;
 use ReflectionProperty;
-use SplQueue;
 
 /** Actual daemon drain, agent-start hold and WorkerServer delivery share one production ledger. */
 final class UploadMemoryMasterActivationTest extends TestCase
@@ -556,11 +557,10 @@ final class UploadMemoryMasterActivationTest extends TestCase
         $this->declare('browser', 'file', 5);
         $this->manager->drain();
         $this->manager->workers->worker->receive(new WorkerUploadSettingsDTO(8));
-        $server = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
-        new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue($server, NodeIdentity::of('A', 'Node A', NodeRole::Master, []));
-        $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
-        new ReflectionProperty(PeerLink::class, 'outboundSegments')->setValue($link, new SplQueue());
-        new ReflectionProperty(PeerLink::class, 'stagedOutbound')->setValue($link, new SplQueue());
+        $identity = NodeIdentity::of('A', 'Node A', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $end = new ScriptedPeerPipe('A', 'B')->dialerEnd();
+        $link = new PeerLink($end, $server, $identity, false, $end);
         $link->activate(NodeIdentity::of('B', 'Node B', NodeRole::Master, []));
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
         new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);

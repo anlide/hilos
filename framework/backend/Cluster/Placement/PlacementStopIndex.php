@@ -1,0 +1,117 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Placement;
+
+use Hilos\BaseDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+
+/** One host's eligible Stop orders, in the insertion order of the leader's obligations. */
+final class PlacementStopIndex
+{
+    private ?PeerPayloadSpan $orders = null;
+    /** Original ordinals at the corresponding dense payload positions. */
+    private ?PeerPayloadSpan $ordinals = null;
+    private int $invalid = 0;
+    /** @var array<int, ?string> Latest unpublished edit at each ordinal */
+    private array $pending = [];
+
+    /** @param PeerCleanup $cleanup Master that owns retired snapshots */
+    public function __construct(private readonly PeerCleanup $cleanup)
+    {
+    }
+
+    /**
+     * @param int $ordinal Stable order of this obligation in placement
+     * @param ?string $order Eligible packed Stop, or null when the obligation no longer qualifies
+     * @return bool Whether this host needs a new cleanup ticket
+     */
+    public function update(int $ordinal, ?string $order): bool
+    {
+        $wake = $this->pending === [];
+        $this->pending[$ordinal] = $order;
+        return $wake;
+    }
+
+    /** @return bool Whether this snapshot covers every change to this host */
+    public function isCurrent(): bool
+    {
+        return $this->pending === [];
+    }
+
+    /** Reconcile exactly one ordinal, keeping the previous version available to its readers. */
+    public function advance(): void
+    {
+        $ordinal = array_key_last($this->pending);
+        $order = array_pop($this->pending);
+        $low = 0;
+        $high = $this->ordinals?->frames ?? 0;
+        while ($low < $high) {
+            $middle = $low + intdiv($high - $low, 2);
+            if ((int)$this->ordinals->payload($middle) < $ordinal) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
+            }
+        }
+        $present = $low < ($this->ordinals?->frames ?? 0) && (int)$this->ordinals->payload($low) === $ordinal;
+        $previous = $present ? $this->orders->payload($low) : null;
+        if ($previous === $order) {
+            return;
+        }
+        $this->invalid += (int)($order === BaseDTO::JSON_ENCODING_FAILURE) - (int)($previous === BaseDTO::JSON_ENCODING_FAILURE);
+        $this->orders = self::replace($this->orders, $low, $present, $order);
+        if (!$present || $order === null) {
+            $this->ordinals = self::replace($this->ordinals, $low, $present, $order === null ? null : (string)$ordinal);
+        }
+    }
+
+    /**
+     * @param ?PeerPayloadSpan $span Positions before the edit
+     * @param int $index Insertion or replacement position
+     * @param bool $present Whether to remove the previous slot
+     * @param ?string $value Replacement slot, absent for a removal
+     * @return ?PeerPayloadSpan Updated sequence sharing untouched subtrees with older snapshots
+     */
+    private static function replace(?PeerPayloadSpan $span, int $index, bool $present, ?string $value): ?PeerPayloadSpan
+    {
+        [$before, $after] = $span?->split($index) ?? [null, null];
+        if ($present) {
+            [, $after] = $after->split(1);
+        }
+        if ($value !== null) {
+            $before = PeerPayloadSpan::join($before, PeerPayloadSpan::single($value));
+        }
+        return PeerPayloadSpan::join($before, $after);
+    }
+
+    /** @return bool Whether the host has any eligible orders */
+    public function isEmpty(): bool
+    {
+        return $this->orders === null;
+    }
+
+    /** @param PeerPlacementPrefix $prefix Authority announcement to precede this snapshot */
+    public function appendTo(PeerPlacementPrefix $prefix): void
+    {
+        $prefix->appendSpan($this->orders, $this->invalid === 0);
+    }
+
+    /** Leadership can retire all obligations before the next ready turn. */
+    public function __destruct()
+    {
+        $this->cleanup->retire($this->orders);
+        $this->cleanup->retire($this->ordinals);
+        if ($this->pending !== []) {
+            $pending = $this->pending;
+            $this->pending = [];
+            $this->cleanup->discard(static function () use (&$pending): bool {
+                array_pop($pending);
+                return $pending !== [];
+            });
+        }
+    }
+}

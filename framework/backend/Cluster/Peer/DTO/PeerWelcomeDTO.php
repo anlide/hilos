@@ -33,4 +33,10 @@ final class PeerWelcomeDTO extends PeerHandshakeDTO
     {
         return new PeerFrameDelivery(DeliveryClass::Unguaranteed, PeerLane::Control, afterWrites: false, orderGroups: []);
     }
+
+    /** @inheritDoc */
+    protected static function sessionRequired(): bool
+    {
+        return true;
+    }
 }

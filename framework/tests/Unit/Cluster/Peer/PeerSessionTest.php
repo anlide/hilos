@@ -6,14 +6,23 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Placement\PlacementStopIndex;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionCounters;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionLeftover;
+use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\LogicException;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use WeakReference;
 
 /** Drives both session owners one read pass at a time over replaceable pipe connections. */
 final class PeerSessionTest extends TestCase
@@ -24,8 +33,8 @@ final class PeerSessionTest extends TestCase
     private array $atA = [];
     /** @var list<string> Payloads accepted by B's owner */
     private array $atB = [];
-    /** @var ?list<PeerSessionLeftover> Outstanding payloads reported when A ends */
-    private ?array $leftover = null;
+    /** Frozen outstanding payloads reported when A ends. */
+    private ?PeerSessionRemainder $leftover = null;
 
     protected function setUp(): void
     {
@@ -150,7 +159,7 @@ final class PeerSessionTest extends TestCase
         self::assertSame(['one', 'two'], $this->atB);
     }
 
-    /** Receipts release capacity. The first byte over the limit ends A before the writer receives that payload. */
+    /** Both budgets can be exactly full. One further byte returns the entire outstanding suffix once. */
     public function testResendBufferOverflowReturnsOnlyOutstandingPayloadsAndEndsTheSession(): void
     {
         $this->a = $this->sender(5);
@@ -164,22 +173,37 @@ final class PeerSessionTest extends TestCase
         self::assertNull($this->a->endReason());
         self::assertSame([[2, 0, 'two'], [3, 0, 'é']], $this->readPass($pipe->acceptorEnd(), $this->b));
 
+        $this->a->send('later');
+        self::assertNull($this->a->endReason());
+        self::assertSame(3, $this->a->writtenThrough());
+        $this->assertTransportRefusal(fn () => $this->a->receive(PeerSessionEnvelope::acknowledgement(4)));
         $this->a->send('!');
         self::assertSame(PeerSessionEndReason::ResendBufferFull, $this->a->endReason());
         self::assertEquals([
             new PeerSessionLeftover(2, 'two', true),
             new PeerSessionLeftover(3, 'é', true),
-            new PeerSessionLeftover(4, '!', false),
-        ], $this->leftover);
+            new PeerSessionLeftover(4, 'later', false),
+            new PeerSessionLeftover(5, '!', false),
+        ], $this->leftover->take());
         $this->a->receive(PeerSessionEnvelope::numbered(1, 4, 'late'));
-        $this->a->attach($this->writer($pipe->dialerEnd()), 4);
+        $this->a->attach($this->writer($pipe->dialerEnd()), 4, self::fail(...));
         $this->a->flushAcknowledgement();
         $this->a->detach();
         self::assertSame([], $this->readPass($pipe->acceptorEnd(), $this->b));
         self::assertSame([], $this->atA);
-        self::assertEquals(new PeerSessionCounters(4, 1, 0, 0), $this->a->counters());
+        self::assertEquals(new PeerSessionCounters(5, 1, 0, 0), $this->a->counters());
         $this->expectException(LogicException::class);
         $this->a->send('after end');
+    }
+
+    public function testOversizedPayloadCannotWaitForAnEmptyWindow(): void
+    {
+        $this->a = $this->sender(4);
+        $this->connect();
+        $this->a->send('large');
+        self::assertSame(PeerSessionEndReason::ResendBufferFull, $this->a->endReason());
+        self::assertSame(0, $this->a->writtenThrough());
+        self::assertEquals([new PeerSessionLeftover(1, 'large', false)], $this->leftover->take());
     }
 
     /** The old writer's position survives a cut, alongside queued payloads that never reached a writer. */
@@ -192,14 +216,412 @@ final class PeerSessionTest extends TestCase
         $this->a->detach();
         $this->b->detach();
         $this->a->send('two');
+        $this->a->send('waited');
+        self::assertNull($this->a->endReason());
         $this->a->send('x');
 
         self::assertSame(PeerSessionEndReason::ResendBufferFull, $this->a->endReason());
         self::assertEquals([
             new PeerSessionLeftover(1, 'one', true),
             new PeerSessionLeftover(2, 'two', false),
-            new PeerSessionLeftover(3, 'x', false),
-        ], $this->leftover);
+            new PeerSessionLeftover(3, 'waited', false),
+            new PeerSessionLeftover(4, 'x', false),
+        ], $this->leftover->take());
+    }
+
+    /** Only a contiguous prefix fits, whether capacity returns through attach or an ordinary receipt. */
+    public function testWaitingHeadKeepsItsTurnAcrossCutsAndReceipts(): void
+    {
+        $this->a = $this->sender(6);
+        $first = $this->connect();
+        foreach (['ab', 'cde', 'fgh', 'i', 'jk'] as $payload) {
+            $this->a->send($payload);
+        }
+        self::assertSame([[1, 0, 'ab'], [2, 0, 'cde']], $this->readPass($first->acceptorEnd(), $this->b));
+        self::assertSame(2, $this->a->writtenThrough());
+        $first->cut();
+        $this->a->detach();
+        $second = $this->connect(0);
+        self::assertSame([[1, 0, 'ab'], [2, 0, 'cde']], $this->readPass($second->acceptorEnd(), $this->b));
+        $second->cut();
+        $this->a->detach();
+
+        $third = $this->connect(1);
+        self::assertSame([[2, 0, 'cde'], [3, 0, 'fgh']], $this->readPass($third->acceptorEnd(), $this->b));
+        $this->a->receive(PeerSessionEnvelope::acknowledgement(2));
+        self::assertSame([[4, 0, 'i'], [5, 0, 'jk']], $this->readPass($third->acceptorEnd(), $this->b));
+        $this->readPass($third->dialerEnd(), $this->a);
+        self::assertEquals(new PeerSessionCounters(5, 5, 3, 0), $this->a->counters());
+        self::assertSame(['ab', 'cde', 'fgh', 'i', 'jk'], $this->atB);
+    }
+
+    /** A numbered receipt admits the waiting payload and carries the reverse receipt in that write. */
+    public function testWaitingPayloadAcknowledgesTheReplyThatFreedItsWindow(): void
+    {
+        $this->a = $this->sender(5);
+        $this->b = new PeerSession(function (string $payload): void {
+            $this->b->send($payload);
+        }, $this->unexpectedEnd(...));
+        $pipe = $this->connect();
+        $this->a->send('first');
+        $this->a->send('later');
+        self::assertSame([[1, 0, 'first']], $this->readPass($pipe->acceptorEnd(), $this->b));
+        self::assertSame([[1, 1, 'first']], $this->readPass($pipe->dialerEnd(), $this->a));
+        self::assertSame([[2, 1, 'later']], $this->readPass($pipe->acceptorEnd(), $this->b));
+    }
+
+    /** A new start returns the outstanding suffix once, even when the owner calls end again from its callback. */
+    public function testNewStartReportsOutstandingPayloadsOnceAndClosesTheSession(): void
+    {
+        $this->a = new PeerSession(
+            self::fail(...),
+            function (PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void {
+                self::assertSame(PeerSessionEndReason::NewStart, $reason);
+                self::assertSame($reason, $this->a->endReason());
+                self::assertNull($this->leftover);
+                $this->leftover = $leftover;
+                $this->a->end(PeerSessionEndReason::PeerEnded);
+            },
+            resendLimitBytes: strlen('acknowledged'),
+        );
+        $this->connect();
+        $this->a->send('acknowledged');
+        $this->a->receive(PeerSessionEnvelope::acknowledgement(1));
+        $this->a->send('written');
+        $this->a->send('queued');
+        self::assertSame(2, $this->a->writtenThrough());
+
+        $this->a->end(PeerSessionEndReason::NewStart);
+        $this->a->end(PeerSessionEndReason::Silence);
+        self::assertSame(PeerSessionEndReason::NewStart, $this->a->endReason());
+        self::assertEquals([
+            new PeerSessionLeftover(2, 'written', true),
+            new PeerSessionLeftover(3, 'queued', false),
+        ], $this->leftover->take());
+        self::assertSame([null, 0, 0, null], Closure::bind(
+            fn (): array => [$this->outstanding, $this->resendBytes, $this->waitingBytes, $this->write],
+            $this->a,
+            PeerSession::class,
+        )());
+        $this->expectException(LogicException::class);
+        $this->a->send('after end');
+    }
+
+    /** An ended window has an immediate count and gives its owner one ordered portion per read. */
+    public function testEndedWindowCanBeReadInPortions(): void
+    {
+        $remainder = null;
+        $session = new PeerSession(self::fail(...), static function (PeerSessionEndReason $reason, $leftover) use (&$remainder): void {
+            $remainder = $leftover;
+        });
+        $session->send('acknowledged');
+        $session->attach(self::fail(...), 0, static fn (PeerSession $writer) => $writer->takeNext(1, 0));
+        $session->receive(PeerSessionEnvelope::acknowledgement(1));
+        $session->detach();
+        foreach (['first', 'second', 'third'] as $payload) {
+            $session->send($payload);
+        }
+        $session->end(PeerSessionEndReason::Silence);
+        self::assertCount(3, $remainder);
+        self::assertIsObject($remainder);
+        self::assertEquals([new PeerSessionLeftover(2, 'first', false), new PeerSessionLeftover(3, 'second', false)], $remainder->take(2));
+        self::assertEquals([new PeerSessionLeftover(4, 'third', false)], $remainder->take(2));
+        self::assertSame([], $remainder->take(2));
+        self::assertCount(3, $remainder);
+    }
+
+    /** One receipt frees both logical windows before the neighboring ready callback runs. */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReceiptReservesTheWholeWaitingPrefixBeforeRetiredBlocksAreReleased(bool $attach): void
+    {
+        $frames = PeerPayloadSpan::BLOCK_FRAMES * (PeerCleanup::STEPS_PER_TURN + 2);
+        $cleanup = new PeerCleanup();
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        $offers = [];
+        $session = new PeerSession(function () use (&$session): void {
+            $session->send('!');
+        }, self::fail(...), $frames, $cleanup);
+        $offer = static function (PeerSession $writer, int $first, int $last, int $bytes) use (&$offers): void {
+            $offers[] = [$first, $last, $bytes];
+        };
+        $session->attach(self::fail(...), 0, $offer);
+        for ($i = 0; $i < $frames; ++$i) {
+            $session->send('x');
+            $session->takeNext($frames, 0);
+        }
+        for ($i = 0; $i < $frames; ++$i) {
+            $session->send('y');
+        }
+        if ($attach) {
+            $session->detach();
+        }
+        $offers = [];
+        $loop->createReadyWork(static function () use ($attach, $frames, $offer, $session): void {
+            if ($attach) {
+                $session->attach(self::fail(...), $frames, $offer);
+                $session->send('!');
+            } else {
+                $session->receive(PeerSessionEnvelope::numbered(1, $frames, 'reply'));
+            }
+        })->markReady();
+        $loop->createReadyWork(static function () use ($session, $frames, $cleanup, &$offers): void {
+            self::assertSame($frames, $session->counters()->acknowledged);
+            self::assertSame($frames, $session->writtenThrough());
+            self::assertSame($frames * 2 + 1, $session->counters()->sent);
+            self::assertSame([[$frames + 1, $frames * 2, $frames]], $offers);
+            self::assertTrue($cleanup->hasPending());
+            self::assertNull($session->endReason());
+        })->markReady();
+        try {
+            $loop->tick();
+            $loop->tick();
+            self::assertTrue($cleanup->hasPending(), 'A single release portion cannot dispose of this window');
+            for ($turn = 0; $turn < $frames && $loop->hasReadyWork(); ++$turn) {
+                $loop->tick();
+            }
+            self::assertFalse($cleanup->hasPending());
+            self::assertSame('y', $session->takeNext($frames * 2, $session->receivedThrough())->payload);
+        } finally {
+            $loop->close();
+        }
+    }
+
+    public function testSharingTheReadyStopIndexDoesNotSpendAnotherSessionsReleaseAllowance(): void
+    {
+        $cleanup = new PeerCleanup();
+        $size = intdiv(PeerSession::RESEND_LIMIT_BYTES, 2 * PeerCleanup::STEPS_PER_TURN);
+        $rows = PeerPayloadSpan::BLOCK_FRAMES;
+        $empty = new PeerStopAgentDTO('reader', '1', 1, '');
+        $stop = (new PeerStopAgentDTO('reader', '1', 1, str_repeat('x', intdiv($size, $rows) - strlen($empty->toJson()))))->toJson();
+        $packed = array_fill(0, $rows, $stop);
+        $writer = static function (PeerSession $session, int $first, int $last): void {
+            while ($session->takeNext($last, 0) !== null) {
+            }
+        };
+        $leaves = [];
+        $sessions = [];
+        for ($peer = 0; $peer < 2; ++$peer) {
+            $session = new PeerSession(self::fail(...), self::fail(...), cleanup: $cleanup);
+            $session->attach(self::fail(...), 0, $writer);
+            for ($i = 0; $i < intdiv(PeerSession::RESEND_LIMIT_BYTES, $size); ++$i) {
+                $leaf = PeerPayloadSpan::block($packed, $size);
+                $leaves[] = WeakReference::create($leaf);
+                $session->sendSpan($leaf);
+            }
+            $sessions[] = $session;
+        }
+        unset($leaf);
+        $index = new PlacementStopIndex($cleanup);
+        $empty = new PeerStopAgentDTO('reader', '2', 1, '');
+        $order = (new PeerStopAgentDTO('reader', '2', 1, str_repeat('y', $size - strlen($empty->toJson()))))->toJson();
+        for ($i = 0; $i < intdiv(PeerSession::RESEND_LIMIT_BYTES, $size); ++$i) {
+            $index->update($i, $order);
+            $index->advance();
+        }
+        $loop = new EventLoop();
+        $prefix = new PeerPlacementPrefix($cleanup);
+        try {
+            $cleanup->bind($loop);
+            $loop->createReadyWork(static function () use ($sessions, $index, $prefix, $stop): void {
+                foreach ($sessions as $session) {
+                    $session->receive(PeerSessionEnvelope::acknowledgement($session->writtenThrough()));
+                    self::assertSame($session->counters()->sent, $session->counters()->acknowledged);
+                }
+                $index->appendTo($prefix);
+                for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
+                    $prefix->append($stop);
+                }
+            })->markReady();
+            $live = null;
+            $loop->createReadyWork(static function () use ($leaves, &$live): void {
+                $live = count(array_filter($leaves, static fn (WeakReference $leaf) => $leaf->get() !== null));
+            })->markReady();
+            $loop->tick();
+            self::assertSame(count($leaves), $live, 'Sharing the index allocated no new window of payload');
+        } finally {
+            $cleanup->bind(null);
+            $loop->close();
+        }
+    }
+
+    public function testReuseInsideACleanupStepKeepsCreditForLaterSends(): void
+    {
+        $cleanup = new PeerCleanup();
+        $session = new PeerSession(self::fail(...), self::fail(...), PeerCleanup::STEPS_PER_TURN, $cleanup);
+        $session->attach(self::fail(...), 0, static fn (PeerSession $writer, int $first) => $writer->takeNext($first, 0));
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        try {
+            $leaves = [];
+            foreach (['left', 'next'] as $payload) {
+                $leaf = PeerPayloadSpan::single($payload);
+                $leaves[] = WeakReference::create($leaf);
+                $cleanup->retire($leaf);
+            }
+            unset($leaf);
+            $cleanup->start(static function () use ($session, $leaves): bool {
+                $session->send('abcdefgh');
+                self::assertNotNull($leaves[0]->get());
+                self::assertNotNull($leaves[1]->get());
+                return false;
+            });
+            $session->send('x');
+            self::assertNull($leaves[0]->get());
+            self::assertNotNull($leaves[1]->get());
+            self::assertTrue($loop->hasReadyWork());
+            $session->send('y');
+            self::assertNull($leaves[1]->get());
+            self::assertFalse($cleanup->hasPending());
+            self::assertFalse($loop->hasReadyWork());
+        } finally {
+            $cleanup->bind(null);
+            $loop->close();
+        }
+    }
+
+    /** Reusing a full large window pays its previous physical debt even behind many small retired leaves. */
+    public function testRepeatedFullWindowRefillsReleaseThePreviousLargeBlock(): void
+    {
+        $limit = PeerPayloadSpan::BLOCK_FRAMES * (PeerCleanup::STEPS_PER_TURN + 2);
+        $cleanup = new PeerCleanup();
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        $session = new PeerSession(self::fail(...), self::fail(...), $limit, $cleanup);
+        $session->attach(self::fail(...), 0, static fn (PeerSession $writer, int $first, int $last) => $writer->takeNext($last, 0));
+        for ($i = 0; $i < $limit; ++$i) {
+            $session->send('x');
+        }
+        $session->receive(PeerSessionEnvelope::acknowledgement($limit));
+        $previous = null;
+        for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
+            if ($i === PeerCleanup::STEPS_PER_TURN) {
+                $loop->tick();
+            }
+            $block = PeerPayloadSpan::single(str_repeat('y', $limit));
+            $current = WeakReference::create($block);
+            $session->sendSpan($block);
+            unset($block);
+            self::assertNull($previous?->get());
+            $session->receive(PeerSessionEnvelope::acknowledgement($session->writtenThrough()));
+            self::assertNotNull($current->get(), 'Physical reclamation follows the logical receipt');
+            $previous = $current;
+        }
+        $cleanup->finish();
+        self::assertNull($previous->get());
+        self::assertFalse($cleanup->hasPending());
+    }
+
+    public function testRefillingAWindowOfIndividuallyAcknowledgedSmallerBlocksBoundsRetainedBytes(): void
+    {
+        $limit = PeerPayloadSpan::BLOCK_FRAMES * PeerCleanup::STEPS_PER_TURN;
+        $bytes = intdiv($limit, PeerCleanup::STEPS_PER_TURN * 2);
+        $cleanup = new PeerCleanup();
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        $session = new PeerSession(self::fail(...), self::fail(...), $limit, $cleanup);
+        $session->attach(self::fail(...), 0, static fn (PeerSession $writer, int $first, int $last) => $writer->takeNext($last, 0));
+        $leaves = [];
+        $portion = PeerCleanup::STEPS_PER_TURN;
+        $window = intdiv($limit, $bytes);
+        // Start with a full window and one portion of reuse before the first ticket gets its turn.
+        foreach ([$window + $portion, $portion, $portion, $portion] as $count) {
+            for ($i = 0; $i < $count; ++$i) {
+                $leaf = PeerPayloadSpan::single(str_repeat('x', $bytes));
+                $leaves[] = WeakReference::create($leaf);
+                $session->sendSpan($leaf);
+                $session->receive(PeerSessionEnvelope::acknowledgement($session->writtenThrough()));
+            }
+            unset($leaf);
+            $remaining = count(array_filter($leaves, static fn ($leaf) => $leaf->get() !== null));
+            self::assertLessThanOrEqual($limit, $remaining * $bytes);
+            $loop->tick();
+        }
+        $cleanup->finish();
+        self::assertNull(end($leaves)->get());
+    }
+
+    public function testAlternatingReceiptsKeepPhysicalDebtWithinOneWindow(): void
+    {
+        $threshold = PeerPayloadSpan::BLOCK_FRAMES;
+        $limit = $threshold * PeerCleanup::STEPS_PER_TURN;
+        $cleanup = new PeerCleanup();
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        $session = new PeerSession(self::fail(...), self::fail(...), $limit, $cleanup);
+        $session->attach(self::fail(...), 0, static fn (PeerSession $owner, int $first) => $owner->takeNext($first, 0));
+        $leaves = [];
+        $portion = PeerCleanup::STEPS_PER_TURN;
+        $retained = static function () use (&$leaves): int {
+            return array_sum(array_map(static fn ($ref) => $ref->get()?->bytes ?? 0, $leaves));
+        };
+        for ($i = 0; $i < $portion * 8; ++$i) {
+            if ($i >= $portion * 2 && $i % $portion === 0) {
+                self::assertLessThanOrEqual($limit + $threshold, $retained());
+                $loop->tick();
+            }
+            $size = $i % 2 === 0 ? $threshold : intdiv($threshold, 2);
+            $leaf = PeerPayloadSpan::single(str_repeat('x', $size));
+            $leaves[] = WeakReference::create($leaf);
+            $session->sendSpan($leaf);
+            $session->receive(PeerSessionEnvelope::acknowledgement($i + 1));
+        }
+        unset($leaf);
+        self::assertLessThanOrEqual($limit + $threshold, $retained());
+        self::assertSame(count($leaves), $session->counters()->acknowledged);
+        self::assertSame(count($leaves), $session->writtenThrough());
+        $live = static fn () => count(array_filter($leaves, static fn ($ref) => $ref->get() !== null));
+        $before = $live();
+        $loop->tick();
+        self::assertLessThanOrEqual(PeerCleanup::STEPS_PER_TURN, $before - $live());
+        $cleanup->finish();
+        self::assertSame(0, $live());
+    }
+
+    /** @param string $writer How the writer returns after taking its admitted position */
+    #[TestWith(['normal'])]
+    #[TestWith(['throw'])]
+    #[TestWith(['both throw'])]
+    #[TestWith(['end'])]
+    public function testRefusedBatchFreezesBothBoundariesAndTheFirstOverflowingPosition(string $writer): void
+    {
+        $endFailure = $writer === 'both throw' ? new RuntimeException('end observer interrupted') : null;
+        $session = $this->sender(4, $endFailure);
+        $this->a = $session;
+        $failure = new RuntimeException('writer interrupted');
+        $session->attach(self::fail(...), 0, static function (PeerSession $owner, int $first) use ($writer, $failure): void {
+            $owner->takeNext($first, 0);
+            if ($first === 3) {
+                if ($writer === 'throw' || $writer === 'both throw') {
+                    throw $failure;
+                }
+                if ($writer === 'end') {
+                    $owner->end(PeerSessionEndReason::PeerEnded);
+                }
+            }
+        });
+        $session->send('ack');
+        $session->receive(PeerSessionEnvelope::acknowledgement(1));
+        $session->send('ok');
+        $batch = PeerPayloadSpan::single('xy');
+        foreach (['ab', 'cd', '!', 'outside'] as $payload) {
+            $batch = PeerPayloadSpan::join($batch, PeerPayloadSpan::single($payload));
+        }
+        $caught = null;
+        try {
+            $session->sendSpan($batch);
+        } catch (RuntimeException $raised) {
+            $caught = $raised;
+        }
+        self::assertSame($writer === 'throw' || $writer === 'both throw' ? $failure : null, $caught);
+        self::assertSame(PeerSessionEndReason::ResendBufferFull, $session->endReason());
+        self::assertSame([1, 3, 6], [$this->leftover->acknowledged, $this->leftover->writtenThrough, $this->leftover->lastSequence]);
+        self::assertCount(5, $this->leftover);
+        self::assertEquals([
+            new PeerSessionLeftover(2, 'ok', true), new PeerSessionLeftover(3, 'xy', true),
+            new PeerSessionLeftover(4, 'ab', false), new PeerSessionLeftover(5, 'cd', false), new PeerSessionLeftover(6, '!', false),
+        ], $this->leftover->take());
     }
 
     /** Neither a skipped incoming sequence nor an impossible receipt can advance or end the session. */
@@ -209,6 +631,12 @@ final class PeerSessionTest extends TestCase
         $this->assertTransportRefusal(fn () => $this->a->receive(PeerSessionEnvelope::numbered(2, 0, 'skips one')));
         $this->assertTransportRefusal(fn () => $this->a->receive(PeerSessionEnvelope::numbered(1, 1, 'premature receipt')));
         $this->assertTransportRefusal(fn () => $this->connect(1));
+        self::assertSame(0, $this->a->receivedThrough());
+        self::assertSame([], $this->atA);
+
+        $this->connect();
+        $this->assertTransportRefusal(fn () => $this->a->receive(PeerSessionEnvelope::numbered(2, 1, 'skips one')));
+        self::assertSame(0, $this->a->counters()->acknowledged);
         self::assertSame(0, $this->a->receivedThrough());
         self::assertSame([], $this->atA);
 
@@ -270,18 +698,22 @@ final class PeerSessionTest extends TestCase
 
     /**
      * @param int $limitBytes Resend capacity for A
+     * @param ?RuntimeException $endFailure Optional observer failure after recording the remainder
      * @return PeerSession Sender whose owner records deliveries and the single end notification
      */
-    private function sender(int $limitBytes): PeerSession
+    private function sender(int $limitBytes, ?RuntimeException $endFailure = null): PeerSession
     {
         return new PeerSession(
             function (string $payload): void {
                 $this->atA[] = $payload;
             },
-            function (PeerSessionEndReason $reason, array $leftover): void {
+            function (PeerSessionEndReason $reason, PeerSessionRemainder $leftover) use ($endFailure): void {
                 self::assertSame($reason, $this->a->endReason());
                 self::assertNull($this->leftover);
                 $this->leftover = $leftover;
+                if ($endFailure !== null) {
+                    throw $endFailure;
+                }
             },
             $limitBytes,
         );
@@ -300,8 +732,15 @@ final class PeerSessionTest extends TestCase
     private function connect(?int $receivedByB = null): ScriptedPeerPipe
     {
         $pipe = new ScriptedPeerPipe('a', 'b');
-        $this->a->attach($this->writer($pipe->dialerEnd()), $receivedByB ?? $this->b->receivedThrough());
-        $this->b->attach($this->writer($pipe->acceptorEnd()), $this->a->receivedThrough());
+        foreach ([[$this->a, $pipe->dialerEnd(), $receivedByB ?? $this->b->receivedThrough()],
+            [$this->b, $pipe->acceptorEnd(), $this->a->receivedThrough()]] as [$session, $end, $cursor]) {
+            $write = $this->writer($end);
+            $session->attach($write, $cursor, static function (PeerSession $owner, int $first, int $last) use ($write): void {
+                while (($next = $owner->takeNext($last, $owner->receivedThrough())) !== null) {
+                    $write($next);
+                }
+            });
+        }
         return $pipe;
     }
 

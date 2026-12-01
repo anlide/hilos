@@ -122,7 +122,7 @@ final class DaemonManagerSignalFacadeTest extends TestCase
         $this->assertSame([], $manager->workerServer?->delivered);
         // Two lines now, since the facade shares the routed walk's door: the door names the node
         // and what failed about it, the facade names the signal it could not deliver.
-        $this->assertStringContainsString('no live link', $this->written());
+        $this->assertStringContainsString('peer queue refused the send', $this->written());
         $this->assertStringContainsString('node node-b', $this->written());
         $this->assertStringContainsString(self::SIGNAL_NAME, $this->written());
     }

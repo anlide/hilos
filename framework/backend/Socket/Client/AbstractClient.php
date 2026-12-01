@@ -182,7 +182,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
         } while (strlen($data) < $this->readBufferSize);
 
         if ($data !== '' && !$this->readingStopped) {
-            $this->readBuffer .= $data;
+            $this->appendReadBytes($data);
             $this->onReadData();
             $this->processReadPortion();
         }
@@ -477,13 +477,25 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
         $this->readyWork?->markReady();
     }
 
+    /** @param string $bytes Application bytes accepted in this read portion */
+    protected function appendReadBytes(string $bytes): void
+    {
+        $this->readBuffer .= $bytes;
+    }
+
+    /** @return bool Whether a released reader can inspect local input */
+    protected function hasBufferedInput(): bool
+    {
+        return $this->readBuffer !== '';
+    }
+
     /**
      * Defer complete input, or one probe after a real unblock, to read().
      * An incomplete/held parser does not call this again until new input or another release.
      */
     protected function continueReadBuffer(): void
     {
-        if ($this->readingStopped || $this->shouldClose || $this->readBuffer === '') {
+        if ($this->readingStopped || $this->shouldClose || !$this->hasBufferedInput()) {
             return;
         }
         $this->readBufferReady = true;

@@ -28,6 +28,8 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Constants\AgentConstants;
@@ -265,6 +267,11 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, PlacementStop> Remote stop obligations, keyed by agent */
     private array $peerStops = [];
 
+    /** @var array<string, PlacementStopIndex> Packed orders updated with their individual placement records */
+    private array $rejoinStopOrders = [];
+    private int $stopOrdinal = 0;
+    private bool $stopIndexRetired = false;
+
     /** @var array<string, array<string, PeerStopAgentDTO>> Last cleanup command for each stray address and host */
     private array $cleanupStops = [];
 
@@ -458,6 +465,9 @@ final class ClusterPlacement implements WorkerPlacement
 
     private ?string $observedLeaderId = null;
 
+    private readonly PeerCleanup $peerCleanup;
+    private readonly bool $ownsPeerCleanup;
+
     /**
      * @param string $selfNodeId Id of the node this coordinator runs on
      * @param PlacementMesh $mesh Outbound port to reach nodes and read capabilities
@@ -468,6 +478,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param int $placementAckTimeoutMs Placement-ack timeout in ms
      * @param ?PlacementPolicy $policy Node-selection policy; the best-fit policy when null
      * @param ?PlacementRestartSink $restartSink Master restart callback; inert when null
+     * @param ?PeerCleanup $peerCleanup Shared peer server release queue, or null for a standalone placement
      */
     public function __construct(
         string $selfNodeId,
@@ -479,7 +490,10 @@ final class ClusterPlacement implements WorkerPlacement
         int $placementAckTimeoutMs = self::DEFAULT_PLACEMENT_ACK_TIMEOUT_MS,
         ?PlacementPolicy $policy = null,
         ?PlacementRestartSink $restartSink = null,
+        ?PeerCleanup $peerCleanup = null,
     ) {
+        $this->ownsPeerCleanup = $peerCleanup === null;
+        $this->peerCleanup = $peerCleanup ?? new PeerCleanup();
         $this->selfNodeId = $selfNodeId;
         $this->mesh = $mesh;
         $this->executor = $executor;
@@ -512,6 +526,9 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->detachEventLoop();
         $this->eventLoop = $loop;
+        if ($this->ownsPeerCleanup) {
+            $this->peerCleanup->bind($loop);
+        }
         $owner = WeakReference::create($this);
         $generation = $this->bindingGeneration;
         $this->placementWork = $loop->createReadyWork(static function () use ($owner, $generation): void {
@@ -546,6 +563,9 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->placementWork?->close();
         $this->placementWork = null;
+        if ($this->ownsPeerCleanup) {
+            $this->peerCleanup->bind(null);
+        }
         $this->eventLoop = null;
     }
 
@@ -1220,12 +1240,14 @@ final class ClusterPlacement implements WorkerPlacement
             $sent = $this->revokeOnNode($agentType, $agentIndex, $hostNodeId, $stopped);
         } catch (Throwable $failure) {
             if (!$direct) {
-                unset($this->restartsElsewhere[$agentId], $this->peerStops[$agentId]);
+                unset($this->restartsElsewhere[$agentId]);
+                $this->forgetPeerStop($agentId);
             }
             throw $failure;
         }
         if (!$sent && !$direct) {
-            unset($this->restartsElsewhere[$agentId], $this->peerStops[$agentId]);
+            unset($this->restartsElsewhere[$agentId]);
+            $this->forgetPeerStop($agentId);
             $this->restartSink->onRestartNotPlaced($agentType, $agentIndex, "node {$hostNodeId} is silent");
         }
     }
@@ -1403,7 +1425,11 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $stop = $this->peerStops[$agentId] ?? null;
         if ($stop === null || !$stop->matches($record)) {
-            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id));
+            $ordinal = $stop?->ordinal ?? ++$this->stopOrdinal;
+            if ($stop !== null && $stop->nodeId !== $nodeId) {
+                $this->indexStop($stop, null);
+            }
+            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id), $ordinal);
             $this->peerStops[$agentId] = $stop;
             $this->noteRegistryChanged($agentId);
         }
@@ -2301,7 +2327,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         if ($frame->state === PlacementState::Stopped) {
-            unset($this->peerStops[$agentId]);
+            $this->forgetPeerStop($agentId);
             if ($frame->stopId === null && $this->isRestartAssignment($existing)) {
                 $this->loseRestartAssignment($existing);
             } else {
@@ -3418,6 +3444,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->failoverDeadlines = [];
         $this->placementAckDeadlines = [];
         $this->peerStops = [];
+        $this->retireStopOrders();
         $this->cleanupStops = [];
         $this->receivedStops = [];
         $this->placementAttempts = [];
@@ -3533,6 +3560,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->failoverDeadlines = [];
         $this->placementAckDeadlines = [];
         $this->peerStops = [];
+        $this->retireStopOrders();
         $this->cleanupStops = [];
         $this->placementVerdictWaiters = [];
         $this->lastPlacementRefusals = [];
@@ -3588,7 +3616,8 @@ final class ClusterPlacement implements WorkerPlacement
                 || ($restart['placing'] && $restart['target'] !== $nodeId)) {
                 continue;
             }
-            unset($this->restartsElsewhere[$agentId], $this->peerStops[$agentId]);
+            unset($this->restartsElsewhere[$agentId]);
+            $this->forgetPeerStop($agentId);
             $record = $this->registry->get($agentId);
             if ($record !== null) {
                 $this->restartSink->onRestartNotPlaced(
@@ -3834,9 +3863,13 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws PeerTransportException When the leader's snapshot metadata is invalid
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws Throwable When the standalone placement cannot finish a cleanup step
      */
     public function tick(float $now): void
     {
+        if ($this->ownsPeerCleanup && $this->eventLoop === null) {
+            $this->peerCleanup->advance();
+        }
         $previousNow = $this->tickNow;
         $this->tickNow = $now;
         try {
@@ -3966,7 +3999,8 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Registry callbacks only record keys; mutation callers may still be retiring old waits.
+     * Update Stop eligibility with the registry fact. Scheduling waits until the mutation caller
+     * has retired its previous obligations.
      *
      * @param ?string $agentId Changed address, null for a clear or capacity basis fact
      */
@@ -3974,7 +4008,13 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($agentId !== null) {
             $this->dirtyAgents[$agentId] ??= ++$this->dirtySequence;
+            $stop = $this->peerStops[$agentId] ?? null;
+            if ($stop !== null) {
+                $record = $this->registry->get($agentId);
+                $this->indexStop($stop, $stop->matches($record) && $record->state !== PlacementState::Refused ? $stop->packedOrder : null);
+            }
         } elseif ($this->registry->count() === 0) {
+            $this->retireStopOrders();
             $this->resetAgents += $this->indexedAgents;
         }
         $this->markPlacementReady();
@@ -4073,7 +4113,7 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $stop = $this->peerStops[$agentId] ?? null;
         if (!$stop?->matches($record)) {
-            unset($this->peerStops[$agentId]);
+            $this->forgetPeerStop($agentId);
             $stop = null;
         }
         if (!$this->isLeader || $record === null || $record->nodeId === null || $record->state === PlacementState::Refused
@@ -4511,16 +4551,28 @@ final class ClusterPlacement implements WorkerPlacement
                 }
             }
             $stops = [];
+            $prefix = null;
+            $index = $this->rejoinStopOrders[$nodeId] ?? null;
+            $indexed = $index?->isCurrent() === true;
             foreach ($this->peerStops as $agentId => $stop) {
                 $record = $this->registry->get((string)$agentId);
                 if ($stop->nodeId === $nodeId && $stop->matches($record) && $record->state !== PlacementState::Refused) {
                     $stops[] = $stop;
+                    if (!$indexed) {
+                        // This mandatory correlation walk sees exactly the changes made before a synchronous mesh callback.
+                        $prefix ??= $this->newStopPrefix();
+                        $prefix->append($stop->packedOrder);
+                    }
                 }
             }
             if ($stops === []) {
                 $this->mesh->sendToNode($nodeId, $query);
             } else {
-                $this->sendStopQuery($nodeId, $stops, $query);
+                if ($prefix === null) {
+                    $prefix = $this->newStopPrefix();
+                    $index->appendTo($prefix);
+                }
+                $this->sendStopQuery($nodeId, $stops, $query, $prefix);
             }
             foreach ($this->peerStops as $agentId => $stop) {
                 if (!$this->isLeader || !$this->isCurrentPass($generation)) {
@@ -4555,18 +4607,85 @@ final class ClusterPlacement implements WorkerPlacement
         $this->holdWake?->__invoke(null);
     }
 
+    /** @param bool $terminal Whether this master gives up its Stop indexes permanently */
+    public function retireStopOrders(bool $terminal = false): void
+    {
+        $this->stopIndexRetired = $this->stopIndexRetired || $terminal;
+        if ($this->rejoinStopOrders === []) {
+            return;
+        }
+        $indexes = $this->rejoinStopOrders;
+        $this->rejoinStopOrders = [];
+        $this->peerCleanup->discard(static function () use (&$indexes): bool {
+            array_pop($indexes);
+            return $indexes !== [];
+        });
+    }
+
+    /**
+     * @param PlacementStop $stop Original obligation and position
+     * @param ?string $order Packed order if eligible for the next rejoin
+     */
+    private function indexStop(PlacementStop $stop, ?string $order): void
+    {
+        if ($this->stopIndexRetired) {
+            return;
+        }
+        $node = $stop->nodeId;
+        $index = $this->rejoinStopOrders[$node] ?? null;
+        if ($index === null) {
+            if ($order === null) {
+                return;
+            }
+            $this->rejoinStopOrders[$stop->nodeId] = $index = new PlacementStopIndex($this->peerCleanup);
+        }
+        if ($index->update($stop->ordinal, $order)) {
+            $this->peerCleanup->schedule(function () use ($node, $index): bool {
+                if (($this->rejoinStopOrders[$node] ?? null) !== $index) {
+                    return false;
+                }
+                $index->advance();
+                if (!$index->isCurrent()) {
+                    return true;
+                }
+                if ($index->isEmpty()) {
+                    unset($this->rejoinStopOrders[$node]);
+                }
+                return false;
+            });
+        }
+    }
+
+    /** @param string $agentId Address whose current Stop obligation is settled */
+    private function forgetPeerStop(string $agentId): void
+    {
+        $stop = $this->peerStops[$agentId] ?? null;
+        if ($stop !== null) {
+            $this->indexStop($stop, null);
+            unset($this->peerStops[$agentId]);
+        }
+    }
+
+    /** @return PeerPlacementPrefix Numbered turn starting with this leader's authority announcement */
+    private function newStopPrefix(): PeerPlacementPrefix
+    {
+        $prefix = new PeerPlacementPrefix($this->peerCleanup);
+        $prefix->append($this->newPlacementQuery()->toJson());
+        return $prefix;
+    }
+
     /**
      * @param string $nodeId Host that owes the stops
      * @param list<PlacementStop> $stops Exact obligations the following report may settle
      * @param ?PeerPlacementQueryDTO $rejoin Existing rejoin correlation, if any
+     * @param ?PeerPlacementPrefix $prefix Complete prefix captured at rejoin, or null for a single retry
      * @return bool Whether the entire sequence entered the host's transport
      */
-    private function sendStopQuery(string $nodeId, array $stops, ?PeerPlacementQueryDTO $rejoin = null): bool
+    private function sendStopQuery(string $nodeId, array $stops, ?PeerPlacementQueryDTO $rejoin = null, ?PeerPlacementPrefix $prefix = null): bool
     {
-        // Even the authority announcement must survive with the Stop on a new route.
-        $prefix = [$this->newPlacementQuery()];
-        foreach ($stops as $stop) {
-            $prefix[] = $stop->order;
+        if ($prefix === null) {
+            $prefix = $this->newStopPrefix();
+            $prefix->append($stops[0]->packedOrder);
         }
         $query = new PeerPlacementQueryDTO(
             $rejoin?->queryId ?? RandomHelper::hex(self::QUERY_ID_BYTES), $this->leaderTerm, $prefix,
@@ -4738,7 +4857,8 @@ final class ClusterPlacement implements WorkerPlacement
 
         $move = $this->restartsElsewhere[$agentId] ?? null;
         if (($move['direct'] ?? false) && $move['host'] === $lostNodeId && $move['order']->equals($record->placementId)) {
-            unset($this->restartsElsewhere[$agentId], $this->peerStops[$agentId]);
+            unset($this->restartsElsewhere[$agentId]);
+            $this->forgetPeerStop($agentId);
             $this->registry->forget($agentId);
             $this->continueDirectMove($record, $move['target']);
             return;
@@ -4754,7 +4874,8 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if ($target !== null) {
                 Logger::info("Failover: re-placing '{$agentId}' from lost node '{$record->nodeId}' onto '{$target}'");
-                unset($this->restartsElsewhere[$agentId], $this->peerStops[$agentId]);
+                unset($this->restartsElsewhere[$agentId]);
+                $this->forgetPeerStop($agentId);
                 if ($record->placementId !== null) {
                     $this->registry->forget($agentId);
                     $this->continueDirectMove($record, $target);
@@ -4839,7 +4960,7 @@ final class ClusterPlacement implements WorkerPlacement
             }
 
             if (($this->peerStops[$agentId] ?? null)?->matches($record)) {
-                unset($this->peerStops[$agentId]);
+                $this->forgetPeerStop($agentId);
                 $this->completeStoppedPlacement($fromNodeId, $record->agentType, $record->agentIndex, $record);
                 continue;
             }
@@ -5795,7 +5916,8 @@ final class ClusterPlacement implements WorkerPlacement
         $this->registry->put(new PlacementRecord(
             $record->agentType, $record->agentIndex, null, PlacementState::Stopped, placementId: $record->placementId,
         ));
-        unset($this->placementAckDeadlines[$agentId], $this->peerStops[$agentId]);
+        unset($this->placementAckDeadlines[$agentId]);
+        $this->forgetPeerStop($agentId);
         $this->cancelTimer(PlacementDuty::Acknowledgement, $agentId);
         unset($this->failoverDeadlines[$agentId]);
         $this->cancelTimer(PlacementDuty::Failover, $agentId);

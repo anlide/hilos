@@ -6,30 +6,38 @@ namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Throwable;
 
 /**
  * Numbers reliable peer payloads and replays outstanding writes across connections. The owner chooses
- * the delivery class of each frame. Peer link integration and wire encoding belong to HIL-2354.
+ * which control frames ride the session. Its link writes numbered payloads and receipts.
  *
  * Each connection preserves order and starts replay at or before the receiver's next position.
  * Even when two connections overlap, either one can only supply the next payload or a duplicate.
  *
- * Framework-first: one master's session owns its positions, resend buffer and counts for the life of the
- * process. Only this instance reads them, and a restart starts a new session. Replicating this
- * state through Hilos::$rt would give other processes a copy they have no use for.
+ * Framework-first: the master's session owns both the resend prefix and the payloads waiting behind it.
+ * Both survive a change of writer and expire with this session. No other process reads these bytes through Hilos::$rt.
  */
 final class PeerSession
 {
-    /** Maximum unacknowledged payload bytes retained across connections. */
-    public const int RESEND_LIMIT_BYTES = 8 * 1024 * 1024;
+    /** Maximum payload bytes admitted for transmission and replay until acknowledged. */
+    public const int RESEND_LIMIT_BYTES = 64 * 1024 * 1024;
+
+    /** Waiting payloads may occupy at most one additional resend window. */
+    private const int WAITING_LIMIT_BYTES = self::RESEND_LIMIT_BYTES;
 
     /** @var ?Closure(PeerSessionEnvelope): void Writer of the currently attached connection */
     private ?Closure $write = null;
-    /** @var array<int, string> Unacknowledged payload bytes indexed by session sequence */
-    private array $resend = [];
+    /** @var ?Closure(self, int, int, int, bool, ?PeerPayloadSpan): void Reserves a consecutive range in this writer's FIFO */
+    private ?Closure $offer = null;
+    /** Exact unacknowledged suffix, indexed by position and cumulative payload bytes. */
+    private ?PeerPayloadSpan $outstanding = null;
+    private int $admittedThrough = 0;
     private int $resendBytes = 0;
+    private int $waitingBytes = 0;
     private int $lastSequence = 0;
     /** All positions through this one have been handed to a writer at least once. */
     private int $writtenThrough = 0;
@@ -42,41 +50,67 @@ final class PeerSession
     private int $resent = 0;
     private int $duplicatesDropped = 0;
     private ?PeerSessionEndReason $endReason = null;
+    /** Only the accepted prefix can still be handed to its current writer before overflow notification. */
+    private bool $overflowing = false;
+    private bool $retired = false;
 
     /**
      * @param Closure(string): void $deliver Hands one newly accepted payload to the session's owner
-     * @param Closure(PeerSessionEndReason, list<PeerSessionLeftover>): void $ended Reports the cause and outstanding payloads in sequence order
-     * @param int $resendLimitBytes Maximum total payload bytes awaiting acknowledgment
+     * @param Closure(PeerSessionEndReason, PeerSessionRemainder): void $ended Reports the cause and outstanding payloads in sequence order
+     * @param int $resendLimitBytes Maximum admitted payload bytes, also the upper bound on waiting payload bytes
+     * @param PeerCleanup $cleanup Owner of retired payload blocks
      */
     public function __construct(
         private readonly Closure $deliver,
         private readonly Closure $ended,
         private readonly int $resendLimitBytes = self::RESEND_LIMIT_BYTES,
+        private readonly PeerCleanup $cleanup = new PeerCleanup(),
     ) {
     }
 
     /**
      * @param Closure(PeerSessionEnvelope): void $write Writer for the new connection
      * @param int $peerReceivedThrough Position the peer reported when establishing this connection
+     * @param Closure(self, int, int, int, bool, ?PeerPayloadSpan): void $offer Reserves positions and bytes, with pacing and the optional packed turn
+     * @return bool Whether this writer still owns the session after its offer
      * @throws PeerTransportException If the peer claims a position never handed to a writer
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
-    public function attach(Closure $write, int $peerReceivedThrough): void
+    public function attach(Closure $write, int $peerReceivedThrough, Closure $offer): bool
     {
-        if ($this->endReason !== null) {
-            return;
+        if ($this->retired || $this->endReason !== null || $this->overflowing) {
+            return false;
         }
         $this->acknowledge($peerReceivedThrough);
         $this->write = $write;
+        $this->offer = $offer;
         $this->lastAcknowledgementWritten = 0;
         $this->nextToWrite = $this->acknowledgedThrough + 1;
-        $this->writePending();
+        $this->offerThrough($this->nextToWrite, $this->resendBytes, true);
+        return $this->write === $write;
+    }
+
+    /** The master has stopped. Surrender its physical window without reporting a peer end on the wire. */
+    public function retire(): void
+    {
+        $this->detach();
+        if ($this->overflowing && $this->endReason === null) {
+            // sendSpan owns the already decided end and its remainder until the offer returns.
+            return;
+        }
+        $this->retired = true;
+        $span = $this->outstanding;
+        $this->outstanding = null;
+        $this->resendBytes = 0;
+        $this->waitingBytes = 0;
+        $this->cleanup->retire($span);
     }
 
     /** Keep both directions' session positions while the connection is down. */
     public function detach(): void
     {
         $this->write = null;
+        $this->offer = null;
     }
 
     /**
@@ -86,40 +120,88 @@ final class PeerSession
      */
     public function send(string $payload): void
     {
-        if ($this->endReason !== null) {
+        $this->sendSpan(PeerPayloadSpan::single($payload));
+    }
+
+    /**
+     * @param PeerPayloadSpan $span Validated consecutive payloads of one ordered turn
+     * @param ?Closure(int, int, int, ?int): void $reserve Writer reserving interleaved lines at the exact admission boundary
+     * @param ?PeerCleanup $packedBy Owner that already charged freshly packed input against retired capacity
+     * @param int $indexedBytes Input borrowed from a prepared index and first admitted here
+     * @throws LogicException If the session already ended
+     * @throws InvalidArgumentException If an admitted position cannot form an envelope
+     */
+    public function sendSpan(PeerPayloadSpan $span, ?Closure $reserve = null, ?PeerCleanup $packedBy = null, int $indexedBytes = 0): void
+    {
+        if ($this->retired || $this->endReason !== null || $this->overflowing) {
             throw new LogicException('Cannot send a payload after the peer session ended');
         }
-        $this->resend[++$this->lastSequence] = $payload;
-        $this->resendBytes += strlen($payload);
-        if ($this->resendBytes > $this->resendLimitBytes) {
-            $this->end(PeerSessionEndReason::ResendBufferFull);
-            return;
+        if ($packedBy !== $this->cleanup || $this->resendLimitBytes !== self::RESEND_LIMIT_BYTES) {
+            $this->cleanup->reuse($span->bytes, $this->resendLimitBytes);
+        } elseif ($indexedBytes > 0) {
+            $this->cleanup->reuse($indexedBytes, $this->resendLimitBytes);
         }
-        $this->writePending();
+        $first = $this->lastSequence + 1;
+        $fit = $this->admittedThrough === $this->lastSequence ? $span->fitting($this->resendLimitBytes - $this->resendBytes) : 0;
+        $admitted = $span->prefixBytes($fit);
+        $capacity = min(self::WAITING_LIMIT_BYTES, $this->resendLimitBytes) - $this->waitingBytes + $admitted;
+        $overflow = $span->bytes > $capacity;
+        if ($overflow) {
+            [$span, $unused] = $span->split($span->fitting($capacity) + 1);
+            $this->cleanup->retire($unused);
+        }
+        $this->outstanding = PeerPayloadSpan::join($this->outstanding, $span);
+        $this->lastSequence += $span->frames;
+        $this->admittedThrough += $fit;
+        $this->resendBytes += $admitted;
+        $this->waitingBytes += $span->bytes - $admitted;
+        $this->overflowing = $overflow;
+        $failure = null;
+        try {
+            if ($reserve !== null) {
+                $reserve($first, $fit, $admitted, $overflow ? $span->frames - 1 : null);
+            } else {
+                $this->offerThrough($first, $admitted, false, $span);
+            }
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        try {
+            if ($overflow) {
+                $this->end(PeerSessionEndReason::ResendBufferFull);
+            }
+        } finally {
+            if ($failure !== null) {
+                throw $failure;
+            }
+        }
     }
 
     /**
      * @param PeerSessionEnvelope $envelope Receipt and optional payload from either connection
      * @throws PeerTransportException If the receipt exceeds the written prefix or the payload skips a position
+     * @throws InvalidArgumentException If a newly admitted position cannot form a numbered envelope
      */
     public function receive(PeerSessionEnvelope $envelope): void
     {
-        if ($this->endReason !== null) {
+        if ($this->retired || $this->endReason !== null || $this->overflowing) {
             return;
         }
-        $this->acknowledge($envelope->acknowledged);
-        if ($envelope->isAcknowledgementOnly()) {
-            return;
-        }
-        if ($envelope->sequence <= $this->receivedThrough) {
-            ++$this->duplicatesDropped;
-            return;
-        }
-        if ($envelope->sequence !== $this->receivedThrough + 1) {
+        if ($envelope->sequence !== null && $envelope->sequence > $this->receivedThrough + 1) {
             throw new PeerTransportException("Peer sequence {$envelope->sequence} skips a position after {$this->receivedThrough}");
         }
-        $this->receivedThrough = $envelope->sequence;
-        ($this->deliver)($envelope->payload);
+        $first = $this->admittedThrough + 1;
+        $admittedBytes = $this->acknowledge($envelope->acknowledged);
+        $accept = $envelope->sequence === $this->receivedThrough + 1;
+        if ($accept) {
+            $this->receivedThrough = $envelope->sequence;
+        } elseif (!$envelope->isAcknowledgementOnly()) {
+            ++$this->duplicatesDropped;
+        }
+        $this->offerThrough($first, $admittedBytes, true);
+        if ($accept) {
+            ($this->deliver)($envelope->payload);
+        }
     }
 
     /**
@@ -133,6 +215,12 @@ final class PeerSession
             $this->lastAcknowledgementWritten = $this->receivedThrough;
             ($this->write)(PeerSessionEnvelope::acknowledgement($this->receivedThrough));
         }
+    }
+
+    /** @return int Highest position ever handed to a link, including its pending FIFO */
+    public function writtenThrough(): int
+    {
+        return $this->writtenThrough;
     }
 
     /** @return int Last position accepted into this session, including during a delivery that threw */
@@ -153,50 +241,88 @@ final class PeerSession
         return new PeerSessionCounters($this->lastSequence, $this->acknowledgedThrough, $this->resent, $this->duplicatesDropped);
     }
 
-    /** @param PeerSessionEndReason $reason Cause to report with the outstanding payloads */
-    private function end(PeerSessionEndReason $reason): void
+    /**
+     * Report the first cause and the unacknowledged payloads to the owner once.
+     * HIL-2358 detects five seconds without hearing from the node on any connection, or the node's voluntary departure.
+     * HIL-2383 handles overflow of frames held while waiting for their mark.
+     *
+     * @param PeerSessionEndReason $reason Cause to report with the outstanding payloads
+     */
+    public function end(PeerSessionEndReason $reason): void
     {
-        $this->endReason = $reason;
-        $this->write = null;
-        $leftover = [];
-        foreach ($this->resend as $sequence => $payload) {
-            $leftover[] = new PeerSessionLeftover($sequence, $payload, $sequence <= $this->writtenThrough);
+        if ($this->retired || $this->endReason !== null) {
+            return;
         }
-        $this->resend = [];
+        $this->endReason = $this->overflowing ? PeerSessionEndReason::ResendBufferFull : $reason;
+        $this->write = null;
+        $this->offer = null;
+        $leftover = new PeerSessionRemainder(
+            $this->acknowledgedThrough, $this->writtenThrough, $this->lastSequence, $this->outstanding, $this->cleanup,
+        );
+        $this->outstanding = null;
         $this->resendBytes = 0;
-        ($this->ended)($reason, $leftover);
+        $this->waitingBytes = 0;
+        ($this->ended)($this->endReason, $leftover);
     }
 
     /**
      * @param int $position Last position received by the peer
+     * @return int Newly admitted payload bytes
      * @throws PeerTransportException If the peer acknowledges an unwritten position
      */
-    private function acknowledge(int $position): void
+    private function acknowledge(int $position): int
     {
         if ($position > $this->writtenThrough) {
             throw new PeerTransportException("Peer acknowledged {$position} after highest written position {$this->writtenThrough}");
         }
-        while ($this->acknowledgedThrough < $position) {
-            ++$this->acknowledgedThrough;
-            $this->resendBytes -= strlen($this->resend[$this->acknowledgedThrough]);
-            unset($this->resend[$this->acknowledgedThrough]);
+        if ($position <= $this->acknowledgedThrough) {
+            return 0;
         }
-        $this->nextToWrite = max($this->nextToWrite, $this->acknowledgedThrough + 1);
+        [$confirmed, $this->outstanding] = $this->outstanding->split($position - $this->acknowledgedThrough);
+        $this->acknowledgedThrough = $position;
+        $this->nextToWrite = max($this->nextToWrite, $position + 1);
+        $previous = $this->resendBytes - $confirmed->bytes;
+        $this->cleanup->retire($confirmed);
+        $fit = $this->outstanding?->fitting($this->resendLimitBytes) ?? 0;
+        $this->admittedThrough = $position + $fit;
+        $this->resendBytes = $this->outstanding?->prefixBytes($fit) ?? 0;
+        $this->waitingBytes = ($this->outstanding?->bytes ?? 0) - $this->resendBytes;
+        return $this->resendBytes - $previous;
     }
 
-    /** @throws InvalidArgumentException If a buffered position cannot form a numbered envelope */
-    private function writePending(): void
+    /**
+     * @param int $first First position newly eligible on this writer
+     * @param int $bytes Payload bytes of the newly eligible range
+     * @param bool $paced Whether a handshake or receipt released this range together
+     * @param ?PeerPayloadSpan $span Packed turn for classifying ordinary output at admission
+     */
+    private function offerThrough(int $first, int $bytes, bool $paced, ?PeerPayloadSpan $span = null): void
     {
-        while ($this->write !== null && $this->nextToWrite <= $this->lastSequence) {
-            $sequence = $this->nextToWrite++;
-            $envelope = PeerSessionEnvelope::numbered($sequence, $this->receivedThrough, $this->resend[$sequence]);
-            if ($sequence <= $this->writtenThrough) {
-                ++$this->resent;
-            } else {
-                $this->writtenThrough = $sequence;
-            }
-            $this->lastAcknowledgementWritten = $envelope->acknowledged;
-            ($this->write)($envelope);
+        if ($this->offer !== null && $first <= $this->admittedThrough) {
+            ($this->offer)($this, $first, $this->admittedThrough, $bytes, $paced, $span);
         }
+    }
+
+    /**
+     * @param int $through End of the FIFO range the current writer is ready to take
+     * @param int $acknowledged Reverse receipt reserved with this range
+     * @return ?PeerSessionEnvelope Next handoff, or null when the range was exhausted or acknowledged on another reader
+     * @throws InvalidArgumentException If a retained position cannot form an envelope
+     */
+    public function takeNext(int $through, int $acknowledged): ?PeerSessionEnvelope
+    {
+        if ($this->write === null || $this->nextToWrite > min($through, $this->admittedThrough)) {
+            return null;
+        }
+        $sequence = $this->nextToWrite;
+        $envelope = PeerSessionEnvelope::numbered($sequence, $acknowledged, $this->outstanding->payload($sequence - $this->acknowledgedThrough - 1));
+        ++$this->nextToWrite;
+        $this->lastAcknowledgementWritten = max($this->lastAcknowledgementWritten, $acknowledged);
+        if ($sequence <= $this->writtenThrough) {
+            ++$this->resent;
+        } else {
+            $this->writtenThrough = $sequence;
+        }
+        return $envelope;
     }
 }

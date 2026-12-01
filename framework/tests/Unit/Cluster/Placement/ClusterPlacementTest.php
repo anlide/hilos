@@ -5,6 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Constants\TimeConstants;
@@ -14,6 +20,9 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use WeakReference;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
@@ -25,6 +34,7 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementObserver;
+use Hilos\Cluster\Placement\PlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementSnapshot;
@@ -1174,6 +1184,242 @@ final class ClusterPlacementTest extends TestCase
         self::assertSame('next', $leader->registry()->get('render:9')?->nodeId);
     }
 
+    public function testRejoinSelectsOrderedStopsWithoutSpendingThePendingReleaseQueue(): void
+    {
+        $count = PeerCleanup::STEPS_PER_TURN * 3;
+        $mesh = new FakePlacementMesh(['host' => ["slots={$count}"], 'next' => ["slots={$count}"]], linked: ['host', 'next']);
+        $cleanup = new PeerCleanup();
+        $leader = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(), peerCleanup: $cleanup);
+        $leader->onBecameLeader(1000.0, 8);
+        $orders = [];
+        for ($i = 0; $i < $count; ++$i) {
+            $leader->placeAgentOnNode('render', (string)$i, 'host');
+            $leader->placeAgentOnNode('render', (string)$i, 'next');
+            $orders[] = end($mesh->sent)[1]->toJson();
+        }
+        $retired = [];
+        $loop = new EventLoop();
+        try {
+            $cleanup->bind($loop);
+            $rejoin = $loop->createReadyWork(fn () => $leader->onPeerHandshaked('host'));
+            $rejoin->markReady();
+            $remaining = null;
+            for ($i = 0; $i < $count; ++$i) {
+                $leaf = PeerPayloadSpan::single('confirmed');
+                $retired[] = WeakReference::create($leaf);
+                $cleanup->retire($leaf);
+            }
+            unset($leaf);
+            $neighbor = $loop->createReadyWork(static function () use ($retired, &$remaining): void {
+                $remaining = count(array_filter($retired, static fn (WeakReference $ref) => $ref->get() !== null));
+            });
+            $neighbor->markReady();
+            $loop->tick();
+            self::assertGreaterThanOrEqual($count - PeerCleanup::STEPS_PER_TURN - 1, $remaining);
+            $query = $mesh->takeFixtureQuery('host');
+            $snapshot = $query->orderedPrefix->span();
+            self::assertSame($count + 1, $snapshot->frames);
+            self::assertInstanceOf(PeerPlacementQueryDTO::class, PeerDTO::fromWire($snapshot->payload(0)));
+            $middle = intdiv($count, 2);
+            $record = $leader->registry()->get("render:{$middle}");
+            $leader->registry()->put($record->withState(PlacementState::Refused));
+            $leader->onPeerHandshaked('host');
+            $filtered = $mesh->takeFixtureQuery('host')->orderedPrefix->span();
+            self::assertSame($count, $filtered->frames);
+            self::assertSame($orders[$middle + 1], $filtered->payload($middle + 1));
+            $leader->registry()->put($record);
+            $leader->onPeerHandshaked('host');
+            $restored = $mesh->takeFixtureQuery('host')->orderedPrefix->span();
+            foreach ($orders as $index => $order) {
+                self::assertSame($order, $snapshot->payload($index + 1));
+                self::assertSame($order, $restored->payload($index + 1));
+            }
+            while ($loop->hasReadyWork()) {
+                $loop->tick();
+            }
+            self::assertFalse($cleanup->hasPending());
+            self::assertNull(end($retired)->get());
+        } finally {
+            $cleanup->bind(null);
+            $loop->close();
+        }
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testStandalonePlacementServicesItsStopIndexInIdleTurns(bool $native): void
+    {
+        $mesh = new FakePlacementMesh(['host' => [self::SLOTS], 'next' => [self::SLOTS]], linked: ['host', 'next']);
+        $leader = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor());
+        $loop = new EventLoop();
+        try {
+            $leader->onBecameLeader(1000.0, 8);
+            if ($native) {
+                $leader->attachEventLoop($loop);
+            }
+            $leader->placeAgentOnNode('render', '9', 'host');
+            $leader->placeAgentOnNode('render', '9', 'next');
+            $order = end($mesh->sent)[1]->toJson();
+            $indexes = new ReflectionProperty($leader, 'rejoinStopOrders');
+            $index = $indexes->getValue($leader)['host'];
+            self::assertFalse($index->isCurrent());
+            $native ? $loop->tick() : $leader->tick(1000.0);
+            self::assertTrue($index->isCurrent());
+            $leader->onPeerHandshaked('host');
+            self::assertSame($order, $mesh->takeFixtureQuery('host')->orderedPrefix->span()->payload(1));
+            $old = WeakReference::create($index);
+            unset($index);
+            $leader->registry()->clear();
+            $native ? $loop->tick() : $leader->tick(1000.0);
+            self::assertNull($old->get());
+        } finally {
+            $leader->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPlacementLeavesTheSharedCleanupPortionToItsServer(bool $native): void
+    {
+        $server = new PeerServer('127.0.0.1', 0, NodeIdentity::of(self::SELF, 'Local', NodeRole::Master, []), [],
+            PeerTestTls::unread(), PeerTestMarkers::shared());
+        $cleanup = new ReflectionProperty($server, 'peerCleanup')->getValue($server);
+        $leader = new ClusterPlacement(self::SELF, new FakePlacementMesh([]), new FakePlacementExecutor(), peerCleanup: $cleanup);
+        $loop = new EventLoop();
+        $steps = 0;
+        try {
+            if ($native) {
+                $server->attachEventLoop($loop);
+                $leader->attachEventLoop($loop);
+            }
+            $server->continuePeerCleanup(static function () use (&$steps): bool { return ++$steps < PeerCleanup::STEPS_PER_TURN * 2; });
+            if ($native) {
+                $loop->tick();
+                $leader->dispatchReady();
+            } else {
+                $server->onTick();
+                $leader->tick(1000.0);
+            }
+            self::assertSame(PeerCleanup::STEPS_PER_TURN, $steps);
+            $leader->detachEventLoop();
+            $native ? $loop->tick() : $server->onTick();
+            self::assertSame(PeerCleanup::STEPS_PER_TURN * 2, $steps);
+            self::assertFalse($cleanup->hasPending());
+        } finally {
+            $leader->detachEventLoop();
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testOfflineRestartSinkReadsTheExactPartialSetBeforeTheIndexAdvances(): void
+    {
+        $count = PeerCleanup::STEPS_PER_TURN * 2;
+        $mesh = new FakePlacementMesh(['host' => ["slots={$count}"], 'next' => ["slots={$count}"]], linked: ['host', 'next']);
+        $cleanup = new PeerCleanup();
+        $sink = $this->createStub(PlacementRestartSink::class);
+        $leader = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(), restartSink: $sink, peerCleanup: $cleanup);
+        $leader->onBecameLeader(1000.0, 8);
+        $orders = [];
+        for ($i = 0; $i < $count; ++$i) {
+            $leader->placeAgentOnNode('render', (string)$i, 'host');
+            $leader->restartElsewhere('render', (string)$i, 'host', 'next');
+            $orders[] = end($mesh->sent)[1]->toJson();
+        }
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        try {
+            while ($loop->hasReadyWork()) {
+                $loop->tick();
+            }
+            $leader->onPeerHandshaked('host');
+            $old = $mesh->takeFixtureQuery('host')->orderedPrefix->span();
+            $indexes = new ReflectionProperty($leader, 'rejoinStopOrders');
+            $index = $indexes->getValue($leader)['host'];
+            self::assertTrue($index->isCurrent());
+            $middle = intdiv($count, 2);
+            $filtered = null;
+            $sink->method('onRestartNotPlaced')->willReturnCallback(static function ($type, $row) use ($middle, $leader, $mesh, &$filtered): void {
+                if ((int)$row === $middle - 1) {
+                    $leader->onPeerHandshaked('host');
+                    $filtered = $mesh->takeFixtureQuery('host')->orderedPrefix->span();
+                }
+            });
+            $loop->createReadyWork(static fn () => $leader->noteNodeOffline('host', 1001.0))->markReady();
+            $seen = false;
+            $loop->createReadyWork(static function () use ($index, &$seen): void {
+                self::assertFalse($index->isCurrent());
+                self::assertFalse($index->isEmpty());
+                $seen = true;
+            })->markReady();
+            $loop->tick();
+            self::assertTrue($seen);
+            self::assertSame($middle + 1, $filtered->frames);
+            foreach ($orders as $i => $order) {
+                self::assertSame($order, $old->payload(1 + $i));
+                if ($i >= $middle) {
+                    self::assertSame($order, $filtered->payload(1 + $i - $middle));
+                }
+            }
+            while ($loop->hasReadyWork()) {
+                $loop->tick();
+            }
+            self::assertSame([], $indexes->getValue($leader));
+        } finally {
+            $cleanup->bind(null);
+            $loop->close();
+        }
+    }
+
+    /** @param bool $terminal Whether the server is retiring with the authority still mounted */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSurrenderOfHostIndexesOnRegistryClearOrTerminalStop(bool $terminal): void
+    {
+        $count = PeerCleanup::STEPS_PER_TURN + 1;
+        $hosts = [];
+        for ($i = 0; $i < $count; ++$i) {
+            $hosts["host-{$i}"] = [self::SLOTS];
+        }
+        $mesh = new FakePlacementMesh($hosts + ['next' => ["slots={$count}"]], linked: [...array_keys($hosts), 'next']);
+        $server = new PeerServer('127.0.0.1', 0, NodeIdentity::of(self::SELF, 'Local', NodeRole::Master, []), [],
+            PeerTestTls::unread(), PeerTestMarkers::shared());
+        $cleanup = new ReflectionProperty($server, 'peerCleanup')->getValue($server);
+        $leader = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(), peerCleanup: $cleanup);
+        new ReflectionProperty($server, 'placement')->setValue($server, $leader);
+        $leader->onBecameLeader(1000.0, 8);
+        foreach (array_keys($hosts) as $i => $host) {
+            $leader->placeAgentOnNode('render', (string)$i, $host);
+            $leader->placeAgentOnNode('render', (string)$i, 'next');
+        }
+        $loop = new EventLoop();
+        $cleanup->bind($loop);
+        try {
+            while ($loop->hasReadyWork()) {
+                $loop->tick();
+            }
+            $indexes = new ReflectionProperty($leader, 'rejoinStopOrders');
+            $old = array_map(WeakReference::create(...), $indexes->getValue($leader));
+            self::assertCount($count, $old);
+            $loop->createReadyWork($terminal ? $server->stop(...) : $leader->registry()->clear(...))->markReady();
+            $remaining = null;
+            $loop->createReadyWork(static function () use ($leader, $indexes, $old, &$remaining): void {
+                self::assertSame([], $indexes->getValue($leader));
+                $remaining = count(array_filter($old, static fn ($ref) => $ref->get() !== null));
+            })->markReady();
+            $loop->tick();
+            self::assertSame($terminal ? 0 : $count, $remaining);
+            while ($loop->hasReadyWork()) {
+                $loop->tick();
+            }
+            self::assertSame([], array_filter($old, static fn ($ref) => $ref->get() !== null));
+        } finally {
+            $cleanup->bind(null);
+            $loop->close();
+        }
+    }
+
     public function testAnUndeliveredStopCannotLendItsAuthorityToAnEarlierQuery(): void
     {
         $mesh = new FakePlacementMesh(['host' => [self::SLOTS], 'next' => [self::SLOTS]], linked: ['host', 'next']);
@@ -1191,7 +1437,8 @@ final class ClusterPlacementTest extends TestCase
         $leader->onPeerHandshaked('host');
         $query = $mesh->takeFixtureQuery('host');
         self::assertNotNull($query);
-        [$before, $stop] = $query->orderedPrefix;
+        $before = PeerDTO::fromWire($query->orderedPrefix->span()->payload(0));
+        $stop = PeerDTO::fromWire($query->orderedPrefix->span()->payload(1));
         $leader->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $before->queryId));
         self::assertSame($order, $leader->registry()->get('render:9'));
         $leader->onAgentStatus('host', $stop->stoppedStatus());

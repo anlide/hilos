@@ -40,8 +40,8 @@ final class ScriptedPeerNetwork
     private array $events = [];
     private bool $closed = false;
 
-    /** Keep link timers out of ordinary traffic and leave peer subsystems to the scenario. */
-    public function __construct()
+    /** @param int $readBufferBytes Bytes a scripted peer can read in one turn */
+    public function __construct(int $readBufferBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES)
     {
         $this->previousEnv = Hilos::$env;
         $this->previousCluster = Hilos::$cluster;
@@ -49,7 +49,7 @@ final class ScriptedPeerNetwork
         $this->previousRt = Hilos::$rt;
         Hilos::$env = new EnvAccessor();
         foreach ([
-            'SOCKET_READ_BUFFER_SIZE' => '65536',
+            'SOCKET_READ_BUFFER_SIZE' => (string)$readBufferBytes,
             'CLUSTER_ENABLED' => 'true',
             'CLUSTER_LINK_KEEPALIVE_INTERVAL_MS' => '60000',
             'CLUSTER_LINK_TIMEOUT_MS' => '60000',
@@ -225,6 +225,9 @@ final class ScriptedPeerNetwork
                 putenv($value === false ? $key : $key . '=' . $value);
             }
             $this->closed = true;
+            // The loop variables still own the last pipe and node. Their cycles can retain a full resend window between tests.
+            unset($pipe, $node);
+            gc_collect_cycles();
         }
         if ($failure !== null) {
             throw $failure;

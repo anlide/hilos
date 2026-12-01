@@ -9,8 +9,8 @@ use Hilos\Socket\DeliveryClass;
 /**
  * A peer frame's delivery declaration from docs/agents/architecture/transport.md.
  *
- * The transport does not read this declaration yet. HIL-2353 and HIL-2354 use the class,
- * HIL-2382 the lane, and HIL-2383 the after-write mark and order groups.
+ * The peer link uses the class and lane to choose numbered control frames. Separate lane
+ * scheduling belongs to HIL-2382 and the after-write mark and order groups to HIL-2383.
  */
 final readonly class PeerFrameDelivery
 {

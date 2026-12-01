@@ -163,6 +163,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             [PeerMarkers::DATABASE => self::FOREIGN_MARKER],
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
 
@@ -292,6 +293,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
         $this->deliver($far, new PeerReadyAckDTO(true));
@@ -348,6 +350,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
 
@@ -401,6 +404,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
         $this->deliver($far, new PeerReadyAckDTO(true));
@@ -453,6 +457,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
 

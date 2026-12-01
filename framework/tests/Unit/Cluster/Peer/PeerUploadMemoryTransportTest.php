@@ -14,6 +14,7 @@ use Hilos\Cluster\Peer\DTO\PeerUploadAcceptedDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReserveDTO;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\EventLoop\EventLoop;
@@ -88,9 +89,9 @@ final class PeerUploadMemoryTransportTest extends TestCase
             socket_set_nonblock($pair[$index]);
             $remote = $node === 'A' ? 'B' : 'A';
             $master = $this->masters[$node] = new UploadMemoryMaster($node . ':boot');
-            $server = $this->servers[$node] = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
             $identity = NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []);
-            new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue($server, $identity);
+            $server = $this->servers[$node] = new PeerServer('127.0.0.1', 0, $identity, [],
+                PeerTestTls::unread(), PeerTestMarkers::shared());
             $link = $this->links[$node] = new PeerLink($pair[$index], $server, $identity, false, new PlainSocketTransport($pair[$index]));
             $link->activate(NodeIdentity::of($remote, 'Node ' . $remote, NodeRole::Master, []));
             new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
@@ -133,8 +134,11 @@ final class PeerUploadMemoryTransportTest extends TestCase
                     new SignalData(['sequence' => $index]),
                 )));
             }
-            self::assertLessThan(65_536, strlen($this->outbound('A')), 'the entire burst fits in one byte portion');
-            $this->links['A']->write();
+            $readBytes = new ReflectionProperty(AbstractClient::class, 'readBufferSize')->getValue($receiver);
+            self::assertLessThan($readBytes, $this->links['A']->uploadOutboundPosition(), 'the entire burst fits in one byte portion');
+            for ($pass = 0; $pass < count($expected) && $this->links['A']->hasPendingWrite(); ++$pass) {
+                $this->links['A']->write();
+            }
             self::assertFalse($this->links['A']->hasPendingWrite());
             $loop->tick();
             self::assertNotEmpty($this->sinks['B']->signals);
@@ -686,7 +690,11 @@ final class PeerUploadMemoryTransportTest extends TestCase
         [$fixture, $exchange] = $this->nativeTls();
         try {
             $end = $this->links['A']->uploadOutboundPosition();
-            $this->links['A']->write();
+            $ready = new ReflectionProperty(AbstractClient::class, 'readyWork')->getValue($this->links['A']);
+            $ready->run();
+            self::assertGreaterThan(0, $exchange->transports['accepting']->pendingWriteBytes());
+            $this->links['A']->sendFrame(new PeerPingDTO('waiting'));
+            self::assertNull(new ReflectionProperty($ready, 'ticket')->getValue($ready), 'TLS awaits its native WRITE notification');
             self::assertTrue($this->links['A']->hasPendingWrite());
             self::assertFalse($this->links['A']->hasRemovedUploadThrough($end));
             $this->masters['A']->afterDispatch();
@@ -720,9 +728,16 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->masters['A']->afterDispatch();
         [$fixture, $exchange] = $this->nativeTls();
         try {
+            $end = $this->links['A']->uploadOutboundPosition();
             $this->links['A']->write();
             self::assertTrue($this->links['A']->hasPendingWrite());
             self::assertSame(5, $this->used('A'));
+            $cap = new ReflectionClass(PeerLink::class)->getConstant('MAX_WRITE_BUFFER_BYTES');
+            $this->links['A']->sendFrame(new PeerPingDTO(str_repeat('x', $cap)));
+            $this->links['A']->write();
+            self::assertTrue($this->links['A']->shouldClose());
+            self::assertTrue($this->links['A']->hasPendingWrite(), 'The socket still owns its capped FIFO until close');
+            self::assertFalse($this->links['A']->hasRemovedUploadThrough($end), 'Native TLS still retains the dropped FIFO prefix');
             Hilos::$cluster = $this->contexts['A'];
             $this->links['A']->close();
             self::assertFalse($this->links['A']->hasPendingWrite());
@@ -955,6 +970,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
             $link = $this->links[$node];
             new ReflectionProperty(AbstractSocket::class, 'socket')->setValue($link, $exchange->sockets[$end]);
             new ReflectionProperty(AbstractClient::class, 'transport')->setValue($link, $exchange->transports[$end]);
+            new ReflectionProperty(PeerLink::class, 'transport')->setValue($link, $exchange->transports[$end]);
             $exchange->bindClient($end, $link, function () use ($node): void {
                 Hilos::$cluster = $this->contexts[$node];
             });

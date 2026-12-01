@@ -12,14 +12,18 @@ use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\SourceChange;
@@ -180,19 +184,30 @@ final class PeerServerRestartTest extends TestCase
         $pipe = $this->network->link($dialer, $acceptor);
         $this->relay($pipe, $dialer, $acceptor); // hello
         $this->relay($pipe, $acceptor, $dialer); // welcome
-        if ($dialer === 'b') {
-            // Exercise the parser boundary on Ready too, before b receives its ack and sends its real bootstrap.
-            $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->sendFrame(new PeerSourceInterestDTO('b', ['prior'], [], 6)));
-        }
         $this->relay($pipe, $dialer, $acceptor); // ready
-        if ($dialer === 'b') {
-            self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
-        }
         $this->relay($pipe, $acceptor, $dialer); // ack and the acceptor's bootstrap in one read
         if ($dialer === 'b') {
             $this->relay($pipe, 'b', 'a'); // the dialer's bootstrap follows its ack
         }
         self::assertContains(['answerSourceInterest', 'b', ['orders'], 7], $this->calls);
+    }
+
+    /** The acceptor dispatches the first numbered frame behind Ready in the same read. */
+    public function testReadyAndInterestFromTheRestartedDialerAreReadTogether(): void
+    {
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $this->network->restart('b', silently: true);
+        $pipe = $this->network->link('b', 'a');
+        $this->relay($pipe, 'b', 'a'); // hello
+        $this->relay($pipe, 'a', 'b'); // welcome
+        $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->write()); // ready
+        $prior = new PeerSourceInterestDTO('b', ['prior'], [], 6);
+        $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(1, 0, $prior->toJson())) . "\n";
+        self::assertSame(strlen($line), $pipe->dialerEnd()->write($line));
+        $this->network->within('a', fn () => $this->endpoint($pipe, 'a')->read());
+        self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
+        self::assertSame(1, $this->network->server('a')->sessionClaimFor('b')->receivedThrough);
     }
 
     /**
@@ -503,6 +518,163 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
         self::assertContains('p3 a>b peer_placement_query', $this->network->journal());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testKnownEntropyFailureLeavesFreshReadBeforeDeferredCloses(bool $replace): void
+    {
+        $old = $this->network->link('a', 'b');
+        $this->network->run();
+        $server = $this->network->server('a');
+        $failure = new RandomException('departure entropy unavailable');
+        $observer = $this->createStub(MembershipObserver::class);
+        $observer->method('onNodeLeft')->willThrowException($failure);
+        $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
+        $this->network->restart('b', silently: true);
+        $fresh = $this->network->link('b', 'a');
+        $this->relay($fresh, 'b', 'a');
+        $this->relay($fresh, 'a', 'b');
+        $remaining = PeerCleanup::STEPS_PER_TURN;
+        $server->startPeerCleanup(static function () use (&$remaining): bool { return --$remaining > 0; });
+        try {
+            $this->relay($fresh, 'b', 'a');
+            self::fail('Expected the departure error during ready');
+        } catch (RandomException $raised) {
+            self::assertSame($failure, $raised);
+        } finally {
+            $this->network->within('a', fn () => Hilos::$cluster->registerMembershipObserver($this->network->membership('a')));
+        }
+        self::assertFalse($old->isCut());
+        self::assertNull($server->uploadLinkToNode('b'));
+        if ($replace) {
+            $preferred = $this->network->link('a', 'b');
+            foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$from, $to]) {
+                $this->relay($preferred, $from, $to);
+            }
+            self::assertNull($server->uploadLinkToNode('b'));
+        }
+        $this->network->within('a', $server->onTick(...));
+        self::assertTrue($old->isCut());
+        if ($replace) {
+            $this->network->run();
+            self::assertSame($this->endpoint($preferred, 'a'), $server->uploadLinkToNode('b'));
+            self::assertTrue($fresh->isCut());
+        } else {
+            self::assertNull($server->sessionClaimFor('b'));
+            self::assertSame(['b'], $this->network->membership('a')->joined);
+        }
+    }
+
+    public function testDeferredFreshCloseReportsEntropyFailureInItsOwnDispatch(): void
+    {
+        $pipes = [$this->network->link('a', 'b')];
+        $this->network->run();
+        for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
+            $pipe = $this->network->link('a', 'b');
+            $pipes[] = $pipe;
+            foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$sender, $receiver]) {
+                $this->relay($pipe, $sender, $receiver);
+            }
+        }
+        $server = $this->network->server('a');
+        $this->network->restart('b', silently: true);
+        $fresh = $this->network->link('b', 'a');
+        $this->relay($fresh, 'b', 'a');
+        $this->relay($fresh, 'a', 'b');
+        $loop = new EventLoop();
+        try {
+            $this->network->within('a', fn () => $server->attachEventLoop($loop));
+            $remaining = PeerCleanup::STEPS_PER_TURN;
+            $server->startPeerCleanup(static function () use (&$remaining): bool { return --$remaining > 0; });
+            $this->relay($fresh, 'b', 'a');
+            $failure = new RandomException('deferred close entropy unavailable');
+            $pipes[0]->afterCut(static fn () => throw $failure);
+            self::assertFalse($pipes[0]->isCut());
+            try {
+                $this->network->within('a', $loop->tick(...));
+                self::fail('Expected the first deferred close to report its failure');
+            } catch (RandomException $raised) {
+                self::assertSame($failure, $raised);
+            }
+            self::assertTrue($pipes[0]->isCut());
+            self::assertFalse($pipes[1]->isCut());
+            self::assertTrue($this->endpoint($fresh, 'a')->shouldClose());
+            for ($turn = 0; $turn < count($pipes) && $loop->hasReadyWork(); ++$turn) {
+                $this->network->within('a', $loop->tick(...));
+            }
+            self::assertTrue(array_all($pipes, static fn (ScriptedPeerPipe $old) => $old->isCut()));
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    /** A fresh handshake retires a long reader chain before bootstrap, across bounded close portions. */
+    public function testFreshActivationWaitsForEveryOldCloseAcrossPortions(): void
+    {
+        $pipes = [$this->network->link('a', 'b')];
+        $this->network->run();
+        for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
+            $pipe = $this->network->link('a', 'b');
+            $pipes[] = $pipe;
+            foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$sender, $receiver]) {
+                $this->relay($pipe, $sender, $receiver);
+            }
+        }
+        $server = $this->network->server('a');
+        $fifo = [];
+        $ping = (new PeerPingDTO('before-close'))->toJson();
+        foreach ($pipes as $old) {
+            $link = $this->endpoint($old, 'a');
+            for ($frame = 0; $frame < PeerCleanup::STEPS_PER_TURN; ++$frame) {
+                $link->sendEncodedFrame($ping);
+            }
+            $fifo[] = [$link, $link->uploadOutboundPosition()];
+        }
+        $id = $server->sessionClaimFor('b')->id;
+        $stalePipe = $pipes[PeerCleanup::STEPS_PER_TURN];
+        $stale = $this->endpoint($stalePipe, 'a');
+        $stalePipe->endFor('b')->write((new PeerPingDTO('old reader'))->toJson() . "\n");
+        $loop = new EventLoop();
+        $this->network->within('a', fn () => $server->attachEventLoop($loop));
+        $stale->attachEventLoop($loop, $stale->read(...));
+        $this->network->restart('b', silently: true);
+        $fresh = $this->network->link('b', 'a');
+        $this->relay($fresh, 'b', 'a');
+        $this->relay($fresh, 'a', 'b');
+        $this->relay($fresh, 'b', 'a');
+        self::assertNull($server->sessionClaimFor('b'));
+        self::assertNull($server->uploadLinkToNode('b'));
+        self::assertCount(PeerCleanup::STEPS_PER_TURN, array_filter($pipes, static fn (ScriptedPeerPipe $old) => $old->isCut()));
+        self::assertSame(['b'], $this->network->membership('a')->left);
+        self::assertSame(['b'], $this->network->membership('a')->joined);
+        $seen = false;
+        $loop->createReadyWork(static function () use ($fifo, &$seen): void {
+            foreach ($fifo as [$link, $end]) {
+                self::assertFalse($link->hasRemovedUploadThrough($end));
+            }
+            $seen = true;
+        })->markReady();
+        $beforeRead = $stalePipe->movedBytes();
+        try {
+            $this->network->within('a', $loop->tick(...));
+            self::assertTrue($seen);
+            self::assertSame($beforeRead, $stalePipe->movedBytes(), 'An already ready old reader leaves its unnumbered frame untouched');
+            for ($turn = 0; $turn < count($fifo) * PeerCleanup::STEPS_PER_TURN && $loop->hasReadyWork(); ++$turn) {
+                $this->network->within('a', $loop->tick(...));
+            }
+            self::assertTrue(array_all($fifo, static fn ($entry) => $entry[0]->hasRemovedUploadThrough($entry[1])));
+        } finally {
+            $server->detachEventLoop();
+            $stale->detachEventLoop();
+            $loop->close();
+        }
+        $this->network->run();
+        self::assertTrue(array_all($pipes, static fn (ScriptedPeerPipe $old) => $old->isCut()));
+        self::assertNotSame($id, $server->sessionClaimFor('b')->id);
+        self::assertSame($this->endpoint($fresh, 'a'), $server->uploadLinkToNode('b'));
+        self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
     }
 
     /**

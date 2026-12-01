@@ -35,6 +35,7 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeSettledDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeWindowDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -1293,7 +1294,7 @@ final class ClusterProtectedModeTest extends TestCase
         $server = $this->usePlacementPeerMesh();
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
-        socket_write($leader[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
         $leader[0]->read();
         $this->protectedModePeerFrames($leader);
         $this->protectedModePeerFrames($other);
@@ -1354,22 +1355,22 @@ final class ClusterProtectedModeTest extends TestCase
         $server = $this->usePlacementPeerMesh();
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $next = $this->protectedModePeerLink($server, 'next', NodeRole::Master);
-        socket_write($old[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementQueryDTO('query', 0)));
         $old[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
-        socket_write($next[1], new PeerPlacementReleaseDTO()->toJson() . "\n");
+        socket_write($next[1], $this->peerSession->lines($next[0], new PeerPlacementReleaseDTO()));
         $next[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
 
-        socket_write($old[1], new PeerPlacementReleaseDTO()->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementReleaseDTO()));
         $old[0]->read();
         $this->assertNull($server->leaderNodeId());
         $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
         $this->assertSame(ProtectedModeRefusalCopy::NO_LEADER, $this->relay->refusedCalls[0]['reason']);
 
-        socket_write($next[1], new PeerPlacementQueryDTO('query', 1)->toJson() . "\n");
+        socket_write($next[1], $this->peerSession->lines($next[0], new PeerPlacementQueryDTO('query', 1)));
         $next[0]->read();
-        socket_write($old[1], new PeerPlacementReleaseDTO()->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementReleaseDTO()));
         $old[0]->read();
         $this->protectedModePeerFrames($old);
         $this->protectedModePeerFrames($next);
@@ -1387,7 +1388,7 @@ final class ClusterProtectedModeTest extends TestCase
         $server = $this->usePlacementPeerMesh();
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
-        socket_write($leader[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
         $leader[0]->read();
         $this->assertSame('leader', $server->leaderNodeId());
         $this->protectedModePeerFrames($leader);
@@ -1409,7 +1410,7 @@ final class ClusterProtectedModeTest extends TestCase
         $server = $this->usePlacementPeerMesh(NodeRole::Master);
         $placing = $this->protectedModePeerLink($server, 'placing', NodeRole::Master);
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        socket_write($placing[1], new PeerPlacementQueryDTO('query', 0)->toJson() . "\n");
+        socket_write($placing[1], $this->peerSession->lines($placing[0], new PeerPlacementQueryDTO('query', 0)));
         $placing[0]->read();
         $this->protectedModePeerFrames($placing);
         $this->protectedModePeerFrames($leader);
@@ -1507,27 +1508,26 @@ final class ClusterProtectedModeTest extends TestCase
         $server->registerProtectedMode($this->coordinator);
         $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, 'generation-a');
 
-        socket_write($leader[1], new PeerProtectedModeQuiesceDTO($freeze)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeQuiesceDTO($freeze)));
         $leader[0]->read();
         $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([], $this->protectedModePeerFrames($leader));
+        $this->assertEquals([new PeerSessionAckDTO(1)], $this->protectedModePeerFrames($leader));
 
         $this->stopTheRoster();
         $acks = $this->protectedModePeerFrames($leader);
         $this->assertCount(1, $acks);
         $this->assertInstanceOf(PeerProtectedModeQuiescedDTO::class, $acks[0]);
 
-        socket_write($leader[1], new PeerProtectedModeSettledDTO()->toJson() . "\n"
-            . new PeerProtectedModeReadyDTO()->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeSettledDTO(), new PeerProtectedModeReadyDTO()));
         $leader[0]->read();
         $this->assertSame(['enterActivating', 'enterActive', 'notifyInitiatorReady'], $this->executor->calls);
         $this->settleTheFreezeOnTheRuntimeRow();
 
-        socket_write($leader[1], new PeerProtectedModeVerifyDTO('backup', 0)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeVerifyDTO('backup', 0)));
         $leader[0]->read();
         $this->openTheVerificationWindowOnTheRuntimeRow();
         $this->coordinator->onRosterResumed();
-        socket_write($leader[1], new PeerProtectedModeLiftDTO()->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeLiftDTO()));
         $leader[0]->read();
         $this->withDaemonTruthSource(static fn() => Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterInactive());
         $this->coordinator->onRosterResumed();
@@ -1547,7 +1547,7 @@ final class ClusterProtectedModeTest extends TestCase
         $server->registerProtectedMode($this->coordinator);
         $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, self::SELF, null, 'generation-a');
 
-        socket_write($leader[1], new PeerProtectedModeWindowDTO($window)->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeWindowDTO($window)));
         $leader[0]->read();
         $this->coordinator->onRosterStopped();
         $acks = $this->protectedModePeerFrames($leader);
@@ -1559,9 +1559,9 @@ final class ClusterProtectedModeTest extends TestCase
         $refusesStart = Closure::bind(static fn(): bool => $workers->protectedModeRefusesStart('ordinary', null), null, WorkerServer::class);
         $this->assertFalse($refusesStart());
 
-        socket_write($leader[1], new PeerProtectedModeReadyDTO()->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeReadyDTO()));
         $leader[0]->read();
-        socket_write($leader[1], new PeerProtectedModeLiftDTO()->toJson() . "\n");
+        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeLiftDTO()));
         $leader[0]->read();
         $this->assertSame([
             'enterVerificationWindow', 'notifyInitiatorReady', 'enterInactive', 'finishLift',

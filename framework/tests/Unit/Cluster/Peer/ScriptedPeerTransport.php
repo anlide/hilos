@@ -20,6 +20,9 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     /** @var ?Closure(string): void Network journal observing complete lines while this end has a peer link */
     public ?Closure $onFrameRead = null;
 
+    /** @var ?Closure(): void Bound link's readiness notification */
+    private ?Closure $wake = null;
+    private bool $waitingForWrite = false;
     private string $readable = '';
     private ?string $held = null;
     private string $writeFragment = '';
@@ -55,16 +58,18 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     }
 
     /**
-     * @param EventLoop $loop Unused by the in-memory transport
-     * @param Closure(): void $wake Unused because the test drives reads and writes
+     * @param EventLoop $loop Loop serving the two pipe ends
+     * @param Closure(): void $wake One-shot readiness of the bound peer link
      */
     public function attachEventLoop(EventLoop $loop, Closure $wake): void
     {
+        $this->wake = $wake;
     }
 
-    /** The test drives I/O directly and installs no watches. */
+    /** Release both notifications at detach. */
     public function detachEventLoop(): void
     {
+        $this->wake = null;
     }
 
     /**
@@ -76,6 +81,13 @@ final class ScriptedPeerTransport implements SocketTransportInterface
         $bytes = substr($this->readable, 0, $length);
         $this->readable = substr($this->readable, strlen($bytes));
         $this->movedBytes += strlen($bytes);
+        if ($bytes !== '') {
+            $sender = $this->pipe->receiverFor($this->nodeId);
+            if ($sender->waitingForWrite) {
+                $sender->waitingForWrite = false;
+                $sender->wake?->__invoke();
+            }
+        }
 
         $start = 0;
         while (($lf = strpos($bytes, "\n", $start)) !== false) {
@@ -98,7 +110,9 @@ final class ScriptedPeerTransport implements SocketTransportInterface
         if ($this->vanished) {
             return strlen($data);
         }
-        return $this->pipe->receiverFor($this->nodeId)->receive($data);
+        $written = $this->pipe->receiverFor($this->nodeId)->receive($data);
+        $this->waitingForWrite = $written < strlen($data);
+        return $written;
     }
 
     /** @internal Discard the incoming stream when this handle's owner disappears. */
@@ -232,6 +246,9 @@ final class ScriptedPeerTransport implements SocketTransportInterface
     {
         if ($this->held === null) {
             $this->readable .= $bytes;
+            if ($bytes !== '') {
+                $this->wake?->__invoke();
+            }
         } else {
             $this->held .= $bytes;
         }

@@ -97,6 +97,8 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\Tests\Unit\Cluster\Placement\SnapshotTestLeadership;
@@ -2602,9 +2604,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     /** @return array{PeerServer, PeerLink, Socket} Local addressed queue and its controlled peer socket */
     private function peerRecoveryRoute(HeldAgentSignalTestManager $manager): array
     {
-        $peer = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
-        $identity = NodeIdentity::of(self::RECOVERY_SOURCE, 'Source', NodeRole::Master, []);
-        new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue($peer, $identity);
+        $peer = new PeerServer(
+            '127.0.0.1', 0, NodeIdentity::of(self::RECOVERY_SOURCE, 'Source', NodeRole::Master, []),
+            [], PeerTestTls::unread(), PeerTestMarkers::shared(),
+        );
         [$link, $reader] = $this->attachRecoveryPeer($peer);
         $manager->registerServer($peer);
         $peer->setClientSocketAttacher(static function (): void {});

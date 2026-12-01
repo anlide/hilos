@@ -43,11 +43,13 @@ namespace Hilos\Cluster\Peer;
  * 32 — hello/welcome carry the sender's start and a new start ends the node's old link as a departure (HIL-2351).
  * 33 — hello/welcome carry the highest leader term the sender knows. A master takes a higher one, so masters that
  *      all restarted elect above the term a surviving node took orders from (HIL-2368).
+ * 34 — reliable control frames carry the session's seq and ack, peer_session_ack acknowledges alone,
+ *      and hello/welcome name the node session (HIL-2354).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 33;
+    public const int VERSION = 34;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

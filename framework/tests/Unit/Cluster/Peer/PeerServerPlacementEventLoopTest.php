@@ -27,6 +27,8 @@ use ReflectionMethod;
 use ReflectionProperty;
 use Socket;
 
+require_once dirname(__DIR__) . '/Placement/ClusterPlacementEventLoopTest.php';
+
 /** Placement shares the actual peer base and keeps its old duties throughout shutdown drain. */
 final class PeerServerPlacementEventLoopTest extends TestCase
 {

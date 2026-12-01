@@ -15,6 +15,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
@@ -66,6 +67,9 @@ use ReflectionProperty;
 use Socket;
 use SplQueue;
 
+require_once dirname(__DIR__, 2) . '/DaemonManagerRtSyncPeerTest.php';
+require_once dirname(__DIR__, 2) . '/DaemonManagerReaderInterestNativeTest.php';
+
 /** The private preparation window is shorter than a stand tick; both real peer protocols run in this process. */
 final class PeerReaderRepairTest extends TestCase
 {
@@ -110,8 +114,8 @@ final class PeerReaderRepairTest extends TestCase
         $db = $empty ? [] : ['records', 'second-db'];
         $a->announceSourceInterest($rt, $db, 2);
         $b->announceSourceInterest($rt, $db, 2);
-        self::assertEquals([new PeerSourceInterestDTO('node-a', $rt, $db, 2)], $this->relay($oldA, $oldB));
-        self::assertEquals([new PeerSourceInterestDTO('node-b', $rt, $db, 2)], $this->relay($oldB, $oldA));
+        self::assertEquals([new PeerSessionAckDTO(2), new PeerSourceInterestDTO('node-a', $rt, $db, 2)], $this->relay($oldA, $oldB));
+        self::assertEquals([new PeerSourceInterestDTO('node-b', $rt, $db, 2), new PeerSessionAckDTO(3)], $this->relay($oldB, $oldA));
         $oldCursors = [];
         foreach ($queues as $queue) {
             self::assertCount(1, $queue);
@@ -156,6 +160,7 @@ final class PeerReaderRepairTest extends TestCase
         foreach ([[$a, $newA], [$b, $newB]] as [$server, $route]) {
             $server->streamRtSnapshotToNode($server === $a ? 'node-b' : 'node-a', $empty ? 'retired' : 'rows', RtSnapshotScope::whole(), false);
             $frames = $this->take($route);
+            self::assertEquals(new PeerSessionAckDTO(4), array_shift($frames));
             self::assertCount($empty ? 0 : 1, $frames, 'Interest filters must stop retired delivery and admit expanded delivery');
             foreach ($frames as $frame) {
                 self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frame);
@@ -208,8 +213,12 @@ final class PeerReaderRepairTest extends TestCase
             $queue->enqueue($delivery(SignalDispatcherFixture::direct()));
         };
         $a->setSourceInterestDelivery($binding);
-        $migrated = $waiting ? [new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])])] : [];
-        $new = $this->connect($a, $b, true, [$collection], [], $migrated);
+        $beforeRepair = [new PeerSourceInterestDTO('node-a', [$collection], [], 2)];
+        if (!$waiting) {
+            $beforeRepair[] = new PeerSourceInterestAnsweredDTO('node-a', 2);
+        }
+        $beforeRepair[] = new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]);
+        $new = $this->connect($a, $b, true, [$collection], [], $beforeRepair);
         $drained = $this->take($oldA);
         self::assertCount(0, $queue, 'The repeat on the new link waits behind the old link\'s drain marker');
         $this->readOldDrain($oldB, $oldA, $new[0]);
@@ -220,6 +229,7 @@ final class PeerReaderRepairTest extends TestCase
         $after = $this->take($new[0]);
         $a->removeSourceInterestDelivery($binding);
 
+        self::assertEquals(new PeerSessionAckDTO(3), array_shift($after));
         $answer = new PeerSourceInterestAnsweredDTO('node-a', 2);
         $answers = static fn (array $frames): array => array_values(array_filter(
             $frames,
@@ -325,6 +335,7 @@ final class PeerReaderRepairTest extends TestCase
         while ($successor->pump(new RtWorkBudget())) {
         }
         $transferred = $this->take($new[0]);
+        self::assertEquals(new PeerSessionAckDTO(3), array_shift($transferred));
         self::assertCount(1, $transferred, 'The old interest answer and canceled snapshot cannot precede the delta');
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $transferred[0]);
         self::assertSame([1, 0, true],
@@ -406,7 +417,11 @@ final class PeerReaderRepairTest extends TestCase
             $queue->enqueue($delivery(SignalDispatcherFixture::direct()));
         };
         $a->setSourceInterestDelivery($binding);
-        $new = $this->connect($a, $b, true, [$collection], []);
+        $new = $this->connect($a, $b, true, [$collection], [], [
+            new PeerSourceInterestDTO('node-a', [$collection], [], 2),
+            new PeerSourceInterestAnsweredDTO('node-a', 2),
+            new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]),
+        ]);
         self::assertCount(0, $queue, 'The repeat on the new link waits behind the old link\'s drain marker');
         $this->readOldDrain($oldB, $oldA, $new[0]);
         self::assertCount(1, $queue, 'The repeat on the new link waits for its delivery');
@@ -416,9 +431,11 @@ final class PeerReaderRepairTest extends TestCase
         $after = $this->take($new[0]);
         $a->removeSourceInterestDelivery($binding);
 
+        self::assertEquals(new PeerSessionAckDTO(3), array_pop($asked));
         self::assertCount(1, $asked);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $asked[0]);
         self::assertFalse($asked[0]->frame->final, 'The snapshot asked for waits for its next part');
+        self::assertEquals(new PeerSessionAckDTO(4), array_shift($after));
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $after[0] ?? null, 'The repeat is answered behind a hand-over');
         $decoder = new RtSyncStreamDecoder();
         RtWorkDriver::runSynchronously($decoder->feed($after[0]->frame->data));
@@ -471,8 +488,12 @@ final class PeerReaderRepairTest extends TestCase
             });
             $oldB[0]->requestRtSnapshot($collection);
             $this->relay($oldB, $oldA);
-            self::assertSame([], $this->take($oldA), 'The work of the request waits in the FIFO');
-            $new = $this->connect($a, $b, true, [$collection], []);
+            self::assertEquals([new PeerSessionAckDTO(3)], $this->take($oldA), 'The work of the request waits in the FIFO');
+            $new = $this->connect($a, $b, true, [$collection], [], [
+                new PeerSourceInterestDTO('node-a', [$collection], [], 2),
+                new PeerSourceInterestAnsweredDTO('node-a', 2),
+                new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]),
+            ]);
             // The repeat is read behind the old link's drain marker, still behind the request's work.
             $this->readOldDrain($oldB, $oldA, $new[0]);
             $busy = false;
@@ -486,6 +507,7 @@ final class PeerReaderRepairTest extends TestCase
 
         self::assertSame([], array_filter($old, static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO),
             'Nothing of the request goes to the old link');
+        self::assertEquals(new PeerSessionAckDTO(4), array_shift($after));
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $after[0] ?? null, 'The repeat is answered behind a hand-over');
         $decoder = new RtSyncStreamDecoder();
         RtWorkDriver::runSynchronously($decoder->feed($after[0]->frame->data));
@@ -527,7 +549,10 @@ final class PeerReaderRepairTest extends TestCase
         $this->take($oldB);
         $oldA[0]->rtSyncStream()->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-a');
         $this->relay($oldA, $oldB);
-        $new = $this->connect($a, $b, true, [$collection], []);
+        $new = $this->connect($a, $b, true, [$collection], [],
+            [new PeerSourceInterestDTO('node-a', [$collection], [], 2)],
+            [new PeerSourceInterestDTO('node-b', [$collection], [], $announcement)],
+        );
         Hilos::$cluster->registerRtSyncSink($reader);
         $reader->staging = static function () use ($runtime): void {
             $runtime->rows->remove('s1');
@@ -623,7 +648,7 @@ final class PeerReaderRepairTest extends TestCase
             $this->drainManager($reader);
             self::assertSame(['x' => ['id' => 'x', 'name' => 'v1']], RtSnapshot::rows($collection),
                 'The query after the fresh interest must obtain the update that the old interest filtered');
-            self::assertEquals([new PeerSourceInterestDTO('node-a', ['old'], ['old-db'], 1)], $first,
+            self::assertEquals([new PeerSessionAckDTO(1), new PeerSourceInterestDTO('node-a', ['old'], ['old-db'], 1)], $first,
                 'A collection whose copy waits for the answer is not asked about on the move');
             $claims = new PeerRtClaimsDTO('node-b', [
                 new PeerRtClaimEntry('update-owner', 'update-owner', null, [$collection], [$collection]),
@@ -631,12 +656,13 @@ final class PeerReaderRepairTest extends TestCase
             self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 1), $claims], $earlyOffers,
                 'The partial owner answers, and announces its claim without a future-scope row');
             self::assertEquals([
+                new PeerSessionAckDTO(3),
                 new PeerRtSnapshotQueryDTO('node-a', ['old']),
                 new PeerSourceInterestDTO('node-a', [$collection], ['future-db'], 2),
             ], $second);
             self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 2), $claims], $answers,
                 'Its automatic whole hand-over remains empty');
-            self::assertEquals([new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
+            self::assertEquals([new PeerSessionAckDTO(5), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
                 'The query waits for its own interest and for the answer to it');
             self::assertEquals([new PeerRtReplicaOfferDTO('node-b', $collection, ['x' => ['id' => 'x', 'name' => 'v1']])], $offers,
                 'The partial owner answers the query');
@@ -715,11 +741,19 @@ final class PeerReaderRepairTest extends TestCase
      * @param bool $replacement Whether the preferred A-dialed duplicate replaces B's stream
      * @param list<string> $rt Last complete writer RT values
      * @param list<string> $db Last complete writer DB values
-     * @param list<PeerDTO> $migrated Exact frames transferred from the outgoing endpoint
+     * @param list<PeerDTO> $beforeRepairA Exact replay and transferred frames before A's fresh repair
+     * @param list<PeerDTO> $beforeRepairB Exact replay before B's fresh repair
      * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Independent sockets, relayed byte for byte
      */
-    private function connect(PeerServer $a, PeerServer $b, bool $replacement, array $rt = [], array $db = [], array $migrated = []): array
-    {
+    private function connect(
+        PeerServer $a,
+        PeerServer $b,
+        bool $replacement,
+        array $rt = [],
+        array $db = [],
+        array $beforeRepairA = [],
+        array $beforeRepairB = [],
+    ): array {
         $first = $this->link($a, 'node-a', 'node-b', $replacement);
         $second = $this->link($b, 'node-b', 'node-a', !$replacement);
         [$dialer, $acceptor] = $replacement ? [$first, $second] : [$second, $first];
@@ -734,9 +768,9 @@ final class PeerReaderRepairTest extends TestCase
         $ack = $this->relay($acceptor, $dialer);
         self::assertEquals(new PeerReadyAckDTO(true), $ack[0]);
         if ($replacement) {
-            self::assertEquals([new PeerReadyAckDTO(true), new PeerSourceInterestDTO('node-b', $rt, $db, 2)], $ack,
-                'Only the fresh complete repair may follow the ack, without roster or full hand-over');
-            self::assertEquals([...$migrated, new PeerSourceInterestDTO('node-a', $rt, $db, 2)], $this->relay($dialer, $acceptor),
+            self::assertEquals([new PeerReadyAckDTO(true), ...$beforeRepairB, new PeerSourceInterestDTO('node-b', $rt, $db, 2)], $ack,
+                'Replay precedes the fresh complete repair, without roster or full hand-over');
+            self::assertEquals([...$beforeRepairA, new PeerSourceInterestDTO('node-a', $rt, $db, 2)], $this->relay($dialer, $acceptor),
                 'The outgoing endpoint transfers its waiting frames and repairs only after receiving the ack');
         } else {
             $this->relay($dialer, $acceptor);

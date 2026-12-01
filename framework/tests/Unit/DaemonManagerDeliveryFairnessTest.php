@@ -39,6 +39,8 @@ use Hilos\Files\Upload\UploadMemoryRemoteUpload;
 use Hilos\Hilos;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Transport\TlsSocketTransport;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Socket\Server\WorkerServer;
@@ -411,9 +413,8 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
         $ready = ['A' => false, 'B' => false, 'worker' => false, 'replacement' => false];
         foreach (['A', 'B'] as $index => $node) {
             socket_set_nonblock($peerPair[$index]);
-            $server = $servers[$node] = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
             $identity = NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []);
-            new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue($server, $identity);
+            $server = $servers[$node] = new PeerServer('127.0.0.1', 0, $identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
             $end = $node === 'A' ? 'accepting' : 'dialing';
             $link = $links[$node] = new PeerLink($peerPair[$index], $server, $identity, false,
                 $exchange === null ? new PlainSocketTransport($peerPair[$index]) : $exchange->transports[$end]);

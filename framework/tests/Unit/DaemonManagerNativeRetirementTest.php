@@ -11,7 +11,23 @@ use EventBufferEvent;
 use Generator;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerUploadAcceptedDTO;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalType;
+use Hilos\Files\Upload\UploadMemoryMaster;
+use Hilos\Files\Upload\UploadMemoryPool;
+use Hilos\Files\Upload\UploadMemoryPeer;
+use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
+use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
+use Hilos\ProtectedMode\ProtectedModeCoordinator;
+use Hilos\ProtectedMode\ProtectedModeSyncScheduler;
+use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\PeerAddress;
+use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerServer;
@@ -21,6 +37,8 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonDeparture;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\ClientSocketDetacher;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -47,12 +65,14 @@ use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Socket;
 use Throwable;
+use WeakReference;
 
 /** Real native owners leave before their base, even with retained PHP aliases and a failed neighbor. */
 final class DaemonManagerNativeRetirementTest extends TestCase
@@ -100,17 +120,62 @@ final class DaemonManagerNativeRetirementTest extends TestCase
     #[DataProvider('departures')]
     public function testRunRetiresAllCurrentSlots(bool $ceiling, bool $browsers): void
     {
-        $this->manager->bootstrap = function () use ($ceiling, $browsers): void {
+        $writer = null;
+        $end = 0;
+        $input = null;
+        $block = null;
+        $master = new UploadMemoryMaster('local');
+        $peer = null;
+        $this->manager->bootstrap = function () use ($ceiling, $browsers, &$writer, &$end, &$input, &$block, $master, &$peer): void {
             $this->loop = $this->manager->loop();
             $this->populate($browsers);
+            foreach ($this->clients as $client) {
+                if ($client instanceof PeerLink) {
+                    $writer = $client;
+                    break;
+                }
+            }
+            $server = array_find($this->servers, static fn ($owner) => $owner instanceof PeerServer);
+            $prefix = $server->newPlacementPrefix();
+            $prefix->append((new PeerPlacementQueryDTO('retired', 0))->toJson());
+            $snapshot = $prefix->span();
+            $block = WeakReference::create(new ReflectionProperty($snapshot, 'root')->getValue($snapshot));
+            unset($prefix);
+            $input = WeakReference::create(new ReflectionProperty(PeerLink::class, 'inputChunks')->getValue($writer));
+            $append = new ReflectionMethod(PeerLink::class, 'appendReadBytes');
+            for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN * 2; ++$i) {
+                $ping = new PeerPingDTO((string)$i);
+                $append->invoke($writer, $ping->toJson() . "\n");
+                $writer->sendFrame($ping);
+            }
+            $writer->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+            $server->setUploadMemoryMaster($master);
+            new ReflectionProperty(DaemonManager::class, 'uploadMemory')->setValue($this->manager, $master);
+            $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($master);
+            $pool->setLimitBytes(1);
+            $reservation = $pool->hold('browser', 'file', 1);
+            $pool->publish($reservation->id);
+            $receipt = $pool->acceptPending($reservation->requestId, 0, 1);
+            $raw = new WebSocketFrameBinarySignalDTO('browser', "\x04filez");
+            $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType('frame_binary'), new SignalName('frame_binary'), $raw);
+            $envelope = new UploadMemoryReservationData('window', $receipt->id, 1);
+            $writer->sendFrame(new PeerSignalDTO('local', 'remote', 'reader', null, $signal, $envelope));
+            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $writer);
+            $peer->track($receipt->id, $raw);
+            // The loop is the final reader of both objects, beyond the initial peer finish.
+            $this->loop->createReadyWork(static fn () => [$raw, $snapshot]);
+            self::assertSame(1, $pool->getUsedBytes());
+            self::assertCount(1, new ReflectionProperty(UploadMemoryPeer::class, 'transfers')->getValue($peer));
+            $end = $writer->uploadOutboundPosition();
+            self::assertFalse($writer->hasRemovedUploadThrough($end));
             $this->manager->handleShutdown();
             new ReflectionProperty(DaemonManager::class, 'shutdownStartTime')->setValue(
                 $this->manager, microtime(true) - ($ceiling ? 21.0 : 0.0),
             );
             if (!$ceiling) {
                 foreach ($this->servers as $server) {
-                    if (!$server instanceof PeerServer) {
-                        foreach ($server->getClients() as $client) {
+                    foreach ($server->getClients() as $client) {
+                        if (!$server instanceof PeerServer || $client === $writer) {
                             $server->dropClient($client);
                         }
                     }
@@ -119,10 +184,75 @@ final class DaemonManagerNativeRetirementTest extends TestCase
             $this->assertFalse(new ReflectionMethod(DaemonManager::class, 'shouldContinueRunning')->invoke($this->manager));
         };
         $this->assertSame(DaemonDeparture::Stopped, $this->manager->run());
+        self::assertSame(0, $master->inspect()['usedBytes']);
+        self::assertSame([], new ReflectionProperty(UploadMemoryPeer::class, 'transfers')->getValue($peer));
+        self::assertTrue($writer->hasRemovedUploadThrough($end));
+        self::assertNull($input->get());
+        self::assertNull($block->get());
         $this->assertRetired();
         $this->assertSame($browsers ? ['worker', 'browser'] : ['worker'], $this->closeOrder);
         $this->manager->retire();
         $this->assertRetired();
+    }
+
+    public function testRunPreservesTheReadinessFailureAcrossTerminalCleanup(): void
+    {
+        $failure = new RuntimeException('departure readiness failed');
+        $later = false;
+        $this->manager->bootstrap = function () use ($failure, &$later): void {
+            $server = $this->createStub(ServerInterface::class);
+            $server->method('isReadyToShutdown')->willThrowException($failure);
+            $server->method('stop')->willThrowException(new RuntimeException('later stop failure'));
+            $this->manager->registerServer($server);
+            $peers = $this->peerServer();
+            $this->manager->registerServer($peers);
+            $peers->continuePeerCleanup(static function () use (&$later): bool {
+                $later = true;
+                return false;
+            });
+            $this->manager->handleShutdown();
+        };
+        try {
+            $this->manager->run();
+            self::fail('expected readiness failure');
+        } catch (RuntimeException $raised) {
+            self::assertSame($failure, $raised);
+        }
+        self::assertTrue($later);
+    }
+
+    public function testDirectPeerStopPreservesPreliminaryDetachFailureAndTriesTheOtherOwners(): void
+    {
+        $server = $this->server($this->peerServer());
+        $link = new PeerLink($socket = $this->pair(), $server, NodeIdentity::of('local', 'Local', NodeRole::Slave, []),
+            false, new PlainSocketTransport($socket));
+        $this->slot($server, $link);
+        $failure = new RuntimeException('protected-mode detach failed');
+        $scheduler = $this->createStubForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeSyncScheduler::class]);
+        $attempts = 0;
+        $scheduler->method('detachSlaveSyncEventLoop')->willReturnCallback(static function () use ($failure, &$attempts): never {
+            ++$attempts;
+            throw $failure;
+        });
+        new ReflectionProperty(PeerServer::class, 'protectedMode')->setValue($server, $scheduler);
+        $released = false;
+        $server->continuePeerCleanup(static fn () => throw new RuntimeException('late release failure'));
+        $server->continuePeerCleanup(static function () use (&$released): bool {
+            $released = true;
+            return false;
+        });
+        try {
+            $server->stop();
+            self::fail('expected preliminary detach failure');
+        } catch (RuntimeException $raised) {
+            self::assertSame($failure, $raised);
+        } finally {
+            new ReflectionProperty(PeerServer::class, 'protectedMode')->setValue($server, null);
+        }
+        self::assertSame(1, $attempts);
+        self::assertTrue($released);
+        self::assertNull($link->getSocket());
+        self::assertNull($server->getSocket());
     }
 
     public function testThrowingCloseStillRetiresNeighborsAndDiscardsItsNewEffect(): void
@@ -151,6 +281,13 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         });
         $this->slot($server, $client);
         $this->populate(true);
+        $peers = array_find($this->servers, static fn ($owner) => $owner instanceof PeerServer);
+        $peers->continuePeerCleanup(static fn () => throw new RuntimeException('later release failed'));
+        $released = false;
+        $peers->continuePeerCleanup(static function () use (&$released): bool {
+            $released = true;
+            return false;
+        });
         $caught = null;
         try {
             $this->manager->retire();
@@ -159,6 +296,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         }
         $this->assertSame($failure, $caught);
         $this->assertSame(1, $closed);
+        self::assertTrue($released);
         $this->assertNotNull($effect);
         $this->assertFalse($effect->hasWork(), 'the effect created after client close must be canceled too');
         $this->assertNull(SignalDispatcherFixture::owner($this->manager)->retainedState());
@@ -170,6 +308,102 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $this->slot($server, $late);
         $this->assertNull($late->getSocket(), 'a terminal callback cannot revive a client slot');
         $this->assertFalse($this->loop->hasReadyWork());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPeerDetachRefusalReleasesOnlyUnsentTurns(bool $masterRetire): void
+    {
+        $server = $this->server($this->peerServer());
+        $socket = $this->pair();
+        $link = new PeerLink($socket, $server, NodeIdentity::of('local', 'Local', NodeRole::Slave, []), false, new PlainSocketTransport($socket));
+        $this->slot($server, $link);
+        $link->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+        $server->setRtSyncStreamWake(static function (): void {});
+        $channel = $link->rtSyncStream();
+        $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'local');
+        $prefix = $server->newPlacementPrefix();
+        $prefix->append((new PeerPlacementQueryDTO('before', 0))->toJson());
+        $link->sendFrame(new PeerPlacementQueryDTO('waiting', 0, $prefix));
+        $behind = new ReflectionProperty($channel, 'behind');
+        $pending = WeakReference::create($behind->getValue($channel)->bottom()[1]);
+        $answered = false;
+        $link->afterRtWritesAnswered(static function () use (&$answered): void { $answered = true; });
+        [$pool, $raw] = $this->trackOutgoingByte($server, $link);
+        unset($raw);
+        $end = $link->uploadOutboundPosition();
+        self::assertGreaterThan(0, $end);
+        $failure = new RuntimeException('watch still registered');
+        $detacher = $this->createStub(ClientSocketDetacher::class);
+        $detacher->method('detachClientSocket')->willThrowException($failure);
+        $server->setClientSocketDetacher($detacher);
+        try {
+            $masterRetire ? $this->manager->retire() : $server->stop();
+            self::fail('Expected the refused detach');
+        } catch (RuntimeException $raised) {
+            self::assertSame($failure, $raised);
+        } finally {
+            $server->setClientSocketDetacher($this->manager);
+        }
+        self::assertSame($socket, $link->getSocket());
+        self::assertTrue(socket_getsockname($socket, $address));
+        self::assertSame([$link], array_values($server->getClients()));
+        self::assertNull($pending->get());
+        self::assertTrue($behind->getValue($channel)->isEmpty());
+        self::assertFalse($link->hasRemovedUploadThrough($end));
+        self::assertFalse($answered);
+        self::assertSame(1, $pool->getUsedBytes());
+        self::assertFalse(new ReflectionProperty($server, 'peerCleanup')->getValue($server)->hasPending());
+        $server->dropClient($link);
+        self::assertTrue($answered);
+        self::assertTrue($link->hasRemovedUploadThrough($end));
+        self::assertSame(0, $pool->getUsedBytes());
+    }
+
+    public function testInlineTerminalCleanupReleasesTheLastRawTransferReference(): void
+    {
+        $server = $this->server($this->peerServer());
+        $socket = $this->pair();
+        $link = new PeerLink($socket, $server, NodeIdentity::of('local', 'Local', NodeRole::Slave, []), false, new PlainSocketTransport($socket));
+        $this->slot($server, $link);
+        $link->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+        [$pool, $raw] = $this->trackOutgoingByte($server, $link);
+        $end = $link->uploadOutboundPosition();
+        $held = WeakReference::create($raw);
+        $steps = [static function () use ($server, $link, $raw, $end, $pool): bool {
+            $server->stop();
+            self::assertNull($link->getSocket());
+            self::assertTrue($link->hasRemovedUploadThrough($end));
+            self::assertSame(1, $pool->getUsedBytes());
+            return false;
+        }];
+        unset($raw);
+        $server->startPeerCleanup(array_pop($steps));
+        self::assertNull($held->get());
+        self::assertSame(0, $pool->getUsedBytes());
+    }
+
+    /**
+     * @param PeerServer $server Master accounting for the source byte
+     * @param PeerLink $link Writer whose removal position guards its receipt
+     * @return array{UploadMemoryPool, WebSocketFrameBinarySignalDTO} Source pool and the last live raw reference
+     */
+    private function trackOutgoingByte(PeerServer $server, PeerLink $link): array
+    {
+        $master = new UploadMemoryMaster('local');
+        $server->setUploadMemoryMaster($master);
+        $pool = new ReflectionProperty($master, 'pool')->getValue($master);
+        $pool->setLimitBytes(1);
+        $reservation = $pool->hold('browser', 'file', 1);
+        $pool->publish($reservation->id);
+        $receipt = $pool->acceptPending($reservation->requestId, 0, 1);
+        $raw = new WebSocketFrameBinarySignalDTO('browser', "\x04filez");
+        $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType('frame_binary'), new SignalName('frame_binary'), $raw);
+        $link->sendFrame(new PeerSignalDTO('local', 'remote', 'reader', null, $signal, new UploadMemoryReservationData('window', $receipt->id, 1)));
+        $peer = new ReflectionMethod($master, 'peer')->invoke($master, $link);
+        $peer->track($receipt->id, $raw);
+        $peer->receive(new PeerUploadAcceptedDTO($receipt->id));
+        return [$pool, $raw];
     }
 
     public function testFailedDetachKeepsItsDescriptorOpenWhileOtherClientsLeave(): void

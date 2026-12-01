@@ -8,6 +8,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Socket\DeliveryClass;
 
 /** A leader's request for a causally current hosted set, echoed by the reporting node. */
@@ -23,12 +24,12 @@ final class PeerPlacementQueryDTO extends PeerDTO
     /**
      * @param string $queryId Correlation id the report must echo
      * @param int $authorityTerm Authority term in which the question was issued
-     * @param list<PeerDTO> $orderedPrefix Local transport frames carried in the same outbound turn as this query
+     * @param list<PeerDTO>|PeerPlacementPrefix $orderedPrefix Local transport frames carried in the same outbound turn as this query
      */
     public function __construct(
         public readonly string $queryId,
         public readonly int $authorityTerm,
-        public readonly array $orderedPrefix = [],
+        public readonly array|PeerPlacementPrefix $orderedPrefix = [],
     ) {
     }
 

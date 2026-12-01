@@ -212,12 +212,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
     public function afterDispatch(): void
     {
         $usedBytes = $this->pool->getUsedBytes();
-        foreach ($this->peers as $id => $peer) {
-            $peer->afterDispatch();
-            if ($peer->canForget()) {
-                unset($this->peers[$id]);
-            }
-        }
+        $this->settlePeerTransfers();
         $released = $usedBytes !== $this->pool->getUsedBytes();
         foreach ($this->pendingReceipts as $receiptId => $frame) {
             if ($frame->get() === null) {
@@ -233,6 +228,17 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
             }
             $this->advanceTestDeliveries();
             $this->wake();
+        }
+    }
+
+    /** Recheck removed outbound bytes without issuing new grants during terminal shutdown. */
+    public function settlePeerTransfers(): void
+    {
+        foreach ($this->peers as $id => $peer) {
+            $peer->afterDispatch();
+            if ($peer->canForget()) {
+                unset($this->peers[$id]);
+            }
         }
     }
 

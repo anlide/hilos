@@ -13,8 +13,8 @@ use Hilos\Cluster\Placement\PlacementRefusal;
  * Thin envelope base for every framed message on the peer channel.
  *
  * Each frame type declares its delivery according to docs/agents/architecture/transport.md.
- * The transport does not read this declaration yet. HIL-2353 and HIL-2354 use the class,
- * HIL-2382 the lane, and HIL-2383 the after-write mark and order groups.
+ * The peer link uses the class and lane to choose numbered control frames. Separate lane
+ * scheduling belongs to HIL-2382 and the after-write mark and order groups to HIL-2383.
  *
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
@@ -87,12 +87,18 @@ abstract class PeerDTO extends BaseDTO
      */
     abstract public static function delivery(): PeerFrameDelivery;
 
+    /** @return PeerFrameDelivery Delivery of this individual frame */
+    public function frameDelivery(): PeerFrameDelivery
+    {
+        return static::delivery();
+    }
+
     /**
      * Parses a newline-delimited JSON peer frame into its concrete DTO.
      *
      * @param string $json One JSON frame from the peer channel
      * @return self Parsed frame
-     * @throws PeerTransportException When the frame is not a JSON object or carries an unknown type
+     * @throws PeerTransportException When the frame is malformed or carries an unknown type
      */
     public static function fromWire(string $json): self
     {
@@ -101,6 +107,16 @@ abstract class PeerDTO extends BaseDTO
             throw new PeerTransportException('Peer frame is not a JSON object');
         }
 
+        return self::fromWireData($data);
+    }
+
+    /**
+     * @param array<string, mixed> $data Decoded peer frame
+     * @return self Parsed frame
+     * @throws PeerTransportException When the type is unknown or its payload is malformed
+     */
+    public static function fromWireData(array $data): self
+    {
         $typeValue = $data[self::TYPE] ?? null;
         $type = is_string($typeValue) ? $typeValue : null;
 
@@ -110,6 +126,7 @@ abstract class PeerDTO extends BaseDTO
             PeerReadyDTO::MESSAGE_TYPE => PeerReadyDTO::fromArray($data),
             PeerReadyAckDTO::MESSAGE_TYPE => PeerReadyAckDTO::fromArray($data),
             PeerDrainDTO::MESSAGE_TYPE => PeerDrainDTO::fromArray($data),
+            PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
             PeerRosterDTO::MESSAGE_TYPE => PeerRosterDTO::fromArray($data),
             PeerAnnounceDTO::MESSAGE_TYPE => PeerAnnounceDTO::fromArray($data),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),

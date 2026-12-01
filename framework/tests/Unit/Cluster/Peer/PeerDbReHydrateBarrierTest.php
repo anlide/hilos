@@ -270,6 +270,7 @@ final class PeerDbReHydrateBarrierTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         )->toJson() . "\n");
         $link->read();
         socket_write($pair[1], (new PeerReadyAckDTO(true))->toJson() . "\n");

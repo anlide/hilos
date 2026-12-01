@@ -47,6 +47,11 @@ use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Session\PeerSessionPlan;
+use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
@@ -221,6 +226,9 @@ final class PeerServer extends AbstractTlsServer implements
     /** @var int Random bytes drawn for the local start */
     private const int START_BYTES = 8;
 
+    /** Random bytes in a new session id minted by this acceptor. */
+    private const int SESSION_ID_BYTES = 8;
+
     /** @var NodeIdentity Local node identity announced to peers */
     private NodeIdentity $localIdentity;
 
@@ -285,6 +293,20 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var array<string, PeerLink> Certified links awaiting a ready verdict, one per remote node */
     private array $candidateLinks = [];
+
+    /** @var array<string, PeerNodeSession> Sessions held by this master, indexed by certified node id */
+    private array $sessions = [];
+
+    private PeerCleanup $peerCleanup;
+    public private(set) bool $peerOwnersRetired = false;
+    /** The outer manual tick owns the allowance through every observer on its stack. */
+    private bool $inManualTick = false;
+
+    /** @var array<string, PeerNodeSession> Physical bindings which may outlive session lookup after silence or overflow */
+    private array $readerSessions = [];
+
+    /** @var array<string, PeerLink> Latest agreed candidate waiting on the previous generation's close observers */
+    private array $waitingForReaders = [];
 
     /** @var ?ClusterCoordinator Consensus coordinator, built at start for a master node; null for a slave */
     private ?ClusterCoordinator $coordinator = null;
@@ -427,6 +449,57 @@ final class PeerServer extends AbstractTlsServer implements
         $this->connectionPolicy = $connectionPolicy ?? new FullMeshConnectionPolicy();
         $this->agentRestartDoor = $agentRestartDoor;
         $this->nodeReaderMap = new SourceReaderMap();
+        $this->peerCleanup = new PeerCleanup();
+    }
+
+    /** @return PeerPlacementPrefix Packed ordered turn owned by this master */
+    public function newPlacementPrefix(): PeerPlacementPrefix
+    {
+        return new PeerPlacementPrefix($this->peerCleanup);
+    }
+
+    /** @return PeerMixedTurn Single-use packed DTO list for one ordered query */
+    public function newMixedTurn(): PeerMixedTurn
+    {
+        return new PeerMixedTurn($this->peerCleanup);
+    }
+
+    /** @param Closure(): bool $step One physical close or discard sharing this master's current allowance */
+    public function startPeerCleanup(Closure $step): void
+    {
+        $failure = null;
+        try {
+            $this->peerCleanup->start($step);
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        try {
+            unset($step);
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if ($this->peerCleanup->terminal) {
+            try {
+                $this->uploadMemory?->settlePeerTransfers();
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /** @param Closure(): bool $step Releases one socket-owned entry and reports remaining work */
+    public function continuePeerCleanup(Closure $step): void
+    {
+        $this->peerCleanup->schedule($step);
+    }
+
+    /** @param Closure(): bool $step Releases one unit of already owned socket data */
+    public function discardPeerData(Closure $step): void
+    {
+        $this->peerCleanup->discard($step);
     }
 
     /**
@@ -481,6 +554,7 @@ final class PeerServer extends AbstractTlsServer implements
                 Hilos::$env[EnvConstants::CLUSTER_PLACEMENT_ACK_TIMEOUT_MS]->int(),
                 policy: Hilos::$cluster->placementPolicy(),
                 restartSink: Hilos::$cluster->placementRestartSink(),
+                peerCleanup: $this->peerCleanup,
             );
             Hilos::$cluster->registerPlacement($this->placement);
             $this->reconcilePlacementEventLoop();
@@ -636,7 +710,34 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onTick(): void
     {
+        $manual = $this->dialLoop === null;
+        if (!$manual || $this->inManualTick) {
+            $this->servicePeerTick($manual);
+            return;
+        }
+        $this->inManualTick = true;
+        try {
+            $this->peerCleanup->beginTurn();
+            $this->servicePeerTick($manual);
+        } finally {
+            $this->inManualTick = false;
+        }
+    }
+
+    /**
+     * @param bool $manual Whether this tick also services the peer cleanup queue
+     * @throws RandomException When the secure random source refuses a handshake secret
+     * @throws HilosException When a link, consensus or placement duty fails
+     */
+    private function servicePeerTick(bool $manual): void
+    {
         parent::onTick();
+        if ($manual && $this->dialLoop === null) {
+            $failure = $this->peerCleanup->runPortion(newTurn: false);
+            if ($failure !== null) {
+                throw $failure;
+            }
+        }
 
         $this->bindConsensusEventLoop();
         if ($this->coordinator !== null && $this->registry() === null) {
@@ -745,24 +846,105 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Closes in-flight connecting sockets, then stops the server.
+     * Detach and close every independently owned transport.
      *
-     * @throws SocketException When the server socket close fails
-     * @throws HilosException When a peer fails to announce its close
+     * The first owner failure reaches the caller unchanged after the other safe attempts.
+     *
+     * @throws SocketException When a transport cannot close
+     * @throws HilosException When an owner fails to detach or release its peer state
      */
     public function stop(): void
     {
-        $this->closePendingDials();
-        $this->detachEventLoop();
-        parent::stop();
+        $this->peerOwnersRetired = true;
+        $this->preparingShutdown = true;
+        $failure = null;
+        $loop = $this->dialLoop;
+        try {
+            $this->closePendingDials();
+            $this->dialLoop = null;
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        foreach ([$this->boundCoordinator, $this->boundPlacement] as $owner) {
+            try {
+                $owner?->detachEventLoop();
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        $this->boundCoordinator = null;
+        $this->boundPlacement = null;
+        $this->peerCleanup->bind(null);
+        foreach ($this->getClients() as $client) {
+            try {
+                $this->dropClient($client);
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        try {
+            if ($this->socket !== null) {
+                $loop?->unregister($this->socket);
+            }
+            parent::closeListener();
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        try {
+            $this->finishPeerCleanup();
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * Release the master's session and placement roots and settle physically removed outgoing transfers.
+     *
+     * @throws Throwable First failed release after independent cleanup steps have run
+     */
+    public function finishPeerCleanup(): void
+    {
+        $this->peerOwnersRetired = true;
+        // A refused detach leaves this link and its native FIFO in the client roster.
+        foreach ($this->getClients() as $link) {
+            $link->discardUnsentTurns();
+        }
+        foreach ([$this->readerSessions, $this->sessions] as $sessions) {
+            foreach ($sessions as $session) {
+                $session->retire();
+            }
+        }
+        $this->sessions = [];
+        $this->readerSessions = [];
+        $this->waitingForReaders = [];
+        $this->candidateLinks = [];
+        $this->activeLinks = [];
+        $this->placement?->retireStopOrders(terminal: true);
+        $settle = $this->uploadMemory === null ? null : $this->uploadMemory->settlePeerTransfers(...);
+        $this->peerCleanup->finish($settle);
     }
 
     /** Terminal entrance retirement also cancels dial watches before closing their raw sockets. */
     public function closeListener(): void
     {
+        $this->peerOwnersRetired = true;
         $this->preparingShutdown = true;
-        $this->closePendingDials();
-        parent::closeListener();
+        try {
+            $this->closePendingDials();
+        } catch (Throwable $failure) {
+            // The master's listener watch has already been removed.
+        }
+        try {
+            parent::closeListener();
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if (isset($failure)) {
+            throw $failure;
+        }
     }
 
     /**
@@ -789,6 +971,7 @@ final class PeerServer extends AbstractTlsServer implements
 
         $this->detachEventLoop();
         $this->dialLoop = $loop;
+        $this->peerCleanup->bind($loop);
         $this->bindConsensusEventLoop();
         $this->reconcilePlacementEventLoop();
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
@@ -819,6 +1002,7 @@ final class PeerServer extends AbstractTlsServer implements
             $this->protectedMode->detachSlaveSyncEventLoop();
         }
         $this->releaseDialWork();
+        $this->peerCleanup->bind(null);
         $this->dialLoop = null;
     }
 
@@ -866,32 +1050,49 @@ final class PeerServer extends AbstractTlsServer implements
         $this->boundCoordinator?->attachEventLoop($this->dialLoop);
     }
 
-    /** Dial retirement is separate from consensus duties still owed during shutdown drain. */
-    private function releaseDialWork(): void
+    /** @param bool $closeSockets Whether this is the end of the dial lifetime on its original base */
+    private function releaseDialWork(bool $closeSockets = false): void
     {
         $this->dialReconcileReady?->close();
         $this->dialReconcileReady = null;
         $this->pendingDialNodes = [];
+        $failure = null;
         foreach ($this->allDials() as $dial) {
-            $this->cancelDialWait($dial);
-            $dial->ready?->close();
-            $dial->ready = null;
+            try {
+                if ($closeSockets) {
+                    $this->clearConnectingDial($dial);
+                } else {
+                    $this->cancelDialWait($dial);
+                }
+                $dial->ready?->close();
+                $dial->ready = null;
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
     /** Releases every dial cue before closing pending sockets; established links keep their lifecycle. */
     private function closePendingDials(): void
     {
-        $this->releaseDialWork();
-        if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
-            $this->protectedMode->detachSlaveSyncEventLoop();
+        $failure = null;
+        try {
+            $this->releaseDialWork(closeSockets: true);
+        } catch (Throwable $raised) {
+            $failure = $raised;
         }
-        foreach ($this->allDials() as $dial) {
-            if ($dial->socket !== null) {
-                socket_close($dial->socket);
-                $dial->socket = null;
+        try {
+            if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
+                $this->protectedMode->detachSlaveSyncEventLoop();
             }
-            $dial->connecting = false;
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -1429,6 +1630,65 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerLink $link Dialing link about to send hello
+     * @return ?string Known dial target or the transport's verified peer name
+     */
+    public function dialedNodeId(PeerLink $link): ?string
+    {
+        return $this->dialForLink($link)?->remoteNodeId ?? $link->certifiedPeerName();
+    }
+
+    /**
+     * @param ?string $nodeId Certified or previously discovered dial target
+     * @return ?PeerHandshakeSession Current receive position to advertise to the peer
+     * @throws PeerTransportException If the stored identity or position is malformed
+     */
+    public function sessionClaimFor(?string $nodeId): ?PeerHandshakeSession
+    {
+        $held = $nodeId === null ? null : ($this->sessions[$nodeId] ?? null);
+        return $held === null ? null : new PeerHandshakeSession($held->id, $held->session->receivedThrough());
+    }
+
+    /**
+     * @param string $nodeId Certified caller
+     * @param string $remoteStart Caller master start
+     * @param ?PeerHandshakeSession $claim Session proposed by hello
+     * @return PeerSessionPlan Candidate's offer awaiting activation
+     */
+    public function planAcceptedSession(string $nodeId, string $remoteStart, ?PeerHandshakeSession $claim): PeerSessionPlan
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        if ($held !== null && $held->remoteStart === $remoteStart && $held->id === $claim?->id) {
+            return PeerSessionPlan::resume($held->id, $claim->receivedThrough);
+        }
+        return PeerSessionPlan::fresh(RandomHelper::hex(self::SESSION_ID_BYTES));
+    }
+
+    /**
+     * @param string $nodeId Certified acceptor
+     * @param string $remoteStart Acceptor master start
+     * @param PeerHandshakeSession $offer Session in welcome
+     * @param ?PeerHandshakeSession $claimed Claim actually sent on this dial
+     * @return PeerSessionPlan Candidate's agreement awaiting activation
+     * @throws PeerTransportException If the offer reuses an ended session or claims an unknown position
+     */
+    public function planDialedSession(
+        string $nodeId,
+        string $remoteStart,
+        PeerHandshakeSession $offer,
+        ?PeerHandshakeSession $claimed,
+    ): PeerSessionPlan {
+        $held = $this->sessions[$nodeId] ?? null;
+        if ($held?->id === $offer->id && $held->remoteStart === $remoteStart && $offer->receivedThrough <= $held->session->writtenThrough()) {
+            return PeerSessionPlan::resume($held->id, $offer->receivedThrough);
+        }
+        if ($offer->receivedThrough === 0 && $offer->id !== $claimed?->id && $offer->id !== $held?->id) {
+            return PeerSessionPlan::fresh($offer->id);
+        }
+        throw new PeerTransportException("Invalid peer session offer from {$nodeId}");
+    }
+
+    /**
      * Reserves the certified candidate slot before any application frame can be sent on it.
      *
      * @param PeerLink $link Candidate connection
@@ -1438,6 +1698,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function registerCandidate(PeerLink $link, NodeIdentity $remote): void
     {
+        if ($this->peerOwnersRetired) {
+            throw new PeerTransportException('Cannot register a candidate after peer shutdown');
+        }
         $existing = $this->candidateLinks[$remote->nodeId] ?? null;
         if ($existing !== null && $existing !== $link) {
             $dialedWins = PeerProtocol::dialedLinkWinsTieBreak($this->localIdentity->nodeId, $remote->nodeId);
@@ -1490,6 +1753,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function shouldKeepCandidate(PeerLink $link, string $nodeId, bool $remoteHasActiveLink): bool
     {
+        if (!$this->canApplySession($link, $nodeId)) {
+            return false;
+        }
         if (!$remoteHasActiveLink || !$this->hasActiveLinkToNode($nodeId)) {
             return true;
         }
@@ -1498,9 +1764,9 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * A different start retires the old process and its draining links before the new peer joins.
+     * A fresh session retires the old working and draining links before the peer joins.
      * Cleanup failures are reported against the old link that raised them.
-     * For the same start, unfinished writes transfer and further input waits for the old link's drain or close.
+     * On same-session replacement, unfinished writes transfer and input waits for the old link's drain or close.
      * A drain callback failure reaches the caller after the duplicate's activation cleanup.
      *
      * @param PeerLink $link Candidate link
@@ -1516,21 +1782,63 @@ final class PeerServer extends AbstractTlsServer implements
             throw new PeerTransportException("Peer candidate no longer current for {$remote->nodeId}");
         }
 
-        $old = $this->activeLinkToNode($remote->nodeId);
-        unset($this->candidateLinks[$remote->nodeId]);
-        $start = $link->remoteStart();
-        if ($old === null || $old->remoteStart() !== $start) {
-            $this->retirePreviousStart($remote->nodeId, $start, $old);
-            $old = null;
+        if (!$this->canApplySession($link, $remote->nodeId)) {
+            $link->dropForEndedSession();
+            return;
         }
+        $plan = $link->sessionPlan();
+        if (!$plan->resume) {
+            $previous = $this->readerSessions[$remote->nodeId] ?? null;
+            $departing = $this->activeLinks[$remote->nodeId] ?? null;
+            if ($previous !== null || $departing !== null || isset($this->waitingForReaders[$remote->nodeId])) {
+                $link->holdActivation(fn () => $this->finishActivation($link, $remote, $plan));
+                $alreadyClosing = isset($this->waitingForReaders[$remote->nodeId]);
+                $this->waitingForReaders[$remote->nodeId] = $link;
+                if ($alreadyClosing) {
+                    return;
+                }
+                unset($this->readerSessions[$remote->nodeId]);
+                $this->retirePreviousSession($link, $remote, $previous, $departing);
+                return;
+            }
+        }
+        $this->finishActivation($link, $remote, $plan);
+    }
+
+    /**
+     * @param PeerLink $link Candidate after the previous generation's close observers
+     * @param NodeIdentity $remote Certified remote identity
+     * @param PeerSessionPlan $plan Agreement on this exact candidate
+     * @throws PeerTransportException When a reported cursor is invalid
+     * @throws EnvException When leadership configuration is invalid
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     * @throws HilosException When a link, RT recovery or membership observer fails
+     */
+    private function finishActivation(PeerLink $link, NodeIdentity $remote, PeerSessionPlan $plan): void
+    {
+        if ($link->shouldClose() || !$this->canApplySession($link, $remote->nodeId)
+            || (!$plan->resume && isset($this->sessions[$remote->nodeId]))) {
+            $link->dropForEndedSession();
+            return;
+        }
+        $start = $link->remoteStart();
+        $old = $this->activeLinkToNode($remote->nodeId);
+        $predecessor = $old ?? ($plan->resume ? $this->sessions[$remote->nodeId]->lastReader : null);
         $failure = null;
         try {
             $link->activate($remote);
+            if (!$this->applySession($link, $remote->nodeId, $start, $plan)) {
+                $link->dropForEndedSession();
+                return;
+            }
+            if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
+                unset($this->candidateLinks[$remote->nodeId]);
+            }
             $this->activeLinks[$remote->nodeId] = $link;
-            if ($old !== null) {
+            if ($predecessor !== null) {
                 try {
-                    $link->holdIncomingBehind($old);
-                    $old->beginDrain($link);
+                    $link->holdIncomingBehind($predecessor);
+                    $old?->beginDrain($link);
                 } catch (Throwable $raised) {
                     $failure = $raised;
                 }
@@ -1583,50 +1891,199 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Stops every previous reader before closing a donor can release its successor.
-     * A working link that closed earlier has already published its departure.
-     *
-     * @param string $nodeId Certified node on the candidate
-     * @param ?string $newStart Start from the candidate's handshake
-     * @param ?PeerLink $old Previous working route, if still present
-     * @throws RandomException When an old link's cleanup encounters a node-wide entropy refusal
+     * @param PeerLink $link Candidate awaiting the ready decision
+     * @param string $nodeId Certified peer on the candidate
+     * @return bool Whether the plan still names a live session and a possible receive position
      */
-    private function retirePreviousStart(string $nodeId, ?string $newStart, ?PeerLink $old): void
+    private function canApplySession(PeerLink $link, string $nodeId): bool
     {
-        $links = [];
-        foreach ($this->clients as $client) {
-            if ($client->remoteIdentity()?->nodeId === $nodeId && $client->remoteStart() !== $newStart) {
-                $client->stopReading();
-                $links[] = $client;
+        $plan = $link->sessionPlan();
+        if ($this->peerOwnersRetired || $plan === null || $link->remoteStart() === null || ($this->candidateLinks[$nodeId] ?? null) !== $link) {
+            return false;
+        }
+        $held = $this->sessions[$nodeId] ?? null;
+        if (!$plan->resume) {
+            return $held?->id !== $plan->id;
+        }
+        return $held !== null && $held->id === $plan->id && $held->remoteStart === $link->remoteStart()
+            && $plan->peerReceivedThrough <= $held->session->writtenThrough();
+    }
+
+    /**
+     * Installs the sole writer and puts outstanding frames before any new bootstrap or transferred work.
+     *
+     * @param PeerLink $link Activated link
+     * @param string $nodeId Certified node
+     * @param string $start Certified remote start
+     * @param PeerSessionPlan $plan Revalidated handshake agreement
+     * @return bool Whether this link acquired the writer
+     * @throws PeerTransportException If a reported position exceeds the handed prefix
+     * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
+     */
+    private function applySession(PeerLink $link, string $nodeId, string $start, PeerSessionPlan $plan): bool
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        if ($plan->resume) {
+            $previouslyWritten = $held->session->writtenThrough();
+            if (!$held->attachTo($link, $plan->peerReceivedThrough)) {
+                return false;
+            }
+            $replay = $previouslyWritten - $held->session->counters()->acknowledged;
+            Logger::info("Peer session to {$nodeId} resumed with {$replay} frames to replay");
+            return true;
+        }
+        $session = new PeerNodeSession($nodeId, $plan->id, $start, $this->onSessionEnded(...), $this->peerCleanup);
+        $this->sessions[$nodeId] = $session;
+        $this->readerSessions[$nodeId] = $session;
+        return $session->attachTo($link, 0);
+    }
+
+    /**
+     * @param PeerNodeSession $ended Session that relinquished its resend buffer
+     * @param PeerSessionEndReason $reason First reason for its end
+     * @param PeerSessionRemainder $leftover Unacknowledged payloads in sequence order
+     */
+    private function onSessionEnded(PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
+    {
+        if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
+            unset($this->sessions[$ended->nodeId]);
+        }
+        $leftover->discard();
+        if (($this->readerSessions[$ended->nodeId] ?? null) === $ended) {
+            if ($ended->boundLink() === null) {
+                unset($this->readerSessions[$ended->nodeId]);
+            } else {
+                $this->continuePeerCleanup(fn () => $this->closeEndedBinding($ended));
             }
         }
-        if ($links === []) {
-            return;
+        $link = $ended->link();
+        if ($link !== null) {
+            $ended->detachFrom($link);
+            if (!$link->shouldClose()) {
+                $link->dropForEndedSession();
+            }
         }
+        $count = count($leftover);
+        Logger::warning("Peer session to {$ended->nodeId} ended: {$reason->value}, {$count} frames unacknowledged");
+    }
 
-        Logger::info("Peer restarted: {$nodeId}");
+    /**
+     * @param PeerNodeSession $ended Generation still owning its next binding
+     * @return bool Whether this owner has another binding to close
+     * @throws Throwable Close or reporting failure after scheduling the remaining bindings
+     */
+    private function closeEndedBinding(PeerNodeSession $ended): bool
+    {
+        $source = $ended->boundLink();
+        if ($source === null || ($this->readerSessions[$ended->nodeId] ?? null) !== $ended) {
+            return false;
+        }
+        $source->releaseSessionBinding();
+        try {
+            try {
+                $this->dropClient($source);
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                $this->reportRestartCleanupFailure($source, $raised);
+            }
+        } catch (Throwable $failure) {
+            if ($ended->boundLink() !== null) {
+                $this->continuePeerCleanup(fn () => $this->closeEndedBinding($ended));
+            }
+            throw $failure;
+        }
+        return $ended->boundLink() !== null;
+    }
+
+    /**
+     * Unpublish the old session before any departure observer. Physical close can continue between master turns.
+     *
+     * @param PeerLink $candidate Candidate waiting for the old observers
+     * @param NodeIdentity $remote Certified peer
+     * @param ?PeerNodeSession $previous Generation being retired
+     * @param ?PeerLink $old Last working route, including a close in progress
+     * @throws HilosException When activation or an observer fails
+     * @throws RandomException When an observer cannot obtain entropy
+     */
+    private function retirePreviousSession(PeerLink $candidate, NodeIdentity $remote, ?PeerNodeSession $previous, ?PeerLink $old): void
+    {
         $report = null;
         $fatal = null;
-        $finish = function (PeerLink $source, Closure $step) use (&$report, &$fatal): void {
+        $inline = true;
+        $finish = function (PeerLink $source, Closure $step) use (&$report, &$fatal, &$inline, $candidate): void {
             try {
                 $step();
             } catch (RandomException $refusal) {
+                $candidate->dropForEndedSession();
+                if (!$inline) {
+                    throw $refusal;
+                }
                 $fatal ??= $refusal;
             } catch (Throwable $raised) {
                 $report ??= fn () => $this->reportRestartCleanupFailure($source, $raised);
             }
         };
+        $restarted = $previous !== null && $previous->remoteStart !== $candidate->remoteStart();
+        if ($previous !== null) {
+            $source = $old ?? $previous->boundLink() ?? $candidate;
+            $finish($source, fn () => $previous->session->end($restarted ? PeerSessionEndReason::NewStart : PeerSessionEndReason::PeerEnded));
+        }
+        if ($restarted) {
+            Logger::info("Peer restarted: {$remote->nodeId}");
+        }
         $departing = $old?->remoteIdentity();
         if ($departing !== null) {
             $finish($old, fn () => $this->departNode($departing));
         }
-        foreach ($links as $client) {
-            $finish($client, fn () => $this->dropClient($client));
+        $complete = function () use ($candidate, $remote, &$report, &$inline): void {
+            try {
+                $report?->__invoke();
+            } finally {
+                $waiting = $this->waitingForReaders[$remote->nodeId] ?? null;
+                unset($this->waitingForReaders[$remote->nodeId]);
+            }
+            if ($waiting !== null && !$waiting->shouldClose()) {
+                $waiting->releaseActivation($inline && $waiting === $candidate);
+            }
+        };
+        try {
+            $this->peerCleanup->start(fn () => $this->closePreviousBinding($previous, $finish, $complete));
+        } finally {
+            $inline = false;
+            if ($fatal !== null) {
+                // Later close steps still own their cursor. This read owns the known failure.
+                $failure = $fatal;
+                $fatal = null;
+                throw $failure;
+            }
         }
-        $report?->__invoke();
-        if ($fatal !== null) {
-            throw $fatal;
+    }
+
+    /**
+     * @param ?PeerNodeSession $previous Generation whose remaining bindings precede activation
+     * @param Closure(PeerLink, Closure): void $finish Observes failure on the original candidate
+     * @param Closure(): void $complete Releases the current waiting candidate after the last binding
+     * @return bool Whether another binding remains
+     * @throws Throwable First fatal close failure in this dispatch
+     */
+    private function closePreviousBinding(?PeerNodeSession $previous, Closure $finish, Closure $complete): bool
+    {
+        $client = $previous?->boundLink();
+        if ($client !== null) {
+            $client->releaseSessionBinding();
+            try {
+                $finish($client, fn () => $this->dropClient($client));
+            } catch (Throwable $failure) {
+                $this->continuePeerCleanup(fn () => $this->closePreviousBinding($previous, $finish, $complete));
+                throw $failure;
+            }
+            if ($previous->boundLink() !== null) {
+                return true;
+            }
         }
+        $complete();
+        return false;
     }
 
     /**
@@ -2820,13 +3277,29 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onLinkClosed(PeerLink $link): void
     {
-        $dial = $this->dialForLink($link);
-        $dial?->ready?->markReady();
-        $nodeId = $link->remoteIdentity()?->nodeId ?? $dial?->remoteNodeId;
-        if ($nodeId !== null) {
-            $this->wakeNodeDials($nodeId);
+        $failure = null;
+        try {
+            $dial = $this->dialForLink($link);
+            $dial?->ready?->markReady();
+            $nodeId = $link->remoteIdentity()?->nodeId ?? $dial?->remoteNodeId;
+            if ($nodeId !== null) {
+                $this->wakeNodeDials($nodeId);
+            }
+        } catch (Throwable $raised) {
+            $failure = $raised;
         }
-        $this->uploadMemory?->onPeerClosed($link);
+        try {
+            $this->uploadMemory?->onPeerClosed($link);
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
+        if ($this->peerCleanup->terminal) {
+            try {
+                $this->uploadMemory?->settlePeerTransfers();
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
         $this->clock?->onLinkClosed($link);
         foreach ($this->candidateLinks as $nodeId => $candidate) {
             if ($candidate === $link) {
@@ -2835,17 +3308,28 @@ final class PeerServer extends AbstractTlsServer implements
             }
         }
 
+        // An upload interruption or session-end callback can close or replace the route.
         $remote = $link->remoteIdentity();
-        if ($remote === null) {
-            return;
+        if ($remote !== null) {
+            $held = $this->sessions[$remote->nodeId] ?? null;
+            if ($held?->link() === $link) {
+                $held->detachFrom($link);
+            }
+            $readers = $this->readerSessions[$remote->nodeId] ?? null;
+            if ($readers !== null && $readers->session->endReason() !== null && $readers->boundLink() === null) {
+                unset($this->readerSessions[$remote->nodeId]);
+            }
+            if (($this->activeLinks[$remote->nodeId] ?? null) === $link) {
+                try {
+                    $this->departNode($remote);
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+            }
         }
-
-        if (($this->activeLinks[$remote->nodeId] ?? null) !== $link) {
-            // The link finished draining, or its node's restart already announced the departure.
-            return;
+        if ($failure !== null) {
+            throw $failure;
         }
-
-        $this->departNode($remote);
     }
 
     /**
@@ -3128,21 +3612,21 @@ final class PeerServer extends AbstractTlsServer implements
      * Delivers a placement frame to one node by id, over any handshaked link.
      *
      * Unlike {@see sendToMaster()}, placement addresses any node — a data-plane slave
-     * hosts placed agents — so no role filter applies. Returns whether a link carried it.
+     * hosts placed agents — so no role filter applies.
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
-     * @return bool True when a handshaked link carried the frame
+     * @return bool True when a live link accepted the packed turn
      */
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $link = $this->activeLinkToNode($nodeId);
-        if ($link !== null) {
-            $link->sendFrame($frame);
-            return true;
+        if ($link === null || $link->isDraining()) {
+            return false;
         }
-
-        return false;
+        $refused = false;
+        $link->sendPackedFrame($frame, $frame->toJson(), $refused);
+        return !$refused;
     }
 
     /**
@@ -3150,8 +3634,8 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * The router already resolved the final target on this node; this wraps it in a
      * {@see PeerSignalDTO} stamped with the local node as origin and hands it to the target
-     * over a live link. Delivery is best-effort: a false return (no handshaked link to the
-     * node) is the caller's cue to drop and log, matching the local path that skips when no
+     * over a live link. Delivery is best-effort: a false return (no live link or local
+     * packing or admission refusal) is the caller's cue to drop and log, matching the local path that skips when no
      * worker hosts the agent. Buffering and retry on an offline node are out of scope.
      *
      * @param string $targetNodeId Id of the node hosting the target agent

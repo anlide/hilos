@@ -24,6 +24,7 @@ use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -199,21 +200,30 @@ final class PeerLinkCertificateNameTest extends TestCase
         }
     }
 
-    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(): void
+    /** @param bool $withSession Whether the old version number accompanies a complete current handshake */
+    #[TestWith([false], 'v33 wire')]
+    #[TestWith([true], 'incompatible version on a complete handshake')]
+    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession): void
     {
         foreach ([false, true] as $dialer) {
             [$near, $far] = $this->makeSocketPair();
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
-            $type = $dialer ? PeerWelcomeDTO::class : PeerHelloDTO::class;
-            $this->deliver($far, new $type(
-                32,
-                self::REMOTE_NODE,
-                'Remote node',
-                NodeRole::Master,
-                [],
-                PeerTestMarkers::onWire(),
-                PeerTestStart::SAME,
-            ));
+            $wire = [
+                'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
+                'protocolVersion' => 33,
+                'nodeId' => self::REMOTE_NODE,
+                'name' => 'Remote node',
+                'role' => NodeRole::Master->value,
+                'capabilities' => [],
+                'address' => null,
+                'markers' => PeerTestMarkers::onWire(),
+                'start' => PeerTestStart::SAME,
+                'knownTerm' => 5,
+            ];
+            if ($withSession) {
+                $wire['session'] = PeerTestSession::fresh()->toArray();
+            }
+            $this->assertNotFalse(socket_write($far, json_encode($wire, JSON_THROW_ON_ERROR) . "\n"));
             $link->read();
 
             $this->assertTrue($link->shouldClose());
@@ -221,7 +231,10 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNull($link->remoteIdentity());
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         }
-        $this->assertSame(2, substr_count($this->log(), 'Incompatible peer protocol version 32, expected 33'));
+        $reason = $withSession
+            ? sprintf('Incompatible peer protocol version 33, expected %d', PeerProtocol::VERSION)
+            : 'Peer handshake is missing the session field';
+        $this->assertSame(2, substr_count($this->log(), "Peer link dropped: {$reason}\n"));
     }
 
     public function testAHelloNamingTheCertifiedNodeCompletesTheHandshake(): void
@@ -277,6 +290,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $link->read();
 
@@ -319,6 +333,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         ));
         $welcomed->read();
         $this->deliver($welcomedFar, new PeerReadyAckDTO(true));

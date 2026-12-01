@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Socket;
 
-use Hilos\Constants\SocketConstants;
 use Hilos\Socket\Exception\Base\AccessDeniedException;
 use Hilos\Socket\Exception\Base\AddressFamilyNotSupportedException;
 use Hilos\Socket\Exception\Base\AddressInUseException;
@@ -334,78 +333,30 @@ abstract class AbstractSocket
      */
     protected function extractCompleteJsonMessage(string &$readBuffer): ?string
     {
-        $buffer = $readBuffer;
-        $length = strlen($buffer);
+        $cursor = new JsonFrameCursor();
+        if (!$this->hasCompleteJsonMessage($readBuffer, $cursor)) {
+            return null;
+        }
+        $message = $cursor->take($readBuffer);
+        $cursor->compact($readBuffer);
+        return $message;
+    }
 
-        // Check buffer size limit to prevent DoS attacks
-        if ($length > SocketConstants::MAX_READ_BUFFER_SIZE) {
+    /**
+     * @param string $buffer Contiguous input
+     * @param JsonFrameCursor $cursor Scan state of this stream
+     * @param int $queuedBytes Later chunks held by the same reader
+     * @return bool Whether the current frame can be consumed
+     * @throws MessageTooLongException When the framing limits require closing this socket
+     */
+    protected function hasCompleteJsonMessage(string $buffer, JsonFrameCursor $cursor, int $queuedBytes = 0): bool
+    {
+        try {
+            return $cursor->complete($buffer, $queuedBytes);
+        } catch (MessageTooLongException $failure) {
             $this->markShouldClose();
-            throw new MessageTooLongException();
+            throw $failure;
         }
-
-        $depth = 0; // Object/array depth
-        $inString = false; // Whether we're inside a string
-        $escapeNext = false; // Whether next character is escaped
-        $startPos = -1; // Start position of JSON object
-
-        for ($i = 0; $i < $length; $i++) {
-            if ($escapeNext) {
-                $escapeNext = false;
-                continue;
-            }
-
-            // Consume an escaped byte before skipping spans that cannot change framing state.
-            $i += strcspn($buffer, '{}[]"\\', $i);
-            if ($i === $length) {
-                break;
-            }
-            $char = $buffer[$i];
-
-            if ($char === '\\') {
-                $escapeNext = true;
-                continue;
-            }
-
-            if ($char === '"') {
-                $inString = !$inString;
-                continue;
-            }
-
-            // Only process brackets when not in string
-            if (!$inString) {
-                if ($char === '{' || $char === '[') {
-                    if ($startPos === -1) {
-                        $startPos = $i; // Start of JSON object
-                    }
-                    $depth++;
-
-                    // Check JSON nesting depth to prevent stack overflow
-                    if ($depth > SocketConstants::MAX_JSON_DEPTH) {
-                        $this->markShouldClose();
-                        throw new MessageTooLongException();
-                    }
-                } elseif ($char === '}' || $char === ']') {
-                    $depth--;
-                    if ($depth === 0 && $startPos !== -1) {
-                        // Complete JSON object found
-                        $jsonEnd = $i + 1;
-
-                        // Check if followed by newline
-                        if ($jsonEnd < $length && $buffer[$jsonEnd] === "\n") {
-                            $message = substr($buffer, $startPos, $jsonEnd - $startPos);
-                            $readBuffer = substr($buffer, $jsonEnd + 1);
-                            return $message;
-                        }
-
-                        // If no newline, message is incomplete
-                        return null;
-                    }
-                }
-            }
-        }
-
-        // No complete message found
-        return null;
     }
 
     /**

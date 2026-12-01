@@ -667,17 +667,16 @@ invisible until a second node exists. Three are now closed; the third is not.
    database, and a read fetches it. Which is exactly why a library's set, declared
    full by `preloadAll()`, is the copy that must take it.
 
-   **A missed frame.** Today a node that could not be reached simply did not get
-   the fact. It does not work out what it missed: on every completed peer
+   **A missed frame.** A fact broadcast while a node has no working link does not
+   reach that node. On every completed peer
    handshake it stops believing its database rows altogether and re-reads them —
    the master its own, the workers through `db_re_read`. A lazy collection forgets
    and fetches on next access; an eager one, and one declared full, reloads at
    once. The price is named and accepted: a burst of queries after every
    reconnect, including a pointless one for a brand new node that missed nothing.
 
-   - Inside one [node session](transport.md#the-node-session) the fact is not
-     lost: a link dialed after a cut carries what was not acknowledged
-     (not in the code yet — HIL-2354).
+   - Inside one [node session](transport.md#the-node-session), a link dialed
+     after a cut carries the unacknowledged facts handed to the old writer.
    - The re-read happens when a session starts, not on every completed handshake,
      so a link dialed again inside a live session costs no queries
      (not in the code yet — HIL-2378).

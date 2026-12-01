@@ -27,6 +27,7 @@ use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\PeerLink;
@@ -86,6 +87,8 @@ use WeakReference;
  */
 final class PeerBroadcastEncodingTest extends TestCase
 {
+    private PeerTestSession $peerSession;
+
     /** @var string What {@see self::frameTypesOf()} names a stream part opening a snapshot of a collection */
     private const string SNAPSHOT_PART = PeerRtSyncStreamDTO::MESSAGE_TYPE . ' ' . RtSyncStreamSnapshot::SIGNAL_TYPE;
 
@@ -100,6 +103,7 @@ final class PeerBroadcastEncodingTest extends TestCase
 
     protected function setUp(): void
     {
+        $this->peerSession = new PeerTestSession();
         $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
         $this->previousCluster = Hilos::$cluster;
 
@@ -195,10 +199,16 @@ final class PeerBroadcastEncodingTest extends TestCase
         $this->clearQueued($first, $second);
         $entry = new PeerNodeEntry('node-d', 'Node node-d', NodeRole::Slave, ['storage'], null);
 
+        $incoming = '{"seq":1,"ack":0,' . substr((new PeerAnnounceDTO($entry))->toJson(), 1);
+        socket_write($first[1], $incoming . "\n");
+        $first[0]->read();
+        $this->clearQueued($first);
         $server->broadcastToNodes(new PeerAnnounceDTO($entry));
 
         $toFirst = $this->sentTo($first);
-        $this->assertSame($toFirst, $this->sentTo($second));
+        $payload = substr((new PeerAnnounceDTO($entry))->toJson(), 1) . "\n";
+        $this->assertSame('{"seq":3,"ack":1,' . $payload, $toFirst);
+        $this->assertSame('{"seq":2,"ack":0,' . $payload, $this->sentTo($second));
         $restored = PeerDTO::fromWire(trim($toFirst));
         $this->assertInstanceOf(PeerAnnounceDTO::class, $restored);
         $this->assertSame('node-d', $restored->node->nodeId);
@@ -498,11 +508,11 @@ final class PeerBroadcastEncodingTest extends TestCase
             yield;
         });
         $snapshot->runPortion(1);
-        socket_write($target[1], new PeerSourceInterestDTO('node-b', [], [], 1)->toJson() . "\n");
+        socket_write($target[1], $this->peerSession->lines($target[0], new PeerSourceInterestDTO('node-b', [], [], 1)));
         $target[0]->read();
         self::assertCount(1, $pending);
         $snapshot->runPortion(64);
-        self::assertSame([self::SNAPSHOT_PART], $this->frameTypesOf($this->sentTo($target)));
+        self::assertSame([PeerSessionAckDTO::MESSAGE_TYPE, self::SNAPSHOT_PART], $this->frameTypesOf($this->sentTo($target)));
         $delivery = $pending->dequeue();
         $withdrawal = new SignalDispatch(null, static fn() => $delivery);
         $withdrawal->runPortion(64);
@@ -519,7 +529,7 @@ final class PeerBroadcastEncodingTest extends TestCase
         $pending = new SplQueue();
         $binding = static function (Closure $delivery) use ($pending): void { $pending->enqueue($delivery(SignalDispatcherFixture::direct())); };
         $server->setSourceInterestDelivery($binding);
-        socket_write($old[1], new PeerSourceInterestDTO('node-b', ['rows'], [], 1)->toJson() . "\n");
+        socket_write($old[1], $this->peerSession->lines($old[0], new PeerSourceInterestDTO('node-b', ['rows'], [], 1)));
         $old[0]->read();
         self::assertCount(1, $pending);
         $replacement = $this->linkTo($server, 'node-b', NodeRole::Master);
@@ -555,7 +565,7 @@ final class PeerBroadcastEncodingTest extends TestCase
         $ready = 0;
         $due = $loop->createReadyWork(static function () use (&$ready): void { $ready++; });
         try {
-            $wire = new PeerSourceInterestDTO('node-b', $rt, $db, 1)->toJson() . "\n";
+            $wire = $this->peerSession->lines($target[0], new PeerSourceInterestDTO('node-b', $rt, $db, 1));
             self::assertSame(strlen($wire), socket_write($target[1], $wire));
             $target[0]->read();
             self::assertTrue($map->holds('node-b', SourceChange::KIND_DB, 'old-db'));
@@ -583,8 +593,10 @@ final class PeerBroadcastEncodingTest extends TestCase
             self::assertSame($db, $map->collections(SourceChange::KIND_DB));
             self::assertSame($rt, $map->collections(SourceChange::KIND_RT));
             $journal = $this->sentTo($target);
-            self::assertSame([self::SNAPSHOT_PART], $this->frameTypesOf($journal));
-            self::assertSame('old-rt', $this->snapshotOf($journal)[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
+            self::assertSame([PeerSessionAckDTO::MESSAGE_TYPE, self::SNAPSHOT_PART], $this->frameTypesOf($journal));
+            [$ack, $snapshot] = explode("\n", $journal, 2);
+            self::assertEquals(new PeerSessionAckDTO(1), PeerDTO::fromWire($ack));
+            self::assertSame('old-rt', $this->snapshotOf($snapshot)[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
             $server->streamRtSnapshotToNode('node-b', 'old-rt', RtSnapshotScope::whole(), false);
             $server->streamRtSnapshotToNode('node-b', 'r-0', RtSnapshotScope::whole(), false);
             // The link's stream is pumped as work of the master's FIFO, on the share of an RT pass.
@@ -782,6 +794,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             null,
+            session: $this->peerSession->claimFor($server, $nodeId),
         ))->toJson() . "\n");
         $link->read();
         socket_write($far, (new PeerReadyDTO(false))->toJson() . "\n");
@@ -843,6 +856,9 @@ final class PeerBroadcastEncodingTest extends TestCase
         $link->write();
         $read = socket_read($far, 65536);
 
+        if ($read !== false) {
+            $this->peerSession->record($link, $read);
+        }
         return $read === false ? '' : $read;
     }
 

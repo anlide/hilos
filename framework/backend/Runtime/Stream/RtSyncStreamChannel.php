@@ -383,6 +383,26 @@ final class RtSyncStreamChannel
     }
 
     /**
+     * The physical link calls this at cut, before its close observers can pump or move old writes.
+     * Writes already transferred to a successor belong to that channel.
+     *
+     * @internal
+     * @return ?Closure(): bool Discards one unsent host write per call until empty
+     */
+    public function takeUnsentWrites(): ?Closure
+    {
+        if ($this->behind->isEmpty()) {
+            return null;
+        }
+        $writes = $this->behind;
+        $this->behind = new SplQueue();
+        return static function () use ($writes): bool {
+            $writes->dequeue();
+            return !$writes->isEmpty();
+        };
+    }
+
+    /**
      * Takes the closure of the host's link: no part comes any more. A snapshot whose parts are still
      * being read is given up once the parts that did arrive are read and its staging waits for the
      * next one: the snapshot is lost, and the staging the host handed back runs on to its end and

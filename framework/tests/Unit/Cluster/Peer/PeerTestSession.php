@@ -1,0 +1,77 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Socket\DeliveryClass;
+
+/** Session offers and receive positions for tests that drive a peer socket by hand. */
+final class PeerTestSession
+{
+    /** @var array<string, int> Last numbered frame actually read by each simulated peer */
+    private array $receivedThrough = [];
+    /** @var array<string, int> Last outbound position of each simulated peer session */
+    private array $sentThrough = [];
+
+    /**
+     * @param PeerLink $link Connection on which the simulated peer writes
+     * @param PeerDTO ...$frames Frames for one read, in wire order
+     * @return string Newline-delimited frames with this session's positions
+     */
+    public function lines(PeerLink $link, PeerDTO ...$frames): string
+    {
+        $bytes = '';
+        foreach ($frames as $frame) {
+            $json = $frame->toJson();
+            $delivery = $frame->frameDelivery();
+            if ($delivery->lane === PeerLane::Control && $delivery->deliveryClass !== DeliveryClass::Unguaranteed) {
+                $id = $link->sessionPlan()->id;
+                $this->sentThrough[$id] = ($this->sentThrough[$id] ?? 0) + 1;
+                $json = PeerSessionWire::line(PeerSessionEnvelope::numbered($this->sentThrough[$id], $this->receivedThrough[$id] ?? 0, $json));
+            }
+            $bytes .= $json . "\n";
+        }
+        return $bytes;
+    }
+
+    /**
+     * @param PeerLink $link Link whose far socket the fixture drained
+     * @param string $wire Complete lines taken from that socket
+     */
+    public function record(PeerLink $link, string $wire): void
+    {
+        $id = $link->sessionPlan()?->id;
+        if ($id === null) {
+            return;
+        }
+        foreach (explode("\n", trim($wire)) as $line) {
+            $sequence = json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE] ?? 0;
+            $this->receivedThrough[$id] = max($sequence, $this->receivedThrough[$id] ?? 0);
+        }
+    }
+
+    /**
+     * @param PeerServer $server Server with which the simulated peer negotiated its session
+     * @param string $nodeId Simulated peer id
+     * @return ?PeerHandshakeSession Claim including just the prefix the fixture read
+     */
+    public function claimFor(PeerServer $server, string $nodeId): ?PeerHandshakeSession
+    {
+        $session = $server->sessionClaimFor($nodeId);
+        return $session === null ? null : new PeerHandshakeSession($session->id, $this->receivedThrough[$session->id] ?? 0);
+    }
+
+    /** @return PeerHandshakeSession Fixed identity with an empty receive prefix */
+    public static function fresh(): PeerHandshakeSession
+    {
+        return new PeerHandshakeSession('00000000000000a1', 0);
+    }
+}

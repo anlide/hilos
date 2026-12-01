@@ -211,6 +211,35 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertNull($link->getSocket());
     }
 
+    /** Partial input preserves the structural scan position while a predecessor holds the next fragments. */
+    public function testFragmentedPingResumesAtItsSavedCursorAfterReaderRelease(): void
+    {
+        [$link, $far] = $this->plain();
+        [$earlier] = $this->plain();
+        $nonce = 'reply with a quote "' . chr(92) . ' [value]';
+        $line = (new PeerPingDTO($nonce))->toJson();
+        $split = strpos($line, chr(92)) + 1;
+        $first = substr($line, 0, $split);
+        socket_write($far, $first);
+        $link->read();
+        $cursor = $this->get($link, 'inputCursor');
+        self::assertSame(strlen($first), $this->get($cursor, 'scan'));
+        self::assertTrue($this->get($cursor, 'escaped'));
+        $link->holdIncomingBehind($earlier);
+        foreach ([substr($line, $split), "\n", (new PeerPingDTO('next'))->toJson() . "\n"] as $part) {
+            socket_write($far, $part);
+            $link->read();
+            self::assertSame($split, $this->get($cursor, 'scan'));
+        }
+        self::assertSame(0, $link->uploadOutboundPosition());
+        $earlier->close();
+        $link->read();
+        $link->write();
+        self::assertSame((new PeerPongDTO($nonce))->toJson() . "\n" . (new PeerPongDTO('next'))->toJson() . "\n", $this->readAvailable($far));
+        self::assertSame(0, $this->get($cursor, 'scan'));
+        self::assertFalse($link->shouldClose());
+    }
+
     /** stopReading discards transport bytes without refreshing silence, including a due pass. */
     public function testStoppedReadingCannotKeepADuplicateAlive(): void
     {
@@ -294,8 +323,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->exchange->handshake();
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $link);
         new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($this->server, $link);
-        $this->server->registerCandidate($link, $this->remote());
-        $this->server->activateCandidate($link, $this->remote());
+        $this->activateCandidate($link);
         $heard = $this->get($link, 'lastHeardAt');
         $timer = $this->timer($link);
         $this->server->prepareShutdown();
@@ -348,12 +376,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         Hilos::$cluster->registerMembershipObserver($observer);
         [$old] = $this->plain();
         $this->bind($old);
-        $this->server->registerCandidate($old, $this->remote());
-        $this->server->activateCandidate($old, $this->remote());
+        $this->activateCandidate($old);
         [$current, $far] = $this->plain();
         $this->bind($current);
-        $this->server->registerCandidate($current, $this->remote());
-        $this->server->activateCandidate($current, $this->remote());
+        $this->activateCandidate($current);
         $report = new PeerProtectedModeNodeReportDTO(null, null, null, null, null);
         $this->set($this->server, 'protectedModeNodeReports', ['node-b' => $report]);
         $this->loop->tick();
@@ -382,12 +408,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
     {
         [$old, $oldFar] = $this->plain();
         $this->bind($old);
-        $this->server->registerCandidate($old, $this->remote());
-        $this->server->activateCandidate($old, $this->remote());
+        $this->activateCandidate($old);
         [$current, $far] = $this->plain();
         $this->bind($current);
-        $this->server->registerCandidate($current, $this->remote());
-        $this->server->activateCandidate($current, $this->remote());
+        $this->activateCandidate($current);
         $this->assertTrue($old->isDraining());
 
         $old->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', ['jobsDone' => 1]), 'node-a');
@@ -479,6 +503,17 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertNull($link->getSocket());
         $this->assertNull($this->get($link, 'livenessTimer'));
         $this->assertSame([], $this->server->getClients());
+    }
+
+    /** @param PeerLink $link Candidate with the same handshake agreement as the far end */
+    private function activateCandidate(PeerLink $link): void
+    {
+        $remote = $this->remote();
+        $claim = $this->server->sessionClaimFor($remote->nodeId);
+        $this->set($link, 'remoteStart', PeerTestStart::SAME);
+        $this->set($link, 'sessionPlan', $this->server->planAcceptedSession($remote->nodeId, PeerTestStart::SAME, $claim));
+        $this->server->registerCandidate($link, $remote);
+        $this->server->activateCandidate($link, $remote);
     }
 
     /** @return array{PeerLink, Socket} Link and its controllable inbound application source */

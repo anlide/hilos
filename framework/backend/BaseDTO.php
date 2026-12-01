@@ -26,6 +26,9 @@ use Hilos\Socket\Worker\WorkerDTO;
  */
 abstract class BaseDTO
 {
+    /** JSON returned by toJson() when the payload cannot be encoded. */
+    public const string JSON_ENCODING_FAILURE = '{"error":"json_encode_failed"}';
+
     /**
      * Serializes the DTO to its array payload.
      *
@@ -57,7 +60,7 @@ abstract class BaseDTO
 
         $json = json_encode($this->toArray(), $flags);
         if ($json === false) {
-            return '{"error":"json_encode_failed"}';
+            return self::JSON_ENCODING_FAILURE;
         }
 
         return $json;

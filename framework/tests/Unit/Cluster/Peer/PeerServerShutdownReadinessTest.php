@@ -20,6 +20,7 @@ final class PeerServerShutdownReadinessTest extends TestCase
     {
         $server = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
         $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
+        new ReflectionProperty(PeerLink::class, 'server')->setValue($link, $server);
         new ReflectionProperty(PeerLink::class, 'outboundSegments')->setValue($link, new SplQueue());
         new ReflectionProperty(PeerLink::class, 'stagedOutbound')->setValue($link, new SplQueue());
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);

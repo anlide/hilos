@@ -9,10 +9,15 @@ use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementId;
@@ -25,12 +30,18 @@ use PHPUnit\Framework\TestCase;
 /** Observe the term floor between the slave's handshake and the next election tick. */
 final class PeerServerTermFloorTest extends TestCase
 {
+    use PeerResendWindowScenario;
+
     private ScriptedPeerNetwork $network;
 
-    /** @param bool $electBeforeJoin Whether a already leads when the slave connects */
-    #[TestWith([false], 'slave joins before election')]
-    #[TestWith([true], 'slave joins an elected leader')]
-    public function testSlaveTermFloorLetsTheNextLeaderAdoptTheExistingPlacement(bool $electBeforeJoin): void
+    /**
+     * @param bool $electBeforeJoin Whether a already leads when the slave connects
+     * @param bool $slaveDials Whether the slave announces its term in hello
+     */
+    #[TestWith([false, true], 'slave joins before election')]
+    #[TestWith([true, true], 'slave joins an elected leader')]
+    #[TestWith([true, false], 'elected leader receives the term in welcome')]
+    public function testSlaveTermFloorLetsTheNextLeaderAdoptTheExistingPlacement(bool $electBeforeJoin, bool $slaveDials): void
     {
         $oldOrder = new PlacementId('old', 5, 1);
         $slavePlacement = $this->installPlacement('s');
@@ -49,8 +60,13 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($electBeforeJoin ? 1 : 0, $coordinator->term());
         self::assertSame($electBeforeJoin, $coordinator->amLeader());
 
-        $this->network->link('s', 'a');
+        $pipe = $slaveDials ? $this->network->link('s', 'a') : $this->network->link('a', 's');
         $this->network->run();
+        if (!$slaveDials) {
+            $welcome = PeerDTO::fromWire($pipe->deliveredFrames('s')[0]);
+            self::assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+            self::assertSame(5, $welcome->knownTerm);
+        }
         self::assertSame(['s'], $this->network->server('a')->linkedNodeIds());
         self::assertSame(['a'], $this->network->server('s')->linkedNodeIds());
         $afterHandshake = [
@@ -66,6 +82,14 @@ final class PeerServerTermFloorTest extends TestCase
         $this->network->run();
 
         $journal = $this->network->journal();
+        $queryTerms = [];
+        foreach ($pipe->deliveredFrames('a') as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerPlacementQueryDTO) {
+                $queryTerms[] = $frame->authorityTerm;
+            }
+        }
+        self::assertSame([6], $queryTerms);
         $rebuildFrames = [
             'p1 a>s ' . PeerPlacementQueryDTO::MESSAGE_TYPE,
             'p1 s>a ' . PeerPlacementReportDTO::MESSAGE_TYPE,
@@ -98,10 +122,43 @@ final class PeerServerTermFloorTest extends TestCase
         ], implode("\n", $journal));
     }
 
+    public function testHigherWelcomeTermReleasesLeadershipBehindTheFullReplay(): void
+    {
+        $first = $this->network->link('a', 's', PeerSession::RESEND_LIMIT_BYTES * 2);
+        $this->network->run();
+        $sender = $this->session('a', 's');
+        $prefix = $sender->session->writtenThrough();
+        $ids = $this->cutWithFullResendWindow($first, 's');
+        $last = $prefix + count($ids);
+        self::assertSame($last, $sender->session->writtenThrough());
+        self::assertSame($prefix, $sender->session->counters()->acknowledged);
+
+        $slave = $this->installPlacement('s');
+        $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
+        $this->network->within('s', static fn () => $slave->onPlaceAgent('old', $order));
+        $now = 1000.0;
+        $lostTerms = [];
+        $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
+        $this->tickElection($coordinator, $now);
+        self::assertTrue($coordinator->amLeader());
+        $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
+        $this->network->run();
+
+        self::assertSame([1], $lostTerms);
+        self::assertSame(5, $coordinator->term());
+        self::assertFalse($coordinator->amLeader());
+        self::assertSame($sender, $this->session('a', 's'));
+        self::assertFalse($second->isCut());
+        $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
+            'peer_roster', PeerPlacementReleaseDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
+        ]);
+        self::assertContains((new PeerSessionAckDTO($last + 3))->toJson(), $second->deliveredFrames('s'));
+    }
+
     /** Give the slave enough advertised capacity for the order from its former leader. */
     protected function setUp(): void
     {
-        $this->network = new ScriptedPeerNetwork();
+        $this->network = new ScriptedPeerNetwork(self::WINDOW_PART_BYTES);
         $this->network->addNode('a');
         $this->network->addNode('s', NodeRole::Slave, [ResourceProfile::RESOURCE_SLOTS . NodeCapacities::CAPACITY_SEPARATOR . '1']);
     }

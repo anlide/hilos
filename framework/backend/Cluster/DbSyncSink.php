@@ -54,11 +54,9 @@ interface DbSyncSink
     /**
      * Stops believing this node's own copies of database rows, on a link being established.
      *
-     * A frame is lost whenever a link is down — that is what best-effort delivery means — and a
-     * node cannot tell what it missed while it could not hear. Rather than number the frames and
-     * ask for the gap, it distrusts every row it holds: a lazy collection forgets its rows and
-     * fetches them from the database on the next read, an eager one re-reads at once. The
-     * database is the source either way, so the answer is right whatever was missed.
+     * The session replays facts handed to its old writer. A fact broadcast while the node
+     * has no active link can still be missed. A lazy collection forgets its rows and
+     * fetches them on next access, and an eager collection reads the database again at once.
      *
      * Called once per completed handshake, from the side that completed it, for the reason
      * {@see RtSyncSink::handOverRtSnapshots()} is: membership says a node exists, a handshake

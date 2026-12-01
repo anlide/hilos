@@ -1,0 +1,79 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Peer;
+
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Core\Exception\InvalidArgumentException;
+
+/** One reservation on one master's link. Only the frame already handed to this writer survives a donor receipt here. */
+final class PeerSessionRange
+{
+    public private(set) int $skippedBytes = 0;
+    private ?PeerSessionEnvelope $frame = null;
+    private string $prefix = '';
+    private int $offset = 0;
+
+    /**
+     * @param int $through Last session position reserved before the next FIFO entry
+     * @param int $acknowledged Receipt captured when this range entered the FIFO
+     * @param int $remainingBytes Reserved wire bytes still to append
+     */
+    public function __construct(public readonly int $through, private readonly int $acknowledged, public private(set) int $remainingBytes)
+    {
+    }
+
+    /** @return bool Whether this reservation needs another handoff to advance */
+    public function needsFrame(): bool
+    {
+        return $this->frame === null;
+    }
+
+    /** @param PeerSessionEnvelope $frame Next numbered frame handed to this writer */
+    public function begin(PeerSessionEnvelope $frame): void
+    {
+        $this->frame = $frame;
+        $this->prefix = PeerSessionWire::prefix($frame->sequence, $frame->acknowledged);
+        $this->offset = 0;
+    }
+
+    /**
+     * @param ?PeerSession $session Session while this link owns the writer
+     * @param int $limit Available native write room
+     * @return string Next wire bytes from at most one frame
+     * @throws InvalidArgumentException If a retained position cannot form a numbered envelope
+     */
+    public function takeBytes(?PeerSession $session, int $limit): string
+    {
+        if ($this->frame === null) {
+            $next = $session?->takeNext($this->through, $this->acknowledged);
+            if ($next === null) {
+                // Earlier receipts and replacement can retire positions before this link takes them.
+                $this->skippedBytes = $this->remainingBytes;
+                $this->remainingBytes = 0;
+                return '';
+            }
+            $this->begin($next);
+        }
+        $headerSize = strlen($this->prefix);
+        $size = $headerSize + strlen($this->frame->payload);
+        $length = min($size - $this->offset, $limit);
+        $header = substr($this->prefix, $this->offset, $length);
+        $bodyOffset = 1 + max(0, $this->offset - $headerSize);
+        $bytes = $header . substr($this->frame->payload, $bodyOffset, $length - strlen($header));
+        $this->offset += $length;
+        $this->remainingBytes -= $length;
+        if ($this->offset === $size) {
+            $bytes .= "\n";
+            if ($this->frame->sequence === $this->through) {
+                $this->skippedBytes = $this->remainingBytes;
+                $this->remainingBytes = 0;
+            }
+            $this->frame = null;
+        }
+        return $bytes;
+    }
+}

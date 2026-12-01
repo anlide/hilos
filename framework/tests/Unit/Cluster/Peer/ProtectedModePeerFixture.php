@@ -21,6 +21,8 @@ use Socket;
 /** Real authenticated peer links over socket pairs, with no additional processes. */
 trait ProtectedModePeerFixture
 {
+    private PeerTestSession $peerSession;
+
     private ?EnvAccessor $previousPeerEnv = null;
 
     private ?ClusterContext $previousPeerCluster = null;
@@ -36,6 +38,7 @@ trait ProtectedModePeerFixture
     /** Mounts only the environment and membership needed for real peer handshakes. */
     private function mountProtectedModePeers(): void
     {
+        $this->peerSession = new PeerTestSession();
         $this->previousPeerEnv = isset(Hilos::$env) ? Hilos::$env : null;
         $this->previousPeerCluster = Hilos::$cluster;
         foreach ([
@@ -113,6 +116,7 @@ trait ProtectedModePeerFixture
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             null,
+            session: $this->peerSession->claimFor($server, $nodeId),
         )->toJson() . "\n");
         $link->read();
         if (!$ready) {
@@ -151,6 +155,7 @@ trait ProtectedModePeerFixture
             return [];
         }
 
+        $this->peerSession->record($link, $wire);
         return array_map(static fn(string $line): PeerDTO => PeerDTO::fromWire($line), explode("\n", trim($wire)));
     }
 }

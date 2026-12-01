@@ -37,6 +37,8 @@ use Socket;
 /** Exercises the real typed peer path over socket pairs, without agents, DB or files. */
 final class ProtectedModeNodeReportTest extends TestCase
 {
+    private PeerTestSession $peerSession;
+
     private ?EnvAccessor $previousEnv = null;
     private ?ClusterContext $previousCluster = null;
     private ?RtContext $previousRt = null;
@@ -49,6 +51,7 @@ final class ProtectedModeNodeReportTest extends TestCase
     /** Mounts only the existing framework runtime and a read-only consensus test port. */
     protected function setUp(): void
     {
+        $this->peerSession = new PeerTestSession();
         $this->previousEnv = Hilos::$env;
         $this->previousCluster = Hilos::$cluster;
         $this->previousRt = Hilos::$rt;
@@ -386,6 +389,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
             null,
+            session: $this->peerSession->claimFor($server, $nodeId),
         ));
         if ($ready) {
             $this->feed($link, $far, new PeerReadyDTO(false));
@@ -426,6 +430,7 @@ final class ProtectedModeNodeReportTest extends TestCase
         if ($bytes === false || $bytes === '') {
             return [];
         }
+        $this->peerSession->record($link, $bytes);
         $reports = [];
         foreach (explode("\n", trim($bytes)) as $json) {
             $frame = PeerDTO::fromWire($json);

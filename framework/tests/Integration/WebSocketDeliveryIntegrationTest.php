@@ -29,6 +29,11 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\WorkerPlacement;
@@ -1177,22 +1182,29 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             new WebSocketSignalData(new PageResubscribeSignalData('delivery', $params), targetAcceptKey: $client->acceptKey));
     }
 
-    /** @return iterable<string, array{bool, bool, bool}> Socket intent at the time the relay is released */
+    /** @return iterable<string, array{bool, bool, bool, bool}> Socket intent and queue capacity when the relay is released */
     public static function relayLinkOutcomes(): iterable
     {
-        yield 'current attempt returns to the socket' => [false, false, false];
-        yield 'outbound link lost after completion' => [true, false, false];
-        yield 'earlier leave has reached the successor' => [false, true, false];
-        yield 'earlier leave followed by a new attempt' => [false, true, true];
+        yield 'relay queue refuses admission' => [false, false, false, true];
+        yield 'current attempt returns to the socket' => [false, false, false, false];
+        yield 'outbound link lost after completion' => [true, false, false, false];
+        yield 'earlier leave has reached the successor' => [false, true, false, false];
+        yield 'earlier leave followed by a new attempt' => [false, true, true, false];
     }
 
     /**
      * @param bool $loseLink Whether to report the loss of only the relay-to-serving link
      * @param bool $leave Whether the old page's unsubscribe reaches the successor before the relay
      * @param bool $reenter Whether the same socket opens the same page with a new token
+     * @param bool $full Whether the local relay has exhausted its waiting window
      */
     #[DataProvider('relayLinkOutcomes')]
-    public function testRecoveryRelaySettlesItsOwnSubscriptionWhenItsPeerQueueAcceptsIt(bool $loseLink, bool $leave, bool $reenter): void
+    public function testRecoveryRelaySettlesItsOwnSubscriptionWhenItsPeerQueueAcceptsIt(
+        bool $loseLink,
+        bool $leave,
+        bool $reenter,
+        bool $full,
+    ): void
     {
         [$client, $socket] = $this->connect();
         $acceptKey = $client->acceptKey;
@@ -1263,8 +1275,25 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $order = new PlacementId('socket', 1, 2);
             $records = [new PlacementRecord('owner', null, 'remote', PlacementState::Started, placementId: $order, workerStarted: true)];
             $addresses = ['remote' => [new PeerPlacedAgentEntry('owner', null)]];
+            if ($full) {
+                $relay->onUnreachableSubscription = static function () use ($relayIndex, $acceptKey, $deliveryId, &$refused): void {
+                    $refused = $relayIndex->get($acceptKey, $deliveryId);
+                };
+                $held = new PeerNodeSession('remote', '0000000000000001', 'start', static fn () => $link->dropForEndedSession());
+                $held->attachTo($link, 0);
+                $payload = str_pad($firstHop->toJson(), PeerSession::RESEND_LIMIT_BYTES, ' ');
+                $held->session->send($payload);
+                $held->session->send($payload);
+            }
             $placement->onPlacementView('socket', new PeerPlacementViewDTO('socket', $addresses, new PlacementSnapshot('socket', 1, 2, $records)));
             $relay->drain();
+            if ($full) {
+                self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
+                self::assertSame($deliveryId, $refused?->deliveryId, 'The local relay owns its attempt when dispatch handles the refusal');
+                self::assertNull($relayIndex->get($acceptKey, $deliveryId), 'Ordinary refusal completion settles the attempt');
+                self::assertSame($other, $relayIndex->get($acceptKey, $other->deliveryId));
+                return;
+            }
             [$forwarded] = $this->takePeerFrames($link, $reader, 1);
             self::assertInstanceOf(PeerSignalDTO::class, $forwarded);
             self::assertTrue($forwarded->placementRecoveryRelay);
@@ -5663,11 +5692,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         socket_set_nonblock($pair[0]);
         socket_set_nonblock($pair[1]);
-        $peer = $server ?? new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
         $identity = NodeIdentity::of($localNode, 'Node ' . $localNode, NodeRole::Master, []);
-        if ($server === null) {
-            new ReflectionProperty(PeerServer::class, 'localIdentity')->setValue($peer, $identity);
-        }
+        $peer = $server ?? new PeerServer('127.0.0.1', 0, $identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         $link = new PeerLink($pair[0], $peer, $identity, false, new PlainSocketTransport($pair[0]));
         $link->activate(NodeIdentity::of($remoteNode, 'Node ' . $remoteNode, NodeRole::Master, []));
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($peer, $link);
@@ -6209,6 +6235,9 @@ final class DeliveryFlowWorkerServer extends WorkerServer
 
 final class DeliveryFlowMaster extends DaemonManager
 {
+    /** @var ?Closure(): void Observes the relay attempt before its ordinary refusal completion */
+    public ?Closure $onUnreachableSubscription = null;
+
     public function __construct()
     {
         parent::__construct();
@@ -6222,6 +6251,12 @@ final class DeliveryFlowMaster extends DaemonManager
         do {
             $dispatch->invoke($this);
         } while ($runnable->invoke($this));
+    }
+
+    protected function answerUnreachableSubscription(SignalDTO $signal): void
+    {
+        $this->onUnreachableSubscription?->__invoke();
+        parent::answerUnreachableSubscription($signal);
     }
 
     public function route(SignalDTO $signal, AgentAddressedDestination $destination, WorkerServer $worker): void

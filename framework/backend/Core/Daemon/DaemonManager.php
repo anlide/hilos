@@ -1465,6 +1465,7 @@ abstract class DaemonManager extends BaseManager implements
     {
         // Initialize event loop
         $this->eventLoop = new EventLoop();
+        $failure = null;
         try {
             $this->attachReadinessEventLoop();
             $this->attachSignalDispatchEventLoop();
@@ -1589,9 +1590,17 @@ abstract class DaemonManager extends BaseManager implements
             while ($this->shouldContinueRunning()) {
                 $this->runGuardedIteration(microtime(true));
             }
-        } finally {
-            $this->nativeWaitEnabled = false;
+        } catch (Throwable $failure) {
+            // Preserve the error which ended the loop, including a fatal entropy failure.
+        }
+        $this->nativeWaitEnabled = false;
+        try {
             $this->retireNativeOwners();
+        } catch (Throwable $retirementFailure) {
+            $failure ??= $retirementFailure;
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
         Logger::info("Daemon " . $this->departure->value);
 
@@ -1791,7 +1800,21 @@ abstract class DaemonManager extends BaseManager implements
                 }
             }
         }
-        foreach ([$this->discardSignalDispatch(...), $this->eventLoop->cleanup(...)] as $retire) {
+        unset($clients, $client);
+        foreach ($this->servers as $server) {
+            if ($server instanceof PeerServer) {
+                try {
+                    $server->finishPeerCleanup();
+                } catch (Throwable $retirementFailure) {
+                    $failure ??= $retirementFailure;
+                }
+            }
+        }
+        foreach ([
+            $this->discardSignalDispatch(...),
+            $this->eventLoop->cleanup(...),
+            fn () => $this->uploadMemory?->settlePeerTransfers(),
+        ] as $retire) {
             try {
                 $retire();
             } catch (Throwable $retirementFailure) {
@@ -11035,14 +11058,16 @@ abstract class DaemonManager extends BaseManager implements
                     }
                     yield;
                 }
+                $peerFrameDto = null;
                 $peerFrame = null;
                 foreach ($links as $nodeId => $link) {
                     if ($this->agentManagerDaemon->currentReHydrateRound() !== $round) {
                         return;
                     }
                     if (($peers->activeLinkSnapshot()[$nodeId] ?? null) === $link && $peers->hasActiveLinkToNode($nodeId)) {
-                        $peerFrame ??= new PeerDbReHydrateDTO($round)->toJson();
-                        $link->sendEncodedFrame($peerFrame);
+                        $peerFrameDto ??= new PeerDbReHydrateDTO($round);
+                        $peerFrame ??= $peerFrameDto->toJson();
+                        $link->sendPackedFrame($peerFrameDto, $peerFrame);
                     } else {
                         $this->agentManagerDaemon->dropReHydrateParticipant(ReHydrateRound::nodeParticipant($nodeId));
                     }
@@ -13580,7 +13605,7 @@ abstract class DaemonManager extends BaseManager implements
             );
             if (!$delivered) {
                 Logger::warning("Peer signal dropped: {$signalType}/{$signalName}"
-                    . " -> node {$destination->nodeId} agent {$destination->agentType} - no live link");
+                    . " -> node {$destination->nodeId} agent {$destination->agentType} - peer queue refused the send");
 
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }

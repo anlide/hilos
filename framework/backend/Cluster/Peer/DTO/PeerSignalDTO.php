@@ -105,6 +105,12 @@ final class PeerSignalDTO extends PeerDTO
         return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []);
     }
 
+    /** @return PeerFrameDelivery Delivery selected by the presence of an upload reservation */
+    public function frameDelivery(): PeerFrameDelivery
+    {
+        return $this->uploadReservation !== null ? self::uploadPortionDelivery() : self::delivery();
+    }
+
     /**
      * Serializes the forward frame to its wire array.
      *

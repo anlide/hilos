@@ -146,6 +146,7 @@ final class PeerLinkKeepaliveTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            session: PeerTestSession::fresh(),
         );
         socket_write($far, $welcome->toJson() . "\n");
         $link->read();

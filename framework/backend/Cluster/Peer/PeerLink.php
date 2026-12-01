@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\BaseDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
 use Generator;
@@ -85,11 +86,24 @@ use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionBinding;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
+use Hilos\Cluster\Peer\Session\PeerSessionPlan;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\JsonFrameCursor;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\LogicException as SessionLogicException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
@@ -106,6 +120,7 @@ use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
+use Hilos\Socket\Transport\SocketWriteRetention;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
@@ -136,12 +151,16 @@ use WeakReference;
  * ends of the link, by the rule {@see PeerMarkers::refusalFor()} states.
  *
  * A replacement link waits for the old link's inbound to end ({@see self::holdIncomingBehind()}),
- * unless it names another start: then the node behind the old link has departed.
+ * within the same session. The session numbers control frames and retains them across a cut.
+ * The handshake, keepalive and drain exchange run below the session.
  */
 final class PeerLink extends AbstractClient
 {
     /** @var int Outbound-buffer backpressure cap: a peer that stops draining is dropped, not buffered to OOM */
     private const int MAX_WRITE_BUFFER_BYTES = 8 * 1024 * 1024;
+
+    /** Maximum FIFO steps shared by frame handoffs, staged lines and skips in one writer portion. */
+    private const int SESSION_FRAMES_PER_WRITE = 64;
 
     /** @var PeerServer Owning peer server, driven for membership fan-out */
     private PeerServer $server;
@@ -186,11 +205,24 @@ final class PeerLink extends AbstractClient
     /** @var int Highest term the remote node named in this link's handshake */
     private int $remoteKnownTerm = 0;
 
+    /** The claim actually sent in hello, including on a previously unknown seed dial. */
+    private ?PeerHandshakeSession $claimedSession = null;
+    /** Handshake agreement awaiting the ready verdict. */
+    private ?PeerSessionPlan $sessionPlan = null;
+    /** Session for this reader, including while a newer link owns the writer. */
+    private ?PeerNodeSession $nodeSession = null;
+    private ?PeerSessionBinding $sessionBinding = null;
+
     /** @var bool Whether this dialer has sent ready and awaits its ack */
     private bool $readySent = false;
 
     /** @var bool Whether this acceptor has processed ready */
     private bool $readyReceived = false;
+
+    /** The ready decision is waiting for close observers of the previous generation. */
+    private bool $activationHeld = false;
+    /** @var ?Closure(): void Ready decision belonging to this exact candidate */
+    private ?Closure $waitingActivation = null;
 
     /** @var bool Whether this old link may receive the peer's drain marker */
     private bool $peerDrainAllowed = false;
@@ -201,8 +233,11 @@ final class PeerLink extends AbstractClient
     /** @var bool Whether the peer's drain marker arrived on this old link */
     private bool $peerDrained = false;
 
-    /** @var bool Whether this link's inbound frames wait unparsed for the end of the old link's inbound to the same node */
-    private bool $heldBehindPredecessor = false;
+    /** The replacement acceptor learns of the remote writer switch from this donor's peer drain. */
+    private bool $waitForPeerDrainAtGap = false;
+
+    /** @var ?WeakReference<self> Previous reader whose drain or close this link is waiting for */
+    private ?WeakReference $heldPredecessor = null;
 
     /** @var ?WeakReference<self> Successor whose inbound frames wait for the end of this link's inbound; held weakly */
     private ?WeakReference $heldSuccessor = null;
@@ -225,6 +260,9 @@ final class PeerLink extends AbstractClient
      * log names no refusal for it.
      */
     private bool $droppedHere = false;
+
+    /** @var bool Whether this link's own silence deadline triggered its close */
+    private bool $closedBySilence = false;
 
     /** @var float Seconds of silence before a keepalive ping is sent */
     private float $keepaliveIntervalSec;
@@ -250,6 +288,12 @@ final class PeerLink extends AbstractClient
 
     private int $uploadRemovedPosition = 0;
 
+    /** End of the latest materialized application or control frame, excluding the drain marker. */
+    private int $lastFrameEnd = 0;
+
+    /** End of the first range this donor cannot finish while the peer still owes its receipt. Survives removal from staging. */
+    private ?int $donorGapEnd = null;
+
     /** @var SplQueue<PeerOutboundSegment> Serialized FIFO spans, including the native buffer */
     private SplQueue $outboundSegments;
 
@@ -258,7 +302,16 @@ final class PeerLink extends AbstractClient
 
     private int $ordinaryOutboundBytes = 0;
 
+    private JsonFrameCursor $inputCursor;
+    /** @var SplQueue<string> Read portions parked behind a reader or parser budget */
+    private SplQueue $inputChunks;
+    private int $queuedInputBytes = 0;
+
     private int $nativeAppendedBytes = 0;
+
+    /** Shared by eager handoffs, staged lines and skips until the next writer portion. */
+    private int $writeSteps = self::SESSION_FRAMES_PER_WRITE;
+    private bool $writing = false;
 
     /**
      * @param resource|object $socket Connected peer socket
@@ -283,6 +336,8 @@ final class PeerLink extends AbstractClient
         $this->linkTimeoutSec = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
         $this->maxWriteBufferBytes = self::MAX_WRITE_BUFFER_BYTES;
         $this->lastHeardAt = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        $this->inputCursor = new JsonFrameCursor();
+        $this->inputChunks = new SplQueue();
         $this->outboundSegments = new SplQueue();
         $this->stagedOutbound = new SplQueue();
     }
@@ -391,17 +446,152 @@ final class PeerLink extends AbstractClient
      */
     public function startHandshake(): void
     {
+        try {
+            $this->claimedSession = $this->server->sessionClaimFor($this->server->dialedNodeId($this));
+        } catch (PeerTransportException $failure) {
+            Logger::warning("Peer hello refused: {$failure->getMessage()}");
+            $this->dropForEndedSession();
+            return;
+        }
         $this->sendFrame(new PeerHelloDTO(
-            PeerProtocol::VERSION,
-            $this->localIdentity->nodeId,
-            $this->server->localNodeName(),
-            $this->localIdentity->role,
-            $this->localIdentity->capabilities,
-            $this->server->localMarkers()->values,
-            $this->server->localStart(),
-            $this->localIdentity->address,
+            protocolVersion: PeerProtocol::VERSION,
+            nodeId: $this->localIdentity->nodeId,
+            name: $this->server->localNodeName(),
+            role: $this->localIdentity->role,
+            capabilities: $this->localIdentity->capabilities,
+            markers: $this->server->localMarkers()->values,
+            start: $this->server->localStart(),
+            address: $this->localIdentity->address,
             knownTerm: $this->server->localKnownTerm(),
+            session: $this->claimedSession,
         ));
+    }
+
+    /** @return ?PeerSessionPlan Session agreement held by this candidate */
+    public function sessionPlan(): ?PeerSessionPlan
+    {
+        return $this->sessionPlan;
+    }
+
+    /**
+     * @param ?PeerNodeSession $session Session whose inbound frames this link can deliver
+     */
+    public function bindSession(?PeerNodeSession $session): void
+    {
+        if ($this->nodeSession !== $session) {
+            $this->releaseSessionBinding();
+        }
+        $this->nodeSession = $session;
+        $this->sessionBinding ??= $session?->addBinding($this);
+    }
+
+    /** Unlink this physical transport while keeping its generation's input and output verdict. */
+    public function releaseSessionBinding(): void
+    {
+        if ($this->sessionBinding !== null) {
+            $this->nodeSession->removeBinding($this->sessionBinding);
+            $this->sessionBinding = null;
+        }
+    }
+
+    /** @return bool Whether the original generation has stopped admitting work on every bound reader */
+    private function sessionEnded(): bool
+    {
+        return $this->server->peerOwnersRetired || $this->nodeSession?->session->endReason() !== null;
+    }
+
+    /** Stop this session's link before a new handshake can replace it. */
+    public function dropForEndedSession(): void
+    {
+        $this->droppedHere = true;
+        $this->stopReading();
+        $this->markShouldClose();
+    }
+
+    /**
+     * @param PeerSessionEnvelope $envelope Session payload or receipt for the outbound FIFO
+     * @throws PeerTransportException When the session produces an invalid receipt
+     */
+    public function writeSessionEnvelope(PeerSessionEnvelope $envelope): void
+    {
+        $this->queueOutbound(PeerSessionWire::line($envelope), false);
+    }
+
+    /**
+     * Reserve an ordered span without copying the outstanding payloads. Immediate single sends retain ordinary
+     * backpressure. Bulk admission and replay advance through the same FIFO on writable portions.
+     *
+     * @param PeerSession $session Session offering this range to its chosen writer
+     * @param int $first First offered position
+     * @param int $last Last offered position
+     * @param int $payloadBytes Combined original payload bytes
+     * @param bool $paced Whether attach or a receipt released the range together
+     * @param ?PeerPayloadSpan $span Original turn containing the newly admitted prefix
+     * @throws InvalidArgumentException If a retained position cannot form an envelope
+     * @throws PeerTransportException If the session produces an invalid receipt
+     */
+    public function queueSessionRange(
+        PeerSession $session, int $first, int $last, int $payloadBytes, bool $paced, ?PeerPayloadSpan $span = null,
+    ): void {
+        if ($this->shouldClose) {
+            // A close callback can still admit a payload for redial. This socket can no longer take it.
+            return;
+        }
+        $ack = $session->receivedThrough();
+        $size = PeerSessionWire::spanBytes($first, $last, $ack, $payloadBytes);
+        if (!$paced && $first < $last && $size > self::MAX_WRITE_BUFFER_BYTES && $span !== null) {
+            $start = $first;
+            $before = 0;
+            foreach (PeerSessionWire::oversizedFrames($span, $first, $last - $first + 1, $ack, self::MAX_WRITE_BUFFER_BYTES) as $index => $bytes) {
+                $seq = $first + $index;
+                $wire = PeerSessionWire::spanBytes($seq, $seq, $ack, $bytes);
+                $prefix = $span->prefixBytes($index);
+                if ($start < $seq) {
+                    $this->stageRange($session, $start, $seq - 1, $ack, PeerSessionWire::spanBytes($start, $seq - 1, $ack, $prefix - $before), false);
+                }
+                $this->stageRange($session, $seq, $seq, $ack, $wire, true);
+                $start = $seq + 1;
+                $before = $prefix + $bytes;
+            }
+            if ($start > $last) {
+                return;
+            }
+            $first = $start;
+            $size = PeerSessionWire::spanBytes($first, $last, $ack, $payloadBytes - $before);
+        }
+        $this->stageRange($session, $first, $last, $ack, $size, $paced || ($first === $last && $size > self::MAX_WRITE_BUFFER_BYTES));
+    }
+
+    /**
+     * @param PeerSession $session Owner of the numbered payloads
+     * @param int $first First offered position
+     * @param int $last Last offered position
+     * @param int $ack Reverse receipt captured at admission
+     * @param int $size Exact wire bytes of this range
+     * @param bool $paced Whether these bytes are covered by pacing
+     * @throws InvalidArgumentException If a retained position cannot form an envelope
+     * @throws PeerTransportException If the session produces an invalid receipt
+     */
+    private function stageRange(PeerSession $session, int $first, int $last, int $ack, int $size, bool $paced): void
+    {
+        $frames = $last - $first + 1;
+        $fits = $size <= self::MAX_WRITE_BUFFER_BYTES - strlen($this->writeBuffer);
+        if ($frames <= $this->writeSteps && $fits && $this->stagedOutbound->isEmpty()
+            && $frames + $this->outboundSegments->count() <= self::SESSION_FRAMES_PER_WRITE) {
+            while (($frame = $session->takeNext($last, $ack)) !== null) {
+                $this->queueOutbound(PeerSessionWire::line($frame), $paced);
+            }
+            return;
+        }
+
+        $range = new PeerSessionRange($last, $ack, $size);
+        // An oversized frame can be handed once and copied in parts. A later donor receipt cannot revoke that handoff.
+        if ($this->writeSteps > 0 && $this->stagedOutbound->isEmpty() && $first === $last
+            && strlen($this->writeBuffer) < self::MAX_WRITE_BUFFER_BYTES) {
+            --$this->writeSteps;
+            $range->begin($session->takeNext($last, $ack));
+        }
+        $this->queueSegment(new PeerOutboundSegment('', $this->uploadQueuedPosition + $size, $paced, $range));
     }
 
     /**
@@ -427,6 +617,9 @@ final class PeerLink extends AbstractClient
      */
     public function sendFrame(PeerDTO $frame): void
     {
+        if ($this->sessionEnded()) {
+            return;
+        }
         if ($this->draining && !$frame instanceof PeerDrainDTO) {
             if ($frame instanceof PeerUploadReserveDTO || $frame instanceof PeerUploadGrantedDTO
                 || $frame instanceof PeerUploadAcceptedDTO || $frame instanceof PeerUploadReleaseDTO
@@ -440,17 +633,12 @@ final class PeerLink extends AbstractClient
             return;
         }
 
-        $this->queueFrame($frame, self::orderedFrameJson($frame, $frame->toJson()));
+        $this->sendPackedFrame($frame, $frame->toJson());
     }
 
     /**
-     * Queues one already-packed peer frame for delivery to this link.
-     *
-     * The door a fan-out uses: one frame goes to every link that passes the filter, so the
-     * {@see PeerServer} packs it once and hands each link the ready string. Framing stays
-     * here and only the JSON arrives packed — a caller knows what it is sending, not how
-     * this channel delimits it, and moving the newline out would put the protocol's
-     * boundary in every fan-out that ever gets written.
+     * Only for unnumbered, link-local output. The drain marker and upload release follow
+     * the bytes already in this FIFO. Numbered control payloads enter through sendPackedFrame().
      *
      * @param string $frameJson JSON of one peer frame, without the newline delimiter
      */
@@ -474,36 +662,137 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerDTO $frame Frame the fan-out sends
      * @param string $frameJson The same frame packed, without the newline delimiter
+     * @param bool $refused Set on a local refusal known before this call returns
      */
-    public function sendPackedFrame(PeerDTO $frame, string $frameJson): void
+    public function sendPackedFrame(PeerDTO $frame, string $frameJson, bool &$refused = false): void
     {
+        $refused = $this->sessionEnded();
+        if ($refused) {
+            return;
+        }
         if ($this->frameRoute->successor !== null && !$frame instanceof PeerDrainDTO) {
-            $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson);
+            $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused);
 
             return;
         }
-        $frameJson = self::orderedFrameJson($frame, $frameJson);
+        $prefix = $frame instanceof PeerPlacementQueryDTO ? $frame->orderedPrefix : [];
+        $packedFrames = [$frameJson, self::isNumbered($frame)];
+        $valid = $frameJson !== BaseDTO::JSON_ENCODING_FAILURE;
+        if ($prefix instanceof PeerPlacementPrefix) {
+            $valid = $valid && $prefix->valid;
+            if ($valid) {
+                $packedFrames = $prefix->withQuery($frameJson);
+            }
+        } elseif ($prefix !== []) {
+            $turn = $this->server->newMixedTurn();
+            foreach ($prefix as $item) {
+                $json = $item->toJson();
+                $valid = $valid && $json !== BaseDTO::JSON_ENCODING_FAILURE;
+                $turn->append($json, self::isNumbered($item));
+            }
+            $turn->append($frameJson, true);
+            $packedFrames = $turn->hasLines() ? $turn : $turn->numbered;
+        }
+        if (!$valid) {
+            $refused = true;
+            Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
+            return;
+        }
         if ($this->draining) {
-            $this->queueOutbound($frameJson, false);
+            $this->queueSent($packedFrames, false, $refused);
 
             return;
         }
-        $this->queueFrame($frame, $frameJson);
+        $this->queueFrame($frame, $packedFrames, $refused);
     }
 
     /**
-     * @param PeerDTO $frame Original frame, with any local outbound prefix
-     * @param string $frameJson Packed frame, without the newline delimiter
-     * @return string Packed frame with any prefix carried in the same transport turn
+     * @param PeerDTO $frame Frame whose delivery is resolved before it waits for an RT turn
+     * @return bool Whether this frame travels with session positions
      */
-    private static function orderedFrameJson(PeerDTO $frame, string $frameJson): string
+    private static function isNumbered(PeerDTO $frame): bool
     {
-        if (!$frame instanceof PeerPlacementQueryDTO || $frame->orderedPrefix === []) {
-            return $frameJson;
-        }
-        $prefix = implode("\n", array_map(static fn(PeerDTO $item): string => $item->toJson(), $frame->orderedPrefix));
+        $delivery = $frame->frameDelivery();
+        return $delivery->lane === PeerLane::Control && $delivery->deliveryClass !== DeliveryClass::Unguaranteed;
+    }
 
-        return $prefix . "\n" . $frameJson;
+    /**
+     * @param array{string, bool}|PeerPlacementPrefix|PeerMixedTurn $packedFrames Frames and their numbering decisions in wire order
+     * @param bool $budgeted Whether the turn carries a single upload portion covered by both grants
+     * @param bool $refused Whether the session refused admission
+     */
+    private function queueSent(array|PeerPlacementPrefix|PeerMixedTurn $packedFrames, bool $budgeted, bool &$refused): void
+    {
+        if ($this->sessionEnded()) {
+            $refused = true;
+            return;
+        }
+        $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
+        try {
+            if ($packedFrames instanceof PeerMixedTurn) {
+                $this->queueMixedTurn($packedFrames, $session);
+            } elseif ($packedFrames instanceof PeerPlacementPrefix) {
+                if ($session !== null) {
+                    $packedFrames->sendTo($session);
+                } else {
+                    $span = $packedFrames->span();
+                    $end = $this->uploadQueuedPosition + $span->bytes + $span->frames;
+                    $this->lastFrameEnd = $end;
+                    $this->queueSegment(new PeerOutboundSegment('', $end, false, prefix: $span));
+                }
+            } elseif ($packedFrames[1] && $session !== null) {
+                $session->send($packedFrames[0]);
+            } else {
+                $this->queueOutbound($packedFrames[0], $budgeted);
+            }
+            $refused = $session?->endReason() !== null;
+        } catch (InvalidArgumentException | SessionLogicException $failure) {
+            $refused = true;
+            Logger::warning("Peer session write refused: {$failure->getMessage()}");
+            $this->dropForEndedSession();
+        }
+    }
+
+    /**
+     * @param PeerMixedTurn $turn Packed ordered turn released by its RT stream
+     * @param ?PeerSession $session Current writer's session, absent on an unnumbered transport
+     * @throws InvalidArgumentException If an admitted position cannot form an envelope
+     * @throws SessionLogicException If admission has already closed
+     */
+    private function queueMixedTurn(PeerMixedTurn $turn, ?PeerSession $session): void
+    {
+        $span = $turn->numbered->packed();
+        $ack = $session?->receivedThrough() ?? 0;
+        $reserve = function (int $first, int $count, int $bytes, ?int $refused) use ($turn, $span, $ack, $session): void {
+            if ($this->socket === null || $this->shouldClose || $this->sessionEnded()
+                || ($session !== null && $this->nodeSession?->link() !== $this)) {
+                return;
+            }
+            $end = $turn->reserve($span, $first, $count, $bytes, $ack, $refused, $this->uploadQueuedPosition, self::MAX_WRITE_BUFFER_BYTES);
+            if ($turn->reservedFrames() <= self::SESSION_FRAMES_PER_WRITE) {
+                while ($turn->hasMore() && $this->writeSteps > 0 && $this->stagedOutbound->isEmpty()
+                    && $this->outboundSegments->count() < self::SESSION_FRAMES_PER_WRITE
+                    && strlen($this->writeBuffer) < self::MAX_WRITE_BUFFER_BYTES) {
+                    $segment = $turn->nextSegment($span);
+                    if ($segment->range === null) {
+                        $this->lastFrameEnd = $segment->endPosition;
+                        $this->queueSegment($segment);
+                    } else {
+                        $seq = $segment->range->through;
+                        $this->stageRange($session, $seq, $seq, $ack, $segment->range->remainingBytes, $segment->budgeted);
+                    }
+                }
+            }
+            if ($turn->hasMore()) {
+                $this->lastFrameEnd = max($this->lastFrameEnd, $turn->lastRawEnd);
+                $this->queueSegment(new PeerOutboundSegment('', $end, false, turn: $turn));
+            }
+        };
+        if ($session === null) {
+            $reserve(0, $span->frames, $span->bytes, null);
+        } else {
+            $turn->numbered->sendTo($session, $reserve);
+        }
     }
 
     /**
@@ -516,18 +805,19 @@ final class PeerLink extends AbstractClient
      * behind an operation dropped or refused as well. Replacement moves their endpoint and agent counts
      * before the stream wakes; answers queued in the old generation are dropped on either kind of drain.
      *
-     * @param PeerDTO $frame Frame to send
-     * @param string $frameJson The same frame packed, without the newline delimiter
+     * @param PeerDTO $frame Main frame that determines the turn
+     * @param array{string, bool}|PeerPlacementPrefix|PeerMixedTurn $packedFrames Packed prefix and main frames with their numbering decisions
+     * @param bool $refused Updated when an immediately executed turn refuses admission
      */
-    private function queueFrame(PeerDTO $frame, string $frameJson): void
+    private function queueFrame(PeerDTO $frame, array|PeerPlacementPrefix|PeerMixedTurn $packedFrames, bool &$refused): void
     {
         $agentId = self::agentIdOf($frame);
         $answers = $frame instanceof PeerSourceInterestAnsweredDTO;
         $placementTurn = $frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerPlacementReleaseDTO;
         $inTurn = self::readsBehindRtWrites($frame) || ($agentId !== null && isset($this->waitingInTurn[$agentId]))
             || ($frame instanceof PeerStopAgentDTO && $this->waitingPlacementTurns > 0);
-        if ($this->rtSyncStream === null || !$inTurn) {
-            $this->queueOutbound($frameJson, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null);
+        if ($this->rtSyncStream === null || !$inTurn || $this->getSocket() === null) {
+            $this->queueSent($packedFrames, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $refused);
 
             return;
         }
@@ -538,7 +828,8 @@ final class PeerLink extends AbstractClient
             ++$this->waitingPlacementTurns;
         }
         $route = $this->frameRoute;
-        $this->rtSyncStream->writeInTurn(static function () use ($route, $frameJson, $agentId, $answers, $placementTurn): void {
+        $turnRefused = false;
+        $this->rtSyncStream->writeInTurn(static function () use ($route, $packedFrames, $agentId, $answers, $placementTurn, &$turnRefused): void {
             $owner = $route->current();
             if ($owner === null) {
                 return;
@@ -554,8 +845,9 @@ final class PeerLink extends AbstractClient
 
                 return;
             }
-            $owner->queueOutbound($frameJson, false);
+            $owner->queueSent($packedFrames, false, $turnRefused);
         });
+        $refused = $turnRefused;
     }
 
     /**
@@ -594,6 +886,24 @@ final class PeerLink extends AbstractClient
      */
     public function write(): void
     {
+        if ($this->writing || $this->sessionEnded()) {
+            return;
+        }
+        $this->writing = true;
+        try {
+            $this->writePortion();
+        } finally {
+            $this->writing = false;
+            $this->writeSteps = self::SESSION_FRAMES_PER_WRITE;
+        }
+    }
+
+    /**
+     * @throws SocketException When transport writing fails
+     * @throws HilosException When a transport callback cannot complete
+     */
+    private function writePortion(): void
+    {
         $this->fillOutboundBuffer();
         $beforeBytes = strlen($this->writeBuffer);
         $beforeAppendedBytes = $this->nativeAppendedBytes;
@@ -602,8 +912,10 @@ final class PeerLink extends AbstractClient
         try {
             parent::write();
         } finally {
-            $this->recordOutboundRemoval($beforeBytes + $this->nativeAppendedBytes - $beforeAppendedBytes - strlen($this->writeBuffer));
-            if ($this->shouldClose) {
+            if (!$this->shouldClose) {
+                $this->recordOutboundRemoval($beforeBytes + $this->nativeAppendedBytes - $beforeAppendedBytes - strlen($this->writeBuffer));
+            } elseif (!($this->transport instanceof SocketWriteRetention) || $this->transport->pendingWriteBytes() === 0) {
+                // Native TLS can still own the first bytes of a capped FIFO until transport close.
                 $this->discardOutbound();
             }
             $this->closeWhenOutputDrained = $closeWhenDrained;
@@ -612,7 +924,11 @@ final class PeerLink extends AbstractClient
                 $this->markShouldClose();
             }
             if (!$this->shouldClose && $this->writeBuffer === '' && !$this->stagedOutbound->isEmpty()) {
-                $this->markReady();
+                if (!$this->hasTailBeyondDonorGap()) {
+                    $this->markReady();
+                } elseif (!$this->waitForPeerDrainAtGap || $this->peerDrained) {
+                    $this->markShouldClose();
+                }
             }
         }
     }
@@ -680,9 +996,9 @@ final class PeerLink extends AbstractClient
      */
     public function activate(NodeIdentity $remote): void
     {
+        $this->armLiveness(activating: true);
         $this->remoteIdentity = $remote;
         $this->candidateIdentity = null;
-        $this->armLiveness();
     }
 
     /** Allows the old route to receive a drain before the dialer's ack arrives. */
@@ -731,6 +1047,7 @@ final class PeerLink extends AbstractClient
         $this->draining = true;
         $failure = null;
         if ($successor !== null) {
+            $this->waitForPeerDrainAtGap = !$successor->isDialer();
             $this->frameRoute->successor = $successor->frameRoute;
             foreach ($this->waitingInTurn as $agentId => $count) {
                 $successor->waitingInTurn[$agentId] = ($successor->waitingInTurn[$agentId] ?? 0) + $count;
@@ -760,7 +1077,7 @@ final class PeerLink extends AbstractClient
                 $failure ??= $raised;
             }
         }
-        $this->sendEncodedFrame((new PeerDrainDTO())->toJson());
+        $this->queueOutbound((new PeerDrainDTO())->toJson(), false, drain: true);
         if ($this->peerDrained) {
             $this->closeOnceWritten();
         }
@@ -775,11 +1092,10 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Leaves this replacement's inbound frames unparsed in its buffer until the predecessor's inbound ends: the
-     * peer's drain marker read there, or the predecessor closing. Reading the socket and liveness go on as before.
-     * A predecessor whose inbound already ended holds nothing back.
+     * Buffers input until earlier readers in the session drain or close. If a held predecessor closes first,
+     * its predecessor takes over the hold. Socket reads and liveness continue throughout.
      *
-     * @param self $predecessor Old link to the same node this link replaces
+     * @param self $predecessor Last reader of the same session
      * @throws LogicException When the predecessor is this link
      */
     public function holdIncomingBehind(self $predecessor): void
@@ -787,11 +1103,46 @@ final class PeerLink extends AbstractClient
         if ($predecessor === $this) {
             throw new LogicException('A peer link cannot wait for its own inbound');
         }
-        if ($predecessor->peerDrained || $predecessor->shouldClose || $predecessor->socket === null) {
+        if (!$predecessor->hasPendingInbound()) {
             return;
         }
-        $this->heldBehindPredecessor = true;
+        $this->heldPredecessor = WeakReference::create($predecessor);
         $predecessor->heldSuccessor = WeakReference::create($this);
+    }
+
+    /** @param Closure(): void $activate Revalidated activation after the previous generation finishes closing */
+    public function holdActivation(Closure $activate): void
+    {
+        $this->activationHeld = true;
+        $this->waitingActivation = $activate;
+    }
+
+    /**
+     * @param bool $inCandidateRead Whether the original ready handler is still on this stack
+     * @throws HilosException When the ready decision encounters a protocol or observer failure
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    public function releaseActivation(bool $inCandidateRead): void
+    {
+        $this->activationHeld = false;
+        if ($inCandidateRead) {
+            $this->completeWaitingActivation();
+        } else {
+            // The candidate's normal read owner contains its protocol and observer failures.
+            $this->continueReadBuffer();
+            $this->markReady();
+        }
+    }
+
+    /**
+     * @throws HilosException When a link, RT or membership callback fails
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    private function completeWaitingActivation(): void
+    {
+        $activate = $this->waitingActivation;
+        $this->waitingActivation = null;
+        $activate?->__invoke();
     }
 
     /**
@@ -822,6 +1173,12 @@ final class PeerLink extends AbstractClient
         return $this->dialer && !$this->welcomed && !$this->droppedHere && !$this->transport->needsHandshake();
     }
 
+    /** @return bool Whether this link closed on its own silence timeout */
+    public function closedBySilence(): bool
+    {
+        return $this->closedBySilence;
+    }
+
     /**
      * Silently closes this link after it lost the duplicate-link tie-break.
      *
@@ -843,6 +1200,37 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * A retired generation cannot accept more input while its sockets await their close portion.
+     *
+     * @throws SocketException When the transport refuses input
+     * @throws HilosException When a protocol handler refuses a frame
+     * @throws RandomException When activation cannot obtain entropy
+     */
+    public function read(): void
+    {
+        if ($this->shouldClose || $this->sessionEnded()) {
+            return;
+        }
+        if (!$this->activationHeld && $this->waitingActivation !== null) {
+            $this->completeWaitingActivation();
+        }
+        parent::read();
+    }
+
+    /** @param string $bytes Next application read, retained whole until this reader gets its turn */
+    protected function appendReadBytes(string $bytes): void
+    {
+        $this->inputChunks->enqueue($bytes);
+        $this->queuedInputBytes += strlen($bytes);
+    }
+
+    /** @return bool Whether the cursor or a later parked portion still holds input */
+    protected function hasBufferedInput(): bool
+    {
+        return $this->queuedInputBytes !== 0 || $this->inputCursor->consumed < strlen($this->readBuffer);
+    }
+
+    /**
      * Dispatches a bounded portion of whole peer frames, closing on a bad frame. A replacement held behind the old
      * link's inbound parses nothing until that inbound ends ({@see self::holdIncomingBehind()}).
      *
@@ -856,23 +1244,57 @@ final class PeerLink extends AbstractClient
      */
     protected function processReadBuffer(): void
     {
-        for ($processed = 0; $this->readBuffer !== ''; ++$processed) {
+        $bytesLeft = $this->readBufferSize;
+        $chunksLeft = self::MAX_MESSAGES_PER_READ;
+        $processed = 0;
+        while ($this->hasBufferedInput()) {
             // Handling a frame can tear this link down mid-buffer. Once it is closing, stop
             // parsing the frames that followed in the same read, or a trailing gossip frame
             // would be mis-flagged as arriving before the (now-undone) handshake. A replacement that its
             // own ready or ack has just held stops before the next frame, which stays in the buffer.
-            if ($this->shouldClose || $this->heldBehindPredecessor) {
-                return;
-            }
-
-            $message = $this->extractReadBufferJsonMessage($processed);
-            if ($message === null) {
-                // Incomplete input waits for bytes; a complete remainder already owes a portion.
+            if ($this->shouldClose || $this->activationHeld || $this->sessionEnded()
+                || $this->heldPredecessor?->get() !== null) {
                 break;
             }
 
+            if (!$this->hasCompleteJsonMessage($this->readBuffer, $this->inputCursor, $this->queuedInputBytes)) {
+                if ($this->inputChunks->isEmpty()) {
+                    break;
+                }
+                if ($chunksLeft === 0 || strlen($this->inputChunks->bottom()) > $bytesLeft) {
+                    $this->continueReadBuffer();
+                    break;
+                }
+                $this->inputCursor->compact($this->readBuffer);
+                $chunk = $this->inputChunks->dequeue();
+                $this->queuedInputBytes -= strlen($chunk);
+                $bytesLeft -= strlen($chunk);
+                --$chunksLeft;
+                $this->readBuffer .= $chunk;
+                unset($chunk);
+                continue;
+            }
+            if ($processed === self::MAX_MESSAGES_PER_READ) {
+                $this->continueReadBuffer();
+                break;
+            }
+            $message = $this->inputCursor->take($this->readBuffer);
+            ++$processed;
+
             try {
-                $this->handleFrame(PeerDTO::fromWire($message));
+                $data = json_decode($message, true);
+                if (!is_array($data)) {
+                    throw new PeerTransportException('Peer frame is not a JSON object');
+                }
+                $frame = PeerDTO::fromWireData($data);
+                $envelope = $this->incomingEnvelope($frame, $data, $message);
+                if ($envelope === null) {
+                    $this->handleFrame($frame);
+                } elseif ($envelope->isAcknowledgementOnly()) {
+                    $this->nodeSession->session->receive($envelope);
+                } else {
+                    $this->nodeSession->receive($envelope, fn () => $this->handleFrame($frame));
+                }
             } catch (PeerTransportException $e) {
                 Logger::warning("Peer link dropped: {$e->getMessage()}");
                 $this->droppedHere = true;
@@ -880,6 +1302,42 @@ final class PeerLink extends AbstractClient
                 return;
             }
         }
+        if ($this->inputCursor->consumed === strlen($this->readBuffer)) {
+            $this->inputCursor->compact($this->readBuffer);
+        }
+        $this->nodeSession?->session->flushAcknowledgement();
+    }
+
+    /**
+     * @param PeerDTO $frame Parsed frame, including its instance-specific delivery lane
+     * @param array<string, mixed> $data Fields decoded from the same line
+     * @param string $message Original wire bytes
+     * @return ?PeerSessionEnvelope Validated session input, or null for a frame dispatched directly
+     * @throws PeerTransportException When the positions do not belong to this frame or connection
+     * @throws InvalidArgumentException If the envelope refuses the validated positions
+     */
+    private function incomingEnvelope(PeerDTO $frame, array $data, string $message): ?PeerSessionEnvelope
+    {
+        $envelope = PeerSessionWire::envelopeOf($data, $message);
+        if ($envelope !== null) {
+            if ($this->nodeSession === null || !self::isNumbered($frame)) {
+                throw new PeerTransportException('Only guaranteed control frames on a peer session may carry a sequence');
+            }
+            return $envelope;
+        }
+        if ($frame instanceof PeerSessionAckDTO) {
+            if ($this->nodeSession === null) {
+                throw new PeerTransportException('Session acknowledgment arrived before peer activation');
+            }
+            return PeerSessionEnvelope::acknowledgement($frame->acknowledged);
+        }
+        if (array_key_exists(PeerSessionWire::FIELD_ACKNOWLEDGED, $data)) {
+            throw new PeerTransportException('Only a standalone peer acknowledgment may carry ack without seq');
+        }
+        if ($this->nodeSession !== null && self::isNumbered($frame)) {
+            throw new PeerTransportException('Guaranteed control frame arrived without peer session positions');
+        }
+        return null;
     }
 
     /**
@@ -909,7 +1367,8 @@ final class PeerLink extends AbstractClient
      */
     public function onTick(): void
     {
-        if ($this->shouldClose || $this->socket === null || ($this->livenessTimer !== null && !$this->livenessReady)) {
+        if ($this->shouldClose || $this->sessionEnded()
+            || $this->socket === null || ($this->livenessTimer !== null && !$this->livenessReady)) {
             return;
         }
         $this->livenessReady = false;
@@ -920,6 +1379,7 @@ final class PeerLink extends AbstractClient
             Logger::warning("Peer link timed out after {$silentFor}s of silence"
                 . ($this->remoteIdentity !== null ? " to {$this->remoteIdentity->nodeId}" : ' (handshake never completed)'));
             $this->droppedHere = true;
+            $this->closedBySilence = true;
             $this->markShouldClose();
             $this->armLiveness();
             return;
@@ -934,6 +1394,15 @@ final class PeerLink extends AbstractClient
         $this->armLiveness();
     }
 
+    /** Surrender only unsent peer turns that still belong to this channel. */
+    public function discardUnsentTurns(): void
+    {
+        $discard = $this->rtSyncStream?->takeUnsentWrites();
+        if ($discard !== null) {
+            $this->server->discardPeerData($discard);
+        }
+    }
+
     /**
      * Gives up the snapshot the RT stream was still reading - its rest will never come, and the
      * staging of it here cancels what it staged ({@see RtSyncStreamChannel::close()}). Ends the
@@ -941,20 +1410,40 @@ final class PeerLink extends AbstractClient
      * ({@see self::afterRtWritesAnswered()}) - and notifies the server so it can mark the peer offline.
      * The waits and server notification finish even when the stream's close or a ready callback raises;
      * the first failure reaches the closer. A stale donor's close leaves its successor and transferred waits intact.
-     * First of all the end of this link's inbound releases a successor held behind it, which parses on its next pass.
+     * On an ordinary cut the node session keeps numbered payloads after this link discards its outbound FIFO.
+     * First the successor inherits any earlier reader still holding this link. Otherwise it can parse on its next pass.
      *
      * @throws HilosException When unused upload peer capacity cannot be canceled
      */
     protected function onClose(): void
     {
         $this->shouldClose = true;
+        $this->waitingActivation = null;
+        $this->discardUnsentTurns();
         $this->readBuffer = '';
+        if (!$this->inputChunks->isEmpty()) {
+            $chunks = $this->inputChunks;
+            $this->inputChunks = new SplQueue();
+            $this->queuedInputBytes = 0;
+            $this->server->discardPeerData(static function () use ($chunks): bool {
+                $chunks->dequeue();
+                return !$chunks->isEmpty();
+            });
+        }
         $this->discardOutbound();
+        $this->releaseSessionBinding();
         $failure = null;
+        try {
+            if ($this->closedBySilence && $this->nodeSession?->link() === $this) {
+                $this->nodeSession->session->end(PeerSessionEndReason::Silence);
+            }
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
         try {
             $this->releaseHeldSuccessor();
         } catch (Throwable $raised) {
-            $failure = $raised;
+            $failure ??= $raised;
         }
         try {
             $this->rtSyncStream?->close();
@@ -976,7 +1465,9 @@ final class PeerLink extends AbstractClient
         }
     }
 
-    /** @return int All pending ordinary bytes; upload spans remain charged to the existing raw pool */
+    /**
+     * @return int Pending ordinary bytes outside paced session ranges and upload grants
+     */
     protected function outboundBackpressureBytes(): int
     {
         return $this->ordinaryOutboundBytes;
@@ -985,9 +1476,10 @@ final class PeerLink extends AbstractClient
     /**
      * Equal future deadlines retain their native generation; outbound traffic never renews silence.
      *
+     * @param bool $activating Include the ping deadline before publishing the new route
      * @throws EventLoopException When the nearest action cannot be armed
      */
-    private function armLiveness(): void
+    private function armLiveness(bool $activating = false): void
     {
         if ($this->livenessTimer === null) {
             return;
@@ -998,7 +1490,7 @@ final class PeerLink extends AbstractClient
         }
 
         $at = $this->lastHeardAt + $this->linkTimeoutSec;
-        if ($this->remoteIdentity !== null && !$this->draining) {
+        if (($activating || $this->remoteIdentity !== null) && !$this->draining) {
             $at = min($at, max(
                 $this->lastHeardAt + $this->keepaliveIntervalSec,
                 $this->lastPingAt + $this->keepaliveIntervalSec,
@@ -1012,70 +1504,178 @@ final class PeerLink extends AbstractClient
      * so a later portion never inherits the end of an earlier native append.
      *
      * @param string $frameJson Packed peer frame
-     * @param bool $budgeted Whether both upload grants already cover the raw portion
+     * @param bool $budgeted Whether the session portion budget or both upload grants cover these bytes
+     * @param bool $drain Whether this final marker releases the successor's reader
      */
-    private function queueOutbound(string $frameJson, bool $budgeted): void
+    private function queueOutbound(string $frameJson, bool $budgeted, bool $drain = false): void
     {
         $bytes = $frameJson . "\n";
-        $this->uploadQueuedPosition += strlen($bytes);
-        $segment = new PeerOutboundSegment($bytes, $this->uploadQueuedPosition, $budgeted);
-        $this->outboundSegments->enqueue($segment);
-        if (!$budgeted) {
-            $this->ordinaryOutboundBytes += strlen($bytes);
+        $end = $this->uploadQueuedPosition + strlen($bytes);
+        if (!$drain) {
+            $this->lastFrameEnd = $end;
         }
-        if ($this->stagedOutbound->isEmpty() && strlen($this->writeBuffer) + strlen($bytes) <= self::MAX_WRITE_BUFFER_BYTES) {
-            $this->queueWrite($bytes);
-            $this->nativeAppendedBytes += strlen($bytes);
+        $this->queueSegment(new PeerOutboundSegment($bytes, $end, $budgeted));
+    }
+
+    /** @param PeerOutboundSegment $segment Next span, either serialized or reserved in the current session */
+    private function queueSegment(PeerOutboundSegment $segment): void
+    {
+        if ($this->shouldClose || $this->sessionEnded()) {
+            return;
+        }
+        $wake = !$this->hasPendingWrite();
+        $size = $segment->endPosition - $this->uploadQueuedPosition;
+        $this->uploadQueuedPosition = $segment->endPosition;
+        $this->outboundSegments->enqueue($segment);
+        if (!$segment->budgeted) {
+            $this->ordinaryOutboundBytes += $segment->turn?->ordinaryBytes ?? $size;
+        }
+        if ($segment->range !== null || $segment->prefix !== null || $segment->turn !== null) {
+            $this->stagedOutbound->enqueue($segment);
+        } elseif ($this->writeSteps > 0 && $this->outboundSegments->count() <= self::SESSION_FRAMES_PER_WRITE
+            && $this->stagedOutbound->isEmpty() && !$this->hasTailBeyondDonorGap()
+            && strlen($this->writeBuffer) + $size <= self::MAX_WRITE_BUFFER_BYTES) {
+            --$this->writeSteps;
+            $this->writeBuffer .= $segment->bytes;
+            $this->nativeAppendedBytes += $size;
             $segment->bytes = '';
         } else {
             $this->stagedOutbound->enqueue($segment);
+        }
+        if ($wake || $this->ordinaryOutboundBytes > self::MAX_WRITE_BUFFER_BYTES) {
             $this->markReady();
         }
     }
 
-    /** Refill only an empty native buffer, preserving frame bytes across partial writes. */
+    /** @return bool Whether a socket-bound frame follows positions only the successor can send */
+    private function hasTailBeyondDonorGap(): bool
+    {
+        return $this->donorGapEnd !== null && $this->lastFrameEnd > $this->donorGapEnd;
+    }
+
+    /**
+     * Refill only an empty native buffer. A blocked write retains both its prefix and its session cursor.
+     *
+     * @throws InvalidArgumentException If a retained position cannot form a numbered envelope
+     */
     private function fillOutboundBuffer(): void
     {
-        if ($this->writeBuffer !== '' || $this->shouldClose) {
+        if ($this->writeBuffer !== '' || $this->shouldClose || $this->hasTailBeyondDonorGap()) {
             return;
         }
-        while (!$this->stagedOutbound->isEmpty() && strlen($this->writeBuffer) < self::MAX_WRITE_BUFFER_BYTES) {
+        while (!$this->stagedOutbound->isEmpty() && $this->writeSteps > 0 && strlen($this->writeBuffer) < self::MAX_WRITE_BUFFER_BYTES) {
             $segment = $this->stagedOutbound->bottom();
-            $bytes = substr($segment->bytes, 0, self::MAX_WRITE_BUFFER_BYTES - strlen($this->writeBuffer));
-            $this->queueWrite($bytes);
-            $this->nativeAppendedBytes += strlen($bytes);
-            $segment->bytes = substr($segment->bytes, strlen($bytes));
-            if ($segment->bytes === '') {
-                $this->stagedOutbound->dequeue();
+            if ($segment->turn !== null) {
+                if ($this->outboundSegments->bottom() !== $segment) {
+                    break;
+                }
+                $this->expandMixedTurn($segment);
+                continue;
             }
+            --$this->writeSteps;
+            $room = self::MAX_WRITE_BUFFER_BYTES - strlen($this->writeBuffer);
+            $range = $segment->range;
+            if ($range !== null) {
+                $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
+                if ($session === null && $range->needsFrame() && $range->through > ($this->nodeSession?->session->counters()->acknowledged ?? 0)) {
+                    $this->donorGapEnd ??= $segment->endPosition;
+                    if ($this->hasTailBeyondDonorGap()) {
+                        return;
+                    }
+                }
+                $bytes = $range->takeBytes($session, $room);
+                if ($range->remainingBytes === 0) {
+                    $this->stagedOutbound->dequeue();
+                }
+            } else {
+                if ($segment->prefix !== null && $segment->bytes === '') {
+                    $segment->bytes = $segment->prefix->payload($segment->frameIndex++) . "\n";
+                    $segment->offset = 0;
+                }
+                $bytes = substr($segment->bytes, $segment->offset, $room);
+                $segment->offset += strlen($bytes);
+                if ($segment->offset === strlen($segment->bytes)) {
+                    $segment->bytes = '';
+                    if ($segment->prefix === null || $segment->frameIndex === $segment->prefix->frames) {
+                        $this->stagedOutbound->dequeue();
+                    }
+                }
+            }
+            $this->writeBuffer .= $bytes;
+            $this->nativeAppendedBytes += strlen($bytes);
+        }
+    }
+
+    /** @param PeerOutboundSegment $reservation First unwritten reservation on both cursors */
+    private function expandMixedTurn(PeerOutboundSegment $reservation): void
+    {
+        $turn = $reservation->turn;
+        $segments = [];
+        while (count($segments) < $this->writeSteps && $turn->hasMore()) {
+            $segments[] = $turn->nextSegment();
+        }
+        if (!$turn->hasMore()) {
+            $this->outboundSegments->dequeue();
+            $this->stagedOutbound->dequeue();
+        }
+        // Both queues already include all wire positions and their ordinary charge.
+        while ($segments !== []) {
+            $segment = array_pop($segments);
+            $this->outboundSegments->unshift($segment);
+            $this->stagedOutbound->unshift($segment);
         }
     }
 
     /** @param int $bytes Bytes actually removed by the parent writer, including a final native discard */
     private function recordOutboundRemoval(int $bytes): void
     {
-        while ($bytes > 0 && !$this->outboundSegments->isEmpty()) {
+        while (!$this->outboundSegments->isEmpty()) {
             $segment = $this->outboundSegments->bottom();
-            $removed = min($bytes, $segment->endPosition - $this->uploadRemovedPosition);
+            $skip = $segment->range?->skippedBytes ?? 0;
+            $wireEnd = $segment->endPosition - $skip;
+            $removed = min($bytes, $wireEnd - $this->uploadRemovedPosition);
             if (!$segment->budgeted) {
                 $this->ordinaryOutboundBytes -= $removed;
             }
             $this->uploadRemovedPosition += $removed;
             $bytes -= $removed;
-            if ($this->uploadRemovedPosition === $segment->endPosition) {
-                $this->outboundSegments->dequeue();
+            if ($this->uploadRemovedPosition < $wireEnd) {
+                break;
             }
+            $this->uploadRemovedPosition += $skip;
+            if (!$segment->budgeted) {
+                $this->ordinaryOutboundBytes -= $skip;
+            }
+            $this->outboundSegments->dequeue();
         }
     }
 
-    /** Delete every serialized reference before the link's pool owner may release source debts. */
+    /** Detach the dead FIFO immediately. Upload positions advance as their last socket-owned references are removed. */
     private function discardOutbound(): void
     {
         $this->writeBuffer = '';
+        if ($this->outboundSegments->isEmpty()) {
+            return;
+        }
+        $ledger = $this->outboundSegments;
+        $staging = $this->stagedOutbound;
         $this->stagedOutbound = new SplQueue();
         $this->outboundSegments = new SplQueue();
         $this->ordinaryOutboundBytes = 0;
-        $this->uploadRemovedPosition = $this->uploadQueuedPosition;
+        $release = function () use ($ledger, $staging): bool {
+            if ($ledger->bottom()->turn?->discardBlock()) {
+                return true;
+            }
+            $segment = $ledger->dequeue();
+            if (!$staging->isEmpty() && $staging->bottom() === $segment) {
+                $staging->dequeue();
+            }
+            $end = $segment->endPosition;
+            unset($segment);
+            $this->uploadRemovedPosition = $end;
+            return !$ledger->isEmpty();
+        };
+        $this->server->startPeerCleanup($release);
     }
 
     /**
@@ -1179,22 +1779,12 @@ final class PeerLink extends AbstractClient
         $this->requireSameMarkers($hello);
 
         $remote = NodeIdentity::of($hello->nodeId, $hello->name, $hello->role, $hello->capabilities, $hello->address);
-        $welcome = new PeerWelcomeDTO(
-            PeerProtocol::VERSION,
-            $this->localIdentity->nodeId,
-            $this->server->localNodeName(),
-            $this->localIdentity->role,
-            $this->localIdentity->capabilities,
-            $this->server->localMarkers()->values,
-            $this->server->localStart(),
-            $this->localIdentity->address,
-            knownTerm: $this->server->localKnownTerm(),
-        );
         try {
             $this->server->registerCandidate($this, $remote);
         } catch (PeerTransportException) {
-            // Even a losing dial must learn which certified seed it reached.
-            $this->sendFrame($welcome);
+            // A losing dial still learns which certified seed it reached.
+            $fresh = $this->server->planAcceptedSession($hello->nodeId, $hello->start, null);
+            $this->sendWelcome(new PeerHandshakeSession($fresh->id, 0));
             $this->stopReading();
             $this->closeOnceWritten();
             return;
@@ -1202,7 +1792,28 @@ final class PeerLink extends AbstractClient
         $this->candidateIdentity = $remote;
         $this->remoteStart = $hello->start;
         $this->remoteKnownTerm = $hello->knownTerm;
-        $this->sendFrame($welcome);
+        $this->sessionPlan = $this->server->planAcceptedSession($hello->nodeId, $hello->start, $hello->session);
+        $offer = $this->sessionPlan->resume
+            ? $this->server->sessionClaimFor($hello->nodeId)
+            : new PeerHandshakeSession($this->sessionPlan->id, 0);
+        $this->sendWelcome($offer);
+    }
+
+    /** @param PeerHandshakeSession $offer Session id and this node's accepted prefix */
+    private function sendWelcome(PeerHandshakeSession $offer): void
+    {
+        $this->sendFrame(new PeerWelcomeDTO(
+            protocolVersion: PeerProtocol::VERSION,
+            nodeId: $this->localIdentity->nodeId,
+            name: $this->server->localNodeName(),
+            role: $this->localIdentity->role,
+            capabilities: $this->localIdentity->capabilities,
+            markers: $this->server->localMarkers()->values,
+            start: $this->server->localStart(),
+            address: $this->localIdentity->address,
+            knownTerm: $this->server->localKnownTerm(),
+            session: $offer,
+        ));
     }
 
     /**
@@ -1227,7 +1838,9 @@ final class PeerLink extends AbstractClient
 
         $remote = NodeIdentity::of($welcome->nodeId, $welcome->name, $welcome->role, $welcome->capabilities, $welcome->address);
         $this->server->stampDialRemote($this, $remote->nodeId);
+        $plan = $this->server->planDialedSession($remote->nodeId, $welcome->start, $welcome->session, $this->claimedSession);
         $this->server->registerCandidate($this, $remote);
+        $this->sessionPlan = $plan;
         $this->candidateIdentity = $remote;
         $this->remoteStart = $welcome->start;
         $this->remoteKnownTerm = $welcome->knownTerm;
@@ -1309,17 +1922,29 @@ final class PeerLink extends AbstractClient
         }
     }
 
-    /** Lets the successor held behind this link's inbound parse again from the frame where it stopped. */
+    /** @return bool Whether this link or a predecessor can still deliver earlier input */
+    private function hasPendingInbound(): bool
+    {
+        return $this->heldPredecessor?->get() !== null || (!$this->peerDrained && !$this->shouldClose && $this->socket !== null);
+    }
+
+    /** Removes this reader from the chain. Only the end of its oldest reader lets the next link parse. */
     private function releaseHeldSuccessor(): void
     {
+        $predecessor = $this->heldPredecessor?->get();
         $successor = $this->heldSuccessor?->get();
-        $this->heldSuccessor = null;
-        if ($successor === null || !$successor->heldBehindPredecessor) {
-            return;
+        if ($predecessor !== null) {
+            $predecessor->heldSuccessor = $this->heldSuccessor;
         }
-        $successor->heldBehindPredecessor = false;
-        // A real release is one new parsing opportunity; the next pass of the loop takes it.
-        $successor->continueReadBuffer();
+        if ($successor !== null) {
+            $successor->heldPredecessor = $this->heldPredecessor;
+        }
+        $this->nodeSession?->releaseReader($this, $predecessor);
+        $this->heldPredecessor = null;
+        $this->heldSuccessor = null;
+        if ($predecessor === null) {
+            $successor?->continueReadBuffer();
+        }
     }
 
     /**
