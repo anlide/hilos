@@ -1,6 +1,6 @@
 ---
 name: hilos-admin-scaffold
-description: Generate the activation of a framework-owned admin feature — settings, hilos-users, backup, the maintenance section, the languages and countries section (i18n), the Daemon section, Analytics, Moderation, or a future one like roles — in a Hilos project. Use when wiring one of these sections into a project, generating the project-side binding it requires (catalog, presence source, table subclass, thin page, agent pair, or SDK view mount), or stepping through the per-feature activation order. This covers framework-owned features only; a project's own divergent admin table is Mode-2 authoring — use $hilos-admin-features for that.
+description: Generate the activation of a framework-owned admin feature — settings, hilos-users, backup, the maintenance section, the languages and countries section (i18n), the Daemon section, Analytics, Moderation, Integrations, or a future one like roles — in a Hilos project. Use when wiring one of these sections into a project, generating the project-side binding it requires (catalog, presence source, table subclass, thin page, agent pair, or SDK view mount), or stepping through the per-feature activation order. This covers framework-owned features only; a project's own divergent admin table is Mode-2 authoring — use $hilos-admin-features for that.
 ---
 
 # Hilos Admin Scaffold
@@ -29,6 +29,7 @@ the recipe before generating code.
 - For Moderation's kinds, rules, moderator and implementation status:
   `docs/agents/architecture/moderation.md` and the Moderation recipe in
   `docs/agents/architecture/admin-feature-scaffold.md`
+- What Integrations is — service keys and the section: `docs/agents/architecture/service-keys.md` and the Integrations recipe in `docs/agents/architecture/admin-feature-scaffold.md`
 - Browser table / source fan-out mechanics:
   `docs/agents/architecture/browser-source-fanout.md`
 - Topology registration (PAGES / TABLES / PAGE_TABLES): `docs/agents/app-topology.md`
@@ -46,7 +47,9 @@ the recipe before generating code.
    backup's to activate — it belongs to the freeze, and the recipe says where it
    comes from), or a framework section with no feature switch (the maintenance
    section — activation is registering its thin page and the verifier circle
-   table in the topology and mounting its SDK view, with no line in `FEATURES`),
+   table in the topology and mounting its SDK view, with no line in `FEATURES`;
+   Integrations is another section with no feature switch — a thin page and a
+   view mount, with no line in `FEATURES`),
    or Analytics (the feature, journal directory, catalog, three agent pairs and
    thin backend page; its browser tables and SDK views are in the same recipe).
    Moderation has a kind directory, framework rules and a moderator agent pair;

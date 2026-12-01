@@ -37,7 +37,7 @@ final class HilosPageCatalogTest extends TestCase
      * catalog is a name and a lead an administrator will read, so it arrives by somebody writing
      * it down here as well.
      */
-    private const int CATALOG_ENTRIES = 118;
+    private const int CATALOG_ENTRIES = 119;
 
     /** Number of dashboard sections: the six admin groups from the design system mockup. */
     private const int TRANSFERRED_SECTIONS = 6;
@@ -195,6 +195,18 @@ final class HilosPageCatalogTest extends TestCase
         );
     }
 
+    public function testIntegrationsIsADashboardSectionWithTheSharedHead(): void
+    {
+        self::assertSame([
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Integrations',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD =>
+                'Outside platforms the project connects to, and the keys it holds for outside services.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Integrations',
+            PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+        ], HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_INTEGRATIONS]);
+    }
+
     public function testDocumentOwnsItsThreeTabsBelowDocumentsWithoutGlobalHeadAdoption(): void
     {
         $document = HilosPageCatalog::CATALOG[HilosPageConstants::HILOS_LEGAL_DOCUMENT];
@@ -295,6 +307,7 @@ final class HilosPageCatalogTest extends TestCase
                 PageCatalogConstants::SECTION_ITEMS => [
                     HilosPageConstants::HILOS_COMMUNICATIONS,
                     HilosPageConstants::HILOS_SECURITY,
+                    HilosPageConstants::HILOS_INTEGRATIONS,
                     HilosPageConstants::HILOS_I18N,
                 ],
             ],
@@ -341,7 +354,7 @@ final class HilosPageCatalogTest extends TestCase
         $allItems = array_merge(
             ...array_column(HilosPageCatalog::DASHBOARD_SECTIONS, PageCatalogConstants::SECTION_ITEMS),
         );
-        self::assertCount(19, $allItems);
+        self::assertCount(20, $allItems);
         self::assertSame($allItems, array_values(array_unique($allItems)));
     }
 
@@ -565,6 +578,7 @@ final class HilosPageCatalogTest extends TestCase
             HilosPageConstants::HILOS_I18N,
             HilosPageConstants::HILOS_I18N_LANGUAGE,
             HilosPageConstants::HILOS_I18N_COUNTRY,
+            HilosPageConstants::HILOS_INTEGRATIONS,
             HilosPageConstants::HILOS_SETTINGS,
             HilosPageConstants::HILOS_DAEMON,
             HilosPageConstants::HILOS_DAEMON_NODE,

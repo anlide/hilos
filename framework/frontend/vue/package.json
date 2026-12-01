@@ -142,6 +142,12 @@
       "types": "./dist/admin/status/index.d.ts",
       "import": "./dist/admin/status.js",
       "default": "./dist/admin/status.js"
+    },
+    "./admin/integrations": {
+      "development": "./src/admin/integrations/index.ts",
+      "types": "./dist/admin/integrations/index.d.ts",
+      "import": "./dist/admin/integrations.js",
+      "default": "./dist/admin/integrations.js"
     }
   },
   "files": [

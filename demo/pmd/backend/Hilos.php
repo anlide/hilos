@@ -63,6 +63,7 @@ use Demo\Pmd\Pages\Hilos\ProfileSecurityPage;
 use Demo\Pmd\Pages\Hilos\ProfileSessionsPage;
 use Demo\Pmd\Pages\Hilos\ProfileSignInPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityImpersonationPage;
+use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityPage;
@@ -194,6 +195,7 @@ class Hilos extends HilosFacade
         SecurityStepUpPage::PAGE => SecurityStepUpPage::class,
         SecurityTwoFactorPage::PAGE => SecurityTwoFactorPage::class,
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
     ];
 
     public const array GROUPS = [

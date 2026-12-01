@@ -612,6 +612,9 @@ final class HilosSignalConstants
     /** Subscription signal for Hilos sign-in methods (HIL-427). */
     public const string SUBSCRIPTION_PAGE_HILOS_SECURITY_SIGN_IN_METHODS = 'subscription_page_hilos_security_sign_in_methods';
 
+    /** Subscription signal for the Hilos Integrations section overview. */
+    public const string SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS = 'subscription_page_hilos_integrations';
+
     /** Subscription signal for Hilos billing hub. */
     public const string SUBSCRIPTION_PAGE_HILOS_BILLING = 'subscription_page_hilos_billing';
 

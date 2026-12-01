@@ -57,6 +57,7 @@ use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelConfig
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\RobloxGameServer\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\DashboardPage;
 use Demo\RobloxGameServer\Pages\Hilos\AnalyticsPage;
@@ -325,6 +326,7 @@ class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfileSessionsPage::PAGE => ProfileSessionsPage::class,

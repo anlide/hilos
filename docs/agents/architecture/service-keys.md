@@ -206,11 +206,11 @@ Apply both in Angular (not in the code yet — HIL-2449).
 
 ## The Integrations Section
 
-Activate Integrations as a framework-owned section with an Overview tab in
-every demo with an admin area except `hilos-website` (not in the code yet — HIL-2441).
-Follow [Mode 1](admin-features.md). The section's activation recipe specifies
-the project registration order, including whether to add a `Hilos::FEATURES`
-entry (not in the code yet — HIL-2441).
+Integrations is a framework-owned section with an Overview in
+`binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`.
+`hilos-website` does not register the page. Follow
+[Mode 1](admin-features.md). There is no `Hilos::FEATURES` line. The dashboard
+card comes from the page catalog, and Overview shows the Service keys tile.
 
 The Service keys tab redraws its table when an administrator sets, replaces or
 resets a key on any node (not in the code yet — HIL-2442). The Connectors tab

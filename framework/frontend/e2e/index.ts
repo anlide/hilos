@@ -574,6 +574,12 @@ export {
 } from './security.js'
 
 export {
+  INTEGRATIONS_PATH,
+  openIntegrationsFromDashboard,
+  readServiceKeysTile,
+} from './integrations.js'
+
+export {
   FRAMEWORK_MODERATION_KINDS,
   addModerationRule,
   deleteModerationOwnRules,

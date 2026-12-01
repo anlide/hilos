@@ -235,6 +235,11 @@ const pages: Record<string, PageView<Component>> = {
       (m) => m.default,
     ),
   ),
+  [HilosPages.INTEGRATIONS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/Integrations.vue').then(
+      (m) => m.default,
+    ),
+  ),
   [HilosPages.ANALYTICS]: lazyPage(() =>
     import('./views/Hilos/Analytics/Analytics.vue').then((m) => m.default),
   ),

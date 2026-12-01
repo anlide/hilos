@@ -75,6 +75,8 @@ protected-mode operations using `HilosMaintenanceWordsTable`. `HilosPageCatalog`
 opts Maintenance into the shared page head and declares Circle and Words as its
 children, so the existing `page_response` carries Hilos › Maintenance and
 Overview/Circle/Words tabs without child cards or new wire fields or signals.
+Integrations is the second section with no on-switch: its page reads the
+service-key catalog, which every project has, and it has no line in `FEATURES`.
 
 All six demo backends register Circle and Words and bind their tables to those
 pages. Vue, React and Angular render Circle and Words and scope their tables
@@ -138,9 +140,8 @@ context-bound Angular pages through lazy wrappers. The public `/status` surface
 reads nginx files even under freeze; it is separate from the admin table and
 does not read its mirror or wait for `page_response`.
 
-Integrations is a Mode-1 section that the project activates
-(not in the code yet — HIL-2441). The framework owns the catalog to which
-the project contributes its service keys.
+Integrations is a Mode-1 section that the project activates. The framework owns
+the catalog to which the project contributes its service keys.
 It provides the Service keys table (not in the code yet — HIL-2442).
 It also owns the dialog and actions to set or replace a key (not in the code yet — HIL-2444).
 Reset has its own framework dialog and action (not in the code yet — HIL-2445).

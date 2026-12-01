@@ -1,13 +1,14 @@
 // The framework's own page map: the keys and cold-load route declarations of the
 // Hilos admin section (dashboard, i18n, daemon, logs, users, MCP/skills, SIL,
-// communications, security, billing, change log) and the public framework pages
-// listed in HILOS_SITE_MAP for the footer, Site map, and prerender build. The
-// framework owns their URL layout. A project mounts them by merging
-// HILOS_ROUTE_DECLARATIONS into its own route map rather than restating them, and
-// supplies the content component mapped to each key. Keys mirror PHP
-// `HilosPageConstants` and the paths mirror the framework rows of the page
-// catalog; both must stay byte-identical to their backend counterparts (the page
-// key is the subscription wire identity, the path is the canonical admin URL).
+// communications, security, integrations, billing, change log) and the public
+// framework pages listed in HILOS_SITE_MAP for the footer, Site map, and
+// prerender build. The framework owns their URL layout. A project mounts them
+// by merging HILOS_ROUTE_DECLARATIONS into its own route map rather than
+// restating them, and supplies the content component mapped to each key. Keys
+// mirror PHP `HilosPageConstants` and the paths mirror the framework rows of
+// the page catalog; both must stay byte-identical to their backend counterparts
+// (the page key is the subscription wire identity, the path is the canonical
+// admin URL).
 // PUBLIC_STATUS is the sole exception: it reads public nginx files, has no
 // backend page or subscription, and remains readable without a handshake.
 // Every declaration also states whether its page is an administrative surface,
@@ -132,6 +133,7 @@ export const HilosPages = {
   SECURITY_OAUTH_PROVIDER: 'hilos_security_oauth_provider',
   SECURITY_SIGN_IN_METHODS: 'hilos_security_sign_in_methods',
   SECURITY_IMPERSONATION: 'hilos_security_impersonation',
+  INTEGRATIONS: 'hilos_integrations',
   LEGAL: 'hilos_legal',
   LEGAL_DOCUMENTS: 'hilos_legal_documents',
   LEGAL_DOCUMENT: 'hilos_legal_document',
@@ -539,6 +541,11 @@ export const HILOS_ROUTE_DECLARATIONS: Record<
   [HilosPages.SECURITY_IMPERSONATION]: {
     path: '/hilos/security/impersonation',
     admin: true,
+  },
+  [HilosPages.INTEGRATIONS]: {
+    path: '/hilos/integrations',
+    admin: true,
+    icon: 'bi-puzzle',
   },
   [HilosPages.LEGAL]: {
     path: '/hilos/legal',

@@ -67,6 +67,7 @@ use Hilos\Core\Page\PageResource;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Pages\AbstractHilosI18nPage;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Security\AbstractHilosSecurityPage;
 use Hilos\Pages\Status\AbstractHilosStatusPage;
 use Hilos\Pages\Status\AbstractHilosStatusSubscribersPage;
@@ -3284,6 +3285,7 @@ abstract class BrowserContext
         if (($page === HilosPageConstants::HILOS_STATUS && AbstractHilosStatusPage::observesOverviewChange($change))
             || ($page === HilosPageConstants::HILOS_I18N && AbstractHilosI18nPage::observesOverviewChange($change))
             || ($page === HilosPageConstants::HILOS_SECURITY && AbstractHilosSecurityPage::observesOverviewChange($change))
+            || ($page === HilosPageConstants::HILOS_INTEGRATIONS && AbstractHilosIntegrationsPage::observesOverviewChange($change))
         ) {
             unset($signalTables[$acceptKey]);
             $this->resendPageWhole($page, $acceptKey);

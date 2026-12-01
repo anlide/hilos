@@ -21,6 +21,8 @@ import * as letterFrameEdit from '../../src/admin/communications/hilosCommunicat
 import * as daemon from '../../src/admin/daemon/index.js'
 import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
+import * as integrations from '../../src/admin/integrations/index.js'
+import * as integrationsOverview from '../../src/admin/integrations/hilosIntegrationsOverview.js'
 import * as legal from '../../src/admin/legal/index.js'
 import * as legalOverview from '../../src/admin/legal/hilosLegalOverview.js'
 import * as legalModel from '../../src/admin/legal/hilosLegal.js'
@@ -86,6 +88,7 @@ const sections = {
   communications,
   daemon,
   i18n,
+  integrations,
   legal,
   logs,
   maintenance,
@@ -517,6 +520,13 @@ const daemonClockValues = [
   'formatDaemonNodeClockWarning',
 ]
 const daemonClockTypes = ['HilosDaemonNodeClock']
+/** Approved Integrations exports; keep the base graph unchanged. */
+const integrationsValues = [
+  'INTEGRATIONS_OVERVIEW_DATA',
+  'createHilosIntegrationsOverview',
+  'hilosServiceKeysTile',
+  'integrationsOverviewSchema',
+]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
   'HILOS_STATUS_ACTION_COPY',
@@ -942,13 +952,13 @@ describe('core public entries', () => {
     }
   })
 
-  it('publishes base, public Status and exactly fifteen admin sections with one tsc output per source', () => {
+  it('publishes base, public Status and exactly sixteen admin sections with one tsc output per source', () => {
     const manifest = JSON.parse(
       readFileSync(join(packageRoot, 'package.json'), 'utf8'),
     ) as {
       exports: Record<string, Record<string, string>>
     }
-    expect(Object.keys(sections)).toHaveLength(15)
+    expect(Object.keys(sections)).toHaveLength(16)
     expect(Object.keys(manifest.exports).sort()).toEqual(
       ['./build/initial-bundle-budget', ...Object.keys(publicEntries)].sort(),
     )
@@ -968,6 +978,21 @@ describe('core public entries', () => {
       types: './bin/initial-bundle-budget.d.mts',
       import: './bin/initial-bundle-budget.mjs',
     })
+  })
+
+  it('exports the Integrations overview only from the lazy Integrations section', () => {
+    expect(Object.keys(integrations).sort()).toEqual(
+      [...integrationsValues].sort(),
+    )
+    for (const name of integrationsValues) {
+      expect(base, name).not.toHaveProperty(name)
+      expect((integrations as Record<string, unknown>)[name], name).toBe(
+        (integrationsOverview as Record<string, unknown>)[name],
+      )
+    }
+    expectTypeOf<integrations.HilosIntegrationsOverview>().toEqualTypeOf<integrationsOverview.HilosIntegrationsOverview>()
+    expectTypeOf<integrations.HilosIntegrationsOverviewContext>().toEqualTypeOf<integrationsOverview.HilosIntegrationsOverviewContext>()
+    expectTypeOf<integrations.HilosServiceKeysTile>().toEqualTypeOf<integrationsOverview.HilosServiceKeysTile>()
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {

@@ -204,6 +204,7 @@ use Demo\Chat\Pages\Hilos\Moderation\ModerationKindRulesPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityOAuthPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityOAuthProviderPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityImpersonationPage;
+use Demo\Chat\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\Chat\Pages\Hilos\Security\SecuritySignInMethodsPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityPage;
 use Demo\Chat\Pages\Hilos\ProfileSecurityPage;
@@ -523,6 +524,7 @@ final class Hilos extends HilosFacade
         SecurityOAuthProviderPage::PAGE => SecurityOAuthProviderPage::class,
         SecuritySignInMethodsPage::PAGE => SecuritySignInMethodsPage::class,
         SecurityImpersonationPage::PAGE => SecurityImpersonationPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
         BillingPage::PAGE => BillingPage::class,
         BillingProviderPage::PAGE => BillingProviderPage::class,
         BillingPaymentsPage::PAGE => BillingPaymentsPage::class,

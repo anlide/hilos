@@ -140,6 +140,11 @@ const pages: Record<string, PageView<Component>> = {
       (m) => m.default,
     ),
   ),
+  [HilosPages.INTEGRATIONS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/Integrations.vue').then(
+      (m) => m.default,
+    ),
+  ),
   [HilosPages.PROFILE]: Profile,
   [HilosPages.PROFILE_SIGN_IN]: ProfileSignIn,
   [HilosPages.PROFILE_SECURITY]: ProfileSecurity,

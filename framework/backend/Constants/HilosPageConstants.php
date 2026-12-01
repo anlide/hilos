@@ -303,6 +303,9 @@ final class HilosPageConstants
     /** @var string Hilos — whether and within which limits an administrator may act in another person's account (HIL-1170) */
     public const string HILOS_SECURITY_IMPERSONATION = 'hilos_security_impersonation';
 
+    /** @var string Hilos — Integrations section overview (HIL-2441) */
+    public const string HILOS_INTEGRATIONS = 'hilos_integrations';
+
     /** @var string Hilos — billing (payment providers) hub */
     public const string HILOS_BILLING = 'hilos_billing';
 

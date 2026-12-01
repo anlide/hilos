@@ -59,6 +59,12 @@
       "import": "./dist/admin/status/index.js",
       "default": "./dist/admin/status/index.js"
     },
+    "./admin/integrations": {
+      "development": "./src/admin/integrations/index.ts",
+      "types": "./dist/admin/integrations/index.d.ts",
+      "import": "./dist/admin/integrations/index.js",
+      "default": "./dist/admin/integrations/index.js"
+    },
     "./admin/communications": {
       "development": "./src/admin/communications/index.ts",
       "types": "./dist/admin/communications/index.d.ts",

@@ -427,6 +427,14 @@ final class HilosPageCatalog
                 "Whether an administrator may act inside another person's account, and within which limits.",
             PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_SECURITY,
         ],
+        HilosPageConstants::HILOS_INTEGRATIONS => [
+            PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Integrations',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD =>
+                'Outside platforms the project connects to, and the keys it holds for outside services.',
+            PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
+            PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Integrations',
+            PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+        ],
         HilosPageConstants::HILOS_BILLING => [
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Billing',
             PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Payment providers, payments, and refunds.',
@@ -761,6 +769,7 @@ final class HilosPageCatalog
             PageCatalogConstants::SECTION_ITEMS => [
                 HilosPageConstants::HILOS_COMMUNICATIONS,
                 HilosPageConstants::HILOS_SECURITY,
+                HilosPageConstants::HILOS_INTEGRATIONS,
                 HilosPageConstants::HILOS_I18N,
             ],
         ],

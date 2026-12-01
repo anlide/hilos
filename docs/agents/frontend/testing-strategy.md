@@ -1935,6 +1935,22 @@ Chat's section-head, overview-tile, direct-entry, F5 and Back scenarios cover
 Vue adoption; Tasks' and Concert Tickets' table specs check their shared heads through
 the same owner-page checks.
 
+### The Integrations section — names and checks
+
+`integrations.ts` owns `INTEGRATIONS_PATH` (`/hilos/integrations`),
+`openIntegrationsFromDashboard(expect, page)` and
+`readServiceKeysTile(expect, page)`. The path and both checks are re-exported
+from `framework/frontend/e2e/index.ts`.
+`openIntegrationsFromDashboard(expect, page)` opens the section from the
+`dashboard-card-hilos_integrations` card and waits for the address and one
+`h1` "Integrations".
+`readServiceKeysTile(expect, page)` reads the integers `count` and `notSet` of
+the `integrations-overview-service-keys` section. "All set" is a `notSet` of
+zero. The only spec is `demo/chat/tests/e2e/tests/integrations.spec.ts`. It
+does not pin the exact key count. The browser zone is explicit
+(`Atlantic/Azores`). Light theme, desktop width, 375 and the tab row are not
+checked.
+
 ### The Moderation section — names and checks
 
 [`moderation.ts`](../../../framework/frontend/e2e/moderation.ts) owns

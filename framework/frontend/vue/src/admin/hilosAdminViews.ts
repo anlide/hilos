@@ -119,6 +119,8 @@ export function hilosAdminViews(): Record<string, PageView<Component>> {
     // mounts them directly rather than through this context-free default map.
     // SECURITY reads the project's page scopes for its complete overview;
     // a project mounts HilosSecurityPage directly with that context.
+    // INTEGRATIONS reads the project's page scopes for its overview;
+    // a project mounts HilosIntegrationsPage directly with that context.
     // SECURITY_2FA is a real framework page since HIL-494: its table reads a
     // live connection, so a project mounts HilosSecurity2faPage directly with its
     // context. So is the sibling SECURITY_STEP_UP since HIL-1204: a project mounts

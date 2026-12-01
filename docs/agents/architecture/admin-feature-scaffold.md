@@ -872,13 +872,20 @@ contract, and the detailed behavior stays in [moderation.md](moderation.md).
 
 ### integrations — the Integrations section
 
-The project registers the framework's Integrations section and mounts its
-Overview page (not in the code yet — HIL-2441). The activation recipe specifies
-the registration order and whether the project needs a `Hilos::FEATURES` entry
-(not in the code yet — HIL-2441). To declare project service keys, define a
+The project registers a thin
+`IntegrationsPage extends Hilos\Pages\Integrations\AbstractHilosIntegrationsPage`
+in `Hilos::PAGES`. `SUBSCRIPTION_AGENT_TYPE` is the project's index agent.
+There is no `Hilos::FEATURES` line: the service-key catalog is present in every
+project. To declare project service keys, define a
 catalog provider that extends the framework's entries with
 `array_replace(ServiceKeyCatalogStub::getCatalog(), [...])` and set
 `SERVICE_KEY_CATALOG` on the project's Hilos facade.
+Mount `HilosIntegrationsPage` from `@hilos/vue/admin/integrations` through a
+thin wrapper with `:context="{ scopes }"` under `HilosPages.INTEGRATIONS`,
+outside the context-free default admin view map. `binance-btc-tracker`,
+`chat`, `pmd` and `roblox-game-server` register the page; `hilos-website` does
+not. React is not built yet (not in the code yet — HIL-2448). Angular is not
+built yet (not in the code yet — HIL-2449).
 For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)
