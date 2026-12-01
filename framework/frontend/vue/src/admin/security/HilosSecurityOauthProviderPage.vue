@@ -4,21 +4,19 @@ admin shell. The route {providerId} names the provider; the fields and providers
 tables are global, so the core headless presets their provider filter from the
 route and the server narrows both windows to it (createHilosOAuthProviderFields /
 createHilosOAuthProviderSummary). A provider the project does not declare narrows
-them to nothing, and the page says "provider not found". Each field shows its
-effective value and where it comes from and can be edited or reset to env / the
-recipe — the ↺ asks first, in a confirm dialog built like the settings orphan
-delete; the client secret is write-only — shown as set / not set, never read back,
-and its dialog always opens empty: it replaces, it does not show. The provider's
-recipe is shown as reference, without actions. Writes are tracked actions
-(createHilosSecurityOauthActions): the value redraws from the reactive table after
-the backend echo, never optimistically, and a refusal surfaces with the backend's
-domain phrase. Editing happens in a modal — inline forms are forbidden
-(rules-and-violations.md section E) — and the modal holds its row in focus and
-merges against it through the shared row-edit helper (rowEdit.ts,
+them to nothing, and the page says "provider not found". Each non-secret field
+shows its effective value and where it comes from and can be edited or reset to
+env / the recipe — the ↺ asks first, in a confirm dialog built like the settings
+orphan delete. The client secret is shown as set / not set and leads to
+Integrations; this page opens neither replace nor reset dialogs for the secret.
+The provider's recipe is shown as reference, without actions. Writes are tracked
+actions (createHilosSecurityOauthActions): the value redraws from the reactive
+table after the backend echo, never optimistically, and a refusal surfaces with
+the backend's domain phrase. Editing happens in a modal — inline forms are
+forbidden (rules-and-violations.md section E) — and the modal holds its row in
+focus and merges against it through the shared row-edit helper (rowEdit.ts,
 conflict-resolution.md), saying what happened elsewhere on one line of room held
-in advance (HilosEditNotice). The secret never reads back, so its live value is
-always empty: there is nothing to merge, and the dialog only says when the row is
-gone. Bootstrap classes only (styling-rules.md). -->
+in advance (HilosEditNotice). Bootstrap classes only (styling-rules.md). -->
 <script setup lang="ts">
 import {
   bindPageInstanceName,
@@ -47,6 +45,7 @@ import HilosActionReason from '../../HilosActionReason.vue'
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosEditNotice from '../../HilosEditNotice.vue'
 import HilosHideable from '../../HilosHideable.vue'
+import HilosLink from '../../HilosLink.vue'
 import HilosModal from '../../HilosModal.vue'
 import HilosSkeleton from '../../HilosSkeleton.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
@@ -67,6 +66,9 @@ if (!router) {
     'HilosSecurityOauthProviderPage requires a provided router: app.provide(hilosRouterKey, router).',
   )
 }
+const integrationsSecretsPath = router.resolvePath(
+  HilosPages.INTEGRATIONS_SECRETS,
+)
 
 // Both tables follow the full key restored from the route name. Navigation
 // sets their provider filter again and asks the server for its windows.
@@ -340,13 +342,18 @@ async function submitReset(): Promise<void> {
           <code class="small text-body-secondary">{{ row.field }}</code>
         </template>
         <template #cell-value="{ row }">
-          <span
-            v-if="row.secret"
-            class="text-body-secondary fst-italic"
-            :data-id="`hilos-oauth-field-value-${row.field}`"
-          >
-            {{ row.setState ? 'Set' : 'Not set' }}
-          </span>
+          <template v-if="row.secret">
+            <span
+              class="text-body-secondary fst-italic"
+              :data-id="`hilos-oauth-field-value-${row.field}`"
+            >
+              {{ row.setState ? 'Set' : 'Not set' }}
+            </span>
+            {{ ' ' }}
+            <span class="small text-body-secondary"
+              >· kept in Integrations</span
+            >
+          </template>
           <span v-else :data-id="`hilos-oauth-field-value-${row.field}`">
             {{ hilosOauthFieldDisplayValue(row.value) }}
           </span>
@@ -357,31 +364,41 @@ async function submitReset(): Promise<void> {
           </span>
         </template>
         <template #cell-actions="{ row }">
-          <button
-            type="button"
-            class="btn btn-sm btn-outline-primary"
-            :title="row.secret ? 'Replace' : 'Edit'"
-            :aria-label="`${row.secret ? 'Replace' : 'Edit'} ${row.label}`"
-            :data-id="`hilos-oauth-field-edit-${row.field}`"
-            @click="openEdit(row)"
-          >
-            <i
-              :class="row.secret ? 'bi bi-key' : 'bi bi-pencil'"
-              aria-hidden="true"
-            ></i>
-          </button>
-          <HilosActionReason :reason="resetReason(row)" />
-          <button
-            type="button"
-            class="btn btn-sm btn-outline-secondary"
-            title="Reset to default"
-            aria-label="Reset to default"
-            :disabled="!canReset(row)"
-            :data-id="`hilos-oauth-field-reset-${row.field}`"
-            @click="openReset(row)"
-          >
-            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
-          </button>
+          <template v-if="row.secret">
+            <HilosLink
+              v-if="integrationsSecretsPath"
+              :to="integrationsSecretsPath"
+              class="btn btn-sm btn-outline-secondary text-nowrap"
+              :data-id="`hilos-oauth-field-integrations-${row.field}`"
+            >
+              <i class="bi bi-box-arrow-up-right me-1" aria-hidden="true"></i>
+              Integrations
+            </HilosLink>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-primary"
+              title="Edit"
+              :aria-label="`Edit ${row.label}`"
+              :data-id="`hilos-oauth-field-edit-${row.field}`"
+              @click="openEdit(row)"
+            >
+              <i class="bi bi-pencil" aria-hidden="true"></i>
+            </button>
+            <HilosActionReason :reason="resetReason(row)" />
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-secondary"
+              title="Reset to default"
+              aria-label="Reset to default"
+              :disabled="!canReset(row)"
+              :data-id="`hilos-oauth-field-reset-${row.field}`"
+              @click="openReset(row)"
+            >
+              <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
+            </button>
+          </template>
         </template>
       </HilosViewportTable>
 

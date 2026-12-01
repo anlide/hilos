@@ -119,27 +119,22 @@ serviceKeysTest(
 
       const document = await watchClientDocument(page)
       try {
-        const provider = await page.context().newPage()
-        await gotoPage(
-          expect,
-          provider,
-          resolveHilosPath(HilosPages.SECURITY_OAUTH_PROVIDER, {
-            providerId: 'github',
-          }),
-        )
-        await shownByTestId(
-          provider,
-          'hilos-oauth-field-edit-client_secret',
-        ).click()
+        const otherTab = await page.context().newPage()
+        await gotoPage(expect, otherTab, SERVICE_KEYS_PATH)
+        await expectServiceKeySource(expect, otherTab, github, 'From env')
+        const modal = otherTab.getByTestId('modal')
+        await serviceKeyRow(otherTab, github)
+          .getByTestId('integrations-service-key-set')
+          .click()
         await typeInto(
-          provider.getByTestId('hilos-oauth-field-input'),
+          modal.getByTestId('integrations-service-key-input'),
           replacement,
         )
         await clickSubmit(
           expect,
-          provider.getByTestId('hilos-oauth-field-save'),
+          modal.getByTestId('integrations-service-key-submit'),
         )
-        await expect(provider.getByTestId('modal')).toHaveCount(0)
+        await expect(modal).toHaveCount(0)
 
         await showAnnouncedRows(expect, page)
         await expectServiceKeySource(expect, page, github, 'Set here')

@@ -5,8 +5,9 @@
 // the row goes, and asks before discarding a changed draft. The ↺ resets the
 // address only through a confirm dialog (HIL-1147).
 import { flushPromises, mount } from '@vue/test-utils'
+import type { DOMWrapper, VueWrapper } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
@@ -33,7 +34,10 @@ const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
 const ROW_KEY = 'oauth_redirect_uri'
 
-function router(scopes: ScopeManager): HilosRouter {
+function router(
+  scopes: ScopeManager,
+  overrides?: Partial<Pick<HilosRouter, 'resolvePath' | 'navigate'>>,
+): HilosRouter {
   const scope = scopes.page()
   if (!scope) throw new Error('The Security page scope must be open.')
   scope.data.set('pageLabel', 'OAuth providers')
@@ -73,12 +77,13 @@ function router(scopes: ScopeManager): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: pageIdentity(scopes),
     dashboardSections: createSignal(undefined),
-    resolvePath: (page, params) => paths.path(page, params),
+    resolvePath:
+      overrides?.resolvePath ?? ((page, params) => paths.path(page, params)),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: overrides?.navigate ?? vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -103,6 +108,7 @@ function redirectSlot(
 function seededContext(
   initial: unknown,
   fallback: Record<string, unknown> = {},
+  providerOverrides: Record<string, Record<string, unknown>> = {},
 ): {
   context: HilosSecurityOauthContext
   pushUpdate: (
@@ -144,6 +150,7 @@ function seededContext(
               missingFields: 0,
               secretSet: true,
               clientIdSource: 'db',
+              ...(providerOverrides[providerKey] ?? {}),
             },
           },
         })),
@@ -377,6 +384,26 @@ async function openModal(context: HilosSecurityOauthContext): Promise<void> {
 async function settle(): Promise<void> {
   await nextTick()
   await nextTick()
+}
+
+/** Return the `Secret` column cell of a providers table row, located by its header. */
+function secretCell(
+  wrapper: Pick<VueWrapper, 'findAll'>,
+  row: DOMWrapper<Element>,
+): DOMWrapper<Element> {
+  const secretIndex = wrapper
+    .findAll('table thead th')
+    .findIndex((header) => header.text().trim() === 'Secret')
+  expect(secretIndex).toBeGreaterThanOrEqual(0)
+  const cells = row.findAll('td')
+  expect(cells.length).toBeGreaterThan(secretIndex)
+
+  return cells[secretIndex]!
+}
+
+/** Collapse surrounding and internal whitespace in a table cell's text. */
+function cellText(cell: DOMWrapper<Element>): string {
+  return cell.text().replace(/\s+/g, ' ').trim()
 }
 
 describe('HilosSecurityOauthPage return-address modal', () => {
@@ -783,6 +810,136 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
   })
 })
 
+describe('HilosSecurityOauthPage provider secret links', () => {
+  async function mountProviders(
+    context: HilosSecurityOauthContext,
+    nav: HilosRouter = router(context.scopes),
+  ) {
+    const wrapper = mount(HilosSecurityOauthPage, {
+      props: { context: markRaw(context) },
+      attachTo: document.body,
+      global: { provide: { [hilosRouterKey as symbol]: nav } },
+    })
+    mounted.push(wrapper)
+    await nextTick()
+
+    return wrapper
+  }
+
+  it('shows Set and Not set with in Integrations links and navigates without sending an action', async () => {
+    const { context, sent } = seededContext(
+      'https://a.example/cb',
+      {},
+      {
+        'oauth:google': {
+          secretSet: false,
+          configured: false,
+          missingFields: 1,
+        },
+      },
+    )
+    const nav = router(context.scopes)
+    const wrapper = await mountProviders(context, nav)
+    const rows = wrapper.findAll('table tbody tr')
+    expect(rows).toHaveLength(2)
+
+    const githubRow = rows[0]!
+    const githubSecret = secretCell(wrapper, githubRow)
+    expect(cellText(githubSecret)).toBe('Set in Integrations')
+    const githubLink = githubSecret.get(
+      'a[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+    )
+    expect(githubLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(githubLink.text().trim()).toBe('in Integrations')
+    expect(
+      githubRow
+        .get('a[data-id="hilos-oauth-provider-open-oauth:github"]')
+        .attributes('href'),
+    ).toBe('/hilos/security/oauth/provider/github')
+
+    const googleRow = rows[1]!
+    const googleSecret = secretCell(wrapper, googleRow)
+    expect(cellText(googleSecret)).toBe('Not set in Integrations')
+    const googleLink = googleSecret.get(
+      'a[data-id="hilos-oauth-provider-integrations-oauth:google"]',
+    )
+    expect(googleLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(googleLink.text().trim()).toBe('in Integrations')
+    expect(
+      googleRow
+        .get('a[data-id="hilos-oauth-provider-open-oauth:google"]')
+        .attributes('href'),
+    ).toBe('/hilos/security/oauth/provider/google')
+
+    // Both the desktop table and narrow-screen cards read the same secret slot.
+    expect(
+      wrapper.findAll(
+        'a[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+      ),
+    ).toHaveLength(2)
+
+    await githubLink.trigger('click')
+    await googleLink.trigger('click')
+    expect(nav.navigate).toHaveBeenCalledTimes(2)
+    expect(nav.navigate).toHaveBeenNthCalledWith(
+      1,
+      '/hilos/integrations/secrets',
+    )
+    expect(nav.navigate).toHaveBeenNthCalledWith(
+      2,
+      '/hilos/integrations/secrets',
+    )
+    expect(sent).toEqual([])
+  })
+
+  it('keeps Set and Not set without links when the Integrations route is unresolved', async () => {
+    const { context, sent } = seededContext(
+      'https://a.example/cb',
+      {},
+      {
+        'oauth:google': {
+          secretSet: false,
+          configured: false,
+          missingFields: 1,
+        },
+      },
+    )
+    const wrapper = await mountProviders(
+      context,
+      router(context.scopes, { resolvePath: () => undefined }),
+    )
+    const rows = wrapper.findAll('table tbody tr')
+    expect(rows).toHaveLength(2)
+
+    expect(cellText(secretCell(wrapper, rows[0]!))).toBe('Set')
+    expect(rows[0]!.text()).not.toContain('in Integrations')
+    expect(
+      rows[0]!
+        .find('[data-id="hilos-oauth-provider-integrations-oauth:github"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      rows[0]!
+        .find('a[data-id="hilos-oauth-provider-open-oauth:github"]')
+        .exists(),
+    ).toBe(true)
+
+    expect(cellText(secretCell(wrapper, rows[1]!))).toBe('Not set')
+    expect(rows[1]!.text()).not.toContain('in Integrations')
+    expect(
+      rows[1]!
+        .find('[data-id="hilos-oauth-provider-integrations-oauth:google"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      rows[1]!
+        .find('a[data-id="hilos-oauth-provider-open-oauth:google"]')
+        .exists(),
+    ).toBe(true)
+    expect(sent).toEqual([])
+  })
+})
+
 describe('HilosSecurityOauthPage in the admin view mode', () => {
   const releases: (() => void)[] = []
 
@@ -928,6 +1085,57 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
         .get('[data-id="hilos-oauth-provider-open-oauth:google"]')
         .attributes('href'),
     ).toBe('/hilos/security/oauth/provider/google')
+  })
+
+  it('a viewer sees secret status and can follow the in Integrations link without sending an action', async () => {
+    const { context, sent } = seededContext(
+      'https://a.example/cb',
+      {},
+      {
+        'oauth:google': {
+          secretSet: false,
+          configured: false,
+          missingFields: 1,
+        },
+      },
+    )
+    bindSession(context.scopes).handshake(null, true)
+    const nav = router(context.scopes)
+    const wrapper = mount(HilosSecurityOauthPage, {
+      props: { context: markRaw(context) },
+      attachTo: document.body,
+      global: {
+        provide: { [hilosRouterKey as symbol]: nav },
+      },
+    })
+    mounted.push(wrapper)
+    await nextTick()
+
+    const rows = wrapper.findAll('table tbody tr')
+    expect(rows).toHaveLength(2)
+
+    const githubSecret = secretCell(wrapper, rows[0]!)
+    expect(cellText(githubSecret)).toBe('Set in Integrations')
+    const googleSecret = secretCell(wrapper, rows[1]!)
+    expect(cellText(googleSecret)).toBe('Not set in Integrations')
+
+    const githubLink = githubSecret.get(
+      'a[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+    )
+    expect(githubLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(githubLink.text().trim()).toBe('in Integrations')
+    expect(githubLink.attributes('aria-disabled')).toBeUndefined()
+
+    const googleLink = googleSecret.get(
+      'a[data-id="hilos-oauth-provider-integrations-oauth:google"]',
+    )
+    expect(googleLink.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(googleLink.text().trim()).toBe('in Integrations')
+    expect(googleLink.attributes('aria-disabled')).toBeUndefined()
+
+    await githubLink.trigger('click')
+    expect(nav.navigate).toHaveBeenCalledWith('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
   })
 
   it('an admin on a node in the mode has Save and Reset active', async () => {

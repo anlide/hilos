@@ -2,9 +2,9 @@
 // field's modal holds its row in focus, reloads a pristine edit when the value
 // changes elsewhere, shows the conflict chrome without Merge on a changed one and
 // answers Keep mine / Take theirs, and locks save as "Deleted" when the row goes.
-// The secret's modal opens empty, keeps save locked until something is typed,
-// and only ever says the row is gone. The ↺ resets a field only through a
-// confirm dialog (HIL-1147).
+// The secret shows its set state and links to Integrations instead of opening
+// edit or reset dialogs. The ↺ resets a non-secret field only through a confirm
+// dialog (HIL-1147).
 import { flushPromises, mount } from '@vue/test-utils'
 import { h, markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -56,7 +56,11 @@ const FIELD_LABEL: Record<string, string> = {
   scope: 'Scope',
 }
 
-function router(): HilosRouter {
+function router(
+  overrides?: Partial<Pick<HilosRouter, 'resolvePath' | 'navigate'>>,
+): HilosRouter {
+  const routes = createAppPageRouter({})
+
   return {
     currentRoute: createSignal<PageRouteMatch>({
       page: HilosPages.SECURITY_OAUTH_PROVIDER,
@@ -69,12 +73,13 @@ function router(): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: () => undefined,
+    resolvePath:
+      overrides?.resolvePath ?? ((page, params) => routes.path(page, params)),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: overrides?.navigate ?? vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -428,6 +433,21 @@ async function typeDraft(text: string): Promise<void> {
   await nextTick()
 }
 
+async function mountPage(
+  context: HilosSecurityOauthContext,
+  nav: HilosRouter = router(),
+) {
+  const wrapper = mount(HilosSecurityOauthProviderPage, {
+    props: { context: markRaw(context) },
+    attachTo: document.body,
+    global: { provide: { [hilosRouterKey as symbol]: nav } },
+  })
+  mounted.push(wrapper)
+  await nextTick()
+
+  return wrapper
+}
+
 /**
  * Mount the page and open the modal of one field. The row's controls stand in
  * the document twice — the table and the narrow-screen card — so the button is
@@ -435,15 +455,9 @@ async function typeDraft(text: string): Promise<void> {
  */
 async function openModal(
   context: HilosSecurityOauthContext,
-  field: 'client_id' | 'client_secret',
+  field: 'client_id' | 'scope',
 ): Promise<void> {
-  const wrapper = mount(HilosSecurityOauthProviderPage, {
-    props: { context: markRaw(context) },
-    attachTo: document.body,
-    global: { provide: { [hilosRouterKey as symbol]: router() } },
-  })
-  mounted.push(wrapper)
-  await nextTick()
+  await mountPage(context)
   ;(
     document.querySelector(
       `table [data-id="hilos-oauth-field-edit-${field}"]`,
@@ -1070,49 +1084,176 @@ describe('HilosSecurityOauthProviderPage field modal', () => {
   })
 })
 
-describe('HilosSecurityOauthProviderPage secret modal', () => {
-  it('opens empty with save locked, and a typed secret opens save and sends', async () => {
-    const { context, sent, focus } = seededContext('Iv1.a')
-    await openModal(context, 'client_secret')
+describe('HilosSecurityOauthProviderPage secret row', () => {
+  it.each([
+    {
+      setState: true,
+      source: 'db',
+      expectedStatus: 'Set',
+      expectedSource: 'Set in admin',
+    },
+    {
+      setState: true,
+      source: 'env',
+      expectedStatus: 'Set',
+      expectedSource: 'From env',
+    },
+    {
+      setState: false,
+      source: 'default',
+      expectedStatus: 'Not set',
+      expectedSource: 'Default',
+    },
+  ])(
+    'shows $expectedStatus ($expectedSource) with an Integrations link and keeps ordinary fields editable',
+    async ({ setState, source, expectedStatus, expectedSource }) => {
+      const { context, sent } = seededContext('Iv1.a', {
+        client_secret: {
+          value: 'never-render-this',
+          setState,
+          source,
+          resetDisabledReason:
+            'No stored value: the field comes from the environment.',
+        },
+      })
+      const nav = router()
+      const view = await mountPage(context, nav)
+      const tableRows = view.findAll('table tbody tr')
+      expect(tableRows).toHaveLength(3)
 
-    expect(focus).toEqual([SECRET_KEY])
-    expect(valueInput().value).toBe('')
-    expect(saveButton().disabled).toBe(true)
-    expect(modalEl('conflict-badge')).toBeNull()
+      const secretRow = tableRows[1]!
+      expect(
+        secretRow
+          .get('[data-id="hilos-oauth-field-value-client_secret"]')
+          .text()
+          .trim(),
+      ).toBe(expectedStatus)
+      expect(secretRow.text()).toContain('· kept in Integrations')
+      expect(secretRow.text()).toContain(expectedSource)
+      expect(secretRow.text()).not.toContain('never-render-this')
+      const link = secretRow.get(
+        'a[data-id="hilos-oauth-field-integrations-client_secret"]',
+      )
+      expect(link.attributes('href')).toBe('/hilos/integrations/secrets')
+      expect(link.text().trim()).toBe('Integrations')
+      expect(link.get('i').attributes('aria-hidden')).toBe('true')
+      expect(
+        secretRow
+          .find('[data-id="hilos-oauth-field-edit-client_secret"]')
+          .exists(),
+      ).toBe(false)
+      expect(
+        secretRow
+          .find('[data-id="hilos-oauth-field-reset-client_secret"]')
+          .exists(),
+      ).toBe(false)
+      expect(secretRow.find('[data-id="hilos-action-reason"]').exists()).toBe(
+        false,
+      )
 
-    await typeDraft('s3cret')
-    expect(saveButton().disabled).toBe(false)
-    saveButton().click()
-    await nextTick()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.payload).toMatchObject({
-      field: 'client_secret',
-      value: 's3cret',
-    })
-  })
+      // Both the desktop table and narrow-screen cards read the same actions slot.
+      expect(
+        view.findAll(
+          'a[data-id="hilos-oauth-field-integrations-client_secret"]',
+        ),
+      ).toHaveLength(2)
 
-  it('sends nothing on Enter while the input is empty', async () => {
-    const { context, sent } = seededContext('Iv1.a')
-    await openModal(context, 'client_secret')
+      await link.trigger('click')
+      expect(nav.navigate).toHaveBeenCalledWith('/hilos/integrations/secrets')
+      expect(sent).toEqual([])
 
-    valueInput().form?.dispatchEvent(new Event('submit', { cancelable: true }))
-    await nextTick()
+      const clientIdRow = tableRows[0]!
+      const clientIdEdit = clientIdRow.get(
+        '[data-id="hilos-oauth-field-edit-client_id"]',
+      )
+      expect(clientIdEdit.attributes('title')).toBe('Edit')
+      expect(clientIdEdit.attributes('aria-label')).toBe('Edit Client ID')
+      expect(
+        clientIdRow
+          .find('[data-id="hilos-oauth-field-reset-client_id"]')
+          .exists(),
+      ).toBe(true)
+      expect(
+        clientIdRow
+          .find('[data-id="hilos-oauth-field-integrations-client_id"]')
+          .exists(),
+      ).toBe(false)
 
-    expect(sent).toHaveLength(0)
-  })
+      const scopeRow = tableRows[2]!
+      const scopeEdit = scopeRow.get('[data-id="hilos-oauth-field-edit-scope"]')
+      expect(scopeEdit.attributes('title')).toBe('Edit')
+      expect(scopeEdit.attributes('aria-label')).toBe('Edit Scope')
+      expect(
+        scopeRow.find('[data-id="hilos-oauth-field-reset-scope"]').exists(),
+      ).toBe(true)
+      expect(
+        scopeRow
+          .find('[data-id="hilos-oauth-field-integrations-scope"]')
+          .exists(),
+      ).toBe(false)
+    },
+  )
 
-  it('says only that the row is gone, and locks save as Deleted', async () => {
-    const { context, pushRemove } = seededContext('Iv1.a')
-    await openModal(context, 'client_secret')
-    await typeDraft('s3cret')
-    pushRemove(SECRET_KEY)
-    await settle()
-
-    expect(notice()?.textContent).toContain('Deleted elsewhere')
-    expect(saveButton().textContent?.trim()).toBe('Deleted')
-    expect(saveButton().disabled).toBe(true)
-    expect(modalEl('conflict-badge')).toBeNull()
-  })
+  it.each([
+    {
+      setState: true,
+      source: 'env',
+      expectedStatus: 'Set',
+      expectedSource: 'From env',
+    },
+    {
+      setState: false,
+      source: 'default',
+      expectedStatus: 'Not set',
+      expectedSource: 'Default',
+    },
+  ])(
+    'keeps secret status without a link when the Integrations route is unresolved ($expectedStatus)',
+    async ({ setState, source, expectedStatus, expectedSource }) => {
+      const { context, sent } = seededContext('Iv1.a', {
+        client_secret: {
+          value: 'never-render-this',
+          setState,
+          source,
+          resetDisabledReason:
+            'No stored value: the field comes from the environment.',
+        },
+      })
+      const view = await mountPage(
+        context,
+        router({ resolvePath: () => undefined }),
+      )
+      const secretRow = view.findAll('table tbody tr')[1]!
+      expect(
+        secretRow
+          .get('[data-id="hilos-oauth-field-value-client_secret"]')
+          .text()
+          .trim(),
+      ).toBe(expectedStatus)
+      expect(secretRow.text()).toContain('· kept in Integrations')
+      expect(secretRow.text()).toContain(expectedSource)
+      expect(secretRow.text()).not.toContain('never-render-this')
+      expect(
+        secretRow
+          .find('[data-id="hilos-oauth-field-integrations-client_secret"]')
+          .exists(),
+      ).toBe(false)
+      expect(
+        secretRow
+          .find('[data-id="hilos-oauth-field-edit-client_secret"]')
+          .exists(),
+      ).toBe(false)
+      expect(
+        secretRow
+          .find('[data-id="hilos-oauth-field-reset-client_secret"]')
+          .exists(),
+      ).toBe(false)
+      expect(secretRow.find('[data-id="hilos-action-reason"]').exists()).toBe(
+        false,
+      )
+      expect(sent).toEqual([])
+    },
+  )
 })
 
 describe('HilosSecurityOauthProviderPage reset dialog', () => {
@@ -1128,15 +1269,9 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
 
   async function openReset(
     context: HilosSecurityOauthContext,
-    field: 'client_id' | 'client_secret' | 'scope',
+    field: 'client_id' | 'scope',
   ): Promise<void> {
-    const wrapper = mount(HilosSecurityOauthProviderPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: { provide: { [hilosRouterKey as symbol]: router() } },
-    })
-    mounted.push(wrapper)
-    await nextTick()
+    await mountPage(context)
     resetButton(field).click()
     await nextTick()
   }
@@ -1148,7 +1283,7 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     expect(modalEl('modal')?.textContent).toContain('Reset · Client ID')
     expect(focus).toEqual([CLIENT_ID_KEY])
     expect(sent).toEqual([])
-    for (const field of ['client_id', 'client_secret', 'scope'] as const) {
+    for (const field of ['client_id', 'scope'] as const) {
       expect(resetButton(field).title).toBe('Reset to default')
       expect(resetButton(field).getAttribute('aria-label')).toBe(
         'Reset to default',
@@ -1168,27 +1303,19 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
   async function mountFields(
     context: HilosSecurityOauthContext,
   ): Promise<void> {
-    const wrapper = mount(HilosSecurityOauthProviderPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: { provide: { [hilosRouterKey as symbol]: router() } },
-    })
-    mounted.push(wrapper)
+    await mountPage(context)
     await settle()
   }
 
   const ENV_REASON = 'No stored value: the field comes from the environment.'
 
-  it('explains a locked ↺ with the server sentence, on the secret too, sending nothing', async () => {
+  it('explains a locked ↺ with the server sentence, sending nothing', async () => {
     const { context, sent, focus } = seededContext('Iv1.a', {
       client_id: { source: 'env', resetDisabledReason: ENV_REASON },
-      client_secret: { source: 'env', resetDisabledReason: ENV_REASON },
     })
     await mountFields(context)
 
     expect(reasonOpener('scope')).toBeNull()
-    expect(resetButton('client_secret').disabled).toBe(true)
-    expect(reasonOpener('client_secret')?.title).toBe(ENV_REASON)
     const opener = reasonOpener('client_id') as HTMLButtonElement
     expect(opener.type).toBe('button')
     expect(opener.disabled).toBe(false)
@@ -1371,38 +1498,6 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     expect(fallback?.textContent).not.toContain('—')
   })
 
-  it('shows the secret as set, never its value', async () => {
-    const { context, pushFieldUpdate } = seededContext('Iv1.a', {
-      client_secret: { defaultValue: 'must-never-be-rendered' },
-    })
-    await openReset(context, 'client_secret')
-
-    expect(modalEl('hilos-oauth-field-reset-now')?.textContent?.trim()).toBe(
-      'Set',
-    )
-    expect(
-      modalEl('hilos-oauth-field-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('Not set Default')
-    expect(modalEl('hilos-oauth-field-reset-signin')).not.toBeNull()
-    expect(document.body.textContent).not.toContain('must-never-be-rendered')
-
-    pushFieldUpdate('client_secret', {
-      defaultValue: 'must-never-be-rendered',
-      defaultSetState: true,
-      defaultSource: 'env',
-    })
-    await settle()
-    expect(
-      modalEl('hilos-oauth-field-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('Set From env')
-    expect(modalEl('hilos-oauth-field-reset-signin')).toBeNull()
-    expect(document.body.textContent).not.toContain('must-never-be-rendered')
-  })
-
   it('Reset sends the reset and closes on success, letting the row go', async () => {
     const { context, sent, focus, answer } = seededContext('Iv1.a')
     await openReset(context, 'client_id')
@@ -1564,9 +1659,7 @@ describe('HilosSecurityOauthProviderPage in the admin view mode', () => {
     }
   }
 
-  function resetButton(
-    field: 'client_id' | 'client_secret' | 'scope',
-  ): HTMLButtonElement {
+  function resetButton(field: 'client_id' | 'scope'): HTMLButtonElement {
     return document.querySelector(
       `table [data-id="hilos-oauth-field-reset-${field}"]`,
     ) as HTMLButtonElement
@@ -1667,5 +1760,55 @@ describe('HilosSecurityOauthProviderPage in the admin view mode', () => {
 
     expect(confirmButton().disabled).toBe(false)
     expect(confirmButton().getAttribute('aria-describedby')).toBeNull()
+  })
+
+  it('a viewer sees secret status and can follow the Integrations link without sending an action', async () => {
+    const { context, pushFieldUpdate, sent } = seededContext('Iv1.a')
+    bindSession(context.scopes).handshake(null, true)
+    const nav = router()
+    const view = await mountPage(context, nav)
+    const secretRow = view.findAll('table tbody tr')[1]!
+
+    expect(
+      secretRow
+        .get('[data-id="hilos-oauth-field-value-client_secret"]')
+        .text()
+        .trim(),
+    ).toBe('Set')
+    expect(secretRow.text()).toContain('· kept in Integrations')
+    expect(secretRow.text()).toContain('Set in admin')
+    expect(
+      secretRow
+        .find('[data-id="hilos-oauth-field-edit-client_secret"]')
+        .exists(),
+    ).toBe(false)
+    expect(
+      secretRow
+        .find('[data-id="hilos-oauth-field-reset-client_secret"]')
+        .exists(),
+    ).toBe(false)
+    expect(secretRow.find('[data-id="hilos-action-reason"]').exists()).toBe(
+      false,
+    )
+
+    const link = secretRow.get(
+      'a[data-id="hilos-oauth-field-integrations-client_secret"]',
+    )
+    expect(link.attributes('href')).toBe('/hilos/integrations/secrets')
+    expect(link.attributes('aria-disabled')).toBeUndefined()
+    await link.trigger('click')
+    expect(nav.navigate).toHaveBeenCalledWith('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
+
+    pushFieldUpdate('client_secret', { setState: false, source: 'default' })
+    await settle()
+    expect(
+      secretRow
+        .get('[data-id="hilos-oauth-field-value-client_secret"]')
+        .text()
+        .trim(),
+    ).toBe('Not set')
+    expect(secretRow.text()).toContain('· kept in Integrations')
+    expect(secretRow.text()).toContain('Default')
   })
 })

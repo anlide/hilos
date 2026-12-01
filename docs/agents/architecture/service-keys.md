@@ -189,18 +189,20 @@ frontends that still use it until the server retires that path
 ## A Section That Uses A Key
 
 Once its frontend moves to Integrations, a section that uses a key shows
-its state, links directly to the key's row, and removes its set, replace and
-reset dialogs. For OAuth, the move is HIL-2446 in Vue, HIL-2448 in React and
-HIL-2449 in Angular. The Security server keeps accepting the old client
-secret writes and resets for frontends still using them. Close both paths
-after frontend parity (not in the code yet — HIL-2451).
+its state, links to the Service keys tab in Integrations
+(`/hilos/integrations/secrets`) as a whole without a row address or search
+state, and removes its set, replace and reset dialogs. Administrators find
+the key using the tab's search. For OAuth, the move is HIL-2446 in Vue,
+HIL-2448 in React and HIL-2449 in Angular. The Security server keeps
+accepting the old client secret writes and resets for frontends still using
+them. Close both paths after frontend parity (not in the code yet — HIL-2451).
 
 - In Security, the provider's Client secret row shows “Set / Not set · kept
-  in Integrations” with a link to the key. The provider list's Secret column
-  links to the same row in Vue (not in the code yet — HIL-2446).
+  in Integrations” with a link to the Service keys tab in Integrations. The
+  provider list's Secret column links to the Service keys tab in Vue.
 - In Communications, a secret channel field shows “Set in env / Not set ·
-  kept in Integrations” with a link to the key. The Fields tile reads
-  “N secret, kept in Integrations” in Vue (not in the code yet — HIL-2447).
+  kept in Integrations” with a link to the Service keys tab in Integrations.
+  The Fields tile reads “N secret, kept in Integrations” in Vue.
 
 Apply both changes in React (not in the code yet — HIL-2448).
 Apply both in Angular (not in the code yet — HIL-2449).
@@ -227,8 +229,8 @@ environment of each node, including the masked entries for service keys.
 - Do not store a key in Settings. Store an override through the owning agent.
 - Do not leave a key's env variable unmarked. Declare it `sensitive`.
 - Do not put a key editor in a section that uses the key once its frontend
-  has moved to Integrations. Link to the key's row. The Security server
-  refuses the old writes and resets after frontend parity
+  has moved to Integrations. Link to Service keys in Integrations. The Security
+  server refuses the old writes and resets after frontend parity
   (not in the code yet — HIL-2451).
 - Do not put a client secret into a hand-built recipe. Declare its env
   variable or let the administrator set it in Integrations.

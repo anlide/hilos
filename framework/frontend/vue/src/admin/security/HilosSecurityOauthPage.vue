@@ -29,7 +29,7 @@ import {
   type HilosSecurityOauthContext,
 } from '@hilos/core/admin/security'
 import { HilosPages, resolveHilosPath } from '@hilos/core/base'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
 import ConflictHeader from '../../ConflictHeader.vue'
@@ -41,6 +41,7 @@ import HilosLink from '../../HilosLink.vue'
 import HilosModal from '../../HilosModal.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
 import LoadingButton from '../../LoadingButton.vue'
+import { hilosRouterKey } from '../../hilosRouterKey.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
 
@@ -50,6 +51,16 @@ const props = defineProps<{
   /** The project context: connection, scope stores, and the action lifecycle. */
   context: HilosSecurityOauthContext
 }>()
+
+const router = inject(hilosRouterKey)
+if (!router) {
+  throw new Error(
+    'HilosSecurityOauthPage requires a provided router: app.provide(hilosRouterKey, router).',
+  )
+}
+const integrationsSecretsPath = router.resolvePath(
+  HilosPages.INTEGRATIONS_SECRETS,
+)
 
 const providers = createHilosOAuthProvidersTable(props.context)
 const redirect = createHilosOAuthRedirect(props.context)
@@ -285,6 +296,15 @@ async function submitReset(): Promise<void> {
         <span class="text-body-secondary fst-italic">
           {{ row.secretSet ? 'Set' : 'Not set' }}
         </span>
+        <div v-if="integrationsSecretsPath" class="small">
+          <HilosLink
+            :to="integrationsSecretsPath"
+            class="text-decoration-none"
+            :data-id="`hilos-oauth-provider-integrations-${row.providerKey}`"
+          >
+            in Integrations
+          </HilosLink>
+        </div>
       </template>
       <template #cell-actions="{ row }">
         <HilosLink
