@@ -2551,7 +2551,29 @@ function templateLocal(
   return scope?.has(value.text) ? { value: scope.get(value.text) } : undefined
 }
 
+const stateBindings = new WeakMap<
+  View,
+  WeakMap<ts.Expression, ts.Declaration | null>
+>()
+
 function stateBinding(
+  value: ts.Expression,
+  view: View,
+): ts.Declaration | undefined {
+  // Lexical bindings are shared by all mounts of the same parsed view.
+  let bindings = stateBindings.get(view)
+  if (!bindings) {
+    bindings = new WeakMap()
+    stateBindings.set(view, bindings)
+  }
+  const cached = bindings.get(value)
+  if (cached !== undefined) return cached ?? undefined
+  const binding = lexicalStateBinding(value, view)
+  bindings.set(value, binding ?? null)
+  return binding
+}
+
+function lexicalStateBinding(
   value: ts.Expression,
   view: View,
 ): ts.Declaration | undefined {
@@ -2928,6 +2950,11 @@ function inputReference<T>(
   return alias && inputReference(alias, view, root, seen)
 }
 
+const jsxInputReferences = new WeakMap<
+  View,
+  WeakMap<ts.Expression, InputReference | null>
+>()
+
 function jsxInputReference(
   value: ts.Expression,
   view: View,
@@ -2935,9 +2962,18 @@ function jsxInputReference(
   if (!view.jsxParameter) return undefined
   value = transparent(value)
   if (ts.isCallExpression(value)) value = value.expression
-  return inputReference(value, view, (binding) =>
+  let references = jsxInputReferences.get(view)
+  if (!references) {
+    references = new WeakMap()
+    jsxInputReferences.set(view, references)
+  }
+  const cached = references.get(value)
+  if (cached !== undefined) return cached ?? undefined
+  const reference = inputReference(value, view, (binding) =>
     binding === view.jsxParameter ? true : undefined,
   )
+  references.set(value, reference ?? null)
+  return reference
 }
 
 function jsxInput(value: ts.Expression, view: View): string | undefined {
@@ -3610,11 +3646,9 @@ function errorSource(
 function memoRefusal(read: ErrorCondition): ErrorCondition {
   const results = new WeakMap<ts.Expression, Map<string, boolean>>()
   return (value, truthy, fixedRefusal, scope = []) => {
-    const key = JSON.stringify([
-      truthy,
-      Boolean(fixedRefusal),
-      guardPathKey(scope),
-    ])
+    // The first two characters encode the flags; the rest is the guard path.
+    const key =
+      (truthy ? '1' : '0') + (fixedRefusal ? '1' : '0') + guardPathKey(scope)
     const entries = results.get(value) ?? new Map<string, boolean>()
     const cached = entries.get(key)
     if (cached !== undefined) return cached
@@ -5519,6 +5553,7 @@ function signedConditionKey(term: Condition): string {
 const guardPathKeys = new WeakMap<Condition[], string>()
 
 function guardPathKey(path: Condition[]): string {
+  if (!path.length) return '[]'
   const known = guardPathKeys.get(path)
   if (known !== undefined) return known
   const key = JSON.stringify([...new Set(path.map(signedConditionKey))].sort())

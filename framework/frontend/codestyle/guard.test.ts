@@ -8,8 +8,8 @@
 // every time either one was run. The PHP half is built the same way and says so
 // in framework/tests/Unit/CodeStyle/CodeStyleGuardTest.php.
 //
-// What stays with each rule is its fixture test — the only thing proving the
-// checker still fires, since the guard is silent on a clean tree either way.
+// Each rule's fixture test proves that the checker still reports violations
+// when they occur.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,27 +23,87 @@ import {
   BASELINE_UPDATE_FLAG,
   type ReportedViolations,
 } from './baseline.js'
-import { checkRepository as checkE2eBoxMeasure } from './boxMeasure.js'
-import { checkRepository as checkBrowserValueDeclared } from './browserValueDeclared.js'
-import { checkRepository as checkCommentLanguage } from './commentLanguage.js'
-import { checkRepository as checkDisabledTitle } from './disabledTitle.js'
-import { checkRepository as checkE2eLightDesktop } from './e2eDisplay.js'
-import { checkRepository as checkE2ePageGoto } from './e2eGoto.js'
-import { checkRepository as checkIconNameExists } from './iconNameExists.js'
-import { checkRepository as checkModalErrorRoom } from './modalErrorRoom.js'
-import { checkRepository as checkModalFocus } from './modalFocus.js'
-import { checkRepository as checkMomentFormat } from './momentFormat.js'
-import { checkRepository as checkNumberFormat } from './numberFormat.js'
-import { checkRepository as checkShellParity } from './shellParity.js'
-import { checkRepository as checkUnbuiltPages } from './unbuiltPages.js'
-import { checkRepository as checkSpelling } from './spelling.js'
-import { checkRepository as checkStyleInline } from './inlineStyle.js'
-import { checkRepository as checkStyleSheetHome } from './styleSheetHome.js'
-import { checkRepository as checkStyleThemePinned } from './themePinned.js'
+import {
+  checkRepository as checkE2eBoxMeasure,
+  E2E_BOX_MEASURE_RULE_ID,
+} from './boxMeasure.js'
+import {
+  BROWSER_VALUE_DECLARED_RULE_ID,
+  checkRepository as checkBrowserValueDeclared,
+} from './browserValueDeclared.js'
+import {
+  checkRepository as checkCommentLanguage,
+  COMMENT_LANGUAGE_RULE_ID,
+} from './commentLanguage.js'
+import {
+  checkRepository as checkDisabledTitle,
+  DISABLED_TITLE_RULE_ID,
+} from './disabledTitle.js'
+import {
+  checkRepository as checkE2eLightDesktop,
+  E2E_LIGHT_DESKTOP_RULE_ID,
+} from './e2eDisplay.js'
+import {
+  checkRepository as checkE2ePageGoto,
+  E2E_PAGE_GOTO_RULE_ID,
+} from './e2eGoto.js'
+import {
+  checkRepository as checkIconNameExists,
+  ICON_NAME_EXISTS_RULE_ID,
+} from './iconNameExists.js'
+import {
+  checkRepository as checkModalErrorRoom,
+  MODAL_ERROR_ROOM_RULE_ID,
+} from './modalErrorRoom.js'
+import {
+  checkRepository as checkModalFocus,
+  MODAL_FOCUS_RULE_ID,
+} from './modalFocus.js'
+import {
+  checkRepository as checkMomentFormat,
+  MOMENT_FORMAT_RULE_ID,
+} from './momentFormat.js'
+import {
+  checkRepository as checkNumberFormat,
+  NUMBER_FORMAT_RULE_ID,
+} from './numberFormat.js'
+import {
+  checkRepository as checkShellParity,
+  SHELL_PARITY_RULE_ID,
+} from './shellParity.js'
+import {
+  checkRepository as checkUnbuiltPages,
+  UNBUILT_PAGE_RULE_ID,
+} from './unbuiltPages.js'
+import {
+  checkRepository as checkSpelling,
+  SPELLING_RULE_ID,
+} from './spelling.js'
+import {
+  checkRepository as checkStyleInline,
+  STYLE_INLINE_RULE_ID,
+} from './inlineStyle.js'
+import {
+  checkRepository as checkStyleSheetHome,
+  STYLE_SHEET_HOME_RULE_ID,
+} from './styleSheetHome.js'
+import {
+  checkRepository as checkStyleThemePinned,
+  STYLE_THEME_PINNED_RULE_ID,
+} from './themePinned.js'
 import { checkRepository as checkTableLiveRoom } from './tableLiveRoom.js'
-import { checkRepository as checkTypeCheck } from './typeCheck.js'
-import { checkRepository as checkVueTemplateRef } from './vueTemplateRef.js'
-import { checkRepository as checkWireKeyCase } from './wireKeyCase.js'
+import {
+  checkRepository as checkTypeCheck,
+  TYPE_CHECK_RULE_ID,
+} from './typeCheck.js'
+import {
+  checkRepository as checkVueTemplateRef,
+  VUE_TEMPLATE_REF_RULE_ID,
+} from './vueTemplateRef.js'
+import {
+  checkRepository as checkWireKeyCase,
+  WIRE_KEY_CASE_RULE_ID,
+} from './wireKeyCase.js'
 
 /** framework/frontend/codestyle → framework/frontend → framework → the repository. */
 const REPOSITORY_ROOT = join(
@@ -54,33 +114,35 @@ const REPOSITORY_ROOT = join(
 )
 
 /**
- * Every rule under the guard, in report order. A rule joins the guard by being
- * listed here and nowhere else — the baseline keys itself off the report line, so
- * no registration of the id is needed beside the checker's own.
+ * Every rule under the guard, in report order. The registered ID labels its
+ * timing. The baseline reads IDs from the report lines each checker returns.
  */
-const RULES = [
-  checkAngularSelectOption,
-  checkBrowserValueDeclared,
-  checkCommentLanguage,
-  checkDisabledTitle,
-  checkE2eBoxMeasure,
-  checkE2eLightDesktop,
-  checkE2ePageGoto,
-  checkIconNameExists,
-  modalErrorRoomViolations,
-  checkModalFocus,
-  checkMomentFormat,
-  checkNumberFormat,
-  checkShellParity,
-  checkUnbuiltPages,
-  checkSpelling,
-  checkStyleInline,
-  checkStyleSheetHome,
-  checkStyleThemePinned,
-  (root: string) => checkTableLiveRoom(root, (line) => console.warn(line)),
-  checkTypeCheck,
-  checkVueTemplateRef,
-  checkWireKeyCase,
+const RULES: { id: string; check: (root: string) => string[] }[] = [
+  { id: 'ANGULAR-SELECT-OPTION', check: checkAngularSelectOption },
+  { id: BROWSER_VALUE_DECLARED_RULE_ID, check: checkBrowserValueDeclared },
+  { id: COMMENT_LANGUAGE_RULE_ID, check: checkCommentLanguage },
+  { id: DISABLED_TITLE_RULE_ID, check: checkDisabledTitle },
+  { id: E2E_BOX_MEASURE_RULE_ID, check: checkE2eBoxMeasure },
+  { id: E2E_LIGHT_DESKTOP_RULE_ID, check: checkE2eLightDesktop },
+  { id: E2E_PAGE_GOTO_RULE_ID, check: checkE2ePageGoto },
+  { id: ICON_NAME_EXISTS_RULE_ID, check: checkIconNameExists },
+  { id: MODAL_ERROR_ROOM_RULE_ID, check: modalErrorRoomViolations },
+  { id: MODAL_FOCUS_RULE_ID, check: checkModalFocus },
+  { id: MOMENT_FORMAT_RULE_ID, check: checkMomentFormat },
+  { id: NUMBER_FORMAT_RULE_ID, check: checkNumberFormat },
+  { id: SHELL_PARITY_RULE_ID, check: checkShellParity },
+  { id: UNBUILT_PAGE_RULE_ID, check: checkUnbuiltPages },
+  { id: SPELLING_RULE_ID, check: checkSpelling },
+  { id: STYLE_INLINE_RULE_ID, check: checkStyleInline },
+  { id: STYLE_SHEET_HOME_RULE_ID, check: checkStyleSheetHome },
+  { id: STYLE_THEME_PINNED_RULE_ID, check: checkStyleThemePinned },
+  {
+    id: 'TABLE-LIVE-ROOM',
+    check: (root) => checkTableLiveRoom(root, (line) => console.warn(line)),
+  },
+  { id: TYPE_CHECK_RULE_ID, check: checkTypeCheck },
+  { id: VUE_TEMPLATE_REF_RULE_ID, check: checkVueTemplateRef },
+  { id: WIRE_KEY_CASE_RULE_ID, check: checkWireKeyCase },
 ]
 
 /**
@@ -100,13 +162,13 @@ const EXPLANATION =
  * This whole-tree scan runs every rule over SDK and demo sources, including
  * typed roots, so it needs a ceiling above the 5s default.
  *
- * Regression 9 reported 161,951 ms against the former 150-second ceiling.
- * Full validation 2916 on the test box (2026-11-24) timed out at 241,848 ms
- * against the 240-second cap. The 420-second cap leaves 178.152 seconds above
- * that measurement. These observations identify neither a slowdown cause nor
- * a responsible rule.
+ * A seven-lane full run on the test box (run 3188, e4b058a91) measured the
+ * optimized guard at 271,122 ms, with 90,208.357 ms in the shared modal check.
+ * The peak in a sample of 26 full runs was 358,776 ms before the optimization
+ * (run 3174). The 390-second ceiling leaves 118,878 ms above the optimized
+ * measurement and 31,224 ms above the historical peak.
  */
-const GUARD_TIMEOUT_MS = 420_000
+const GUARD_TIMEOUT_MS = 390_000
 
 it(
   'carries no code-style violation the baseline does not already own',
@@ -134,8 +196,17 @@ it(
 function reportedViolations(): ReportedViolations {
   const reported: ReportedViolations = {}
 
-  for (const check of RULES) {
-    for (const line of check(REPOSITORY_ROOT)) {
+  for (const { id, check } of RULES) {
+    let lines: string[]
+    const startedAt = performance.now()
+    try {
+      lines = check(REPOSITORY_ROOT)
+    } finally {
+      const elapsedMs = performance.now() - startedAt
+      console.info(`Code style timing ${id}: ${elapsedMs.toFixed(3)} ms`)
+    }
+
+    for (const line of lines) {
       const key = keyOf(line)
       reported[key] = [...(reported[key] ?? []), line]
     }
