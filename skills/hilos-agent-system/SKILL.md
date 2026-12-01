@@ -32,7 +32,7 @@ Use this skill for agent business logic and registration work. Start by reading 
 - Adding a new agent type: `docs/agents/agent-system/adding-agent.md`
 - Writing or reviewing `onTick()`, or auditing a longer worker idle wait:
   `docs/agents/agent-system/ontick-rule.md`
-- Truth sources, shared state, long operations: `docs/agents/agent-system/monopolistic-agent.md`
+- Truth sources, shared state, and declared long operations: `docs/agents/agent-system/monopolistic-agent.md`
 - Learning how a signal the agent sent ended, or declaring a long operation so
   the worker is not replaced for silence:
   `docs/agents/architecture/transport.md#what-an-agents-code-sees` and
@@ -58,7 +58,7 @@ Use this skill for agent business logic and registration work. Start by reading 
   `docs/agents/signals/screen-invalidation.md`
 - Asking for a node freeze before a destructive operation, or for the verification window straight away (manual maintenance): `docs/agents/architecture/protected-mode.md`
 - Blocking anti-patterns: `docs/agents/antipatterns/blocking-in-ontick.md`
-- Moving long or blocking work out of an agent, and why a child process is not the way: `docs/agents/antipatterns/child-process-for-long-work.md`
+- Keeping long work inside the agent and waiting for an external binary: `docs/agents/antipatterns/child-process-for-long-work.md`
 - Signal routing changes: use `$hilos-signals`
 
 ## Workflow
@@ -73,7 +73,7 @@ Use this skill for agent business logic and registration work. Start by reading 
    payload field declaratively — do not override `SignalRouter::getDestinations()`
    for this case.
 3. Keep `onStart()` for registration/initialization, `onTick()` for tiny incremental work, and `onStop()` for cleanup. A longer idle wait requires the complete audit in the canonical onTick rule; do not add a dummy tick to opt in.
-4. Move long or blocking work out of `onTick()` and signal handlers.
+4. Keep long work out of `onTick()` and signal handlers or declare it with `longOperation()`.
 5. In named signal handlers, omit empty `default` branches for intentionally
    ignored shared-broadcast names and document the ignore contract in PHPDoc.
 6. For a DB write, choose the creator and the single changing writer after
@@ -154,7 +154,7 @@ Use this skill for agent business logic and registration work. Start by reading 
 
 - Never run `git commit` or `git push`.
 - Never add routing logic directly inside agents; use topology declarations or `SignalRouter`.
-- Keep every `onTick()` under 0.1 seconds regardless of the idle allowance; a longer wait requires the canonical full audit.
+- Keep ticks and signal handlers under 0.1 seconds outside `longOperation()`. A longer idle wait between ticks requires the full onTick audit.
 - Routing for indexed multi-instance agents must stay declarative in `AGENT_SIGNALS` with `AgentSignalConfigKey::INDEX_FIELD`; do not add `switch` by signal name inside agents or routers for this purpose.
 - Never let non-truth-source agents write to a DB/RT collection they do not own.
 - Never let an agent declared `AgentScope::NODE` own an RT collection; a
@@ -164,4 +164,4 @@ Use this skill for agent business logic and registration work. Start by reading 
   the claim over a row, and a NODE-scoped agent would claim the same keys on every
   node.
 - Never add Repository or Service layers above `DbCollection`.
-- Never spawn a child process to carry your own PHP work out of an agent; put the work in a monopolistic agent, whose worker is its own. An external binary the framework cannot replace is the exception — `docs/agents/antipatterns/child-process-for-long-work.md`.
+- Keep your own PHP work in the agent. Declare a blocking step and use a monopolistic worker to keep other agents responsive. For an external binary the framework cannot replace, follow `docs/agents/antipatterns/child-process-for-long-work.md`.

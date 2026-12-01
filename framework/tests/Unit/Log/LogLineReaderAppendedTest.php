@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Log;
 
+use Closure;
 use Hilos\Log\LogLine;
 use Hilos\Log\LogLinePage;
 use Hilos\Log\LogLineReader;
@@ -78,6 +79,45 @@ final class LogLineReaderAppendedTest extends TestCase
         $second = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_HEAD, cursor: $first->endCursor));
 
         $this->assertSame(['[2026-07-28T12:00:00.002Z] half written'], self::texts($second));
+    }
+
+    public function testFollowReadsOnlyTheBacklogItAdmittedBeforeOpeningTheFile(): void
+    {
+        $name = 'worker-1.log';
+        $this->write($name, "first\nsecond");
+        $reader = new LogLineReader($this->root);
+        $end = $reader->size($name);
+        $this->append($name, " line\nthird\n");
+        $first = $reader->read($name, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, headEnd: $end));
+        self::assertSame(['first'], self::texts($first));
+        self::assertSame(6, $first->endCursor);
+        $next = $reader->read($name, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, cursor: $first->endCursor));
+        self::assertSame(['second line', 'third'], self::texts($next));
+    }
+
+    public function testGrowthDuringAnOpenReadWaitsBehindItsMeasuredEnd(): void
+    {
+        $name = 'worker-1.log';
+        $complete = str_pad('[2026-07-28T12:00:00.001Z] ERROR: full', 1_048_576, 'x') . "\n";
+        $this->write($name, $complete . 'partial');
+        $reader = new LogLineReader($this->root, longOperation: function (string $what, float $seconds, Closure $read) use ($name): LogLinePage {
+            self::assertSame('scan log file', $what);
+            self::assertSame(2.0, $seconds);
+            $this->append($name, " line\nlater line\n");
+            return $read();
+        });
+
+        $first = $reader->read($name, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, substring: 'line'));
+        self::assertSame([], $first->lines);
+        self::assertSame(strlen($complete), $first->endCursor);
+        self::assertSame(Logger::LEVEL_ERROR, $first->endLevel);
+
+        $next = $reader->read($name, new LogReadQuery(
+            LogReadQuery::ANCHOR_HEAD, cursor: $first->endCursor, inheritedLevel: $first->endLevel,
+        ));
+        self::assertSame(['partial line', 'later line'], self::texts($next));
+        self::assertSame(Logger::LEVEL_ERROR, $next->endLevel);
+        self::assertSame(strlen($complete . "partial line\nlater line\n"), $next->endCursor);
     }
 
     public function testStackTraceCutByAPageBoundaryKeepsItsErrorLevel(): void

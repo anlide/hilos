@@ -9,6 +9,7 @@ use Generator;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
@@ -145,6 +146,9 @@ final class UploadsAgent extends AbstractAgent
     private const string MESSAGE_OVERFLOW = 'Uploaded data exceeds declared size';
 
     private const string MESSAGE_WRITE_ERROR = 'Cannot store upload data';
+
+    /** Allow for a complete read, metadata rewrite and digest on a slow upload volume. */
+    private const int INSPECTION_FLOOR_BYTES_PER_SECOND = 1_048_576;
 
     private const string MESSAGE_CANNOT_FINISH = 'Cannot finish upload';
 
@@ -857,8 +861,12 @@ final class UploadsAgent extends AbstractAgent
             // TODO: the framework decides for every project that a received picture loses its
             // metadata (owner, HIL-1171). Stripping stays the default, but a project must be able
             // to keep it - a photo gallery whose value is the camera data - for instance per upload target.
-            $metadata = $this->stripMetadata($upload);
-        } catch (FsException $failure) {
+            $metadata = $this->longOperation(
+                'inspect upload metadata',
+                max(1.0, ceil($upload->declaredSize / self::INSPECTION_FLOOR_BYTES_PER_SECOND)),
+                fn (): ImageMetadataStripResult => $this->stripMetadata($upload),
+            );
+        } catch (AgentException | FsException $failure) {
             $this->logAgentError(
                 "Cannot strip upload {$upload->clientUploadId} of {$upload->acceptKey}: {$failure->getMessage()}",
             );
@@ -958,10 +966,14 @@ final class UploadsAgent extends AbstractAgent
         }
 
         try {
-            return ContentHash::ofFile(
-                $this->tmp()[$upload->tmpIndex ?? throw new DirectoryNotFoundException('The upload has no temporary file')]->getPath(),
+            $path = $this->tmp()[$upload->tmpIndex ?? throw new DirectoryNotFoundException('The upload has no temporary file')]->getPath();
+
+            return $this->longOperation(
+                'fingerprint upload',
+                max(1.0, ceil($upload->declaredSize / self::INSPECTION_FLOOR_BYTES_PER_SECOND)),
+                static fn (): string => ContentHash::ofFile($path),
             );
-        } catch (FsException $unreadable) {
+        } catch (AgentException | FsException $unreadable) {
             $this->logAgentError("Cannot fingerprint upload {$upload->clientUploadId} of {$upload->acceptKey}: {$unreadable->getMessage()}");
 
             return null;

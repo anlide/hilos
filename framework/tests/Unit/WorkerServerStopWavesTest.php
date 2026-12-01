@@ -288,6 +288,7 @@ final class WorkerServerStopWavesTest extends TestCase
         $connection = new ReflectionClass(StopWavesTestWorkerClient::class)->newInstanceWithoutConstructor();
         $connection->setWorkerIndex(self::JOURNAL_WORKER);
         $connection->setIsMonopolistic(true);
+        new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($connection, true);
         new ReflectionProperty(WorkerClient::class, 'agentManager')->setValue(
             $connection,
             new ReflectionProperty(WorkerServer::class, 'agentManager')->getValue($server),

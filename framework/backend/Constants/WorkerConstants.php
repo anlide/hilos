@@ -16,6 +16,9 @@ final class WorkerConstants
     /** @var string Worker ID command line argument name */
     public const string WORKER_ID_ARG = 'worker-id';
 
+    /** @var string Worker launch number command line argument name */
+    public const string WORKER_LAUNCH_ARG = 'launch';
+
     /** @var string Monopolistic worker flag name */
     public const string MONOPOLISTIC_ARG = 'monopolistic';
 
@@ -27,6 +30,9 @@ final class WorkerConstants
 
     /** @var string Worker index field key */
     public const string FIELD_WORKER_INDEX = 'index';
+
+    /** @var string Launch number of the process occupying this slot */
+    public const string FIELD_WORKER_LAUNCH = 'launch';
 
     /** @var string Regular worker type */
     public const string TYPE_REGULAR = 'regular';
@@ -43,6 +49,9 @@ final class WorkerConstants
     // Message types from daemon to worker
     /** @var string Worker registration confirmation */
     public const string MESSAGE_WORKER_REGISTERED = 'worker_registered';
+
+    /** Ask a quiet worker to prove its link is live. */
+    public const string MESSAGE_WORKER_PING = 'worker_ping';
 
     /** Test-only ORM forget request, master to one worker. */
     public const string MESSAGE_TEST_ORM_FORGET = 'test_orm_forget';
@@ -179,6 +188,12 @@ final class WorkerConstants
      *     same switch as the worker logs do.
      */
     public const string MESSAGE_WORKER_LOG_WRITE_LEVEL = 'worker_log_write_level';
+
+    /** Answer the master's liveness question. */
+    public const string MESSAGE_WORKER_PONG = 'worker_pong';
+
+    /** Declare how long an agent may keep this worker silent. */
+    public const string MESSAGE_WORKER_LONG_OPERATION = 'worker_long_operation';
 
     /** @var string Agent started notification */
     public const string MESSAGE_AGENT_STARTED = 'agent_started';

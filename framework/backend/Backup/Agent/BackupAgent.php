@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Backup\Agent;
 
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Exception;
@@ -67,6 +68,7 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\DirectoryWatchTrait;
 use Hilos\Core\Action\ActionRefusal;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\ProtectedModeOperatorTrait;
@@ -118,6 +120,7 @@ use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Utils\Helpers\UtcMoment;
 use Hilos\WiringRefusal;
 use Throwable;
@@ -532,11 +535,18 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private ?string $nodeId = null;
 
+    /** @var Closure(BackupShipCommand): Process Starts one transfer for either kind of shipping pass. */
+    private readonly Closure $startShipProcess;
+
     /**
      * Builds the freeze-lift gate before start: a restore is admitted even when backups are off.
+     *
+     * @param ?Closure(BackupShipCommand): Process $startShipProcess Process launcher for scheduled and forced transfers
      */
-    public function __construct()
+    public function __construct(?Closure $startShipProcess = null)
     {
+        $this->startShipProcess = $startShipProcess
+            ?? static fn (BackupShipCommand $command): Process => new Process($command->binary, $command->args);
         $this->restoreReleaseGate = new RestoreReleaseGate();
     }
 
@@ -709,7 +719,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             // every time.
             if ($this->shipProcess !== null) {
                 $this->shipProcess->halt();
-                $this->discardStagedCiphertext();
+                $this->discardStagedCiphertext($this->shipStagedPath);
             }
             if ($this->restoreEngaged()) {
                 // The pending create slot is dropped first: the finalizer drains it into
@@ -807,6 +817,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @throws InvalidFormatException When the shared operator reply cannot build a browser outcome frame
      * @throws DatabaseException When reading the initiator's session fails
      * @throws LogicException When the sessions collection class constants are not configured
+     * @throws AgentException When the worker cannot declare a transfer before starting it
      */
     public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
     {
@@ -1003,6 +1014,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param CommandRequestDTO $data Command request (no payload fields consumed)
      * @throws EnvException When a backup env value is missing or cannot be read as its type
      * @throws InvalidArgumentException When the reply to the command cannot be named
+     * @throws AgentException When the worker cannot declare a transfer before starting it
      */
     private function handleShipCommand(CommandRequestDTO $data): void
     {
@@ -1016,7 +1028,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $attempts = [];
             $now = microtime(true);
             $encryptor = BackupArchiveEncryptor::fromEnv();
-            $this->shipEncryption = $encryptor?->fingerprint();
+            $encryption = $encryptor?->fingerprint();
 
             while (true) {
                 $plan = $planner->plan(
@@ -1024,13 +1036,18 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                     $root,
                     $attempts,
                     $now,
-                    $this->shipEncryption,
+                    $encryption,
                 );
                 if ($plan === null) {
                     break;
                 }
 
                 $attempts[self::shipAttemptKey($plan)] = $now;
+                if ($plan->backupId !== null && $this->shipPlan?->backupId === $plan->backupId) {
+                    // The ticking pass still owns the receiver's archive and its sidecar.
+                    ++$failed;
+                    continue;
+                }
                 $error = $this->shipStepNow($shipper, $planner, $plan, $encryptor);
 
                 if ($plan->step === BackupShipStep::MIRROR) {
@@ -1064,6 +1081,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param ?BackupArchiveEncryptor $encryptor Encryptor of this pass; null when it ships in the clear
      * @return ?string Failure detail, or null when the backup reached the destination whole
      * @throws EnvException When a backup env value is missing or cannot be read as its type
+     * @throws AgentException When the worker cannot declare a transfer before starting it
      */
     private function shipStepNow(
         BackupShipperInterface $shipper,
@@ -1095,25 +1113,29 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         }
 
         $error = null;
-        if ($plan->step === BackupShipStep::ENCRYPT_ARCHIVE) {
-            $command = $this->encryptionCommand($plan, $encryptor);
-            $error = $command === null
-                ? 'no room to stage the encrypted copy'
-                : $this->runToCompletion($command, $timeout);
-        }
+        $staged = null;
+        try {
+            if ($plan->step === BackupShipStep::ENCRYPT_ARCHIVE) {
+                $command = $this->encryptionCommand($plan, $encryptor, $staged);
+                $error = $command === null
+                    ? 'no room to stage the encrypted copy'
+                    : $this->runToCompletion($command, $timeout);
+            }
 
-        if ($error === null) {
-            $archive = $shipper->pushCommand($this->shipStagedPath ?? $plan->localPath, $plan->scope);
-            $error = $this->runToCompletion($archive, $timeout);
+            if ($error === null) {
+                $archive = $shipper->pushCommand($staged ?? $plan->localPath, $plan->scope);
+                $error = $this->runToCompletion($archive, $timeout);
+            }
+        } finally {
+            $this->discardStagedCiphertext($staged);
         }
-        $this->discardStagedCiphertext();
 
         if ($error === null) {
             $sidecar = $planner->sidecarStep($plan);
             $error = $this->runToCompletion($shipper->pushCommand($sidecar->localPath, $sidecar->scope), $timeout);
         }
 
-        $this->recordShipOutcome($plan, $error === null, $error);
+        $this->recordShipOutcome($plan, $error === null, $error, $encryptor?->fingerprint());
 
         return $error;
     }
@@ -1124,35 +1146,42 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param BackupShipCommand $command Transfer to spawn
      * @param float $timeoutSeconds Seconds after which the transfer is killed
      * @return ?string Failure detail, or null when it exited cleanly
+     * @throws AgentException When the worker cannot declare a transfer before starting it
      */
     private function runToCompletion(BackupShipCommand $command, float $timeoutSeconds): ?string
     {
-        try {
-            $process = new Process($command->binary, $command->args);
-        } catch (Throwable $e) {
-            return 'failed to spawn ' . $command->binary . ': ' . $e->getMessage();
+        $what = mb_scrub("ship {$command->binary}", 'UTF-8');
+        if (mb_strlen($what, 'UTF-8') > WorkerLongOperationDTO::MAX_LABEL_LENGTH) {
+            $what = mb_substr($what, 0, WorkerLongOperationDTO::MAX_LABEL_LENGTH - 1, 'UTF-8') . '…';
         }
-
-        $startedAt = microtime(true);
-
-        try {
-            while (true) {
-                $process->tick();
-                if ($process->getStatus()[Process::STATUS_RUNNING] !== true) {
-                    return $this->exitError($process);
-                }
-                if (microtime(true) - $startedAt >= $timeoutSeconds) {
-                    $process->stop();
-                    $process->halt();
-
-                    return "timed out after {$timeoutSeconds}s";
-                }
-
-                usleep(self::SHIP_POLL_MICROSECONDS);
+        return $this->longOperation($what, $timeoutSeconds, function () use ($command, $timeoutSeconds): ?string {
+            try {
+                $process = ($this->startShipProcess)($command);
+            } catch (Throwable $e) {
+                return 'failed to spawn ' . $command->binary . ': ' . $e->getMessage();
             }
-        } catch (Throwable $e) {
-            return 'transfer could not be polled: ' . $e->getMessage();
-        }
+
+            $startedAt = microtime(true);
+
+            try {
+                while (true) {
+                    $process->tick();
+                    if ($process->getStatus()[Process::STATUS_RUNNING] !== true) {
+                        return $this->exitError($process);
+                    }
+                    if (microtime(true) - $startedAt >= $timeoutSeconds) {
+                        $process->stop();
+                        $process->halt();
+
+                        return "timed out after {$timeoutSeconds}s";
+                    }
+
+                    usleep(self::SHIP_POLL_MICROSECONDS);
+                }
+            } catch (Throwable $e) {
+                return 'transfer could not be polled: ' . $e->getMessage();
+            }
+        });
     }
 
     /**
@@ -2461,8 +2490,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             // A failed encryption is an ordinary failure of this backup's copy: `age` names the
             // culprit in its own stderr, and the operator's question is the same one either way -
             // the copy did not leave, and here is why.
-            $this->discardStagedCiphertext();
-            $this->recordShipOutcome($plan, false, $error);
+            $this->discardStagedCiphertext($this->shipStagedPath);
+            $this->recordShipOutcome($plan, false, $error, $this->shipEncryption);
 
             return;
         }
@@ -2481,13 +2510,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         if ($plan->step === BackupShipStep::PUSH_ARCHIVE) {
             // Whatever the sidecar half does, the ciphertext has served its one pass: the archive
             // is across, and a retry would encrypt afresh anyway.
-            $this->discardStagedCiphertext();
+            $this->discardStagedCiphertext($this->shipStagedPath);
             $this->chainShipStep(new BackupShipPlanner()->sidecarStep($plan));
 
             return;
         }
 
-        $this->recordShipOutcome($plan, true, null);
+        $this->recordShipOutcome($plan, true, null, $this->shipEncryption);
     }
 
     /**
@@ -2510,7 +2539,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             // it would leave a full-size copy of the archive under a dotted name the store scan
             // never sees, and the sweep that reclaims one runs only on the next encryption of the
             // same archive - which never comes if the key was removed rather than replaced.
-            $this->discardStagedCiphertext();
+            $this->discardStagedCiphertext($this->shipStagedPath);
 
             return;
         }
@@ -2594,7 +2623,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->shipAttemptAt[self::shipAttemptKey($plan)] = microtime(true);
 
         if ($plan->step === BackupShipStep::ENCRYPT_ARCHIVE) {
-            $command = $this->encryptionCommand($plan, $encryptor);
+            $command = $this->encryptionCommand($plan, $encryptor, $this->shipStagedPath);
             if ($command === null) {
                 return;
             }
@@ -2614,11 +2643,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
         try {
             // cwd stays null: every binary is given absolute paths on both sides.
-            $this->shipProcess = new Process($command->binary, $command->args);
+            $this->shipProcess = ($this->startShipProcess)($command);
         } catch (Throwable $e) {
             $this->shipProcess = null;
-            $this->discardStagedCiphertext();
-            $this->recordShipOutcome($plan, false, 'failed to spawn ' . $command->binary . ': ' . $e->getMessage());
+            $this->discardStagedCiphertext($this->shipStagedPath);
+            $this->recordShipOutcome($plan, false, 'failed to spawn ' . $command->binary . ': ' . $e->getMessage(), $this->shipEncryption);
 
             return;
         }
@@ -2637,10 +2666,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      *
      * @param BackupShipPlan $plan Step naming the stored archive to encrypt
      * @param ?BackupArchiveEncryptor $encryptor Encryptor of this pass
+     * @param ?string $staged Path owned by this pass once its staging directory exists
      * @return ?BackupShipCommand Command writing the staged ciphertext, or null when it is not staged
      * @throws EnvException When the free-space floor cannot be read
      */
-    private function encryptionCommand(BackupShipPlan $plan, ?BackupArchiveEncryptor $encryptor): ?BackupShipCommand
+    private function encryptionCommand(BackupShipPlan $plan, ?BackupArchiveEncryptor $encryptor, ?string &$staged): ?BackupShipCommand
     {
         if ($encryptor === null) {
             return null;
@@ -2656,10 +2686,14 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return null;
         }
 
-        $stageDir = BackupArchiveEncryptor::stageDir($scopeDir, $base, getmypid());
+        $path = BackupArchiveEncryptor::stagedArchivePath($scopeDir, $base, getmypid());
+        if ($path === $this->shipStagedPath) {
+            // The ticking pass can still be pushing its copy of this same archive.
+            $path = dirname($path) . '-forced/' . basename($path);
+        }
 
         try {
-            FsPath::ensureDirectory($stageDir, 0755);
+            FsPath::ensureDirectory(dirname($path), 0755);
         } catch (FsException $failure) {
             $this->logAgentWarning(
                 "Backup {$plan->backupId} could not be staged for encryption: " . $failure->getMessage(),
@@ -2668,9 +2702,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return null;
         }
 
-        $this->shipStagedPath = BackupArchiveEncryptor::stagedArchivePath($scopeDir, $base, getmypid());
+        $staged = $path;
 
-        return $encryptor->encryptCommand($plan->localPath, $this->shipStagedPath);
+        return $encryptor->encryptCommand($plan->localPath, $staged);
     }
 
     /**
@@ -2714,12 +2748,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
-     * Removes the staged ciphertext of the pass in flight, whatever became of it.
+     * @param ?string $ownedPath Staged ciphertext of the pass that has finished
      */
-    private function discardStagedCiphertext(): void
+    private function discardStagedCiphertext(?string &$ownedPath): void
     {
-        $staged = $this->shipStagedPath;
-        $this->shipStagedPath = null;
+        $staged = $ownedPath;
+        $ownedPath = null;
         if ($staged === null) {
             return;
         }
@@ -2743,6 +2777,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private function sweepStagedCiphertext(string $scopeDir, string $base): void
     {
         foreach (glob(BackupArchiveEncryptor::stageDirPrefix($scopeDir, $base) . '*') ?: [] as $path) {
+            if ($this->shipStagedPath !== null && $path === dirname($this->shipStagedPath)) {
+                continue;
+            }
             foreach (glob($path . '/*') ?: [] as $file) {
                 // warning-suppressed: sweeping leftovers of a dead pass, an undeletable one stays
                 @unlink($file);
@@ -2762,9 +2799,10 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param BackupShipPlan $plan Transfer whose outcome is being recorded
      * @param bool $succeeded Whether the copy reached the destination
      * @param ?string $error Failure detail, or null on success
+     * @param ?string $encryption Recipient fingerprint of this pass, or null for a clear copy
      * @throws EnvException When the storage root cannot be read
      */
-    private function recordShipOutcome(BackupShipPlan $plan, bool $succeeded, ?string $error): void
+    private function recordShipOutcome(BackupShipPlan $plan, bool $succeeded, ?string $error, ?string $encryption): void
     {
         $histories = $this->historiesView();
         if ($histories === null || $plan->backupId === null) {
@@ -2784,7 +2822,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         // The shape is kept the same way and for a sharper reason: it describes a copy that is
         // over there, and a failed attempt did not replace it. Overwriting it on failure would
         // tell the planner the receiver already holds the new shape and end the re-send.
-        $encryption = $succeeded ? $this->shipEncryption : $row->shipEncryption;
+        $encryption = $succeeded ? $encryption : $row->shipEncryption;
         $outcome = $succeeded ? BackupShipOutcome::OK : BackupShipOutcome::FAILED;
 
         try {

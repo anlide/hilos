@@ -233,7 +233,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         self::assertNull($this->retry($this->policy()));
         self::assertFalse($this->runnable());
         $worker = $this->server->addWorker(17, false);
-        $this->native(fn() => $worker->report(new WorkerRegisterDTO(17)));
+        $this->native(fn() => $worker->report(new WorkerRegisterDTO(17, false, 1)));
         $this->guard();
         self::assertFalse($this->server->isAgentAwaitingWorker('library'));
         self::assertSame(17, $this->server->placedWorkerId('library', null));
@@ -389,7 +389,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         // A real registration is an applicable capacity fact and may release A early.
         $this->manager->getAgentManagerDaemon()->failingType = null;
         $registered = $this->server->addWorker(18, false);
-        $this->native(fn() => $registered->report(new WorkerRegisterDTO(18)));
+        $this->native(fn() => $registered->report(new WorkerRegisterDTO(18, false, 1)));
         self::assertTrue($duty->hasReadyWork());
         self::assertCount(2, $this->server->attempts);
         $this->guard();
@@ -446,7 +446,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         $this->guard();
         self::assertFalse($this->server->isAgentAwaitingWorker('library'));
         $worker = $this->server->addWorker(17, false);
-        $this->native(fn() => $worker->report(new WorkerRegisterDTO(17)));
+        $this->native(fn() => $worker->report(new WorkerRegisterDTO(17, false, 1)));
         self::assertTrue($this->runnable(), 'the capacity cue precedes the empty-wait early return');
         self::assertCount(1, $this->server->attempts);
         $this->guard();

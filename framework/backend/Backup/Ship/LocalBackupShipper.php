@@ -36,6 +36,8 @@ final class LocalBackupShipper implements BackupShipperInterface
         return new BackupShipCommand(self::BINARY, [
             '-a',
             '--partial-dir=' . self::PARTIAL_DIR,
+            // A fresh ciphertext can have the same length and modification second as the old copy.
+            '--ignore-times',
             $localPath,
             $this->destination($scope),
         ]);

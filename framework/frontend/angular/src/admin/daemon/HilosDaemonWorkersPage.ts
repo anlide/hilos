@@ -4,6 +4,7 @@ import {
   DAEMON_WORKER_PID_FIELD,
   DAEMON_WORKER_AGENT_COUNT_FIELD,
   DAEMON_WORKER_MEMORY_FIELD,
+  DAEMON_WORKER_BUSY_UNTIL_FIELD,
   DAEMON_WORKER_AGENT_IDS_FIELD,
 } from '@hilos/core/admin/daemon'
 import { NgClass } from '@angular/common'
@@ -14,6 +15,7 @@ import {
   effect,
   inject,
   input,
+  linkedSignal,
   signal,
 } from '@angular/core'
 import {
@@ -22,10 +24,12 @@ import {
   daemonWorkerLogPath,
   formatDaemonNodeSilentSince,
   formatDaemonWorkerAgentCount,
+  formatDaemonWorkerBusy,
   formatDaemonWorkerKind,
   formatDaemonWorkerMemory,
   formatDaemonWorkerName,
   formatDaemonWorkerPid,
+  hasDaemonWorkerOperation,
   readDaemonProcessesReported,
   readHilosDaemonNodeHeading,
   type HilosDaemonWorkersContext,
@@ -105,6 +109,17 @@ import type {
           <ng-template [hilosTableCell]="DAEMON_WORKER_MEMORY_FIELD" let-row>{{
             formatDaemonWorkerMemory(row)
           }}</ng-template>
+          <ng-template
+            [hilosTableCell]="DAEMON_WORKER_BUSY_UNTIL_FIELD"
+            let-row
+          >
+            @if (hasDaemonWorkerOperation(row)) {
+              {{ formatDaemonWorkerBusy(row) }}
+            } @else {
+              <span aria-hidden="true">·</span>
+              <span class="visually-hidden">Idle</span>
+            }
+          </ng-template>
           <ng-template hilosTableCell="actions" let-row>
             <a
               [hilosLink]="daemonWorkerLogPath(nodeId(), row)"
@@ -165,6 +180,8 @@ import type {
 export class HilosDaemonWorkersPage {
   protected readonly DAEMON_WORKER_AGENT_IDS_FIELD =
     DAEMON_WORKER_AGENT_IDS_FIELD
+  protected readonly DAEMON_WORKER_BUSY_UNTIL_FIELD =
+    DAEMON_WORKER_BUSY_UNTIL_FIELD
   protected readonly DAEMON_WORKER_MEMORY_FIELD = DAEMON_WORKER_MEMORY_FIELD
   protected readonly DAEMON_WORKER_AGENT_COUNT_FIELD =
     DAEMON_WORKER_AGENT_COUNT_FIELD
@@ -173,6 +190,13 @@ export class HilosDaemonWorkersPage {
   protected readonly DAEMON_WORKER_INDEX_FIELD = DAEMON_WORKER_INDEX_FIELD
   protected readonly daemonWorkerLogPath = daemonWorkerLogPath
   protected readonly formatDaemonWorkerAgentCount = formatDaemonWorkerAgentCount
+  protected readonly hasDaemonWorkerOperation = hasDaemonWorkerOperation
+  protected readonly formatDaemonWorkerBusy = (
+    row: HilosDaemonWorkerRow,
+  ): string => {
+    this.readerDisplay()
+    return formatDaemonWorkerBusy(row, this.dayClock().browserNowMs)
+  }
   protected readonly formatDaemonWorkerKind = formatDaemonWorkerKind
   protected readonly formatDaemonWorkerMemory = (
     row: HilosDaemonWorkerRow,
@@ -205,6 +229,7 @@ export class HilosDaemonWorkersPage {
   protected readonly workers = computed(() =>
     createHilosDaemonWorkersTable(this.context(), this.nodeId()),
   )
+  private readonly dayClock = linkedSignal(() => this.workers().dayClock.get())
   protected readonly rows = signal<
     readonly TableViewportRow<HilosDaemonWorkerRow>[]
   >([])
@@ -216,6 +241,7 @@ export class HilosDaemonWorkersPage {
         mirrorHilosSignal(readHilosDaemonNodeHeading(scopes), this.heading),
         mirrorHilosSignal(readDaemonProcessesReported(scopes), this.reported),
         mirrorHilosSignal(workers.controller.rows, this.rows),
+        mirrorHilosSignal(workers.dayClock, this.dayClock),
       ]
       workers.start()
       onCleanup(() => {

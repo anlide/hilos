@@ -7,15 +7,18 @@ import {
   DAEMON_WORKER_PID_FIELD,
   DAEMON_WORKER_AGENT_COUNT_FIELD,
   DAEMON_WORKER_MEMORY_FIELD,
+  DAEMON_WORKER_BUSY_UNTIL_FIELD,
   DAEMON_WORKER_AGENT_IDS_FIELD,
   daemonProcessesEmptyState,
   daemonWorkerLogPath,
   formatDaemonNodeSilentSince,
   formatDaemonWorkerAgentCount,
+  formatDaemonWorkerBusy,
   formatDaemonWorkerKind,
   formatDaemonWorkerMemory,
   formatDaemonWorkerName,
   formatDaemonWorkerPid,
+  hasDaemonWorkerOperation,
   readDaemonProcessesReported,
   readHilosDaemonNodeHeading,
   type HilosDaemonWorkersContext,
@@ -54,6 +57,7 @@ export function HilosDaemonWorkersPage({
     useMemo(() => readDaemonProcessesReported(context.scopes), [context]),
   )
   const rows = useSignal(workers.controller.rows)
+  const dayClock = useSignal(workers.dayClock)
   useSignal(hilosReaderDisplay)
   const emptyState = daemonProcessesEmptyState(heading, reported)
   const silentSince = formatDaemonNodeSilentSince(heading, Date.now())
@@ -111,6 +115,15 @@ export function HilosDaemonWorkersPage({
             </span>
           ),
           [DAEMON_WORKER_MEMORY_FIELD]: (row) => formatDaemonWorkerMemory(row),
+          [DAEMON_WORKER_BUSY_UNTIL_FIELD]: (row) =>
+            hasDaemonWorkerOperation(row) ? (
+              formatDaemonWorkerBusy(row, dayClock.browserNowMs)
+            ) : (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="visually-hidden">Idle</span>
+              </>
+            ),
           actions: (row) =>
             showLogLinks ? (
               <HilosLink

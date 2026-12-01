@@ -16,6 +16,7 @@ final readonly class DaemonWorkerPicture
      * @param ?int $pid Process id, or null when unavailable
      * @param ?int $memoryBytes RSS, or null when unavailable
      * @param list<DaemonAgentPicture> $agents Started agents sorted by id
+     * @param ?DaemonWorkerBusy $busy Current silence allowance on the worker connection
      * @throws InvalidFormatException When a field or agent order is invalid
      */
     public function __construct(
@@ -24,6 +25,7 @@ final readonly class DaemonWorkerPicture
         public ?int $pid,
         public ?int $memoryBytes,
         public array $agents,
+        public ?DaemonWorkerBusy $busy = null,
     ) {
         if ($index <= 0 || !in_array($kind, [WorkerConstants::TYPE_REGULAR, WorkerConstants::TYPE_MONOPOLISTIC], true)) {
             throw new InvalidFormatException('Daemon worker picture carries an invalid index or kind');

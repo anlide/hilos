@@ -10,6 +10,7 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonProcessRoster;
 use Hilos\DaemonSection\DaemonRestartingAgent;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 
 /** Whole process roster sent by the master to its own node agent. */
@@ -21,6 +22,10 @@ final class DaemonMasterProcessRosterSignalData extends BaseDTO implements Signa
     public const string kind = 'kind';
     public const string pid = 'pid';
     public const string memoryBytes = 'memoryBytes';
+    public const string busy = 'busy';
+    public const string agentId = 'agentId';
+    public const string what = 'what';
+    public const string untilMs = 'untilMs';
     public const string agents = 'agents';
     public const string id = 'id';
     public const string scope = 'scope';
@@ -70,6 +75,11 @@ final class DaemonMasterProcessRosterSignalData extends BaseDTO implements Signa
                     self::kind => $worker->kind,
                     self::pid => $worker->pid,
                     self::memoryBytes => $worker->memoryBytes,
+                    self::busy => $worker->busy === null ? null : [
+                        self::agentId => $worker->busy->agentId,
+                        self::what => $worker->busy->what,
+                        self::untilMs => $worker->busy->untilMs,
+                    ],
                     self::agents => array_map(
                         static fn (DaemonAgentPicture $agent): array => [
                             self::id => $agent->id,
@@ -124,12 +134,18 @@ final class DaemonMasterProcessRosterSignalData extends BaseDTO implements Signa
                     self::requireString($agentRow, self::placement),
                 );
             }
+            $busy = self::requireNullableArray($row, self::busy);
             $workers[] = new DaemonWorkerPicture(
                 self::requireInt($row, self::index),
                 self::requireString($row, self::kind),
                 self::requiredNullableInt($row, self::pid),
                 self::requiredNullableInt($row, self::memoryBytes),
                 $agents,
+                $busy === null ? null : new DaemonWorkerBusy(
+                    self::requireString($busy, self::agentId),
+                    self::requireString($busy, self::what),
+                    self::requireInt($busy, self::untilMs),
+                ),
             );
         }
         $unplacedRows = self::requireNullableArray($data, self::unplacedAgentIds);

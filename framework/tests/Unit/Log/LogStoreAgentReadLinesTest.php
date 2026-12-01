@@ -121,6 +121,50 @@ final class LogStoreAgentReadLinesTest extends TestCase
         );
     }
 
+    public function testWideFilteredSearchDeclaresEachLargeWindowAndReturnsTheMatch(): void
+    {
+        $message = "[2026-08-01T00:00:00.000Z] ERROR: first\n";
+        $line = str_pad('[2026-08-01T00:00:01.000Z] ', 255, 'x') . "\n";
+        $this->write('worker-0.log', $message . str_repeat($line, 4400));
+        $declarations = [];
+        $agent = new LogStoreAgent();
+        $agent->bindLongOperation(static function (string $what, float $seconds) use (&$declarations): void {
+            $declarations[] = [$what, $seconds];
+        });
+
+        $agent->onSignalAgent(
+            new AgentSignalData($this->request(LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log', Logger::LEVEL_ERROR)),
+            'agent',
+            HilosSignalConstants::LOGS_AGENT_READ_LINES,
+        );
+
+        self::assertSame([['scan log file', 2.0], ['scan log file', 2.0]], $declarations);
+        self::assertSame(['first'], array_column($this->acked()[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text));
+    }
+
+    public function testArchiveAnchorSearchBudgetsOnePassOverALongEntry(): void
+    {
+        $before = "[2026-08-01T00:00:00.000Z] earlier\n";
+        $entry = '[2026-08-01T00:00:02.500Z] ';
+        // Split the target stamp across a chunk boundary during the reverse walk.
+        $this->writeBatch('worker-0.log', $before
+            . str_pad($entry, 2 * 1024 * 1024 + 7, 'x') . "\n");
+        $declarations = [];
+        $agent = new LogStoreAgent();
+        $agent->bindLongOperation(static function (string $what, float $seconds) use (&$declarations): void {
+            $declarations[] = [$what, $seconds];
+        });
+        $agent->onSignalAgent(new AgentSignalData($this->request(
+            LogsReadLinesActionDTO::SOURCE_BATCH, $this->batchTimestamp(), 'worker-0.log',
+            anchorAtMs: $this->milliseconds('2026-08-01 00:00:02', 500), hideText: true,
+        )), 'agent', HilosSignalConstants::LOGS_AGENT_READ_LINES);
+
+        $reply = $this->acked();
+        self::assertTrue($reply[LogsReadLinesReplyDTO::anchorFound]);
+        self::assertSame(strlen($before), $reply[LogsReadLinesReplyDTO::nextCursor]);
+        self::assertSame([['scan log file', 3.0], ['scan log file', 3.0]], $declarations);
+    }
+
     /**
      * A row of the recent-failures panel opens the file on the entry it names: that line comes
      * first and what was written after it follows, and the page's cursor is the ordinary one, so
@@ -166,6 +210,28 @@ final class LogStoreAgentReadLinesTest extends TestCase
             array_column($earlier[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
         );
         $this->assertNull($earlier[LogsReadLinesReplyDTO::anchorFound]);
+    }
+
+    public function testAnUnterminatedAnchorIsMissedUntilItsNewlineArrives(): void
+    {
+        $earlier = "[2026-08-01T00:00:00.000Z] ERROR: earlier\n";
+        $message = str_repeat('x', 70000);
+        $this->write('worker-0.log', $earlier . '[2026-08-01T00:00:02.500Z] ' . $message);
+        $request = $this->request(
+            LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log', Logger::LEVEL_ERROR,
+            anchorAtMs: $this->milliseconds('2026-08-01 00:00:02', 500),
+        );
+        $this->read($request);
+        $miss = $this->acked();
+        self::assertFalse($miss[LogsReadLinesReplyDTO::anchorFound]);
+        self::assertSame(['earlier'], array_column($miss[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text));
+
+        file_put_contents($this->dir . '/worker-0.log', "\n", FILE_APPEND);
+        $this->read($request);
+        $found = $this->acked();
+        self::assertTrue($found[LogsReadLinesReplyDTO::anchorFound]);
+        self::assertSame(strlen($earlier), $found[LogsReadLinesReplyDTO::nextCursor]);
+        self::assertSame([$message], array_column($found[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text));
     }
 
     public function testAnAnchoredReadOfTheDaemonErrorStreamTagsTheEntryError(): void

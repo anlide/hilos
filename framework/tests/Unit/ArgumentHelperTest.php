@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Utils\Helpers\ArgumentHelper;
 use Hilos\Core\Daemon\Exception\InvalidWorkerIdException;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -82,6 +83,22 @@ final class ArgumentHelperTest extends TestCase
         ArgumentHelper::getWorkerIndex($argv);
     }
 
+    public function testGetWorkerLaunchParsesPositiveInteger(): void
+    {
+        self::assertSame(17, ArgumentHelper::getWorkerLaunch(['worker.php', '--launch=17']));
+    }
+
+    #[TestWith([[]])]
+    #[TestWith([['--launch=']])]
+    #[TestWith([['--launch=0']])]
+    #[TestWith([['--launch=-1']])]
+    #[TestWith([['--launch=7x']])]
+    public function testGetWorkerLaunchRejectsMissingOrMalformedArguments(array $argv): void
+    {
+        $this->expectException(InvalidWorkerIdException::class);
+        ArgumentHelper::getWorkerLaunch($argv);
+    }
+
     /**
      * isMonopolistic returns false when the monopolistic flag is not in argv.
      */
@@ -111,12 +128,12 @@ final class ArgumentHelperTest extends TestCase
     }
 
     /**
-     * buildWorkerArgs returns only the worker-id argument when monopolistic is false.
+     * buildWorkerArgs returns the regular worker slot and launch.
      */
     public function testBuildWorkerArgsWithoutMonopolistic(): void
     {
-        $expected = ['--' . WorkerConstants::WORKER_ID_ARG . '=2'];
-        $this->assertSame($expected, ArgumentHelper::buildWorkerArgs(2));
+        $expected = ['--' . WorkerConstants::WORKER_ID_ARG . '=2', '--launch=17'];
+        $this->assertSame($expected, ArgumentHelper::buildWorkerArgs(2, false, 17));
     }
 
     /**
@@ -127,7 +144,8 @@ final class ArgumentHelperTest extends TestCase
         $expected = [
             '--' . WorkerConstants::WORKER_ID_ARG . '=1',
             '--' . WorkerConstants::MONOPOLISTIC_ARG,
+            '--launch=18',
         ];
-        $this->assertSame($expected, ArgumentHelper::buildWorkerArgs(1, true));
+        $this->assertSame($expected, ArgumentHelper::buildWorkerArgs(1, true, 18));
     }
 }

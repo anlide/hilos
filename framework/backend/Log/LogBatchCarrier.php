@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Log;
 
+use Closure;
 use Hilos\Constants\LogRotationConstants;
 use Hilos\Fs\Exception\DirectoryCreateException;
 use Hilos\Fs\Exception\FileMoveException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Utils\Helpers\FileSystemHelper;
 
 /**
@@ -42,6 +44,9 @@ final class LogBatchCarrier
 {
     /** Mode the carrier creates the archive and its incoming directories with. */
     private const int ARCHIVE_DIR_PERMISSIONS = 0755;
+
+    /** Lower-bound transfer speed for an archive on a network volume. */
+    private const int CARRY_FLOOR_BYTES_PER_SECOND = 1_048_576;
 
     /**
      * @param string $logDirectory Log root of this node, the directory holding the staging and archive subtrees
@@ -133,9 +138,10 @@ final class LogBatchCarrier
      * batch that stays there stays readable, and the next carry tries again.
      *
      * @param string $batchName Batch directory name, as {@see pendingBatchNames()} gives it
+     * @param ?Closure(string, float, Closure(): void): mixed $longOperation Declares one file transfer before running it
      * @return LogCarryReport How the batch travelled, or why it did not
      */
-    public function carry(string $batchName): LogCarryReport
+    public function carry(string $batchName, ?Closure $longOperation = null): LogCarryReport
     {
         if (preg_match(LogRotationConstants::TIMESTAMP_DIR_NAME_PATTERN, $batchName) !== 1) {
             return LogCarryReport::failed($batchName, 0, 'the name is not a rotation batch');
@@ -173,7 +179,7 @@ final class LogBatchCarrier
             }
         }
 
-        return $this->copyBatch($batchName, $source, $incoming, $target);
+        return $this->copyBatch($batchName, $source, $incoming, $target, $longOperation);
     }
 
     /**
@@ -204,10 +210,16 @@ final class LogBatchCarrier
      * @param string $source Staging directory of the batch
      * @param string $incoming Directory inside the archive the copies are gathered in
      * @param string $target Final directory of the batch inside the archive
+     * @param ?Closure(string, float, Closure(): void): mixed $longOperation Wraps each copy and removal together
      * @return LogCarryReport What arrived, or why the batch stayed in staging
      */
-    private function copyBatch(string $batchName, string $source, string $incoming, string $target): LogCarryReport
-    {
+    private function copyBatch(
+        string $batchName,
+        string $source,
+        string $incoming,
+        string $target,
+        ?Closure $longOperation,
+    ): LogCarryReport {
         try {
             FsPath::ensureDirectory($incoming, self::ARCHIVE_DIR_PERMISSIONS);
         } catch (DirectoryCreateException $exception) {
@@ -233,8 +245,23 @@ final class LogBatchCarrier
             }
 
             try {
-                FsPath::copy($path, $incoming . DIRECTORY_SEPARATOR . $name);
-                FsPath::delete($path);
+                $copy = static function () use ($path, $incoming, $name): void {
+                    FsPath::copy($path, $incoming . DIRECTORY_SEPARATOR . $name);
+                    FsPath::delete($path);
+                };
+                if ($longOperation === null) {
+                    $copy();
+                } else {
+                    $what = mb_scrub("carry log file {$name}", 'UTF-8');
+                    if (mb_strlen($what, 'UTF-8') > WorkerLongOperationDTO::MAX_LABEL_LENGTH) {
+                        $what = mb_substr($what, 0, WorkerLongOperationDTO::MAX_LABEL_LENGTH - 1, 'UTF-8') . '…';
+                    }
+                    $longOperation(
+                        $what,
+                        max(1.0, ceil(FsPath::size($path) / self::CARRY_FLOOR_BYTES_PER_SECOND)),
+                        $copy,
+                    );
+                }
             } catch (FsException $exception) {
                 return LogCarryReport::failed($batchName, $movedFileCount, $exception->getMessage());
             }

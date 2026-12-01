@@ -19,6 +19,7 @@ class WorkerRegisterDTO extends WorkerDTO
     public const string TYPE = 'type';
     public const string WORKER_INDEX = 'workerIndex';
     public const string MONOPOLISTIC = 'monopolistic';
+    public const string LAUNCH = 'launch';
 
     // Message type
     public const string MESSAGE_TYPE = 'worker_register';
@@ -28,11 +29,17 @@ class WorkerRegisterDTO extends WorkerDTO
      *
      * @param int $workerIndex Worker index assigned by daemon
      * @param bool $monopolistic Whether worker is monopolistic
+     * @param int $launch Positive launch number assigned by the master
+     * @throws InvalidFormatException When the launch number is not positive
      */
     public function __construct(
         public readonly int $workerIndex,
-        public readonly bool $monopolistic = false,
+        public readonly bool $monopolistic,
+        public readonly int $launch,
     ) {
+        if ($launch <= 0) {
+            throw new InvalidFormatException('Worker launch must be positive');
+        }
     }
 
     /**
@@ -64,25 +71,23 @@ class WorkerRegisterDTO extends WorkerDTO
             self::TYPE => self::MESSAGE_TYPE,
             self::WORKER_INDEX => $this->workerIndex,
             self::MONOPOLISTIC => $this->monopolistic,
+            self::LAUNCH => $this->launch,
         ];
     }
 
     /**
      * Creates DTO from array.
      *
-     * Both fields are required: worker 0 is a real worker and a lowered
-     * monopolistic flag is a real answer, so neither has a value left to stand
-     * for its own absence.
-     *
-     * @param array<string, mixed> $data Source data (workerIndex, monopolistic)
+     * @param array<string, mixed> $data Slot identity and the launch that was assigned to it
      * @return static DTO instance
-     * @throws InvalidFormatException When the payload carries no worker index or no monopolistic flag
+     * @throws InvalidFormatException When the slot identity or positive launch is missing or malformed
      */
     public static function fromArray(array $data): static
     {
         return new static(
             workerIndex: self::requireInt($data, self::WORKER_INDEX),
             monopolistic: self::requireBool($data, self::MONOPOLISTIC),
+            launch: self::requireInt($data, self::LAUNCH),
         );
     }
 }

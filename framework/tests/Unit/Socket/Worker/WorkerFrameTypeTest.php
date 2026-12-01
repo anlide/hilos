@@ -134,12 +134,30 @@ final class WorkerFrameTypeTest extends TestCase
     public function testRegistrationWithALoweredFlagIsAcceptedAsTheAnswerItIs(): void
     {
         $frame = WorkerDTO::factoryWorkerDTO(
-            (new WorkerRegisterDTO(workerIndex: 0, monopolistic: false))->toJson(),
+            (new WorkerRegisterDTO(workerIndex: 0, monopolistic: false, launch: 17))->toJson(),
         );
 
         $this->assertInstanceOf(WorkerRegisterDTO::class, $frame);
         $this->assertSame(0, $frame->workerIndex);
         $this->assertFalse($frame->monopolistic);
+        $this->assertSame(17, $frame->launch);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function invalidLaunches(): iterable
+    {
+        yield 'absent' => [[]];
+        yield 'zero' => [['launch' => 0]];
+        yield 'negative' => [['launch' => -1]];
+        yield 'string' => [['launch' => '17']];
+    }
+
+    #[DataProvider('invalidLaunches')]
+    public function testRegistrationRequiresAPositiveIntegerLaunch(array $fields): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage(WorkerRegisterDTO::LAUNCH);
+        WorkerRegisterDTO::fromArray([WorkerRegisterDTO::WORKER_INDEX => 3, WorkerRegisterDTO::MONOPOLISTIC => false] + $fields);
     }
 
     public function testRegistrationWithoutItsMonopolisticFlagIsRefused(): void

@@ -114,7 +114,7 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
     /**
      * Get all active client connections.
      *
-     * @return list<TClient> Array of client connections
+     * @return array<int, TClient> Live roster keyed by monotonically assigned transport slot
      */
     public function getClients(): array
     {
@@ -140,6 +140,17 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
     public function isCurrentClient(int $slot, ClientInterface $client): bool
     {
         return ($this->clients[$slot] ?? null) === $client && !$client->shouldClose();
+    }
+
+    /**
+     * @param ClientInterface $client Connection presenting itself after capture
+     * @param ?int $lastSlot Last occupied slot of the captured roster, null for an empty roster
+     * @return bool Whether this exact live connection was in that snapshot of this server's monotonic slots
+     */
+    protected function isClientInSnapshot(ClientInterface $client, ?int $lastSlot): bool
+    {
+        $slot = $this->clientSlots[spl_object_id($client)] ?? null;
+        return $lastSlot !== null && $slot !== null && $slot <= $lastSlot && $this->isCurrentClient($slot, $client);
     }
 
     /** @return string Host the server was configured to bind */

@@ -79,6 +79,8 @@ use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
+use Hilos\Socket\Worker\DTO\WorkerPingDTO;
+use Hilos\Socket\Worker\DTO\WorkerPongDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestCronFiredDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -267,6 +269,28 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         $this->assertSame(['part 0', 'final part 1', WorkerAgentMessageDTO::class], $manager->client->written(),
             'The signal leaves behind the write\'s last part');
         $this->assertSame([], $manager->failures);
+    }
+
+    public function testPulsePassesAWriteWaitingForItsNextPart(): void
+    {
+        $manager = new WorkerRtSyncStreamHoldTestWriter(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 4, [
+            1 => static function (WorkerRtSyncStreamHoldTestWriter $writer): void {
+                $writer->client->answering = false;
+                WorkerRtSyncStreamHoldTestWriter::agentSignal();
+            },
+            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer): void {
+                $writer->client->deliver(new WorkerPingDTO());
+                $writer->client->answer();
+            },
+        ]);
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+        self::assertSame(['part 0', WorkerPongDTO::class, 'final part 1', WorkerAgentMessageDTO::class], $manager->client->written());
+        self::assertSame([], $manager->failures);
     }
 
     /**

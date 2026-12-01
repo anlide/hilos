@@ -2,16 +2,28 @@
 // worker-local picture mirror through a server viewport, in picture order.
 // The page header and empty states belong to the per-framework view.
 
-import { type HilosConnection } from '../../connection/HilosConnection.js'
+import {
+  isProjectSignalFromCurrentSocket,
+  type HilosConnection,
+} from '../../connection/HilosConnection.js'
 import { formatBytes } from '../../format/bytes.js'
 import { LOG_SOURCE_LIVE, logViewerPath } from '../logs/hilosLogViewer.js'
+import { SIGNAL_HANDSHAKE_RESPONSE } from '../../protocol/constants.js'
 import { HilosPages } from '../../routing/hilosPages.js'
+import { offsetMs } from '../../session/serverClock.js'
 import {
   readNumber,
   readNumberOrNull,
   readString,
+  readStringOrNull,
 } from '../../state/fieldReaders.js'
 import { type ScopeManager } from '../../state/ScopeManager.js'
+import {
+  createSignal,
+  subscribeSignal,
+  type ReadonlySignal,
+  type WritableSignal,
+} from '../../state/signal.js'
 import { type TableRow } from '../../state/TableRowsStore.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
 import {
@@ -20,6 +32,9 @@ import {
 } from '../../table/hilosTableColumn.js'
 import { type HilosTableFrame } from '../../table/tableFrame.js'
 import { TableViewportController } from '../../table/TableViewportController.js'
+import { calendarDays } from '../../timeZone/calendarPeriods.js'
+import { hilosTimeZone } from '../../timeZone/timeZoneState.js'
+import { formatDaemonCronMoment } from './hilosDaemonCron.js'
 
 const DAEMON_WORKERS_TABLE = 'hilosDaemonWorkers'
 const DAEMON_WORKERS_SLOT = 'worker'
@@ -35,6 +50,12 @@ export const DAEMON_WORKER_KIND_FIELD = 'kind'
 export const DAEMON_WORKER_PID_FIELD = 'pid'
 /** Row payload key of the measured RSS. */
 export const DAEMON_WORKER_MEMORY_FIELD = 'memoryBytes'
+/** Row payload key of the busy deadline in epoch milliseconds. */
+export const DAEMON_WORKER_BUSY_UNTIL_FIELD = 'busyUntilMs'
+/** Row payload key of the agent that declared the operation. */
+const DAEMON_WORKER_BUSY_AGENT_FIELD = 'busyAgentId'
+/** Row payload key of the declared operation's description. */
+const DAEMON_WORKER_BUSY_WHAT_FIELD = 'busyWhat'
 /** Row payload key of the started agent count. */
 export const DAEMON_WORKER_AGENT_COUNT_FIELD = 'agentCount'
 /** Row payload key of the started agent ids. */
@@ -54,6 +75,9 @@ export interface HilosDaemonWorkerRow {
   readonly kind: string
   readonly pid: number | null
   readonly memoryBytes: number | null
+  readonly busyUntilMs: number | null
+  readonly busyAgentId: string | null
+  readonly busyWhat: string | null
   readonly agentCount: number
   readonly agentIds: readonly string[]
   readonly logStream: string
@@ -65,9 +89,16 @@ export interface HilosDaemonWorkersContext {
   readonly scopes: ScopeManager
 }
 
+/** Both inputs to the reader's server-corrected calendar day. */
+interface WorkerDayClock {
+  readonly browserNowMs: number
+  readonly offsetMs: number
+}
+
 /** Table controller and its view mount lifecycle. */
 export interface HilosDaemonWorkersTable {
   readonly controller: TableViewportController<HilosDaemonWorkerRow>
+  readonly dayClock: ReadonlySignal<WorkerDayClock>
   start(): void
   dispose(): void
 }
@@ -93,6 +124,9 @@ export function resolveHilosDaemonWorkerRow(
     kind: readString(slot, DAEMON_WORKER_KIND_FIELD),
     pid: readNumberOrNull(slot, DAEMON_WORKER_PID_FIELD),
     memoryBytes: readNumberOrNull(slot, DAEMON_WORKER_MEMORY_FIELD),
+    busyUntilMs: readNumberOrNull(slot, DAEMON_WORKER_BUSY_UNTIL_FIELD),
+    busyAgentId: readStringOrNull(slot, DAEMON_WORKER_BUSY_AGENT_FIELD),
+    busyWhat: readStringOrNull(slot, DAEMON_WORKER_BUSY_WHAT_FIELD),
     agentCount: readNumber(slot, DAEMON_WORKER_AGENT_COUNT_FIELD),
     agentIds: Array.isArray(agentIds)
       ? agentIds.filter((id): id is string => typeof id === 'string')
@@ -127,6 +161,11 @@ export function createHilosDaemonWorkersTable(
     },
     { key: DAEMON_WORKER_MEMORY_FIELD, label: 'Memory' },
     {
+      key: DAEMON_WORKER_BUSY_UNTIL_FIELD,
+      label: 'Busy',
+      reads: [DAEMON_WORKER_BUSY_AGENT_FIELD, DAEMON_WORKER_BUSY_WHAT_FIELD],
+    },
+    {
       key: HILOS_TABLE_ACTIONS_KEY,
       label: '',
       reads: [DAEMON_WORKER_LOG_STREAM_FIELD],
@@ -156,10 +195,13 @@ export function createHilosDaemonWorkersTable(
     frame,
   })
   const teardown: Array<() => void> = []
+  const dayClock = createSignal(readWorkerDayClock())
 
   return {
     controller,
+    dayClock,
     start() {
+      if (teardown.length > 0) return
       teardown.push(
         bindTableViewport(
           context.connection,
@@ -167,6 +209,7 @@ export function createHilosDaemonWorkersTable(
           { page: HilosPages.DAEMON_WORKERS, tableKey: DAEMON_WORKERS_TABLE },
           controller,
         ),
+        bindWorkerDayClock(dayClock, context.connection),
       )
     },
     dispose() {
@@ -174,6 +217,56 @@ export function createHilosDaemonWorkersTable(
         off()
       }
     },
+  }
+}
+
+function readWorkerDayClock(): WorkerDayClock {
+  return { browserNowMs: Date.now(), offsetMs: offsetMs() }
+}
+
+/** Wake the whole roster at the first instant of the reader's next real date. */
+function bindWorkerDayClock(
+  dayClock: WritableSignal<WorkerDayClock>,
+  connection: HilosConnection,
+): () => void {
+  let timer: ReturnType<typeof setTimeout>
+  const refresh = (): void => {
+    clearTimeout(timer)
+    const next = readWorkerDayClock()
+    const today = calendarDays(
+      next.browserNowMs + next.offsetMs,
+      hilosTimeZone.get(),
+      1,
+    )[0]!
+    timer = setTimeout(refresh, today.endTs - next.offsetMs - Date.now())
+    const previous = dayClock.get()
+    if (
+      next.browserNowMs !== previous.browserNowMs ||
+      next.offsetMs !== previous.offsetMs
+    )
+      dayClock.set(next)
+  }
+  const page = globalThis.document
+  const onVisibility = (): void => {
+    if (page.visibilityState === 'visible') refresh()
+  }
+  refresh()
+  const stopZone = subscribeSignal(hilosTimeZone, refresh)
+  const stopHandshake = connection.on('projectSignal', (signal) => {
+    if (
+      signal.type === SIGNAL_HANDSHAKE_RESPONSE &&
+      isProjectSignalFromCurrentSocket(signal)
+    )
+      refresh()
+  })
+  globalThis.addEventListener?.('focus', refresh)
+  page?.addEventListener?.('visibilitychange', onVisibility)
+  return () => {
+    clearTimeout(timer)
+    stopZone()
+    stopHandshake()
+    globalThis.removeEventListener?.('focus', refresh)
+    page?.removeEventListener?.('visibilitychange', onVisibility)
   }
 }
 
@@ -218,6 +311,32 @@ export function formatDaemonWorkerPid(row: HilosDaemonWorkerRow): string {
 /** @param row Worker whose RSS is shown. */
 export function formatDaemonWorkerMemory(row: HilosDaemonWorkerRow): string {
   return row.memoryBytes === null ? '—' : formatBytes(row.memoryBytes)
+}
+
+/** Whether the last roster declares a complete operation for this worker. */
+export function hasDaemonWorkerOperation(
+  row: HilosDaemonWorkerRow,
+): row is HilosDaemonWorkerRow & {
+  busyUntilMs: number
+  busyAgentId: string
+  busyWhat: string
+} {
+  return row.busyUntilMs !== null && !!row.busyAgentId && !!row.busyWhat
+}
+
+/**
+ * Show the declared operation and its deadline in the reader's zone and region.
+ *
+ * @param row Worker whose operation is shown.
+ * @param nowMs Current instant in browser milliseconds.
+ */
+export function formatDaemonWorkerBusy(
+  row: HilosDaemonWorkerRow,
+  nowMs: number,
+): string {
+  if (!hasDaemonWorkerOperation(row)) return '·'
+  const until = formatDaemonCronMoment(row.busyUntilMs, nowMs)
+  return `until ${until} · ${row.busyAgentId}: ${row.busyWhat}`
 }
 
 /** @param row Worker whose started agent count is shown. */

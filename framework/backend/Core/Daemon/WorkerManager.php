@@ -60,6 +60,7 @@ use Hilos\Core\Action\HandoverAskInterface;
 use Hilos\Core\Agent\Exception\AgentCreationFailedException;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Daemon\Worker\WorkerTickUnit;
+use Hilos\Core\Daemon\Exception\InvalidWorkerIdException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\MissingRequiredParameterException;
@@ -166,6 +167,8 @@ use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
+use Hilos\Socket\Worker\DTO\WorkerPongDTO;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeDisableDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
@@ -280,6 +283,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
     /** Worker index assigned by the daemon supervisor. */
     protected int $workerIndex;
+
+    /** Launch identity supplied by the master, absent for a manager constructed off the worker command line. */
+    private readonly ?int $launch;
 
     /** Whether this worker handles monopolistic agents only. */
     protected bool $isMonopolistic;
@@ -466,11 +472,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *
      * @param int $workerIndex Worker index
      * @param list<string> $argv Command line arguments
+     * @throws InvalidWorkerIdException When supplied arguments omit a valid launch number
      */
     public function __construct(int $workerIndex, array $argv = [])
     {
         $this->workerIndex = $workerIndex;
         $this->isMonopolistic = ArgumentHelper::isMonopolistic($argv);
+        $this->launch = $argv === [] ? null : ArgumentHelper::getWorkerLaunch($argv);
         Hilos::initSignalRouter($this->createSignalRouter());
         $this->agentManager = $this->createAgentManager();
         $this->agentIdleTracker = new AgentIdleTracker();
@@ -939,11 +947,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * {@see self::run()} that needs a real socket, and the containment the loop is built
      * around cannot be exercised at all without putting a scripted client in its place.
      *
+     * @throws InvalidWorkerIdException When this manager has no launch to register
+     * @throws InvalidFormatException When the registration has an invalid launch
      * @throws SocketException When connection setup fails
      * @throws EnvException When daemon connection environment values are missing or invalid
      */
     protected function connectToDaemon(): void
     {
+        if ($this->launch === null) {
+            throw new InvalidWorkerIdException('worker registration requires a launch number');
+        }
         $this->pendingUploadReceiptIds = [];
         $this->daemonClient ??= new WorkerDaemonClient();
         $this->daemonClient->connect();
@@ -961,6 +974,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->sendToDaemon(new WorkerRegisterDTO(
             workerIndex: $this->workerIndex,
             monopolistic: $this->isMonopolistic,
+            launch: $this->launch,
         ));
     }
 
@@ -998,6 +1012,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $type = $data->getType();
 
         switch ($type) {
+            case WorkerConstants::MESSAGE_WORKER_PING:
+                $this->daemonClient->send(new WorkerPongDTO());
+                break;
+
             case WorkerConstants::MESSAGE_WORKER_REGISTERED:
                 if (!$data instanceof WorkerRegisteredDTO) {
                     Logger::error("handleWorkerRegistered - unexpected type: " . get_class($data));
@@ -1521,6 +1539,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
             // Create agent using factory method
             $agent = $this->agentManager->createAndAddAgent($agentType, $agentIndex);
+            if ($agent instanceof AbstractAgent) {
+                $agent->bindLongOperation(fn (string $what, float $seconds) => $this->declareLongOperation($agentId, $what, $seconds));
+            }
 
             Logger::logAgentStart($agent->getId(), $agent->getType());
             // Before the start hook rather than after it: an agent whose onStart() throws is still an
@@ -5530,7 +5551,38 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * Writes the daemon client's buffer out on the way out of the worker.
+     * @param string $agentId Agent about to hold this worker
+     * @param string $what Operator-facing label
+     * @param float $seconds Declared silence budget
+     * @throws AgentException When the declaration cannot be completed on this live link
+     */
+    private function declareLongOperation(string $agentId, string $what, float $seconds): void
+    {
+        $client = $this->daemonClient;
+        if ($client === null || $client->getSocket() === null) {
+            throw new AgentException('Cannot declare a long operation without a daemon connection');
+        }
+        $socket = $client->getSocket();
+        $mayWrite = fn (): bool => !$this->shouldExit && $this->daemonClient === $client
+            && $client->isConnected() && $client->getSocket() === $socket
+            && ($this->daemonPid === null || $this->currentParentPid() === $this->daemonPid);
+        if ($mayWrite()) {
+            try {
+                $client->send(new WorkerLongOperationDTO($agentId, $what, $seconds));
+                $this->flushDaemonClient($mayWrite);
+            } catch (SocketException $failure) {
+                throw new AgentException('Cannot send long operation declaration: ' . $failure->getMessage(), previous: $failure);
+            }
+            $this->dispatchProcessSignals();
+            if ($mayWrite() && !$client->hasPendingWrite()) {
+                return;
+            }
+        }
+        throw new AgentException('Cannot enter a long operation after losing the daemon or starting shutdown');
+    }
+
+    /**
+     * Writes queued bytes before a long operation or on the way out of the worker.
      *
      * Keeps no clock of its own: the wait slice is how often the orphan fact is
      * polled, not a deadline. A master that died without EOF (HIL-520) would
@@ -5538,18 +5590,25 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * kill it; an orphan writes nothing and leaves. The writable select does not
      * dispatch EventBase callbacks, so pump and drain signals on both sides of it.
      *
+     * @param ?Closure(): bool $mayWrite Whether this declaration can still be written to its original link
      * @throws SocketException When the socket fails while the buffer is written
      */
-    private function flushDaemonClient(): void
+    private function flushDaemonClient(?Closure $mayWrite = null): void
     {
         while ($this->daemonClient !== null && $this->daemonClient->isConnected() && $this->daemonClient->hasPendingWrite()) {
             $this->dispatchProcessSignals();
-            if ($this->daemonPid !== null && $this->currentParentPid() !== $this->daemonPid) {
+            if ($mayWrite !== null && !$mayWrite()) {
+                return;
+            }
+            if ($mayWrite === null && $this->daemonPid !== null && $this->currentParentPid() !== $this->daemonPid) {
                 Logger::info("Worker #{$this->workerIndex}: daemon parent gone, the stop hooks' frames are dropped");
                 return;
             }
             $this->daemonClient->awaitWritable(self::PARENT_CHECK_INTERVAL_SECONDS);
             $this->dispatchProcessSignals();
+            if ($mayWrite !== null && !$mayWrite()) {
+                return;
+            }
             $this->daemonClient->write();
         }
     }

@@ -196,6 +196,7 @@ final class DaemonProcessRosterBuilder
                             ? null
                             : $this->metrics->readResidentBytes($worker->pid, $this->workerStartTicks[$worker->index]),
                         $this->sortedWorkerAgents[$worker->index] ?? [],
+                        $worker->busy,
                     );
                     $budget--;
                     break;

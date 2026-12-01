@@ -52,6 +52,9 @@ use Hilos\Socket\Worker\DTO\WorkerProtectedModeRefreezeDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeSettingsDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeVerifyDTO;
 use Hilos\Socket\Worker\DTO\WorkerLogWriteLevelDTO;
+use Hilos\Socket\Worker\DTO\WorkerPingDTO;
+use Hilos\Socket\Worker\DTO\WorkerPongDTO;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
@@ -140,6 +143,9 @@ abstract class WorkerDTO extends BaseDTO
         return match ($type) {
             WorkerRegisterDTO::MESSAGE_TYPE => WorkerRegisterDTO::fromArray($data),
             WorkerLogWriteLevelDTO::MESSAGE_TYPE => WorkerLogWriteLevelDTO::fromArray($data),
+            WorkerPingDTO::MESSAGE_TYPE => WorkerPingDTO::fromArray($data),
+            WorkerPongDTO::MESSAGE_TYPE => WorkerPongDTO::fromArray($data),
+            WorkerLongOperationDTO::MESSAGE_TYPE => WorkerLongOperationDTO::fromArray($data),
             WorkerProtectedModeSettingsDTO::MESSAGE_TYPE => WorkerProtectedModeSettingsDTO::fromArray($data),
             WorkerUploadSettingsDTO::MESSAGE_TYPE => WorkerUploadSettingsDTO::fromArray($data),
             WorkerDeliverySettingsDTO::MESSAGE_TYPE => WorkerDeliverySettingsDTO::fromArray($data),

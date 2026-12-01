@@ -527,7 +527,7 @@ final class OrmForgetTransportIntegrationTest extends FrameworkIntegrationTestCa
         $receiver = new WorkerClient($masterSocket, $this->agents, $this->master->workers);
         $sender = new OrmTransportSocket($workerSocket);
         $this->master->workers->attach($receiver);
-        $sender->send(new WorkerRegisterDTO(abs($workerId), $workerId < 0));
+        $sender->send(new WorkerRegisterDTO(abs($workerId), $workerId < 0, 1));
         $sender->write();
         $receiver->read();
         self::assertTrue($receiver->isRegistered());

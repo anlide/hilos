@@ -1,3 +1,4 @@
+import { registerDaemonWorkerBusyCase } from '../../test-support/daemonWorkerBusyCase.js'
 import { openNodePage } from './helpers/hilosDaemonNode.js'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +15,7 @@ import { type HilosDaemonNodeHeading } from '@hilos/core/admin/daemon'
 import { HilosDaemonWorkersPage } from '../src/admin/daemon/HilosDaemonWorkersPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 
-function harness(showLogLinks?: boolean) {
+function harness(showLogLinks?: boolean, reactStrictMode = false) {
   const scopes = new ScopeManager()
   const scope = openNodePage(scopes, HilosPages.DAEMON_WORKERS)
   const currentRoute = createSignal<PageRouteMatch>({
@@ -61,6 +62,7 @@ function harness(showLogLinks?: boolean) {
         showLogLinks={showLogLinks}
       />
     </HilosRouterContext.Provider>,
+    { reactStrictMode },
   )
   return {
     view,
@@ -112,6 +114,9 @@ function worker(
     kind: 'regular',
     pid: 1234,
     memoryBytes: 2048,
+    busyUntilMs: null,
+    busyAgentId: null,
+    busyWhat: null,
     agentCount: 2,
     agentIds: ['room:12', 'user:7'],
     logStream: 'worker-regular-1.log',
@@ -159,6 +164,31 @@ describe('HilosDaemonWorkersPage', () => {
     )
     expect(h.find('hilos-daemon-node-state')).toBeNull()
     expect(h.find('hilos-page-head-action')).toBeNull()
+  })
+
+  registerDaemonWorkerBusyCase({ it, expect, vi }, (deadline) => {
+    const h = harness(true, true)
+    h.window([
+      worker({
+        busyUntilMs: deadline,
+        busyAgentId: 'room:12',
+        busyWhat: 'Saving history',
+      }),
+      worker({ rowKey: 'regular:2', index: 2 }),
+    ])
+    return {
+      root: h.view.container,
+      projectSignal(signal) {
+        for (const listener of h.listeners.get('projectSignal') ?? [])
+          listener(signal as never)
+      },
+      update: (change) => {
+        act(() => {
+          change()
+        })
+      },
+      unmount: () => h.view.unmount(),
+    }
   })
 
   it('renders workers, unknown and zero values, details and live ids while retaining silent rows', () => {

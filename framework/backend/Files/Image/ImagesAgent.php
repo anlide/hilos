@@ -7,6 +7,7 @@ namespace Hilos\Files\Image;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -31,6 +32,9 @@ class ImagesAgent extends AbstractAgent
     public const array AGENT_SIGNALS = [HilosSignalConstants::HILOS_IMAGE_RENDER => ImageRenderSignalData::class];
     public const int MAX_PIXELS = ImageCopy::MAX_PIXELS;
     public const string MEMORY_LIMIT = '512M';
+
+    /** A renderer can read the original from shared storage before it can check its pixel count. */
+    private const int READ_FLOOR_BYTES_PER_SECOND = 1_048_576;
 
     private const int REMEMBERED_KEYS = 1024;
     private const string QUEUE_RENDER = 'render';
@@ -104,6 +108,7 @@ class ImagesAgent extends AbstractAgent
     /**
      * Renders one whole job: this monopolistic worker may spend its entire tick on the image.
      *
+     * @throws AgentException When the worker cannot declare the source read
      * @throws InvalidArgumentException When a variant declaration or outbound signal name is invalid
      * @throws InvalidFormatException When the engine's result cannot be carried by the result DTO
      * @throws LogicException When the files door or queued variant is missing
@@ -121,7 +126,12 @@ class ImagesAgent extends AbstractAgent
         $variant = ImageVariant::named($render->variant) ?? throw new LogicException('Queued image variant is no longer declared');
         $signature = $variant->signature();
         try {
-            $bytes = (Hilos::$files ?? throw new LogicException('The files door is not created'))->storage->read($render->storedName);
+            $storage = (Hilos::$files ?? throw new LogicException('The files door is not created'))->storage;
+            $bytes = $this->longOperation(
+                'read image source',
+                max(1.0, ceil(($storage->size($render->storedName) ?? 0) / self::READ_FLOOR_BYTES_PER_SECOND)),
+                static fn (): string => $storage->read($render->storedName),
+            );
         } catch (FsException) {
             $this->sendToAgent(HilosSignalConstants::HILOS_IMAGE_RENDERED, ImageRenderedSignalData::missing($render, $signature, $requests));
             return;

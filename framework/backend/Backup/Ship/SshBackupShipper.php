@@ -49,6 +49,8 @@ final class SshBackupShipper implements BackupShipperInterface
             '--partial-dir=' . self::PARTIAL_DIR,
             '-e',
             $this->transportArgument(),
+            // A fresh ciphertext can have the same length and modification second as the old copy.
+            '--ignore-times',
             $localPath,
             $this->destination($scope),
         ]);

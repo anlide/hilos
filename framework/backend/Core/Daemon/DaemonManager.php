@@ -6684,6 +6684,19 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param WorkerClient $client Candidate worker connection
+     * @param string $kind Source kind of the collection
+     * @param string $collectionKey Collection named by the frame
+     * @return bool Whether this connection has registered the index holding that interest
+     */
+    private function workerReadsCollection(WorkerClient $client, string $kind, string $collectionKey): bool
+    {
+        return $client->isRegistered() && $this->agentManagerDaemon->workerReaderMap()->holds(
+            AgentManagerDaemon::workerHolderId($client->getWorkerIndex()), $kind, $collectionKey,
+        );
+    }
+
+    /**
      * Hands the write to each reading worker's stream, one worker link per yield. The yields are
      * not steps of the master's work: every caller drains the walk whole (HIL-1817), see
      * {@see self::workerRtSyncDelivery()}.
@@ -6697,9 +6710,7 @@ abstract class DaemonManager extends BaseManager implements
     {
         yield;
         foreach ($clients as $client) {
-            if ($client instanceof WorkerClient && $this->agentManagerDaemon->workerReaderMap()->holds(
-                AgentManagerDaemon::workerHolderId($client->getWorkerIndex()), SourceChange::KIND_RT, $data->collectionKey,
-            )) {
+            if ($client instanceof WorkerClient && $this->workerReadsCollection($client, SourceChange::KIND_RT, $data->collectionKey)) {
                 $client->rtSyncStream()->send($data, origin: $origin);
             }
             yield;
@@ -6846,9 +6857,7 @@ abstract class DaemonManager extends BaseManager implements
         foreach ($clients as $client) {
             if ($client instanceof WorkerClient
                 && ($exceptWorkerIndex === null || $client->getWorkerIndex() !== $exceptWorkerIndex)
-                && ($kind === null || $collectionKey === null || $this->agentManagerDaemon->workerReaderMap()->holds(
-                    AgentManagerDaemon::workerHolderId($client->getWorkerIndex()), $kind, $collectionKey,
-                ))) {
+                && ($kind === null || $collectionKey === null || $this->workerReadsCollection($client, $kind, $collectionKey))) {
                 $frame ??= $dto->toJson();
                 if ($dto instanceof WorkerPageAccessReassessMessageDTO || $dto instanceof WorkerPageAccessReassessConnectionsMessageDTO) {
                     // Pages re-decide against the worker's RT copy, so the writes streamed to it before go first.
@@ -6858,6 +6867,9 @@ abstract class DaemonManager extends BaseManager implements
                     $client->sendRtStaleness($dto, $frame);
                 } else {
                     $client->send($frame);
+                    if ($dto instanceof WorkerDbReReadMessageDTO) {
+                        $client->noteOrderSent($dto->getType());
+                    }
                 }
             }
             yield;
@@ -10988,6 +11000,8 @@ abstract class DaemonManager extends BaseManager implements
         $this->reHydrateContinuation = $onComplete;
         $this->reHydrateContinuationRound = $onComplete === null ? null : $round;
         try {
+            $workerFrame = (new WorkerDbReHydrateMessageDTO($announcement->agentId, $round))->toJson();
+            $workers->rememberDbReHydrate($round, $workerFrame, array_key_last($clients), localCatchUp: $onComplete !== null);
             if ($superseded !== null) {
                 Logger::warning('DB re-hydrate round superseded by a newer announcement', [
                     'superseded' => $abandonedRound,
@@ -11002,11 +11016,11 @@ abstract class DaemonManager extends BaseManager implements
                 if ($this->agentManagerDaemon->currentReHydrateRound() !== $round) {
                     return;
                 }
-                if ($client instanceof WorkerClient && $workers->isCurrentClient($slot, $client)
+                if ($client instanceof WorkerClient && $client->canReceiveDbReHydrate() && $workers->isCurrentClient($slot, $client)
                     && isset($registered[spl_object_id($client)])
                     && $client->getWorkerIndex() === $registered[spl_object_id($client)]) {
                     $this->agentManagerDaemon->includeReHydrateParticipant($round,
-                        ReHydrateRound::workerParticipant($registered[spl_object_id($client)]));
+                        ReHydrateRound::workerParticipant($registered[spl_object_id($client)]), $client);
                 }
                 yield;
             }
@@ -11035,18 +11049,16 @@ abstract class DaemonManager extends BaseManager implements
                     yield;
                 }
             }
-            $workerFrame = null;
             foreach ($clients as $slot => $client) {
                 if ($this->agentManagerDaemon->currentReHydrateRound() !== $round) {
                     return;
                 }
+                $originalIndex = $registered[spl_object_id($client)] ?? null;
                 if ($client instanceof WorkerClient && $workers->isCurrentClient($slot, $client)
-                    && (!isset($registered[spl_object_id($client)]) || $client->getWorkerIndex() === $registered[spl_object_id($client)])) {
-                    $workerFrame ??= new WorkerDbReHydrateMessageDTO($announcement->agentId, $round)->toJson();
-                    $client->send($workerFrame);
-                } elseif ($client instanceof WorkerClient && isset($registered[spl_object_id($client)])) {
-                    $this->agentManagerDaemon->dropReHydrateParticipant(
-                        ReHydrateRound::workerParticipant($registered[spl_object_id($client)]));
+                    && ($originalIndex === null || ($client->canReceiveDbReHydrate() && $client->getWorkerIndex() === $originalIndex))) {
+                    $client->sendDbReHydrate($round, $workerFrame);
+                } elseif ($client instanceof WorkerClient && $originalIndex !== null) {
+                    $this->agentManagerDaemon->dropReHydrateParticipant(ReHydrateRound::workerParticipant($originalIndex), $client);
                 }
                 yield;
             }

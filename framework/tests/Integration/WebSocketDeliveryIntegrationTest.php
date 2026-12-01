@@ -165,6 +165,8 @@ use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbInterestReadyMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
+use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\WorkerDaemonClient;
@@ -4756,6 +4758,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $neighbor = new PerInstanceIdentityTestAgent('8');
                 $worker->addFixtureAgent($neighbor);
                 [$workerLink, $workerReader] = $this->connectSharedWorker($workerServer, $agents, $agent, $neighbor);
+                $this->registerRegularWorker($workerLink, $workerReader, 2);
                 $neighborKey = $acceptKey . '-neighbor';
                 $neighborConsumer = SourceConsumer::page($neighborKey);
                 $workerRt->connectionsSource()->add(RosterConnection::create($neighborKey, 8));
@@ -5170,8 +5173,6 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         self::assertTrue(socket_set_nonblock($pair[1]));
         self::assertTrue(socket_set_option($pair[0], SOL_SOCKET, SO_SNDBUF, 4096));
         $link = new WorkerClient($pair[0], $agents, $workers);
-        $stream = new RtSyncStreamChannel(static function (): void {}, static function (): void {}, static function (): void {});
-        new ReflectionProperty(WorkerClient::class, 'rtSyncStream')->setValue($link, $stream);
         try {
             Hilos::$cluster = new ClusterContext();
             $leaderFallback = in_array($ending, ['leader loss', 'leader current'], true);
@@ -5210,8 +5211,10 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             };
             $daemon->setWorkerClient($link);
             $agents->addAgent($agentId, $daemon, 1, false);
-            new ReflectionProperty(WorkerClient::class, 'workerIndex')->setValue($link, 1);
             new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($workers, $link);
+            $this->registerRegularWorker($link, $pair[1], 1);
+            $stream = new RtSyncStreamChannel(static function (): void {}, static function (): void {}, static function (): void {});
+            new ReflectionProperty(WorkerClient::class, 'rtSyncStream')->setValue($link, $stream);
 
             $page = PerInstancePublicIdentityPage::PAGE;
             $params = $started ? ['padding' => str_repeat('x', 65536)] : [];
@@ -5419,6 +5422,26 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         self::assertSame($request->deliveryId, $terminal->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]);
         $this->queueServingWorkerReply($master, $terminal);
         self::assertArrayNotHasKey($request->deliveryId, $this->pending($master)[$request->acceptKey] ?? []);
+    }
+
+    /**
+     * Drain the registration reply before the test queues its own IPC frames.
+     *
+     * @param WorkerClient $link Master's end of the IPC pair
+     * @param Socket $workerSocket Worker's end of the same pair
+     * @param int $workerIndex Regular worker slot named in the registration
+     */
+    private function registerRegularWorker(WorkerClient $link, Socket $workerSocket, int $workerIndex): void
+    {
+        $bytes = new WorkerRegisterDTO($workerIndex, monopolistic: false, launch: 1)->toJson() . "\n";
+        self::assertSame(strlen($bytes), socket_write($workerSocket, $bytes));
+        $link->read();
+        self::assertTrue($link->isRegistered());
+
+        $ack = WorkerDTO::factoryWorkerDTO(trim($this->drainWorkerBytes($link, $workerSocket)));
+        self::assertInstanceOf(WorkerRegisteredDTO::class, $ack);
+        self::assertSame($workerIndex, $ack->workerIndex);
+        self::assertFalse($ack->monopolistic);
     }
 
     private function drainWorkerBytes(WorkerClient $link, Socket $reader): string

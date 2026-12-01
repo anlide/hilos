@@ -89,7 +89,10 @@ final class UploadMemoryWorkerFrameTest extends TestCase
 
     public function testExistingFramesKeepTheirShapes(): void
     {
-        $this->assertSame(['type' => 'worker_register', 'workerIndex' => 7, 'monopolistic' => false], new WorkerRegisterDTO(7)->toArray());
+        $this->assertSame(
+            ['type' => 'worker_register', 'workerIndex' => 7, 'monopolistic' => false, 'launch' => 17],
+            new WorkerRegisterDTO(7, false, 17)->toArray(),
+        );
         $this->assertSame(
             ['type' => 'worker_protected_mode_settings', 'manualRestartIsNormal' => false],
             new WorkerProtectedModeSettingsDTO(false)->toArray(),
@@ -105,7 +108,7 @@ final class UploadMemoryWorkerFrameTest extends TestCase
             foreach ([false, true] as $monopolistic) {
                 $worker = new UploadMemoryReceivingWorker();
                 $worker->setUploadMemoryPoolSink($sink);
-                $worker->receive(new WorkerRegisterDTO(7, $monopolistic));
+                $worker->receive(new WorkerRegisterDTO(7, $monopolistic, 1));
                 $worker->receive(new WorkerUploadSettingsDTO(3));
                 $this->assertSame($worker, $sink->workers[array_key_last($sink->workers)]);
                 $this->assertTrue($worker->isRegistered());
@@ -143,7 +146,7 @@ final class UploadMemoryWorkerFrameTest extends TestCase
         Hilos::$cluster = null;
         try {
             $worker = new UploadMemoryReceivingWorker();
-            $worker->receive(new WorkerRegisterDTO(2));
+            $worker->receive(new WorkerRegisterDTO(2, false, 1));
             $worker->receive(new WorkerUploadSettingsDTO(1));
             $this->assertTrue($worker->isRegistered());
             $sink = new UploadMemoryRecordingSink();

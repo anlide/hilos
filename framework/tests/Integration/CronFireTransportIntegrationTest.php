@@ -110,7 +110,7 @@ final class CronFireTransportIntegrationTest extends FrameworkIntegrationTestCas
         $this->receiver = new WorkerClient($masterSocket, $agents, $this->master->workers);
         $this->sender = new CronTransportSocket($workerSocket);
         $this->master->workers->attach($this->receiver);
-        $this->sender->send(new WorkerRegisterDTO(self::WORKER_ID, false));
+        $this->sender->send(new WorkerRegisterDTO(self::WORKER_ID, false, launch: 1));
         $this->sender->write();
         $this->receiver->read();
         self::assertTrue($this->receiver->isRegistered());

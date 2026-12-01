@@ -552,20 +552,21 @@ writes streamed to the worker before it, and holds a later frame that names the
 same agent behind it. That stays as it is: the mark `after` is not brought to
 this channel.
 
-**The pulse and the allowance.** Today the channel has a pulse in neither
-direction, and a worker that hangs is not noticed.
+**The pulse and the allowance.** After 10 seconds without a frame the master
+asks the worker for a pong. It keeps one question outstanding. Any complete
+incoming frame proves life on its first read, including a frame held for RT.
 
 - The channel has a pulse both ways, and a worker silent for 60 seconds is sent
-  SIGTERM, then SIGKILL 5 seconds later, and is replaced
-  (not in the code yet — HIL-2360).
+  SIGTERM, then SIGKILL 5 seconds later if it is still running, and is replaced.
+  A master that observes its timer more than 5 seconds late restarts the silence
+  count. Once it has sent SIGTERM the escalation deadline stands.
 - An agent that is about to be silent longer declares the long operation and
   the moment it ends; inside that time its silence is not counted, and after
-  the declared moment the same 60 seconds run
-  (not in the code yet — HIL-2360).
+  the declared moment the same 60 seconds run.
 - The declaration is explicit, in one place in the code, and open to a
   monopolistic agent and an ordinary one alike; nothing extends it, because any
-  renewed exchange resets the timer
-  (not in the code yet — HIL-2360).
+  fresh frame from the worker clears the declaration. Until that frame or the
+  close, the master offers the worker no new agent.
 
 The numbers are the ones the container watchdog already holds the master to:
 `MasterHeartbeat::STALE_SECONDS` and `MasterHeartbeat::STOP_GRACE_SECONDS`.
@@ -640,7 +641,7 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 | election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
 | leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
 | deadline of a request, by default | 30 s | — | (not in the code yet — HIL-2359) |
-| worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | — | (not in the code yet — HIL-2360) |
+| worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | `MasterHeartbeat::STALE_SECONDS`, `MasterHeartbeat::STOP_GRACE_SECONDS` | today |
 | placement acknowledgment | 16 s | `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` | today |
 
 The values are the defaults of `framework/backend/Environment/EnvCatalogStub.php`;
@@ -875,11 +876,15 @@ connection, or dropped by its receiver. **Today** says what follows.
 | Type | Today | Class | Built by |
 |---|---|---|---|
 | **Registration** | | | |
-| `worker_register` | a worker that has not registered within 10 s is closed and replaced | `unguaranteed` — the connection's own first exchange | today |
+| `worker_register` | a worker that has not registered within 10 s is closed and replaced. A registration from another launch of that slot is refused and its connection closed | `unguaranteed` — the connection's own first exchange | today |
 | `worker_registered` | lost only with the connection; the worker keeps no deadline for it | `unguaranteed` — the connection's own first exchange | today |
+| **Worker liveness** | | | |
+| `worker_ping` | asks a quiet worker for a reply | `unguaranteed` | |
+| `worker_pong` | answers the master on the same link | `unguaranteed` | |
+| `worker_long_operation` | declares an agent's silence allowance before its work starts | `reliable` | |
 | **Lifecycle orders, master to worker** | | | |
-| `agent_start` | lost only with the worker; an order the worker ignores, because the agent is already there, leaves the master waiting for a report with no deadline | `request` — its outcome is `agent_started` or `agent_start_failed` | its deadline, through the pulse (not in the code yet — HIL-2360); its refusal with a reason (not in the code yet — HIL-2362) |
-| `agent_stop` | lost only with the worker, whose agents are gone with it; a stop for an agent the worker does not have gets no report | `request` — its outcome is `agent_stopped` | its deadline, through the pulse (not in the code yet — HIL-2360); its refusal with a reason (not in the code yet — HIL-2362) |
+| `agent_start` | worker loss ends the wait, including replacement for silence. On a live link a start has no separate deadline, including a start ignored because the agent is already there | `request` — its outcome is `agent_started` or `agent_start_failed` | its refusal with a reason (not in the code yet — HIL-2362) |
+| `agent_stop` | worker loss ends the wait, including replacement for silence. On a live link a stop has no separate deadline, and a stop for an absent agent gets no report | `request` — its outcome is `agent_stopped` | its refusal with a reason (not in the code yet — HIL-2362) |
 | **Lifecycle outcomes, worker to master** | | | |
 | `agent_started` | lost with the worker: the agent is forgotten, and the frames held for it are refused | `request` — the outcome of `agent_start` | today |
 | `agent_start_failed` | as `agent_started` | `request` — the outcome of `agent_start` | today |

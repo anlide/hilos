@@ -360,6 +360,12 @@ class Process implements TickDrivenIo
         return !$this->closed;
     }
 
+    /** @return bool Whether an exit has already been observed, including while its output is still draining */
+    public function hasExited(): bool
+    {
+        return $this->exitObserved || !$this->isInFlight();
+    }
+
     /**
      * @return ?int Running child PID, or null when the OS cannot report one or the child has stopped
      */

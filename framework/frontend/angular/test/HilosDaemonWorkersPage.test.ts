@@ -1,3 +1,4 @@
+import { registerDaemonWorkerBusyCase } from '../../test-support/daemonWorkerBusyCase.js'
 import { openNodePage } from './helpers/hilosDaemonNode.js'
 import {
   DAEMON_NODE_DATA,
@@ -21,6 +22,9 @@ const worker = {
       kind: 'regular',
       pid: 1234,
       memoryBytes: 2048,
+      busyUntilMs: null,
+      busyAgentId: null,
+      busyWhat: null,
       agentCount: 2,
       agentIds: ['room:12', 'user:7'],
       logStream: 'worker-regular-1.log',
@@ -85,6 +89,36 @@ describe('HilosDaemonWorkersPage', () => {
     h.fixture.destroy()
     expect(h.listeners()).toBe(0)
     expect(h.unregister).toHaveBeenCalledTimes(1)
+  })
+
+  registerDaemonWorkerBusyCase({ it, expect, vi }, (deadline) => {
+    const h = harness()
+    h.window('hilosDaemonWorkers', [
+      {
+        ...worker,
+        slots: {
+          worker: {
+            ...worker.slots.worker,
+            busyUntilMs: deadline,
+            busyAgentId: 'room:12',
+            busyWhat: 'Saving history',
+          },
+        },
+      },
+      {
+        rowKey: 'regular:2',
+        slots: { worker: { ...worker.slots.worker, index: 2 } },
+      },
+    ])
+    return {
+      root: h.root,
+      projectSignal: (signal) => h.emit('projectSignal', signal),
+      update(change) {
+        change()
+        h.detect()
+      },
+      unmount: () => h.fixture.destroy(),
+    }
   })
 
   it('reformats the silent notice after a reader-zone change', () => {

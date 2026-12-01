@@ -284,7 +284,7 @@ final class DeliverySettingsReportIntegrationTest extends FrameworkIntegrationTe
             $mirror = new DeliverySettingsMirror();
             $masterClient = new DeliverySettingsIntegrationMasterClient();
             $masterClient->setDeliverySettingsSink($mirror);
-            $masterClient->receive(new WorkerRegisterDTO(1));
+            $masterClient->receive(new WorkerRegisterDTO(1, false, 1));
             foreach ($this->client->sent as $frame) {
                 if (!$frame instanceof WorkerDeliverySettingsDTO) {
                     continue;

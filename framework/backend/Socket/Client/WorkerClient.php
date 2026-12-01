@@ -6,6 +6,12 @@ namespace Hilos\Socket\Client;
 
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\MasterHeartbeat;
+use Hilos\Socket\Worker\DTO\WorkerPingDTO;
+use Hilos\Socket\Worker\DTO\WorkerPongDTO;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
+use Hilos\Socket\Worker\WorkerBusy;
+use Hilos\Socket\Worker\WorkerSilenceWatch;
 use Closure;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
@@ -125,6 +131,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var bool Whether worker is registered */
     private bool $isRegistered = false;
 
+    /** Last announcement actually queued on this connection, whether by registration or the physical delivery visit. */
+    private ?int $lastReHydrateRoundSent = null;
+
     /**
      * Number of the last interest report the worker sent on this link, zero before its first: a snapshot this
      * master sends the worker of a collection it reads is marked with the report it answers
@@ -133,12 +142,24 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private int $sourceInterestNumber = 0;
 
+    /** Framework-first: the pulse and allowance belong to this connection in its master's process. */
+    private WorkerSilenceWatch $silence;
+    private ?EventLoopTimer $pulseTimer = null;
+    private ?float $pulseArmedAt = null;
+    private bool $pulseDue = false;
+
+    /** Bytes prepended from the RT hold whose frames have already been counted as received. */
+    private int $replayedBytes = 0;
+
     /**
      * Whether this link has closed: from then on its stream hands the dispatch nothing, and an operation whose parts it
      * took and had not read through by then is refused ({@see self::rtSyncStream()}). Framework-first: process-local
      * state of this link instance; nothing else reads it, and it ends with the link.
      */
     private bool $linkClosed = false;
+
+    /** The pool retires this child once its connection has delivered the accepted IPC prefix. */
+    public private(set) bool $processFailed = false;
 
     /** @var AgentManagerDaemon Agent manager daemon instance */
     private AgentManagerDaemon $agentManager;
@@ -240,7 +261,16 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function attachEventLoop(EventLoop $loop, Closure $wake): void
     {
         parent::attachEventLoop($loop, $wake);
-        if ($this->socket === null || $this->isRegistered || $this->shouldClose) {
+        if ($this->socket === null || $this->shouldClose) {
+            return;
+        }
+
+        $this->pulseTimer = $loop->createTimer(function (): void {
+            $this->pulseDue = true;
+            $this->markReady();
+        });
+        if ($this->isRegistered) {
+            $this->armPulse($this->pulseNow());
             return;
         }
 
@@ -257,6 +287,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->registrationTimer?->close();
         $this->registrationTimer = null;
         $this->registrationDue = false;
+        $this->pulseTimer?->close();
+        $this->pulseTimer = null;
+        $this->pulseDue = false;
         parent::detachEventLoop();
     }
 
@@ -342,6 +375,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function discardUploadBuffers(): void
     {
         $this->readBuffer = '';
+        $this->replayedBytes = 0;
         $this->heldForRtSyncStream = '';
         $this->heldOrderKeys = [];
         $this->writeBuffer = '';
@@ -401,6 +435,21 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         // Parse JSON message and create appropriate DTO
         $workerDTO = WorkerDTO::factoryWorkerDTO($message);
+        if ($this->replayedBytes > 0) {
+            $this->replayedBytes -= strlen($message) + 1;
+        } elseif ($this->isRegistered && !$this->silenceWatch()->isStopping()) {
+            $now = $this->pulseNow();
+            $wasBusy = $this->busy() !== null;
+            if ($workerDTO instanceof WorkerLongOperationDTO) {
+                $this->silence->declared($now, $workerDTO->seconds, $workerDTO->agentId, $workerDTO->what);
+            } else {
+                $this->silence->frameReceived($now);
+            }
+            $this->armPulse($now);
+            if ($wasBusy || $this->busy() !== null) {
+                $this->workerServer->noteWorkerBusyChanged();
+            }
+        }
         if ($this->waitsForRtSyncStream($workerDTO)) {
             // With the newline that ends every frame, so it reads again from the head of the buffer.
             $this->heldForRtSyncStream .= $message . "\n";
@@ -416,6 +465,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
         // Handle different message types using match with instanceof
         match (true) {
+            $workerDTO instanceof WorkerPongDTO, $workerDTO instanceof WorkerLongOperationDTO => null,
             $workerDTO instanceof WorkerRegisterDTO => $this->handleWorkerRegisterMessage($workerDTO),
             $workerDTO instanceof WorkerLogWriteLevelDTO => $this->handleWorkerLogWriteLevelMessage($workerDTO),
             $workerDTO instanceof WorkerProtectedModeSettingsDTO => $this->handleWorkerProtectedModeSettingsMessage($workerDTO),
@@ -559,6 +609,17 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerRegisterMessage(WorkerRegisterDTO $dto): void
     {
+        if ($this->isRegistered) {
+            return;
+        }
+        $workerType = $dto->monopolistic ? WorkerConstants::TYPE_MONOPOLISTIC : WorkerConstants::TYPE_REGULAR;
+        if (!$this->workerServer->acceptsRegistration($dto)) {
+            Logger::warning("Worker registration refused: #{$dto->workerIndex} [type={$workerType}]"
+                . " launch {$dto->launch} is not the launch in that slot");
+            $this->readBuffer = '';
+            $this->markShouldClose();
+            return;
+        }
         $this->setWorkerIndex($dto->workerIndex);
         $this->setIsMonopolistic($dto->monopolistic);
         $this->isRegistered = true;
@@ -570,7 +631,6 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         // Log worker registration on daemon side
-        $workerType = $dto->monopolistic ? WorkerConstants::TYPE_MONOPOLISTIC : WorkerConstants::TYPE_REGULAR;
         Logger::debug("Worker #{$dto->workerIndex} registered [type={$workerType}]");
 
         // Send registration confirmation to worker using DTO
@@ -579,7 +639,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             monopolistic: $dto->monopolistic,
         );
         $this->send($responseDto->toJson());
+        $now = $this->pulseNow();
+        $this->silenceWatch()->frameReceived($now);
+        $this->workerServer->sendRegistrationDbReHydrate($this);
         $this->workerServer->noteWorkerRegistered($this);
+        $this->armPulse($now);
     }
 
     /**
@@ -893,7 +957,32 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerDbReHydratedMessage(WorkerDbReHydratedDTO $dto): void
     {
-        $this->agentManager->handleWorkerDbReHydrated($this->workerIndex, $dto);
+        if ($this->isRegistered) {
+            $this->agentManager->handleWorkerDbReHydrated($this, $dto);
+        }
+    }
+
+    /** @return bool Whether this connection finished registration and can still take a database replacement */
+    public function canReceiveDbReHydrate(): bool
+    {
+        return $this->isRegistered() && !$this->linkClosed && !$this->shouldClose();
+    }
+
+    /**
+     * Delivers the original connection's database replacement after its registration acknowledgement.
+     *
+     * @param int $round Round carried by the frame
+     * @param string $frame Encoded WorkerDbReHydrateMessageDTO shared by the announcement's delivery cohort
+     */
+    public function sendDbReHydrate(int $round, string $frame): void
+    {
+        if (!$this->canReceiveDbReHydrate() || $this->lastReHydrateRoundSent === $round) {
+            return;
+        }
+
+        $this->send($frame);
+        $this->lastReHydrateRoundSent = $round;
+        $this->noteOrderSent(WorkerDbReHydrateMessageDTO::MESSAGE_TYPE);
     }
 
     /**
@@ -955,6 +1044,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                         return;
                     }
                     // A real release is one new parsing opportunity, even without another worker write.
+                    $client->replayedBytes += strlen($client->heldForRtSyncStream);
                     $client->readBuffer = $client->heldForRtSyncStream . $client->readBuffer;
                     $client->heldForRtSyncStream = '';
                     $client->heldOrderKeys = [];
@@ -1044,6 +1134,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerSourceInterestMessage(WorkerSourceInterestDTO $dto): void
     {
+        if (!$this->isRegistered()) {
+            return;
+        }
         $added = $this->agentManager->handleSourceInterest($dto, $this->workerIndex);
         $this->sourceInterestNumber = $dto->announcement;
 
@@ -1073,7 +1166,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerRtSnapshotRequestMessage(WorkerRtSnapshotRequestDTO $dto): void
     {
-        if (!$this->agentManager->workerReaderMap()->holds(
+        if (!$this->isRegistered() || !$this->agentManager->workerReaderMap()->holds(
             AgentManagerDaemon::workerHolderId($this->workerIndex),
             SourceChange::KIND_RT,
             $dto->collectionKey,
@@ -1099,7 +1192,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     public function sendConfirmedRtSnapshot(string $collectionKey, int $announcement, ?SignalDispatch $origin = null): void
     {
-        if ($this->agentManager->workerReaderMap()->holds(
+        if ($this->isRegistered() && $this->agentManager->workerReaderMap()->holds(
             AgentManagerDaemon::workerHolderId($this->workerIndex),
             SourceChange::KIND_RT,
             $collectionKey,
@@ -1643,14 +1736,146 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->sendNamingAgent($agentId, $dto->toJson());
     }
 
+    /** @param string $type Database re-read order sent by the master on this connection */
+    public function noteOrderSent(string $type): void
+    {
+        $this->silenceWatch()->orderSent($type);
+    }
+
+    /** @return ?WorkerBusy Current declaration on this worker link */
+    public function busy(): ?WorkerBusy
+    {
+        return $this->silenceWatch()->busy();
+    }
+
+    /** @internal Clock of this exact process connection, also used during its termination grace. */
+    public function silenceWatch(): WorkerSilenceWatch
+    {
+        return $this->silence ??= new WorkerSilenceWatch();
+    }
+
+    /** Stop seating agents and finish the existing input portions after a child pipe failure. */
+    public function endInputAfterProcessFailure(): void
+    {
+        $this->processFailed = true;
+        $this->closeAfterBufferedInput();
+    }
+
+    /** @return bool Whether input has ended or the link is closing or under a stop decision */
+    public function isDeparting(): bool
+    {
+        return $this->readEnded || $this->shouldClose() || $this->linkClosed || $this->silenceWatch()->isStopping();
+    }
+
+    /** @return bool Whether this link is departing or serving a declaration */
+    public function unavailableForStart(): bool
+    {
+        return $this->isDeparting() || $this->busy() !== null;
+    }
+
+    /** @return list<string> Starts sent on this link for which no report has arrived */
+    public function unansweredStarts(): array
+    {
+        return array_keys($this->startsAwaitingReport);
+    }
+
+    /**
+     * @internal The process owner samples the same clock after it sends TERM.
+     * @return float Monotonic time of receipt, signal or timer observation on the master
+     */
+    public function pulseNow(): float
+    {
+        return hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+    }
+
+    /**
+     * @param float $now Monotonic time at arming
+     * @throws EventLoopException When the native deadline cannot be installed
+     */
+    private function armPulse(float $now): void
+    {
+        $this->pulseArmedAt = $this->silenceWatch()->nextWakeAt($now);
+        $this->pulseDue = false;
+        $this->pulseTimer?->armAt($this->pulseArmedAt);
+    }
+
+    /**
+     * The process owner takes the remaining grace when EOF removes the socket and its timer.
+     *
+     * @param EventLoop $loop Master's process loop
+     * @param Closure(): void $wake Guarded observation of the captured process
+     * @throws EventLoopException When the remaining grace cannot be armed
+     */
+    public function watchStopAfterClose(EventLoop $loop, Closure $wake): void
+    {
+        $this->pulseTimer?->close();
+        $this->pulseTimer = $loop->createTimer(function () use ($wake): void {
+            if ($this->killDue()) {
+                $wake();
+            } else {
+                $this->pulseTimer?->armAt($this->silence->killAt());
+            }
+        });
+        $this->pulseTimer->armAt($this->silence->killAt());
+    }
+
+    /** @return bool Whether the grace of this connection has expired */
+    public function killDue(): bool
+    {
+        $deadline = $this->silenceWatch()->killAt();
+        return $deadline !== null && $this->pulseNow() >= $deadline;
+    }
+
+    /**
+     * Executes a due deadline after the owner has read the socket.
+     *
+     * @throws HilosException When the timer, transport or process refuses the operation
+     */
+    private function advancePulse(): void
+    {
+        $now = $this->pulseNow();
+        if ($this->pulseArmedAt === null) {
+            return;
+        }
+        if ($now < $this->pulseArmedAt) {
+            if ($this->pulseDue) {
+                $this->pulseDue = false;
+                $this->pulseTimer?->armAt($this->pulseArmedAt);
+            }
+            return;
+        }
+        if ($this->silence->isStopping()) {
+            $this->workerServer->killSilentWorker($this);
+        } elseif ($now - $this->pulseArmedAt > MasterHeartbeat::STOP_GRACE_SECONDS) {
+            $this->silence->restartSilence($now);
+        } elseif ($now >= $this->silence->staleAt()) {
+            if (!$this->workerServer->replaceSilentWorker($this)) {
+                $this->pulseArmedAt = null;
+                $this->pulseTimer?->armAt(null);
+                return;
+            }
+        } elseif ($this->silence->pingAt() !== null && $now >= $this->silence->pingAt()) {
+            $this->send((new WorkerPingDTO())->toJson());
+            $this->silence->pingSent($now);
+        }
+        $this->armPulse($now);
+    }
+
     /**
      * Consumes a due registration fact under the client's existing owner guard.
-     * Unbound fixtures retain the direct check; bound traffic never checks the clock.
+     * A registered link consumes its due pulse after the same read portion.
+     *
+     * @throws HilosException When the pulse cannot be armed or the process cannot be observed or signaled
      */
     public function onTick(): void
     {
-        // Skip if already registered or already closing
-        if ($this->isRegistered || $this->shouldClose) {
+        if ($this->shouldClose) {
+            return;
+        }
+        if ($this->isRegistered) {
+            if ($this->pulseDue || $this->pulseTimer === null) {
+                $this->advancePulse();
+            }
             return;
         }
 
@@ -1711,6 +1936,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     protected function onClose(): void
     {
         $this->linkClosed = true;
+        $wasBusy = $this->busy() !== null;
+        $this->silence->closed();
+        if ($wasBusy) {
+            $this->workerServer->noteWorkerBusyChanged();
+        }
         $this->workerServer->testOrmForgetDoor()?->ormForgetWorkerGone($this);
         $this->workerServer->cronFireTestDoor()?->cronFireWorkerGone($this);
         $this->workerServer->accountOperationProbeTestDoor()?->accountOperationProbeWorkerGone($this);
@@ -1720,13 +1950,17 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         // Delete transport payloads before WorkerServer records the queue-deletion fact.
         $this->discardUploadBuffers();
 
+        if (!$this->isRegistered) {
+            return;
+        }
+
         // Log worker disconnection on daemon side
         if ($this->workerIndex > 0) {
             $workerType = $this->isMonopolistic ? WorkerConstants::TYPE_MONOPOLISTIC : WorkerConstants::TYPE_REGULAR;
             Logger::debug("Worker #{$this->workerIndex} disconnected [type={$workerType}]");
         }
 
-        $this->agentManager->dropReHydrateParticipant(ReHydrateRound::workerParticipant($this->workerIndex));
+        $this->agentManager->dropReHydrateParticipant(ReHydrateRound::workerParticipant($this->workerIndex), $this);
         $this->agentManager->releaseRtSourcesOfWorker($this->workerIndex, $this->isMonopolistic);
         $this->agentManager->releaseReaderInterestOfWorker($this->workerIndex);
 

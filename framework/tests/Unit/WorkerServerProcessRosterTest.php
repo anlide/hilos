@@ -6,7 +6,9 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Process;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\WorkerBusy;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -34,6 +36,24 @@ final class WorkerServerProcessRosterTest extends TestCase
         $now = time();
         new ReflectionProperty(WorkerServer::class, 'workerRestartTimes')->setValue($server, [$now - 86401, $now - 10]);
         self::assertSame(1, $server->workerRestarts24h($now));
+    }
+
+    public function testLiveRosterProjectsOnlyTheMatchingConnectionAndUsesItsEpochDeadline(): void
+    {
+        $server = new ProcessRosterWorkerServer();
+        $server->seed(1, WorkerConstants::TYPE_REGULAR, 101);
+        $server->seed(2, WorkerConstants::TYPE_REGULAR, 102);
+        $client = $this->createStub(WorkerClient::class);
+        $client->method('getWorkerIndex')->willReturn(2);
+        $client->method('isMonopolistic')->willReturn(false);
+        $client->method('busy')->willReturn(new WorkerBusy('agent:b', 'copy', 120.5, 1_800_000_000_123));
+        $server->noteWorkerRegistered($client);
+
+        [$one, $two] = $server->liveWorkerPictures();
+        self::assertNull($one->busy);
+        self::assertSame('agent:b', $two->busy->agentId);
+        self::assertSame('copy', $two->busy->what);
+        self::assertSame(1_800_000_000_123, $two->busy->untilMs);
     }
 
     public function testShutdownLossIsNotCountedAndLiveRosterKeepsUnknownPidNullable(): void

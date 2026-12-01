@@ -16,14 +16,21 @@ use Hilos\Core\Router\SignalNameInterface;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Core\Router\SignalTypeInterface;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Database\ReHydrateRound;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
+use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
+use Hilos\Socket\Worker\DTO\WorkerTestOrmForgetDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionProperty;
@@ -38,11 +45,76 @@ final class WorkerClientRegistrationEventLoopTest extends TestCase
 
     private RegistrationTestWorkerServer $server;
 
+    private RegistrationTestAgentManager $manager;
+
     private Socket $peer;
 
     private ?EnvAccessor $previousEnv;
 
     private ?SignalRouter $previousRouter;
+
+    /** @param bool $refused Whether the unregistered link leaves by a launch refusal or EOF */
+    #[DataProvider('unregisteredDepartures')]
+    public function testUnregisteredConnectionCannotRouteAnswerOrDepartForTheRegisteredWorkerZero(bool $refused): void
+    {
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        $zero = new WorkerClient($pair[0], $this->manager, $this->server);
+        try {
+            $readers = $this->manager->workerReaderMap();
+            $interest = new ReflectionMethod(WorkerClient::class, 'handleWorkerSourceInterestMessage');
+            $report = new WorkerSourceInterestDTO(['other-live'], ['other-records'], 7);
+            $interest->invoke($this->client, $report);
+            self::assertSame([], $readers->collections(SourceChange::KIND_RT));
+            self::assertSame([], $readers->collections(SourceChange::KIND_DB));
+            self::assertFalse($this->client->hasPendingWrite());
+
+            new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $zero);
+            socket_write($pair[1], (new WorkerRegisterDTO(0, false, 17))->toJson() . "\n"
+                . (new WorkerSourceInterestDTO(['live'], ['records'], 1))->toJson() . "\n");
+            $zero->read();
+            self::assertTrue($zero->isRegistered());
+            new ReflectionMethod(WorkerClient::class, 'handleWorkerRtSnapshotRequestMessage')
+                ->invoke($this->client, new WorkerRtSnapshotRequestDTO('live'));
+            $this->client->sendConfirmedRtSnapshot('live', 1);
+            $interest->invoke($this->client, $report);
+            self::assertSame(['live'], $readers->collections(SourceChange::KIND_RT));
+            self::assertSame(['records'], $readers->collections(SourceChange::KIND_DB));
+            self::assertFalse($this->client->hasPendingWrite());
+            self::assertSame($zero, $this->server->sendTestOrmForget(0, new WorkerTestOrmForgetDTO('to-zero')));
+            $round = $this->manager->openReHydrateRound(null, null, null, [ReHydrateRound::workerParticipant(0)], 300);
+            socket_write($this->peer, (new WorkerDbReHydratedDTO($round, true))->toJson() . "\n");
+            if ($refused) {
+                new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($this->server, 1);
+                $this->register();
+            } else {
+                socket_shutdown($this->peer, 1);
+            }
+            $this->client->read();
+            self::assertTrue($this->client->shouldClose());
+            self::assertFalse($this->client->hasPendingWrite());
+            $this->server->dropClient($this->client);
+            self::assertNull($this->manager->pollReHydrateVerdict(100));
+            self::assertSame(['live'], $readers->collections(SourceChange::KIND_RT));
+            self::assertTrue($this->manager->workerReaderMap()->holds(AgentManagerDaemon::workerHolderId(0), SourceChange::KIND_DB, 'records'));
+            socket_write($pair[1], (new WorkerDbReHydratedDTO($round, true))->toJson() . "\n");
+            $zero->read();
+            self::assertTrue($this->manager->pollReHydrateVerdict(100)->complete);
+        } finally {
+            $this->server->dropClient($zero);
+            socket_close($pair[1]);
+        }
+        self::assertSame([], $readers->collections(SourceChange::KIND_RT));
+        self::assertSame([], $readers->collections(SourceChange::KIND_DB));
+    }
+
+    /** @return iterable<string, array{bool}> End of the unregistered connection */
+    public static function unregisteredDepartures(): iterable
+    {
+        yield 'refused registration' => [true];
+        yield 'EOF' => [false];
+    }
 
     public function testLateAttachExpiresFromAcceptanceWithoutAnyTraffic(): void
     {
@@ -183,8 +255,8 @@ final class WorkerClientRegistrationEventLoopTest extends TestCase
         Hilos::$sr = new SignalRouter();
         $this->loop = new EventLoop();
         $this->server = new ReflectionClass(RegistrationTestWorkerServer::class)->newInstanceWithoutConstructor();
-        $manager = new RegistrationTestAgentManager();
-        new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($this->server, $manager);
+        $this->manager = new RegistrationTestAgentManager();
+        new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($this->server, $this->manager);
         new ReflectionProperty(WorkerServer::class, 'minRegular')->setValue($this->server, 1);
         new ReflectionProperty(WorkerServer::class, 'maxRegular')->setValue($this->server, 1);
         new ReflectionProperty(WorkerServer::class, 'minMonopolistic')->setValue($this->server, 0);
@@ -193,7 +265,7 @@ final class WorkerClientRegistrationEventLoopTest extends TestCase
         socket_set_nonblock($pair[0]);
         socket_set_nonblock($pair[1]);
         $this->peer = $pair[1];
-        $this->client = new WorkerClient($pair[0], $manager, $this->server);
+        $this->client = new WorkerClient($pair[0], $this->manager, $this->server);
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $this->client);
     }
 
@@ -222,7 +294,7 @@ final class WorkerClientRegistrationEventLoopTest extends TestCase
 
     private function register(): void
     {
-        $json = new WorkerRegisterDTO(1, false)->toJson() . "\n";
+        $json = new WorkerRegisterDTO(1, false, 1)->toJson() . "\n";
         $this->assertSame(strlen($json), socket_write($this->peer, $json));
     }
 

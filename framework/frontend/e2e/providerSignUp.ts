@@ -43,9 +43,6 @@ export async function acceptTermsAsNewAccount(page: Page): Promise<void> {
   const continueButton = page.getByTestId('auth-continue')
   await continueButton.scrollIntoViewIfNeeded()
   await continueButton.waitFor({ state: 'visible' })
-  if (!(await continueButton.isEnabled())) {
-    throw new Error('Provider registration Continue stayed disabled')
-  }
   await continueButton.focus()
   await continueButton.click()
   await page.getByTestId('auth-surface').waitFor({ state: 'hidden' })

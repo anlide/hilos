@@ -7,10 +7,12 @@ import {
   daemonWorkerLogPath,
   formatDaemonNodeSilentSince,
   formatDaemonWorkerAgentCount,
+  formatDaemonWorkerBusy,
   formatDaemonWorkerKind,
   formatDaemonWorkerMemory,
   formatDaemonWorkerName,
   formatDaemonWorkerPid,
+  hasDaemonWorkerOperation,
   readDaemonProcessesReported,
   readHilosDaemonNodeHeading,
   type HilosDaemonWorkerRow,
@@ -38,6 +40,7 @@ if (!router) {
 const nodeId =
   (router.currentRoute.get().params.nodeId as string | undefined) ?? ''
 const workers = createHilosDaemonWorkersTable(props.context, nodeId)
+const dayClock = useSignal(workers.dayClock)
 const heading = useSignal(readHilosDaemonNodeHeading(props.context.scopes))
 const reported = useSignal(readDaemonProcessesReported(props.context.scopes))
 const rows = useSignal(workers.controller.rows)
@@ -54,6 +57,12 @@ const silentSince = computed(() => {
 function memory(row: HilosDaemonWorkerRow): string {
   void readerDisplay.value
   return formatDaemonWorkerMemory(row)
+}
+
+/** @param row The worker whose current operation is shown. */
+function busy(row: HilosDaemonWorkerRow): string {
+  void readerDisplay.value
+  return formatDaemonWorkerBusy(row, dayClock.value.browserNowMs)
 }
 
 onMounted(() => workers.start())
@@ -97,6 +106,15 @@ onUnmounted(() => workers.dispose())
         </span>
       </template>
       <template #cell-memoryBytes="{ row }">{{ memory(row) }}</template>
+      <template #cell-busyUntilMs="{ row }">
+        <template v-if="hasDaemonWorkerOperation(row)">{{
+          busy(row)
+        }}</template>
+        <template v-else>
+          <span aria-hidden="true">·</span>
+          <span class="visually-hidden">Idle</span>
+        </template>
+      </template>
       <template #cell-actions="{ row }">
         <HilosLink
           :to="daemonWorkerLogPath(nodeId, row)"

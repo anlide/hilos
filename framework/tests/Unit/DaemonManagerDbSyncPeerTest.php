@@ -255,6 +255,7 @@ final class DaemonManagerDbSyncPeerTest extends TestCase
             [WorkerConstants::MESSAGE_DB_SYNC_UPDATED],
             $daemon->workerServer->frameTypes(),
         );
+        self::assertNull($daemon->workerServer->getClients()[0]->silenceWatch()->lastOrder());
 
         $frames = $daemon->workerServer->writtenFrames();
         $this->assertCount(1, $frames);
@@ -385,6 +386,7 @@ final class DaemonManagerDbSyncPeerTest extends TestCase
             [WorkerConstants::MESSAGE_DB_RE_READ],
             $daemon->workerServer->frameTypes(),
         );
+        self::assertSame(WorkerConstants::MESSAGE_DB_RE_READ, $daemon->workerServer->getClients()[0]->silenceWatch()->lastOrder());
     }
 
     /**

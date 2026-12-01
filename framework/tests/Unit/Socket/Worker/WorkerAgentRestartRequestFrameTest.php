@@ -84,7 +84,7 @@ final class WorkerAgentRestartRequestFrameTest extends TestCase
     {
         $manager = new PageAgentRestartTestManager();
         $client = $this->client($manager);
-        $this->receive($client, new WorkerRegisterDTO(3, false));
+        $this->receive($client, new WorkerRegisterDTO(3, false, 1));
         $this->receive($client, new WorkerAgentRestartRequestDTO($this->ask()));
         $this->assertCount(1, $manager->requests);
         $this->assertSame('room', $manager->requests[0]->payload['agentType']);
@@ -109,7 +109,7 @@ final class WorkerAgentRestartRequestFrameTest extends TestCase
         $manager = new PageAgentRestartTestManager();
         new ReflectionProperty(WorkerServer::class, 'pageAgentRestartDoor')->setValue($manager->worker, null);
         $client = $this->client($manager);
-        $this->receive($client, new WorkerRegisterDTO(3, false));
+        $this->receive($client, new WorkerRegisterDTO(3, false, 1));
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('no page agent restart door');
         $this->receive($client, new WorkerAgentRestartRequestDTO($this->ask()));

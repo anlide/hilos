@@ -173,6 +173,9 @@ final class LogStoreAgent extends AbstractAgent
     /** @var float Minimum seconds between two rounds of reading what the followed files gained */
     private const float FOLLOW_TICK_INTERVAL_SECONDS = 1.0;
 
+    /** At most two catch-up windows and two roster checks per worker tick. */
+    private const int FOLLOW_VIEWERS_PER_TICK = 2;
+
     /** @var int Lines one follower is sent per round, the rest waiting for the next one */
     private const int FOLLOW_PUSH_MAX_LINES = 200;
 
@@ -253,6 +256,9 @@ final class LogStoreAgent extends AbstractAgent
     /** @var array<string, LogFollowWatcher> Accept key → what that viewer is following and where it has got to */
     private array $followers = [];
 
+    /** The map's current element is the next viewer; new arrivals cannot extend a round indefinitely. */
+    private int $followRemaining = 0;
+
     /** @var float Timestamp of the last round of appended-line reads, for throttling */
     private float $lastFollowPushAt = 0.0;
 
@@ -318,7 +324,7 @@ final class LogStoreAgent extends AbstractAgent
     public function onStart(): void
     {
         $this->reader = LogStoreReader::fromEnv();
-        $this->recentTailReader = new LogRecentTailReader(LogLineReader::fromEnv(), self::RECENT_MESSAGE_MAX_CHARS);
+        $this->recentTailReader = new LogRecentTailReader(LogLineReader::fromEnv($this->longOperation(...)), self::RECENT_MESSAGE_MAX_CHARS);
         try {
             $this->rotator = LogRotator::forRuntime();
         } catch (EnvException) {
@@ -384,7 +390,9 @@ final class LogStoreAgent extends AbstractAgent
         if ($this->walkWhicheverIsDue($now)) {
             $this->rotateIfDue($now);
         }
-        if ($this->followers !== [] && $now - $this->lastFollowPushAt >= self::FOLLOW_TICK_INTERVAL_SECONDS) {
+        if ($this->followRemaining > 0) {
+            $this->pushAppendedLines();
+        } elseif ($this->followers !== [] && $now - $this->lastFollowPushAt >= self::FOLLOW_TICK_INTERVAL_SECONDS) {
             $this->lastFollowPushAt = $now;
             $this->pushAppendedLines();
         }
@@ -1074,16 +1082,15 @@ final class LogStoreAgent extends AbstractAgent
             return LogsReadLinesReplyDTO::fromPage(LogLinePage::unavailable(), $request->hideText);
         }
 
-        $reader = LogLineReader::fromEnv();
+        $reader = LogLineReader::fromEnv($this->longOperation(...));
         $anchorOffset = $request->anchorAtMs === null
             ? null
             : $reader->locate($relativePath, $request->anchorAtMs, self::ANCHOR_SEARCH_MAX_BYTES);
         if ($anchorOffset !== null) {
-            return LogsReadLinesReplyDTO::fromAnchoredPage(
-                $reader->read($relativePath, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, $anchorOffset, self::READ_PAGE_LINES)),
-                $anchorOffset,
-                $request->hideText,
-            );
+            $page = $reader->read($relativePath, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, $anchorOffset, self::READ_PAGE_LINES));
+            if ($page->lines !== []) {
+                return LogsReadLinesReplyDTO::fromAnchoredPage($page, $anchorOffset, $request->hideText);
+            }
         }
 
         $page = $reader->read($relativePath, new LogReadQuery(
@@ -1116,7 +1123,7 @@ final class LogStoreAgent extends AbstractAgent
     private function handleFollowStart(LogsFollowStartSignalData $request): void
     {
         try {
-            $reader = LogLineReader::fromEnv();
+            $reader = LogLineReader::fromEnv($this->longOperation(...));
             $size = $reader->size($request->stream);
             $page = $reader->read($request->stream, new LogReadQuery(
                 LogReadQuery::ANCHOR_TAIL,
@@ -1410,13 +1417,8 @@ final class LogStoreAgent extends AbstractAgent
     }
 
     /**
-     * Sends every following viewer what its file gained since the last round.
-     *
-     * Public and unthrottled for the reason the two walks are ({@see walkStore()}): the round is
-     * the agent's work and {@see onTick()} is only its clock, so what a round reads does not depend
-     * on when it was scheduled. That clock runs once a second, because every read here is blocking
-     * file I/O in the one worker that also walks this directory, and a log tail does not need
-     * milliseconds.
+     * Sends one portion of the appended-line round. The first tick opens the round and the
+     * following ticks resume at the map's cursor, each with the same limit on viewers and bytes.
      *
      * Viewers are read one by one even when they share a file: each has its own position and its
      * own filters, and folding them into a single pass would be a scheduler built for a screen
@@ -1426,8 +1428,21 @@ final class LogStoreAgent extends AbstractAgent
      */
     public function pushAppendedLines(): void
     {
-        $reader = LogLineReader::fromEnv();
-        foreach ($this->followers as $acceptKey => $watcher) {
+        if ($this->followRemaining === 0) {
+            reset($this->followers);
+            $this->followRemaining = count($this->followers);
+        }
+        $reader = LogLineReader::fromEnv($this->longOperation(...));
+        $portion = min($this->followRemaining, self::FOLLOW_VIEWERS_PER_TICK);
+        for ($i = 0; $i < $portion; ++$i) {
+            $watcher = current($this->followers);
+            if ($watcher === false) {
+                $this->followRemaining = 0;
+                break;
+            }
+            next($this->followers);
+            --$this->followRemaining;
+            $acceptKey = $watcher->acceptKey;
             if (!$this->viewerStillConnected($acceptKey)) {
                 unset($this->followers[$acceptKey]);
 
@@ -1514,6 +1529,7 @@ final class LogStoreAgent extends AbstractAgent
             levelFilter: $watcher->level,
             substring: $watcher->substring,
             inheritedLevel: $watcher->inheritedLevel(),
+            headEnd: $size,
         ));
         $watcher->advanceTo($page->endCursor, $page->endLevel);
         if ($page->lines === []) {

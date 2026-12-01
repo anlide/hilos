@@ -24,7 +24,7 @@ use Throwable;
  *
  * A worker.php collapses to a single {@see run()} call naming its Hilos facade, its
  * worker manager class, and its persistence init. The spine runs the env prelude, parses
- * the --worker-id argument, constructs the manager, and enters its main loop — all under
+ * the worker index and launch, constructs the manager, and enters its main loop — all under
  * the same catch structure the duplicated bootstraps carried: an invalid worker id exits
  * INVALID_ARGUMENT, any other failure exits ERROR. On a clean return the process exits
  * SUCCESS.
@@ -38,7 +38,7 @@ final class WorkerApplication
      * @param class-string<Hilos> $hilosClass Project Hilos facade whose catalogs drive env/cluster init
      * @param class-string<WorkerManager> $workerClass Worker manager to construct and run
      * @param callable(): void $persistenceInit Persistence bootstrap (e.g. Database::initialize) run after env is ready
-     * @param list<string> $argv Command-line arguments carrying --worker-id
+     * @param list<string> $argv Command-line arguments carrying --worker-id and --launch
      * @return never
      */
     public static function run(
@@ -67,6 +67,7 @@ final class WorkerApplication
             LogWriteLevelApplier::applyFromSettings();
 
             $workerIndex = ArgumentHelper::getWorkerIndex($argv);
+            ArgumentHelper::getWorkerLaunch($argv);
 
             $workerManager = new $workerClass($workerIndex, $argv);
             $workerManager->run();

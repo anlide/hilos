@@ -16,7 +16,9 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Closure;
 use Hilos\Constants\TimeConstants;
+use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Core\Action\ActionHostInterface;
 use Hilos\Core\Action\ActionReply;
 use Hilos\Core\Action\LookOnlyActions;
@@ -338,6 +340,10 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
 
     /** @var bool Flag indicating agent should stop */
     private bool $shouldStop = false;
+
+    /** @var ?Closure(string, float): void Worker-local writer installed before onStart */
+    private ?Closure $declareLongOperation = null;
+    private bool $longOperationOpen = false;
 
     /** Whether this instance resolves onTick() to a non-default implementation. */
     private ?bool $hasOwnTick = null;
@@ -1335,6 +1341,60 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     public function onTick(): void
     {
         // Default: do nothing
+    }
+
+    /**
+     * @internal Bound by the worker before onStart().
+     * @param Closure(string, float): void $declare Sends the declaration on this worker's connection
+     */
+    final public function bindLongOperation(Closure $declare): void
+    {
+        $this->declareLongOperation = $declare;
+    }
+
+    /**
+     * @template T
+     * @param string $what What the worker is doing, shown as written (1..120 characters)
+     * @param float $seconds How long the work may keep the worker silent, including its margin
+     * @param Closure(): T $work The long work itself
+     * @return T What the work returned
+     * @throws AgentException When the declaration is invalid, nested or cannot reach the daemon
+     */
+    final protected function longOperation(string $what, float $seconds, Closure $work): mixed
+    {
+        if (!WorkerLongOperationDTO::acceptsOperation($what, $seconds)) {
+            throw new AgentException('A long operation needs a label of 1..120 characters and a finite positive duration');
+        }
+        if ($this->longOperationOpen) {
+            throw new AgentException('nested long operation');
+        }
+
+        $this->longOperationOpen = true;
+        try {
+            $this->declareLongOperation?->__invoke($what, $seconds);
+            $started = $this->longOperationTime();
+            try {
+                return $work();
+            } finally {
+                try {
+                    $elapsed = $this->longOperationTime() - $started;
+                    if ($elapsed > $seconds) {
+                        $label = strtr($what, ["\r" => '\r', "\n" => '\n']);
+                        $this->logAgentWarning("long operation '{$label}' declared {$seconds}s, took {$elapsed}s");
+                    }
+                } catch (Throwable) {
+                    // A diagnostic failure must preserve the work's return value or exception.
+                }
+            }
+        } finally {
+            $this->longOperationOpen = false;
+        }
+    }
+
+    /** @return float Monotonic seconds for measuring the work itself */
+    protected function longOperationTime(): float
+    {
+        return hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
     }
 
     /**

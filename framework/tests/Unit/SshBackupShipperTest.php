@@ -29,6 +29,7 @@ final class SshBackupShipperTest extends TestCase
             '-e',
             'ssh -i /etc/hilos/ship.key -o UserKnownHostsFile=/etc/hilos/known_hosts '
             . '-o StrictHostKeyChecking=yes -p 2222',
+            '--ignore-times',
             '/var/backups/full/20260816-full-01.tar.gz',
             'backup@receiver.example:/srv/backups/full/',
         ], $command->args);

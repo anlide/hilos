@@ -616,6 +616,11 @@ final class PageAccessReassessBroadcastTestWorkerClient extends WorkerClient
     {
     }
 
+    public function isRegistered(): bool
+    {
+        return true;
+    }
+
     /**
      * @param string $message Frame the master wants written to this worker
      */

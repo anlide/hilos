@@ -728,8 +728,7 @@ final class LogLineReaderTest extends TestCase
         $this->writeLines('worker-1.log', $lines);
         $reader = new LogLineReader($this->root);
 
-        // The entry's line starts before the edge of the first chunk and ends after it: dropped there as a fragment,
-        // it has to be read again whole with the next chunk, or the place would land one line off.
+        // The entry crosses the first chunk boundary. Its stamp still belongs to the line's original offset.
         $this->assertSame(
             $offsets[$cut],
             $reader->locate('worker-1.log', $this->milliseconds('2026-07-28 12:00:01', 500), self::PADDING_BYTES * 2),

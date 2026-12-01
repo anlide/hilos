@@ -226,9 +226,14 @@ final class DataExportIntegrationTest extends HilosSessionIntegrationTestCase
         $first = Hilos::$db->dataExports->actions->order(7, self::ORDERED_AT);
         Hilos::$db->dataExports->actions->order(8, self::ORDERED_AT + self::DAY);
         $agent = new DataExportTestAgent();
+        $declarations = [];
+        $agent->bindLongOperation(static function (string $what, float $seconds) use (&$declarations): void {
+            $declarations[] = [$what, $seconds];
+        });
         $agent->onStart();
         $agent->onTick();
 
+        self::assertSame([['build data export', 3600.0]], $declarations);
         self::assertSame(DataExportState::READY, $first->state);
         self::assertSame(DataExportState::PREPARING, Hilos::$db->dataExports->ofUser(8)?->state);
         self::assertSame(7 * TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND, $first->expiresAt - $first->finishedAt);

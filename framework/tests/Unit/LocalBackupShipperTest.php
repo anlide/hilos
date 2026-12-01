@@ -25,6 +25,7 @@ final class LocalBackupShipperTest extends TestCase
         $this->assertSame([
             '-a',
             '--partial-dir=.tmp-ship-partial',
+            '--ignore-times',
             '/var/backups/full/20260816-full-01.tar.gz',
             '/mnt/nas/backups/full/',
         ], $command->args);

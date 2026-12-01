@@ -6,6 +6,7 @@ namespace Hilos\Database;
 
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\ProtectedMode\ClusterProtectedMode;
+use Hilos\Socket\Client\WorkerClient;
 
 /**
  * ReHydrateRound - the barrier a database swap has to close before the node is opened again (HIL-436).
@@ -55,7 +56,10 @@ final class ReHydrateRound
     /** Number this round answers under, as its owner issued it; 0 until {@see start()} is called. */
     private int $round = 0;
 
-    /** @var array<string, true> Participants that still owe an answer, keyed by label */
+    /**
+     * @var array<string, WorkerClient|bool> Pending labels. A worker included during dispatch owns its entry by identity.
+     * True denotes an explicit starting label, false a participant included without a worker transport (such as a peer).
+     */
     private array $pending = [];
 
     /** @var list<string> Human-readable problems, one per participant that failed or went quiet */
@@ -116,10 +120,11 @@ final class ReHydrateRound
      * The master holds verdict polling while its captured roster is prepared in portions.
      *
      * @param string $participant One original participant, before any announcement is sent
+     * @param ?WorkerClient $worker Exact worker transport included under this label, absent for a non-worker
      */
-    public function includeParticipant(string $participant): void
+    public function includeParticipant(string $participant, ?WorkerClient $worker = null): void
     {
-        $this->pending[$participant] = true;
+        $this->pending[$participant] = $worker ?? false;
     }
 
     /**
@@ -143,6 +148,17 @@ final class ReHydrateRound
     public function isPending(string $participant): bool
     {
         return isset($this->pending[$participant]);
+    }
+
+    /**
+     * @param string $participant Original worker label
+     * @param WorkerClient $worker Transport reporting a reply or departure
+     * @return bool Whether the transport owns this wait, or the round explicitly opened it by label alone
+     */
+    public function expectsWorker(string $participant, WorkerClient $worker): bool
+    {
+        $owner = $this->pending[$participant] ?? null;
+        return $owner === $worker || $owner === true;
     }
 
     /**

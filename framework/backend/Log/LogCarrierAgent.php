@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Log;
 
+use Closure;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 
@@ -22,15 +24,15 @@ use Hilos\Hilos;
  * three by hand and differently. Long or blocking work in this framework lives in a monopolistic
  * agent, and this one is as small as such an agent gets.
  *
- * So the copy is allowed to take the whole tick, however long that is, and is deliberately NOT cut
- * into slices: the worker is this agent's own and nobody else waits behind it. That is the exact
- * privilege the shape was chosen for.
+ * Each file copy declares its own silence allowance. If the share hangs, the master replaces the
+ * worker after the declared deadline and another 60 seconds of silence. The next carrier resumes
+ * from the files left in staging.
  *
  * The tick is a second, and on an ordinary node it costs one `opendir` of an empty directory. On
  * an ordinary node the carry costs nothing more either — the archive is on the device of the live
  * logs, so a batch moves by renaming one directory.
  *
- * It talks to nobody. It writes no runtime state and sends no signal, not even to the owner whose
+ * It writes no runtime state and sends no agent signal, even to the owner whose
  * index shows the batch it just moved: both agents read the same environment value and walk the
  * same two directories, so there is nothing to tell. Nor is anything hidden by the silence — the
  * batch is on the screen throughout, as a carrying row while it is in staging and as an ordinary
@@ -93,6 +95,8 @@ final class LogCarrierAgent extends AbstractAgent
      * Oldest first so the archive reads in the order the rotations happened, and one at a time
      * because the next tick is a second away and a batch that took longer than that has already
      * had the worker to itself for as long as it needed.
+     *
+     * @throws AgentException When the worker cannot declare a file transfer
      */
     public function onTick(): void
     {
@@ -115,7 +119,10 @@ final class LogCarrierAgent extends AbstractAgent
             return;
         }
 
-        $this->reportCarry($carrier->carry($batchNames[0]));
+        $this->reportCarry($carrier->carry(
+            $batchNames[0],
+            fn (string $what, float $seconds, Closure $work): mixed => $this->longOperation($what, $seconds, $work),
+        ));
         $this->complainAboutStagingWeight($carrier);
     }
 

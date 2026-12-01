@@ -1,3 +1,4 @@
+import { registerDaemonWorkerBusyCase } from '../../../../test-support/daemonWorkerBusyCase.js'
 import { openNodePage } from '../../../test/helpers/hilosDaemonNode.js'
 import { mount } from '@vue/test-utils'
 import {
@@ -14,7 +15,7 @@ import {
   type HilosRouter,
   type PageRouteMatch,
 } from '@hilos/core/base'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { markRaw, nextTick } from 'vue'
 
 import HilosDaemonWorkersPage from './HilosDaemonWorkersPage.vue'
@@ -49,13 +50,16 @@ function router(diagramBuilt = false, scopes: ScopeManager): HilosRouter {
 function harness(diagramBuilt = false) {
   const scopes = markRaw(new ScopeManager())
   const scope = openNodePage(scopes, HilosPages.DAEMON_WORKERS)
-  const listeners: Array<(signal: { data: unknown }) => void> = []
+  const listeners = new Map<string, Set<(signal: never) => void>>()
+  const emit = (event: string, signal: unknown) => {
+    for (const listener of listeners.get(event) ?? []) listener(signal as never)
+  }
   const connection = {
     on(event: string, listener: (signal: never) => void): () => void {
-      if (event === 'tableWindow') {
-        listeners.push(listener as (signal: { data: unknown }) => void)
-      }
-      return () => {}
+      const group = listeners.get(event) ?? new Set()
+      listeners.set(event, group)
+      group.add(listener)
+      return () => group.delete(listener)
     },
     registerTableWindow(): void {},
     unregisterTableWindow(): void {},
@@ -73,6 +77,7 @@ function harness(diagramBuilt = false) {
   return {
     view,
     scope,
+    emit,
     heading(value: HilosDaemonNodeHeading): void {
       scope.data.set(DAEMON_NODE_DATA, value)
     },
@@ -80,19 +85,17 @@ function harness(diagramBuilt = false) {
       scope.data.set(DAEMON_PROCESSES_REPORTED_DATA, value)
     },
     window(rows: Record<string, unknown>[]): void {
-      for (const listener of listeners) {
-        listener({
-          data: {
-            page: HilosPages.DAEMON_WORKERS,
-            tableKey: 'hilosDaemonWorkers',
-            rows: rows.map((worker) => ({
-              rowKey: String(worker.rowKey),
-              slots: { worker },
-            })),
-            totalCount: rows.length,
-          },
-        })
-      }
+      emit('tableWindow', {
+        data: {
+          page: HilosPages.DAEMON_WORKERS,
+          tableKey: 'hilosDaemonWorkers',
+          rows: rows.map((worker) => ({
+            rowKey: String(worker.rowKey),
+            slots: { worker },
+          })),
+          totalCount: rows.length,
+        },
+      })
     },
   }
 }
@@ -106,6 +109,9 @@ function worker(
     kind: 'regular',
     pid: 1234,
     memoryBytes: 2048,
+    busyUntilMs: null,
+    busyAgentId: null,
+    busyWhat: null,
     agentCount: 2,
     agentIds: ['chat_room:12', 'chat_user:7'],
     logStream: 'worker-regular-1.log',
@@ -222,6 +228,28 @@ describe('HilosDaemonWorkersPage', () => {
     )
     expect(h.view.find('[data-id="hilos-viewport-table"]').exists()).toBe(true)
     h.view.unmount()
+  })
+
+  registerDaemonWorkerBusyCase({ it, expect, vi }, async (deadline) => {
+    const h = harness()
+    h.window([
+      worker({
+        busyUntilMs: deadline,
+        busyAgentId: 'room:12',
+        busyWhat: 'Saving history',
+      }),
+      worker({ rowKey: 'regular:2', index: 2 }),
+    ])
+    await nextTick()
+    return {
+      root: h.view.get('[data-id="hilos-viewport-table"]').element,
+      projectSignal: (signal) => h.emit('projectSignal', signal),
+      async update(change) {
+        change()
+        await nextTick()
+      },
+      unmount: () => h.view.unmount(),
+    }
   })
 
   it('draws worker cells and agent details and keeps last rows under silence', async () => {

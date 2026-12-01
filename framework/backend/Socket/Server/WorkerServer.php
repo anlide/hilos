@@ -37,6 +37,7 @@ use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\Core\Daemon\LiveConnectionRoster;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
@@ -65,6 +66,7 @@ use Hilos\Core\Exception\Process\FailedToTerminateProcessException;
 use Hilos\Core\Exception\Process\FailedToWriteStdInException;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Process;
+use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\ReadyWork;
@@ -97,6 +99,7 @@ use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Status\Exception\StatusComponentDeclarationException;
 use Hilos\Utils\Helpers\ArgumentHelper;
+use Hilos\Utils\ClientReadFailureLog;
 use Hilos\Utils\Logger;
 use Hilos\ProtectedMode\ProtectedModeSourceBinding;
 use Random\RandomException;
@@ -106,6 +109,7 @@ use Hilos\Core\Daemon\CronFireTestDoor;
 use Hilos\Core\Daemon\AccountOperationProbeTestDoor;
 use Hilos\Core\Daemon\DaemonNodeReportTestDoor;
 use Hilos\Core\Daemon\TestOrmForgetDoor;
+use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestCronFireDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbeDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestCronScheduleDTO;
@@ -189,6 +193,9 @@ abstract class WorkerServer extends AbstractServer implements
      */
     private array $workers = [];
 
+    /** Only this master assigns launches and matches them to its local process slots. */
+    private int $launchesIssued = 0;
+
     private ?UploadMemoryDeliverySink $uploadMemoryPoolSink = null;
 
     /** Master-owned receiver for delivery window reports. */
@@ -206,6 +213,15 @@ abstract class WorkerServer extends AbstractServer implements
 
     /** @var array<int, int> Original registered worker index by exact connection identity */
     private array $registeredClients = [];
+
+    /** Last opening from the active signal, including database replacements received from a peer. */
+    private ?WorkerReHydrateAnnouncement $signalReHydrate = null;
+
+    /** Last opening from the local catch-up effect FIFO, which can advance while the active signal is suspended. */
+    private ?WorkerReHydrateAnnouncement $catchUpReHydrate = null;
+
+    /** @var array<int, WorkerClient> Registration of each exact process, retained until its slot is released. */
+    private array $processLinks = [];
 
     /** Live worker membership revision for the master's process roster. */
     private int $rosterRevision = 0;
@@ -938,8 +954,14 @@ abstract class WorkerServer extends AbstractServer implements
         if (!$this->preparingShutdown) {
             $this->lostWorkersAwaitingReplacement[$index] = true;
         }
-        $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS]->detachEventLoop();
-        unset($this->workers[$key]);
+        $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS];
+        $id = spl_object_id($process);
+        $link = $this->processLinks[$id] ?? null;
+        if ($link !== null && !isset($this->registeredClients[spl_object_id($link)])) {
+            $link->detachEventLoop();
+        }
+        $process->detachEventLoop();
+        unset($this->workers[$key], $this->processLinks[$id]);
         $this->availableIndices[] = $index;
         sort($this->availableIndices); // Keep sorted
         $this->rosterRevision++;
@@ -953,7 +975,7 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
-     * @return list<DaemonWorkerPicture> Live worker identities; RSS and agent lists are filled by the frame builder
+     * @return list<DaemonWorkerPicture> Live worker identities and declarations; the builder supplies RSS and agent lists
      * @throws InvalidFormatException When an internally tracked worker has invalid identity fields
      */
     public function liveWorkerPictures(): array
@@ -969,12 +991,14 @@ abstract class WorkerServer extends AbstractServer implements
             if ($status[Process::STATUS_RUNNING] !== true) {
                 continue;
             }
+            $busy = ($this->processLinks[spl_object_id($process)] ?? null)?->busy();
             $workers[] = new DaemonWorkerPicture(
                 $worker[WorkerConstants::FIELD_WORKER_INDEX],
                 $worker[WorkerConstants::FIELD_WORKER_TYPE],
                 $process->getPid(),
                 null,
                 [],
+                $busy === null ? null : new DaemonWorkerBusy($busy->agentId, $busy->what, $busy->untilEpochMs),
             );
         }
         usort($workers, static fn (DaemonWorkerPicture $left, DaemonWorkerPicture $right): int => $left->index <=> $right->index);
@@ -1091,6 +1115,11 @@ abstract class WorkerServer extends AbstractServer implements
         $this->processSweepWork?->close();
         $this->processSweepWork = null;
         $this->processLoop?->unregisterSignal(SIGCHLD);
+        foreach ($this->processLinks as $link) {
+            if (!isset($this->registeredClients[spl_object_id($link)])) {
+                $link->detachEventLoop();
+            }
+        }
         foreach ([$this->workers, $this->retiredWorkerProcesses] as $workers) {
             foreach ($workers as $worker) {
                 $worker[WorkerConstants::FIELD_WORKER_PROCESS]->detachEventLoop();
@@ -1199,12 +1228,30 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
+     * @param WorkerRegisterDTO $dto Slot and launch named by the registering connection
+     * @return bool Whether this master issued that launch for the current occupant, or has never launched a child
+     */
+    public function acceptsRegistration(WorkerRegisterDTO $dto): bool
+    {
+        if ($this->launchesIssued === 0) {
+            return true;
+        }
+        $key = $this->buildWorkerKey($dto->monopolistic, $dto->workerIndex);
+        return ($this->workers[$key][WorkerConstants::FIELD_WORKER_LAUNCH] ?? null) === $dto->launch;
+    }
+
+    /**
      * A completed registration releases worker waits as well as the initial minimums.
      *
      * @param WorkerClient $client Exact connection that completed registration
      */
     public function noteWorkerRegistered(WorkerClient $client): void
     {
+        $key = $this->buildWorkerKey($client->isMonopolistic(), $client->getWorkerIndex());
+        $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+        if ($process !== null) {
+            $this->processLinks[spl_object_id($process)] ??= $client;
+        }
         $this->registeredClients[spl_object_id($client)] = $client->getWorkerIndex();
         $this->registrationWork?->markReady();
         $this->noteWorkerCapacityChanged();
@@ -1213,10 +1260,128 @@ abstract class WorkerServer extends AbstractServer implements
         }
     }
 
+    /**
+     * Each path opens its snapshots in capture order. Every still-live socket in an earlier
+     * snapshot of that path is also in its next one, even if the earlier walk stopped before visiting it.
+     *
+     * @param int $round Number issued by the barrier owner
+     * @param string $frame Encoded announcement shared by physical delivery and late registration
+     * @param ?int $lastSlot Last transport slot of the original snapshot, null if empty
+     * @param bool $localCatchUp Whether the opening belongs to the local catch-up effect
+     */
+    public function rememberDbReHydrate(int $round, string $frame, ?int $lastSlot, bool $localCatchUp): void
+    {
+        $announcement = new WorkerReHydrateAnnouncement($round, $frame, $lastSlot);
+        if ($localCatchUp) {
+            $this->catchUpReHydrate = $announcement;
+        } else {
+            $this->signalReHydrate = $announcement;
+        }
+    }
+
+    /** @param WorkerClient $client Exact newly accepted connection, after its registration ACK is queued */
+    public function sendRegistrationDbReHydrate(WorkerClient $client): void
+    {
+        $latest = null;
+        foreach ([$this->signalReHydrate, $this->catchUpReHydrate] as $announcement) {
+            if ($announcement !== null && $this->isClientInSnapshot($client, $announcement->lastSlot)
+                && ($latest === null || $announcement->round > $latest->round)) {
+                $latest = $announcement;
+            }
+        }
+        if ($latest !== null) {
+            $client->sendDbReHydrate($latest->round, $latest->frame);
+        }
+    }
+
     /** @return array<int, int> Original registered worker indexes, without retaining another payload roster */
     public function registrationSnapshot(): array
     {
         return $this->registeredClients;
+    }
+
+    /** Publish the new worker picture and release starts waiting for a seat. */
+    public function noteWorkerBusyChanged(): void
+    {
+        ++$this->rosterRevision;
+        $this->noteWorkerCapacityChanged();
+    }
+
+    /**
+     * @param WorkerClient $client Link whose deadline the master observed
+     * @return bool Whether this process is now under a silence stop
+     * @throws FailedToGetStatusException When the child cannot be observed
+     * @throws FailedToTerminateProcessException When SIGTERM fails
+     */
+    public function replaceSilentWorker(WorkerClient $client): bool
+    {
+        $index = $client->getWorkerIndex();
+        $key = $this->buildWorkerKey($client->isMonopolistic(), $index);
+        $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+        if ($this->preparingShutdown || $this->queuesStopping || $process === null
+            || ($this->processLinks[spl_object_id($process)] ?? null) !== $client) {
+            return false;
+        }
+        $watch = $client->silenceWatch();
+        $now = $client->pulseNow();
+        $staleAt = $watch->staleAt();
+        if ($staleAt === null || $now < $staleAt) {
+            return false;
+        }
+        $status = $process->getStatus();
+        if (!$status[Process::STATUS_RUNNING]) {
+            return false;
+        }
+        $hosted = [];
+        foreach ($this->agentManager->getAgents() as $agentId => $agent) {
+            if ($agent->hasWorkerClient() && $agent->getWorkerClient() === $client) {
+                $hosted[] = $agentId;
+            }
+        }
+        $type = $this->workerTypeName($client->isMonopolistic());
+        $seconds = $now - $staleAt + MasterHeartbeat::STALE_SECONDS;
+        $busy = $client->busy();
+        $declaration = $busy === null ? 'no declaration' : "declared: {$busy->agentId} — {$busy->what}, until "
+            . date('H:i:s', intdiv($busy->untilEpochMs, TimeConstants::MS_PER_SECOND));
+        $lastOrder = $watch->lastOrder();
+        $incident = "Worker #{$index} [type={$type}] silent for {$seconds}s past its allowance ({$declaration}); hosting: "
+            . implode(', ', $hosted) . '; starts unanswered: ' . implode(', ', $client->unansweredStarts())
+            . ($lastOrder === null ? '' : "; silent since the master's order {$lastOrder}")
+            . '; SIGTERM, SIGKILL in 5s';
+        Logger::error(strtr($incident, ["\r" => '\r', "\n" => '\n']));
+        $process->stopFromStatus($status);
+        $watch->beginStop($client->pulseNow());
+        $this->noteWorkerCapacityChanged();
+        return true;
+    }
+
+    /**
+     * @param WorkerClient $client Exact connection condemned by the master, possibly already closed
+     * @throws FailedToGetStatusException When the child cannot be observed
+     * @throws FailedToTerminateProcessException When SIGKILL fails
+     */
+    public function killSilentWorker(WorkerClient $client): void
+    {
+        $key = $this->buildWorkerKey($client->isMonopolistic(), $client->getWorkerIndex());
+        $worker = $this->workers[$key] ?? null;
+        $process = $worker[WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+        if (!$client->killDue()) {
+            return;
+        }
+        if ($process === null || ($this->processLinks[spl_object_id($process)] ?? null) !== $client) {
+            $client->silenceWatch()->markKilled();
+            return;
+        }
+        $status = $process->getStatus();
+        if ($status[Process::STATUS_RUNNING]) {
+            $process->killFromStatus($status);
+        }
+        $client->silenceWatch()->markKilled();
+        if (!isset($this->registeredClients[spl_object_id($client)])) {
+            $this->retireWorker($key, $worker);
+        } elseif ($status[Process::STATUS_RUNNING]) {
+            $client->markShouldClose();
+        }
     }
 
     /** A real change in available seats releases one bounded FIFO probe of the waits. */
@@ -1553,6 +1718,17 @@ abstract class WorkerServer extends AbstractServer implements
 
         if ($client instanceof WorkerClient) {
             $client->discardUploadBuffers();
+            $key = $this->buildWorkerKey($client->isMonopolistic(), $client->getWorkerIndex());
+            $worker = $this->workers[$key] ?? null;
+            $process = $worker[WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+            if ($process !== null && ($this->processLinks[spl_object_id($process)] ?? null) === $client) {
+                $watch = $client->silenceWatch();
+                if ($process->hasExited() || (($watch->isStopping() || $client->processFailed) && $watch->killAt() === null)) {
+                    $this->retireWorker($key, $worker);
+                } elseif ($watch->killAt() !== null) {
+                    $this->watchClosedWorker($key, $worker, $client);
+                }
+            }
             $lifetime = $this->uploadWorkerLifetimes[spl_object_id($client)] ?? null;
             if ($lifetime !== null) {
                 $lifetime->queuesDiscarded = true;
@@ -1620,9 +1796,27 @@ abstract class WorkerServer extends AbstractServer implements
     private function bindWorkerProcess(string $key, array $worker): void
     {
         if ($this->processLoop !== null) {
-            $worker[WorkerConstants::FIELD_WORKER_PROCESS]->attachEventLoop($this->processLoop, function () use ($key, $worker): void {
+            $process = $worker[WorkerConstants::FIELD_WORKER_PROCESS];
+            $process->attachEventLoop($this->processLoop, function () use ($key, $worker): void {
                 $this->runWorkerProcess($key, $worker);
             });
+            $link = $this->processLinks[spl_object_id($process)] ?? null;
+            if ($link?->silenceWatch()->killAt() !== null && !isset($this->registeredClients[spl_object_id($link)])) {
+                $this->watchClosedWorker($key, $worker, $link);
+            }
+        }
+    }
+
+    /**
+     * @param string $key Pool slot
+     * @param array<string, Process|string|int> $worker Captured incarnation
+     * @param WorkerClient $link Closed socket whose child still owes a kill deadline
+     * @throws EventLoopException When the remaining grace cannot bind to the process loop
+     */
+    private function watchClosedWorker(string $key, array $worker, WorkerClient $link): void
+    {
+        if ($this->processLoop !== null) {
+            $link->watchStopAfterClose($this->processLoop, fn () => $this->runWorkerProcess($key, $worker));
         }
     }
 
@@ -1640,22 +1834,60 @@ abstract class WorkerServer extends AbstractServer implements
         }
         $type = $worker[WorkerConstants::FIELD_WORKER_TYPE];
         $index = $worker[WorkerConstants::FIELD_WORKER_INDEX];
+        $link = $this->processLinks[spl_object_id($process)] ?? null;
         try {
-            $this->tickWorkerProcess($process, $type, $index, $key);
+            if ($link !== null && !isset($this->registeredClients[spl_object_id($link)]) && $link->killDue()) {
+                $this->killSilentWorker($link);
+            } else {
+                $this->tickWorkerProcess($process, $type, $index, $key);
+            }
         } catch (
             FailedToClosePipeException | FailedToTerminateProcessException | FailedToGetStatusException
             | FailedToReadStdOutException | FailedToSetStdErrException | FailedToWriteStdInException
         ) {
-            $this->removeWorker($key, $type, $index);
-            // Keep a failed child alive in bookkeeping until its exit is observed. Losing its
-            // last reference here would run a synchronous destructor or abandon a future zombie.
-            $id = spl_object_id($process);
-            $this->retiredWorkerProcesses[$id] = $worker;
-            $this->bindRetiredWorkerProcess($id, $worker);
+            $process->detachEventLoop();
+            if ($link !== null && isset($this->registeredClients[spl_object_id($link)])) {
+                $link->endInputAfterProcessFailure();
+                if (!$link->shouldClose()) {
+                    return; // onClose releases this index after the last accepted IPC portion.
+                }
+                try {
+                    $this->dropClient($link);
+                } catch (Throwable $failure) {
+                    Logger::error("Failed to close {$type} worker #{$index}: " . $failure->getMessage());
+                    $this->reportContainedFailure(new ContainedFailure(
+                        MasterFailureUnit::CONNECTION, ClientReadFailureLog::connectionAddress($this->getServerName(), $link), $failure,
+                    ));
+                    if (isset($this->registeredClients[spl_object_id($link)])) {
+                        return; // Detach failed before close; the connection still owns the slot.
+                    }
+                }
+            }
+            if ($link?->silenceWatch()->killAt() !== null && !$link->killDue()) {
+                return; // The closed connection's timer still owns this process's grace.
+            }
+            if (($this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null) === $process) {
+                $this->retireWorker($key, $worker);
+            }
         }
         if (!isset($this->workers[$key])) {
             $this->processSweepWork?->markReady();
         }
+    }
+
+    /**
+     * Releases the slot while retaining the process handle until exit is observed.
+     *
+     * @param string $key Slot of this process
+     * @param array<string, Process|string|int> $worker Captured worker and its log identity
+     */
+    private function retireWorker(string $key, array $worker): void
+    {
+        $id = spl_object_id($worker[WorkerConstants::FIELD_WORKER_PROCESS]);
+        $this->removeWorker($key, $worker[WorkerConstants::FIELD_WORKER_TYPE], $worker[WorkerConstants::FIELD_WORKER_INDEX]);
+        $this->retiredWorkerProcesses[$id] = $worker;
+        $this->bindRetiredWorkerProcess($id, $worker);
+        $this->processSweepWork?->markReady();
     }
 
     /**
@@ -1726,7 +1958,11 @@ abstract class WorkerServer extends AbstractServer implements
         // Check if process is still running
         $status = $process->getStatus();
 
+        $link = $this->processLinks[spl_object_id($process)] ?? null;
         if (!$status[Process::STATUS_RUNNING]) {
+            if ($link?->silenceWatch()->killAt() !== null) {
+                $link->silenceWatch()->markKilled();
+            }
             foreach ($this->uploadWorkerLifetimes as $lifetime) {
                 if ($lifetime->process === $process) {
                     $lifetime->processExited = true;
@@ -1739,6 +1975,9 @@ abstract class WorkerServer extends AbstractServer implements
         $this->saveWorkerOutput($process, $type, $index);
 
         if (!$status[Process::STATUS_RUNNING] && !$process->isInFlight()) {
+            if ($link !== null && isset($this->registeredClients[spl_object_id($link)])) {
+                return; // EOF drains the final frames before onClose releases this index.
+            }
             // Worker died, remove from tracking
             Logger::info("Worker #{$index} stopped [type={$type}]");
             unset($this->firstStopProcesses[spl_object_id($process)]);
@@ -2014,15 +2253,8 @@ abstract class WorkerServer extends AbstractServer implements
         // Get next available index
         $workerIndex = $this->getNextWorkerIndex();
 
-        // Create process
-        $process = new Process(
-            self::PHP_BINARY,
-            array_merge([$this->workerScript], ArgumentHelper::buildWorkerArgs($workerIndex, $isMonopolistic)),
-            $this->workingDirectory,
-            [Process::DESCRIPTOR_PIPE, Process::PIPE_READ], // stdin
-            [Process::DESCRIPTOR_PIPE, Process::PIPE_WRITE], // stdout
-            [Process::DESCRIPTOR_PIPE, Process::PIPE_WRITE], // stderr
-        );
+        $launch = ++$this->launchesIssued;
+        $process = $this->createWorkerProcess($workerIndex, $isMonopolistic, $launch);
 
         // Store worker
         $key = $this->buildWorkerKey($isMonopolistic, $workerIndex);
@@ -2030,6 +2262,7 @@ abstract class WorkerServer extends AbstractServer implements
             WorkerConstants::FIELD_WORKER_PROCESS => $process,
             WorkerConstants::FIELD_WORKER_TYPE => $type,
             WorkerConstants::FIELD_WORKER_INDEX => $workerIndex,
+            WorkerConstants::FIELD_WORKER_LAUNCH => $launch,
         ];
         $this->recordWorkerStarted($workerIndex);
         $this->bindWorkerProcess($key, $this->workers[$key]);
@@ -2037,6 +2270,26 @@ abstract class WorkerServer extends AbstractServer implements
 
         // Log worker start
         Logger::info("Worker #{$workerIndex} started [type={$type}]");
+    }
+
+    /**
+     * @param int $workerIndex Reserved pool index
+     * @param bool $isMonopolistic Whether the child serves a single agent
+     * @param int $launch Number the child must present when registering
+     * @return Process Newly launched process
+     * @throws CouldNotStartException When the child could not be started
+     * @throws FailedToSetNonBlockingException When its pipes cannot be configured
+     */
+    protected function createWorkerProcess(int $workerIndex, bool $isMonopolistic, int $launch): Process
+    {
+        return new Process(
+            self::PHP_BINARY,
+            array_merge([$this->workerScript], ArgumentHelper::buildWorkerArgs($workerIndex, $isMonopolistic, $launch)),
+            $this->workingDirectory,
+            [Process::DESCRIPTOR_PIPE, Process::PIPE_READ],
+            [Process::DESCRIPTOR_PIPE, Process::PIPE_WRITE],
+            [Process::DESCRIPTOR_PIPE, Process::PIPE_WRITE],
+        );
     }
 
     /**
@@ -2111,6 +2364,9 @@ abstract class WorkerServer extends AbstractServer implements
             }
 
             $this->firstStopProcesses[spl_object_id($process)] = $process;
+            if (($this->processLinks[spl_object_id($process)] ?? null)?->silenceWatch()->isStopping()) {
+                continue;
+            }
             try {
                 $process->stop($this->shutdownTimeout); // Send SIGTERM with timeout
                 Logger::debug("Sent stop signal to {$type} worker #{$index}");
@@ -2356,7 +2612,12 @@ abstract class WorkerServer extends AbstractServer implements
             }
 
             $key = $this->buildWorkerKey($workerInfo->isMonopolistic, $workerInfo->workerIndex);
-            if (isset($this->workers[$key])) {
+            $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+            if ($process === null) {
+                continue;
+            }
+            $link = $this->processLinks[spl_object_id($process)] ?? null;
+            if (!$link?->silenceWatch()->isStopping()) {
                 $held[$key][] = $agentId;
             }
         }
@@ -2611,8 +2872,8 @@ abstract class WorkerServer extends AbstractServer implements
         }
 
         // No suitable worker: a monopolistic agent orders one and waits for it (HIL-998), and a
-        // regular agent waits for a regular worker already launched and not yet connected
-        // (HIL-1671), both keeping the temporary record - it is an agent somebody asked to run.
+        // regular agent waits for a launched worker to connect or become available,
+        // both keeping the temporary record - it is an agent somebody asked to run.
         // Anything else rolls the record back the way the two gates above do, so the refusal
         // leaves no agent behind that nobody was ever asked to run (HIL-999)
         if ($workerClient === null) {
@@ -2630,9 +2891,9 @@ abstract class WorkerServer extends AbstractServer implements
                 }
             } elseif ($requiresMonopolistic && $agentIndex !== null) {
                 Logger::error("Agent {$agentId} is monopolistic and indexed: the pool does not grow one worker per instance");
-            } elseif (!$requiresMonopolistic && $this->regularWorkerConnecting()) {
+            } elseif (!$requiresMonopolistic && $this->regularWorkerExpected()) {
                 $this->awaitWorkerFor($agentId, $agentType, $agentIndex, $placedByLeader, false, $placementId, $protectedModeReplay);
-                Logger::info("Regular pool: agent {$agentId} waits for a launched regular worker to connect");
+                Logger::info("Regular pool: agent {$agentId} waits for a regular worker to become available");
 
                 return;
             }
@@ -2693,53 +2954,45 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
-     * Whether a regular worker this master launched has not connected yet (HIL-1671).
+     * Whether a launched regular worker is connecting, busy, or awaiting replacement.
      *
-     * Asked of the process roster and the registrations, not of the configured minimum: a node
-     * whose regular worker is up and registered never asks, and a node with none launched has
-     * nothing on its way to wait for. A node on its way out waits for nothing it is about to kill.
+     * A declaration can take the last registered seat out of the pool. Its first fresh frame
+     * wakes the same queue as a new registration. Between losing the last process and the
+     * next pool sweep, the configured minimum can already promise a replacement.
      * Nothing is launched from here - the regular pool keeps its own minimum, maximum and
      * replacement of the dead in {@see ensureMinWorkers()}.
      *
-     * @return bool True when a regular worker process is running here without a registered link
+     * @return bool Whether the existing regular pool may give a waiting start a seat
      */
-    private function regularWorkerConnecting(): bool
+    private function regularWorkerExpected(): bool
     {
-        if ($this->preparingShutdown) {
+        if ($this->preparingShutdown || $this->queuesStopping) {
             return false;
         }
 
+        $departing = false;
         foreach ($this->workers as $worker) {
             if ($worker[WorkerConstants::FIELD_WORKER_TYPE] !== WorkerConstants::TYPE_REGULAR) {
                 continue;
             }
 
-            if (!$this->hasRegisteredRegularClient($worker[WorkerConstants::FIELD_WORKER_INDEX])) {
-                return true;
+            $process = $worker[WorkerConstants::FIELD_WORKER_PROCESS];
+            $link = $this->processLinks[spl_object_id($process)] ?? null;
+            if ($process->hasExited()) {
+                $departing = true;
+                continue;
             }
+            if ($link === null) {
+                return true; // Launched and still connecting.
+            }
+            if ($link->busy() !== null && !$link->isDeparting()) {
+                return true; // Temporarily unavailable until the worker sends its next frame.
+            }
+            $departing = true;
         }
 
-        return false;
-    }
-
-    /**
-     * @param int $workerIndex Index of a launched regular worker
-     * @return bool Whether a regular worker of that index has registered its link
-     */
-    private function hasRegisteredRegularClient(int $workerIndex): bool
-    {
-        foreach ($this->clients as $client) {
-            if (
-                $client instanceof WorkerClient
-                && $client->isRegistered()
-                && !$client->isMonopolistic()
-                && $client->getWorkerIndex() === $workerIndex
-            ) {
-                return true;
-            }
-        }
-
-        return false;
+        return ($departing || $this->lostWorkersAwaitingReplacement !== [])
+            && $this->minRegular > 0 && $this->maxRegular > 0;
     }
 
     /**
@@ -3424,18 +3677,12 @@ abstract class WorkerServer extends AbstractServer implements
 
         // Collect suitable worker candidates
         foreach ($this->clients as $client) {
-            if (!$client instanceof WorkerClient || !$client->isRegistered() || $client->shouldClose()) {
-                continue;
-            }
-
-            // Check if worker type matches requirement
-            if ($client->isMonopolistic() !== $requiresMonopolistic) {
+            if (!$client instanceof WorkerClient || !$this->availableForStart($client, $requiresMonopolistic)) {
                 continue;
             }
 
             $workerIndex = $client->getWorkerIndex();
-            $isMonopolistic = $client->isMonopolistic();
-            $agentCount = $this->agentManager->getAgentCountOnWorker($workerIndex, $isMonopolistic);
+            $agentCount = $this->agentManager->getAgentCountOnWorker($workerIndex, $requiresMonopolistic);
 
             // For monopolistic workers: must have exactly 0 agents
             // For regular workers: collect all (will select by load later)
@@ -3489,6 +3736,21 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
+     * @param WorkerClient $client Registered link to consider for the pool
+     * @param bool $monopolistic Type of worker requested
+     * @return bool Whether the link and its tracked child may accept a start without polling the child
+     */
+    private function availableForStart(WorkerClient $client, bool $monopolistic): bool
+    {
+        if (!$client->isRegistered() || $client->isMonopolistic() !== $monopolistic || $client->unavailableForStart()) {
+            return false;
+        }
+        $key = $this->buildWorkerKey($monopolistic, $client->getWorkerIndex());
+        $process = $this->workers[$key][WorkerConstants::FIELD_WORKER_PROCESS] ?? null;
+        return $process === null || (($this->processLinks[spl_object_id($process)] ?? null) === $client && !$process->hasExited());
+    }
+
+    /**
      * Counts the monopolistic workers {@see selectWorkerForAgent()} would offer a monopolistic agent now.
      *
      * The same pick, counted instead of chosen: registered, not closing, monopolistic and holding
@@ -3503,9 +3765,7 @@ abstract class WorkerServer extends AbstractServer implements
         foreach ($this->clients as $client) {
             if (
                 $client instanceof WorkerClient
-                && $client->isRegistered()
-                && !$client->shouldClose()
-                && $client->isMonopolistic()
+                && $this->availableForStart($client, true)
                 && $this->agentManager->getAgentCountOnWorker($client->getWorkerIndex(), true) === 0
             ) {
                 $free++;
@@ -3544,7 +3804,7 @@ abstract class WorkerServer extends AbstractServer implements
         $workerIndex = abs($workerId);
 
         foreach ($this->clients as $client) {
-            if (!$client instanceof WorkerClient) {
+            if (!$client instanceof WorkerClient || !$client->isRegistered()) {
                 continue;
             }
             if ($client->getWorkerIndex() === $workerIndex && $client->isMonopolistic() === $isMonopolistic) {

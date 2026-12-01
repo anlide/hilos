@@ -6,10 +6,9 @@ or before weighing such an option.
 
 ## Core Rule
 
-Long or blocking work in this framework lives in a monopolistic agent.
-
-Do not spawn a child process to carry your own PHP work out of an agent; put the
-work in a monopolistic agent, whose worker is its own.
+Keep the framework's own PHP work inside the agent. Any agent can declare a
+blocking step with `longOperation()`. Choose a monopolistic agent for long
+work so the step occupies only its own worker.
 
 A child process falls outside the framework, and it does so in three ways at
 once:
@@ -27,10 +26,10 @@ differently each time.
    ([../agent-system/monopolistic-agent.md](../agent-system/monopolistic-agent.md));
    the registration order is
    [../agent-system/adding-agent.md](../agent-system/adding-agent.md).
-2. Give it the work whole — not a slice per tick, the whole job.
-3. Let a tick take as long as the job takes: the worker belongs to this agent
-   alone and nobody waits behind it. `sleep()` stays forbidden — a long tick is
-   work, not waiting.
+2. Give the agent the whole job.
+3. Declare each blocking step with `longOperation()` and give it a duration
+   that covers the step. The worker belongs to this agent alone and nobody
+   waits behind it. `sleep()` stays forbidden inside the declaration.
 
 ## Preferred Shape
 
@@ -42,8 +41,7 @@ Another Device*). It is the sample for two reasons:
 
 - it is as small as such an agent gets: it talks to nobody, writes no runtime
   state and sends no signal;
-- it shows the privilege the shape was chosen for: a copy of any size is made in
-  one tick, deliberately not cut into slices, because the worker is its own.
+- it copies a rotated log in one tick, declaring the copy in its own worker.
 
 ## What the rule cuts by
 
@@ -62,20 +60,22 @@ The rule cuts by **whose work it is**, not by the word `Process`.
 
 Both live in the tree; the rule names both so that neither reads as a violation:
 
-1. **Spawned and polled from the tick.** The monopolistic agent starts the
-   binary and polls it on later ticks; the tick itself does not block.
+1. **Spawned and polled from the tick.** The agent starts the binary and
+   returns. Each later tick checks the child and returns promptly, so the worker
+   can serve other agents between checks.
    `BackupAgent::spawnShipStep()` starts the transfer, `pollShipping()` and
    `tickShipping()` follow it to its exit or its timeout.
-2. **Run to completion under a ceiling.** The agent starts the binary and blocks
-   until it exits, is killed or overruns its timeout. Only when an operator asked
-   for the work by an explicit command and is owed an answer now:
+2. **Run to completion under a declaration.** When an operator requests an
+   immediate answer, start the binary and wait for its exit inside
+   `longOperation()`. Declare the timeout of this invocation. In
    `BackupAgent::handleShipCommand()` → `shipStepNow()` → `runToCompletion()`,
-   the ceiling read from `BACKUP_SHIP_TIMEOUT`.
+   each transfer uses the ceiling from `BACKUP_SHIP_TIMEOUT`. Polling the running
+   child waits for its exit or timeout. The declaration gives no permission to
+   sleep to delay the next job.
 
-The condition both shapes share is the one that makes the second no
-contradiction of the first: the worker of a monopolistic agent is its own, and
-no client waits behind it — the same privilege the log carrier uses to spend a
-whole tick on one copy. In an ordinary worker both shapes are forbidden.
+Either shape is allowed in an ordinary worker. Any blocking step in either
+shape requires a [declaration](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker)
+and stops every agent in that worker for its duration.
 
 ## Anti-Patterns
 

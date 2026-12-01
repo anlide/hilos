@@ -39,10 +39,13 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydrateMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
+use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Unit\Cluster\Peer\ProtectedModePeerFixture;
 use Hilos\Utils\Logger;
@@ -51,6 +54,9 @@ use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
+use Socket;
+
+require_once __DIR__ . '/WorkerManagerDbReHydrateAckTest.php';
 
 /**
  * The barrier the daemon holds over a database swap (HIL-436, HIL-694).
@@ -347,37 +353,52 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
     public function testASupersededContinuationMayOpenAnotherRoundBeforeTheOldDispatchReturns(): void
     {
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
-        $verdicts = [];
-        $daemon->catchUpProtectedModeDatabase(function (ReHydrateVerdict $verdict) use ($daemon, &$verdicts): void {
-            $verdicts[] = $verdict;
-            $daemon->catchUpProtectedModeDatabase(static function (ReHydrateVerdict $next) use (&$verdicts): void {
-                $verdicts[] = $next;
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            $verdicts = [];
+            $daemon->catchUpProtectedModeDatabase(function (ReHydrateVerdict $verdict) use ($daemon, $late, $peer, &$verdicts): void {
+                $verdicts[] = $verdict;
+                $this->registerWorker($late, $peer, 2);
+                $late->write();
+                self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n"
+                    . (new WorkerDbReHydrateMessageDTO(self::INITIATOR, $daemon->currentRound()))->toJson() . "\n", socket_read($peer, 4096));
+                $daemon->catchUpProtectedModeDatabase(static function (ReHydrateVerdict $next) use (&$verdicts): void {
+                    $verdicts[] = $next;
+                });
             });
-        });
-        $first = $daemon->currentRound();
-        $daemon->announce(self::INITIATOR);
-        while ($daemon->hasDispatchWork()) {
-            $daemon->drainAnnouncements();
+            $first = $daemon->currentRound();
+            $daemon->announce(self::INITIATOR);
+            while ($daemon->hasDispatchWork()) {
+                $daemon->drainAnnouncements();
+            }
+            $last = $daemon->currentRound();
+            self::assertGreaterThan($first + 1, $last);
+            self::assertCount(1, $verdicts);
+            self::assertFalse($verdicts[0]->complete);
+            self::assertSame(["round #{$first}: superseded by a newer re-hydrate announcement"], $verdicts[0]->problems);
+            self::assertFalse($daemon->singleVerdict()->complete, 'The intervening ordinary round gets its own refusal');
+            $daemon->tickBarrier();
+            $deadline = $daemon->barrierTimer()->getDeadline();
+            $daemon->workerAnswers(1, true, round: $first);
+            $daemon->barrierOwner()->completeReHydrateDispatch($first + 1);
+            $daemon->tickBarrier();
+            self::assertSame($deadline, $daemon->barrierTimer()->getDeadline());
+            $late->write();
+            self::assertSame((new WorkerDbReHydrateMessageDTO(null, $last))->toJson() . "\n", socket_read($peer, 4096));
+            $daemon->workerAnswers(1, true);
+            $daemon->tickBarrier();
+            self::assertCount(1, $verdicts, 'Registration preceded the final snapshot, so the final round waits for it');
+            $daemon->workerAnswers(2, true);
+            $daemon->tickBarrier();
+            self::assertCount(2, $verdicts);
+            self::assertTrue($verdicts[1]->complete);
+            self::assertCount(1, $daemon->workerServer->verdicts);
+            self::assertNull($daemon->barrierTimer()->getDeadline());
+            self::assertFalse($daemon->barrierLoop()->hasReadyWork());
+        } finally {
+            $late->close();
+            socket_close($peer);
         }
-        $last = $daemon->currentRound();
-        self::assertGreaterThan($first + 1, $last);
-        self::assertCount(1, $verdicts);
-        self::assertFalse($verdicts[0]->complete);
-        self::assertSame(["round #{$first}: superseded by a newer re-hydrate announcement"], $verdicts[0]->problems);
-        self::assertFalse($daemon->singleVerdict()->complete, 'The intervening ordinary round gets its own refusal');
-        $daemon->tickBarrier();
-        $deadline = $daemon->barrierTimer()->getDeadline();
-        $daemon->workerAnswers(1, true, round: $first);
-        $daemon->barrierOwner()->completeReHydrateDispatch($first + 1);
-        $daemon->tickBarrier();
-        self::assertSame($deadline, $daemon->barrierTimer()->getDeadline());
-        $daemon->workerAnswers(1, true);
-        $daemon->tickBarrier();
-        self::assertCount(2, $verdicts);
-        self::assertTrue($verdicts[1]->complete);
-        self::assertCount(1, $daemon->workerServer->verdicts);
-        self::assertNull($daemon->barrierTimer()->getDeadline());
-        self::assertFalse($daemon->barrierLoop()->hasReadyWork());
     }
 
     public function testAnOldOwnerBindingCannotRemoveItsReplacementOrWakeForDuplicateFacts(): void
@@ -457,6 +478,8 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             }
             self::assertSame([], $clients[129]->announcedRounds(), 'Closed original worker does not receive the old announcement');
             self::assertSame([$round], $clients[130]->announcedRounds(), 'The original unregistered connection still receives the frame');
+            self::assertNull($clients[129]->silenceWatch()->lastOrder());
+            self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $clients[130]->silenceWatch()->lastOrder());
             $currentClients = $daemon->workerServer->getClients();
             self::assertSame([], $currentClients[131]->announcedRounds(), 'A replacement with the same index is outside the original cohort');
             self::assertSame([], $this->protectedModePeerFrames($later), 'A late neighbor or replacement receives no old fanout');
@@ -521,6 +544,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         } catch (RuntimeException $caught) {
             self::assertSame($failure, $caught);
         }
+        self::assertNull($client->silenceWatch()->lastOrder());
         self::assertSame([], $daemon->workerServer->announcedRounds());
         $daemon->tickBarrier(PHP_FLOAT_MAX);
         self::assertFalse($daemon->singleVerdict()->complete);
@@ -783,17 +807,432 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
 
     public function testAWorkerThatNeverRegisteredIsNotWaitedFor(): void
     {
-        // It has no index to answer under, and by the time it finishes registering it is opening
-        // the database that is already in place - so counting it would only spend the deadline.
+        // This connection had no registered index when the round captured its participants.
         putenv(EnvConstants::HILOS_DB_REHYDRATE_TIMEOUT->name . '=0');
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
         $daemon->addUnregisteredWorker(2);
         $daemon->announce(self::INITIATOR);
+        self::assertSame([], $daemon->workerServer->getClients()[1]->announcedRounds());
 
         $daemon->workerAnswers(1, ok: true);
         $daemon->tickBarrier();
 
         $this->assertTrue($daemon->singleVerdict()->complete);
+    }
+
+    /** @param bool $beforeVisit Whether the original connection registers before its physical delivery visit */
+    #[DataProvider('registrationTimes')]
+    public function testLateRegistrationGetsOneAnnouncementAndCannotAnswerForAnOriginalParticipant(bool $beforeVisit): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(...range(1, 65));
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            $daemon->announce(self::INITIATOR);
+            $round = $daemon->currentRound();
+            self::assertTrue($daemon->hasDispatchWork());
+            if (!$beforeVisit) {
+                while ($daemon->hasDispatchWork()) {
+                    $daemon->drainAnnouncements();
+                }
+            }
+            self::assertFalse($late->hasPendingWrite());
+            self::assertNull($late->silenceWatch()->lastOrder());
+            $this->registerWorker($late, $peer, 66);
+            while ($daemon->hasDispatchWork()) {
+                $daemon->drainAnnouncements();
+            }
+            $late->write();
+            self::assertSame((new WorkerRegisteredDTO(66, false))->toJson() . "\n"
+                . (new WorkerDbReHydrateMessageDTO(self::INITIATOR, $round))->toJson() . "\n", socket_read($peer, 4096));
+            self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $late->silenceWatch()->lastOrder());
+
+            socket_write($peer, (new WorkerDbReHydratedDTO($round, false, 'late reader'))->toJson() . "\n");
+            $late->read();
+            foreach (range(1, 64) as $index) {
+                $daemon->workerAnswers($index, true);
+            }
+            $daemon->tickBarrier();
+            self::assertSame([], $daemon->workerServer->verdicts);
+            $daemon->workerAnswers(65, true);
+            $daemon->tickBarrier();
+            self::assertTrue($daemon->singleVerdict()->complete);
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Registration on either side of the same captured socket's delivery visit */
+    public static function registrationTimes(): iterable
+    {
+        yield 'before delivery' => [true];
+        yield 'after delivery' => [false];
+    }
+
+    /** @param bool $beforeOpen Whether registration falls between the second snapshot and its opening */
+    #[DataProvider('registrationAroundOpening')]
+    public function testRegistrationQueuesOnlyTheAnnouncementCurrentAtAcceptance(bool $beforeOpen): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            $daemon->announce('first');
+            $first = $daemon->currentRound();
+            $delivery = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+                $daemon, $daemon->workerServer, null, new DbReHydrateSignalData('second'),
+                new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+            );
+            $delivery->rewind();
+            [$outside, $outsidePeer] = $this->connectWorker($daemon);
+            try {
+                if ($beforeOpen) {
+                    $this->registerWorker($late, $peer, 2);
+                }
+                $delivery->next();
+                $second = $daemon->currentRound();
+                self::assertGreaterThan($first, $second);
+                self::assertSame(["round #{$first}: superseded by a newer re-hydrate announcement"], $daemon->singleVerdict()->problems);
+                if (!$beforeOpen) {
+                    $this->registerWorker($late, $peer, 2);
+                }
+                self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $late->silenceWatch()->lastOrder());
+                $this->registerWorker($outside, $outsidePeer, 3);
+                while ($delivery->valid()) {
+                    $delivery->next();
+                }
+
+                $late->write();
+                $expected = (new WorkerRegisteredDTO(2, false))->toJson() . "\n";
+                if ($beforeOpen) {
+                    $expected .= (new WorkerDbReHydrateMessageDTO('first', $first))->toJson() . "\n";
+                }
+                $expected .= (new WorkerDbReHydrateMessageDTO('second', $second))->toJson() . "\n";
+                self::assertSame($expected, socket_read($peer, 4096));
+                $outside->write();
+                self::assertSame((new WorkerRegisteredDTO(3, false))->toJson() . "\n", socket_read($outsidePeer, 4096));
+                self::assertNull($outside->silenceWatch()->lastOrder());
+                $daemon->workerAnswers(1, true);
+                $daemon->tickBarrier();
+                self::assertTrue($daemon->workerServer->verdicts[1]->complete, 'Neither registration was in the captured barrier');
+            } finally {
+                $outside->close();
+                socket_close($outsidePeer);
+            }
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Registration after the snapshot on either side of the opening */
+    public static function registrationAroundOpening(): iterable
+    {
+        yield 'before opening' => [true];
+        yield 'after opening' => [false];
+    }
+
+    /** @param bool $finishCatchUp Whether the wider catch-up finishes before the narrower announcement opens */
+    #[DataProvider('overlappingCatchUpOutcomes')]
+    public function testRegistrationGetsTheLastOpenedRoundWhoseSnapshotIncludedItsSocket(bool $finishCatchUp): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        // Keep the catch-up's first portion short of its physical visit to the new connection.
+        foreach (range(4, 68) as $index) {
+            $daemon->addUnregisteredWorker($index);
+        }
+        $workers = [];
+        foreach ([1, 2, 3] as $index) {
+            $workers[WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . $index] = [WorkerConstants::FIELD_WORKER_LAUNCH => $index];
+        }
+        new ReflectionProperty(WorkerServer::class, 'workers')->setValue($daemon->workerServer, $workers);
+        new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($daemon->workerServer, 3);
+
+        $links = [];
+        try {
+            $links[1] = $this->connectWorker($daemon);
+            $ordinary = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+                $daemon, $daemon->workerServer, null, new DbReHydrateSignalData(self::INITIATOR),
+                new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+            );
+            $ordinary->rewind();
+            $links[2] = $this->connectWorker($daemon);
+            $outcomes = [];
+            $daemon->catchUpProtectedModeDatabase(static function (ReHydrateVerdict $verdict) use (&$outcomes): void {
+                $outcomes[] = $verdict->complete;
+            });
+            $catchUpRound = $daemon->currentRound();
+            self::assertGreaterThan(0, $catchUpRound);
+            self::assertTrue($daemon->hasDispatchWork());
+            if ($finishCatchUp) {
+                while ($daemon->hasDispatchWork()) {
+                    $daemon->drainAnnouncements();
+                }
+                $daemon->tickBarrier();
+                self::assertSame([true], $outcomes);
+            }
+
+            $ordinary->next();
+            $ordinaryRound = $daemon->currentRound();
+            self::assertGreaterThan($catchUpRound, $ordinaryRound);
+            self::assertSame([$finishCatchUp], $outcomes);
+            $links[3] = $this->connectWorker($daemon);
+            foreach ($links as $index => [$client, $peer]) {
+                $this->registerWorker($client, $peer, $index, launch: $index);
+            }
+            while ($ordinary->valid()) {
+                $ordinary->next();
+            }
+            while ($daemon->hasDispatchWork()) {
+                $daemon->drainAnnouncements();
+            }
+
+            $announcements = [
+                1 => (new WorkerDbReHydrateMessageDTO(self::INITIATOR, $ordinaryRound))->toJson() . "\n",
+                2 => (new WorkerDbReHydrateMessageDTO(null, $catchUpRound))->toJson() . "\n",
+                3 => '',
+            ];
+            foreach ($links as $index => [$client, $peer]) {
+                $client->write();
+                self::assertSame((new WorkerRegisteredDTO($index, false))->toJson() . "\n" . $announcements[$index], socket_read($peer, 4096));
+            }
+        } finally {
+            foreach ($links as [$client, $peer]) {
+                $client->close();
+                socket_close($peer);
+            }
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Outcomes of the wider snapshot's walk */
+    public static function overlappingCatchUpOutcomes(): iterable
+    {
+        yield 'closed catch-up' => [true];
+        yield 'superseded before the new socket was visited' => [false];
+    }
+
+    public function testAConnectionClosedBeforeInclusionCannotAcquireAWait(): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(...range(1, 65));
+        [$original, $peer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($original, $peer, 66);
+            $daemon->announce(self::INITIATOR);
+            self::assertTrue($daemon->hasDispatchWork());
+            $original->close();
+            while ($daemon->hasDispatchWork()) {
+                $daemon->drainAnnouncements();
+            }
+            foreach (range(1, 65) as $index) {
+                $daemon->workerAnswers($index, true);
+            }
+            $daemon->tickBarrier();
+            self::assertTrue($daemon->singleVerdict()->complete);
+        } finally {
+            $original->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param bool $previous Whether this socket witnessed an earlier complete dispatch */
+    #[DataProvider('priorAnnouncements')]
+    public function testRegistrationAfterAnInterruptedDispatchGetsItsAnnouncement(bool $previous): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            if ($previous) {
+                $daemon->announce('previous');
+                $daemon->workerAnswers(1, true);
+                $daemon->tickBarrier();
+            }
+            $early = $daemon->workerServer->getClients()[0];
+            $early->sendFailure = new RuntimeException('early send failed');
+            try {
+                $daemon->announce(self::INITIATOR);
+                self::fail('Dispatch should propagate the early failure');
+            } catch (RuntimeException $caught) {
+                self::assertSame($early->sendFailure, $caught);
+            }
+            $round = $daemon->currentRound();
+            $daemon->tickBarrier(PHP_FLOAT_MAX);
+            $verdict = $daemon->workerServer->verdicts[array_key_last($daemon->workerServer->verdicts)];
+            self::assertSame(['daemon: timeout', 'worker #1: timeout'], $verdict->problems);
+            self::assertFalse($verdict->complete);
+            self::assertSame(0, $daemon->currentRound());
+
+            $this->registerWorker($late, $peer, 2);
+            $late->write();
+            self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n"
+                . (new WorkerDbReHydrateMessageDTO(self::INITIATOR, $round))->toJson() . "\n", socket_read($peer, 4096));
+            self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $late->silenceWatch()->lastOrder());
+            self::assertSame($previous ? 1 : 0, count($early->announcedRounds()));
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Whether the original socket was visited before the interrupted dispatch */
+    public static function priorAnnouncements(): iterable
+    {
+        yield 'first announcement' => [false];
+        yield 'superseding an earlier delivery' => [true];
+    }
+
+    /**
+     * @param bool $bothRegistered Whether both links already held the index at capture
+     * @param bool $otherOk Whether the extra physical recipient can re-read
+     * @param bool $timeout Whether the included link stays silent
+     */
+    #[DataProvider('sameIndexReaders')]
+    public function testOnlyTheIncludedLinkCanAnswerForItsWorkerLabel(bool $bothRegistered, bool $otherOk, bool $timeout): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        [$original, $firstPeer] = $this->connectWorker($daemon);
+        [$other, $secondPeer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($original, $firstPeer, 1);
+            if ($bothRegistered) {
+                $this->registerWorker($other, $secondPeer, 1);
+            }
+            $daemon->announce(self::INITIATOR);
+            if (!$bothRegistered) {
+                $this->registerWorker($other, $secondPeer, 1);
+            }
+
+            $this->answerDeliveredAnnouncement($other, $secondPeer, $otherOk);
+            $daemon->tickBarrier();
+            self::assertSame([], $daemon->workerServer->verdicts, 'The other reader cannot answer for the included link');
+            $daemon->workerServer->dropClient($other);
+            $daemon->tickBarrier();
+            self::assertSame([], $daemon->workerServer->verdicts, 'The same reader cannot release the included link on departure');
+            if ($timeout) {
+                $daemon->tickBarrier(PHP_FLOAT_MAX);
+                self::assertSame(['worker #1: timeout'], $daemon->singleVerdict()->problems);
+            } else {
+                $this->answerDeliveredAnnouncement($original, $firstPeer, !$otherOk);
+                $daemon->tickBarrier();
+                self::assertSame(!$otherOk, $daemon->singleVerdict()->complete);
+                self::assertSame($otherOk ? ['worker #1: read failed: read refused'] : [], $daemon->singleVerdict()->problems);
+            }
+        } finally {
+            $other->close();
+            $original->close();
+            socket_close($firstPeer);
+            socket_close($secondPeer);
+        }
+    }
+
+    /** @return iterable<string, array{bool, bool, bool}> Delivery and outcome of the reader sharing the included worker's label */
+    public static function sameIndexReaders(): iterable
+    {
+        yield 'late reader succeeded' => [false, true, false];
+        yield 'late reader failed' => [false, false, false];
+        yield 'second registered reader succeeded' => [true, true, false];
+        yield 'second registered reader failed' => [true, false, false];
+        yield 'only the extra reader answered' => [false, true, true];
+    }
+
+    /**
+     * @param WorkerClient $client Registered end on the master
+     * @param Socket $peer Worker end carrying the actual announcement and its answer
+     * @param bool $ok Whether the worker can re-read its collections
+     */
+    private function answerDeliveredAnnouncement(WorkerClient $client, Socket $peer, bool $ok): void
+    {
+        $client->write();
+        $lines = explode("\n", socket_read($peer, 4096));
+        self::assertCount(3, $lines, 'Registration ACK and a single announcement, both newline terminated');
+        self::assertSame((new WorkerRegisteredDTO(1, false))->toJson(), $lines[0]);
+        $announcement = WorkerDTO::factoryWorkerDTO($lines[1]);
+        self::assertInstanceOf(WorkerDbReHydrateMessageDTO::class, $announcement);
+        $db = Hilos::$db;
+        $router = Hilos::$sr;
+        try {
+            Hilos::$db = new WorkerManagerDbReHydrateAckTestDbContext($ok ? null : new DatabaseException('read refused'));
+            $worker = new WorkerManagerDbReHydrateAckTestManager();
+            $worker->handleDaemonMessage($announcement);
+            $answer = $worker->singleAnswer();
+            self::assertSame($ok, $answer->ok);
+            socket_write($peer, $answer->toJson() . "\n");
+        } finally {
+            Hilos::$db = $db;
+            Hilos::$sr = $router;
+        }
+        $client->read();
+    }
+
+    public function testRegistrationAfterTwoCompletedRoundsReceivesOnlyTheLatestDatabaseReplacement(): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            foreach (['first', 'second'] as $initiator) {
+                $daemon->announce($initiator);
+                $round = $daemon->currentRound();
+                $daemon->tickBarrier();
+                self::assertSame(0, $daemon->currentRound());
+            }
+            self::assertFalse($late->hasPendingWrite());
+            self::assertNull($late->silenceWatch()->lastOrder());
+            $this->registerWorker($late, $peer, 2);
+            $late->write();
+            self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n"
+                . (new WorkerDbReHydrateMessageDTO('second', $round))->toJson() . "\n", socket_read($peer, 4096));
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param bool $refused Whether the original connection presents a stale launch before it leaves */
+    #[DataProvider('unacceptedConnections')]
+    public function testAnUnacceptedConnectionCannotPassItsPendingAnnouncementToAReplacement(bool $refused): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        [$original, $peer] = $this->connectWorker($daemon);
+        try {
+            $daemon->announce(self::INITIATOR);
+            if ($refused) {
+                new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($daemon->workerServer, 2);
+                new ReflectionProperty(WorkerServer::class, 'workers')->setValue($daemon->workerServer, [
+                    WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . '2' => [WorkerConstants::FIELD_WORKER_LAUNCH => 2],
+                ]);
+                $this->registerWorker($original, $peer, 2, launch: 1);
+            } else {
+                socket_shutdown($peer, 1);
+                $original->read();
+            }
+            self::assertTrue($original->shouldClose());
+            self::assertFalse($original->isRegistered());
+            self::assertFalse($original->hasPendingWrite());
+            self::assertNull($original->silenceWatch()->lastOrder());
+            $daemon->workerServer->dropClient($original);
+        } finally {
+            $original->close();
+            socket_close($peer);
+        }
+
+        [$replacement, $peer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($replacement, $peer, 2, launch: 2);
+            $replacement->write();
+            self::assertSame((new WorkerRegisteredDTO(2, false))->toJson() . "\n", socket_read($peer, 4096));
+            self::assertNull($replacement->silenceWatch()->lastOrder());
+            $daemon->workerAnswers(1, true);
+            $daemon->tickBarrier();
+            self::assertTrue($daemon->singleVerdict()->complete);
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Departure before acceptance */
+    public static function unacceptedConnections(): iterable
+    {
+        yield 'stale launch' => [true];
+        yield 'EOF' => [false];
     }
 
     public function testAWorkerThatLeftMidRoundIsTakenOffTheCountRatherThanWaitedFor(): void
@@ -981,6 +1420,32 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             'The workers re-read for a swap made elsewhere as well; no agent here is waiting for it',
         );
     }
+
+    /**
+     * @param DaemonManagerDbReHydrateBarrierTestManager $daemon Daemon capturing this connection in its worker cohort
+     * @return array{WorkerClient, Socket} Unregistered worker link and its peer
+     */
+    private function connectWorker(DaemonManagerDbReHydrateBarrierTestManager $daemon): array
+    {
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        $client = new WorkerClient($pair[0], $daemon->barrierOwner(), $daemon->workerServer);
+        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($daemon->workerServer, $client);
+        return [$client, $pair[1]];
+    }
+
+    /**
+     * @param WorkerClient $client Link receiving the registration
+     * @param Socket $peer Worker end of that link
+     * @param int $index Worker index to register
+     * @param int $launch Launch presented by the worker
+     */
+    private function registerWorker(WorkerClient $client, Socket $peer, int $index, int $launch = 1): void
+    {
+        socket_write($peer, (new WorkerRegisterDTO($index, false, $launch))->toJson() . "\n");
+        $client->read();
+    }
 }
 
 /**
@@ -1121,10 +1586,15 @@ final class DaemonManagerDbReHydrateBarrierTestManager extends DaemonManager
      */
     public function workerAnswers(int $workerIndex, bool $ok, ?string $error = null, ?int $round = null): void
     {
-        $this->agentManagerDaemon->handleWorkerDbReHydrated(
-            $workerIndex,
-            new WorkerDbReHydratedDTO($round ?? $this->currentRound(), $ok, $error),
-        );
+        foreach ($this->workerServer->getClients() as $worker) {
+            if ($worker->isRegistered() && $worker->getWorkerIndex() === $workerIndex) {
+                $this->agentManagerDaemon->handleWorkerDbReHydrated(
+                    $worker, new WorkerDbReHydratedDTO($round ?? $this->currentRound(), $ok, $error),
+                );
+                return;
+            }
+        }
+        throw new RuntimeException("No registered worker #{$workerIndex} can answer");
     }
 
     /**

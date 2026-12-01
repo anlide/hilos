@@ -18,6 +18,7 @@ use Hilos\Hilos;
 use Hilos\Log\DTO\LogsFollowStartSignalData;
 use Hilos\Log\DTO\LogsFollowStopSignalData;
 use Hilos\Log\DTO\LogsLinesAppendedSignalData;
+use Hilos\Log\LogFollowWatcher;
 use Hilos\Log\LogStoreAgent;
 use Hilos\Pages\Logs\DTO\LogsReadLinesReplyDTO;
 use Hilos\Runtime\RtRowReader;
@@ -28,6 +29,7 @@ use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Tests the owner's half of following a live log file (HIL-389).
@@ -396,6 +398,62 @@ final class LogStoreAgentFollowTest extends TestCase
         );
     }
 
+    public function testTicksShareAFilteredMegabyteAcrossViewersAndResumeAfterAViewerIsReplaced(): void
+    {
+        $this->write('');
+        $agent = new LogStoreAgent();
+        $viewers = [];
+        for ($i = 0; $i < 10; ++$i) {
+            $key = 'tab-' . $i;
+            $viewers[] = $key;
+            $this->connect($key);
+            $this->startFollow($agent, $key, $key, Logger::LEVEL_ERROR);
+            $this->acked($key, $key);
+        }
+        $later = microtime(true) + 3600;
+        foreach (['lastLiveScanAt', 'lastFullScanAt', 'lastPushAt'] as $clock) {
+            new ReflectionProperty(LogStoreAgent::class, $clock)->setValue($agent, $later);
+        }
+        $clock = new ReflectionProperty(LogStoreAgent::class, 'lastFollowPushAt');
+        $followers = new ReflectionProperty(LogStoreAgent::class, 'followers');
+        $firstLine = str_pad('[2026-08-01T00:00:01.000Z] routine', 127, '.') . "\n";
+        $this->append(str_repeat($firstLine, 8192));
+        $agent->onTick();
+        $clock->setValue($agent, $later);
+        $offsets = static fn (): array => array_map(static fn (LogFollowWatcher $watcher): int => $watcher->offset(), $followers->getValue($agent));
+        self::assertSame([1048576, 1048576, ...array_fill(0, 8, 0)], array_values($offsets()));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $agent->onSignalAgent(new AgentSignalData(new LogsFollowStopSignalData('', 'tab-2')), 'agent', HilosSignalConstants::LOGS_AGENT_FOLLOW_STOP);
+        self::assertTrue($this->frame('tab-2')->stopped);
+        $this->startFollow($agent, 'tab-2', 'rejoined', Logger::LEVEL_ERROR);
+        $this->acked('rejoined', 'tab-2');
+        $agent->onTick();
+        self::assertSame(1048576, $offsets()['tab-3']);
+        self::assertSame(0, $offsets()['tab-5']);
+        for ($i = 0; $i < 3; ++$i) {
+            $agent->onTick();
+        }
+        self::assertSame(array_fill(0, 10, 1048576), array_values($offsets()));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $this->append("[2026-08-01T00:00:02.000Z] ERROR: next round\n");
+        $agent->onTick();
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $clock->setValue($agent, 0.0);
+        $deliveryOrder = ['tab-0', 'tab-1', ...array_slice($viewers, 3), 'tab-2'];
+        foreach (array_chunk($deliveryOrder, 2) as $portion) {
+            $agent->onTick();
+            $clock->setValue($agent, $later);
+            foreach ($portion as $key) {
+                $frame = $this->frame($key);
+                self::assertSame($key === 'tab-2' ? 'rejoined' : $key, $frame->followId);
+                self::assertSame(['next round'], array_column($frame->lines, LogsReadLinesReplyDTO::text));
+            }
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        }
+    }
+
     /**
      * Starts a follow of the fixture file as the viewer page hands it over.
      *
@@ -407,22 +465,32 @@ final class LogStoreAgentFollowTest extends TestCase
     private function following(?string $level = null, string $stream = self::STREAM, bool $hideText = false): LogStoreAgent
     {
         $agent = new LogStoreAgent();
+        $this->startFollow($agent, self::ACCEPT_KEY, self::REQUEST_ID, $level, $stream, $hideText);
+        return $agent;
+    }
+
+    private function startFollow(
+        LogStoreAgent $agent,
+        string $key,
+        string $requestId,
+        ?string $level,
+        string $stream = self::STREAM,
+        bool $hideText = false,
+    ): void {
         $agent->onSignalAgent(
             new AgentSignalData(new LogsFollowStartSignalData(
                 nodeId: '',
                 stream: $stream,
                 level: $level,
                 substring: null,
-                acceptKey: self::ACCEPT_KEY,
+                acceptKey: $key,
                 action: HilosSignalConstants::LOGS_FOLLOW_START,
-                requestId: self::REQUEST_ID,
+                requestId: $requestId,
                 hideText: $hideText,
             )),
             'agent',
             HilosSignalConstants::LOGS_AGENT_FOLLOW_START,
         );
-
-        return $agent;
     }
 
     /**

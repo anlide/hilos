@@ -17,6 +17,7 @@ use Hilos\Core\Agent\Daemon\WorkerInfo;
 use Hilos\Core\Daemon\DaemonProcessRosterBuilder;
 use Hilos\Core\Daemon\ProcessMetricsReader;
 use Hilos\DaemonSection\DaemonAgentPicture;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\DaemonSection\DaemonRestartingAgent;
 use Hilos\Hilos;
@@ -46,7 +47,11 @@ final class DaemonProcessRosterBuilderTest extends TestCase
     public function testThousandsOfAgentsRequireMultiplePassesAndSortPerWorker(): void
     {
         $server = new ProcessRosterTestWorkerServer();
-        $server->workers = [new DaemonWorkerPicture(1, WorkerConstants::TYPE_REGULAR, null, null, [])];
+        $busy = new DaemonWorkerBusy('replica:0000', 'archive', 1_800_000_000_123);
+        $server->workers = [
+            new DaemonWorkerPicture(1, WorkerConstants::TYPE_REGULAR, null, null, [], $busy),
+            new DaemonWorkerPicture(2, WorkerConstants::TYPE_REGULAR, null, null, []),
+        ];
         $agents = new ProcessRosterTestAgentManagerDaemon();
         for ($index = 999; $index >= 0; $index--) {
             $agents->ids['replica:' . sprintf('%04d', $index)] = null;
@@ -63,6 +68,8 @@ final class DaemonProcessRosterBuilderTest extends TestCase
         }
 
         self::assertGreaterThan(10, $passes);
+        self::assertSame($busy, $builder->result()->workers[0]->busy);
+        self::assertNull($builder->result()->workers[1]->busy);
         self::assertCount(1000, $builder->result()?->workers[0]->agents);
         self::assertSame('replica:0000', $builder->result()?->workers[0]->agents[0]->id);
         self::assertSame('replica:0999', $builder->result()?->workers[0]->agents[999]->id);

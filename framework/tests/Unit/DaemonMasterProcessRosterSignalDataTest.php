@@ -11,6 +11,7 @@ use Hilos\DaemonSection\ClusterDaemonNodeView;
 use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonProcessRoster;
 use Hilos\DaemonSection\DaemonRestartingAgent;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\DaemonSection\DTO\DaemonClusterPicturePortionSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
@@ -27,7 +28,7 @@ final class DaemonMasterProcessRosterSignalDataTest extends TestCase
             new DaemonWorkerPicture(1, 'regular', 101, 8192, [
                 new DaemonAgentPicture('a:1', 'node', 'node'),
                 new DaemonAgentPicture('b', 'cluster', 'leader'),
-            ]),
+            ], new DaemonWorkerBusy('a:1', str_repeat('я', 120), 1_800_000_000_123)),
             new DaemonWorkerPicture(2, 'monopolistic', null, null, [
                 new DaemonAgentPicture('c', 'cluster', 'policy'),
             ]),
@@ -37,7 +38,10 @@ final class DaemonMasterProcessRosterSignalDataTest extends TestCase
         ]);
 
         $master = new DaemonMasterProcessRosterSignalData('n1', $roster);
-        self::assertEquals($master, DaemonMasterProcessRosterSignalData::fromArray($master->toArray()));
+        $wire = $master->toArray();
+        self::assertSame(['agentId' => 'a:1', 'what' => str_repeat('я', 120), 'untilMs' => 1_800_000_000_123], $wire['workers'][0]['busy']);
+        self::assertNull($wire['workers'][1]['busy']);
+        self::assertEquals($master, DaemonMasterProcessRosterSignalData::fromArray($wire));
 
         $picture = new NodeDaemonPicture('n1', NodeRole::Master, 10, $roster);
         $nodeWire = new DaemonNodePictureSignalData($picture);
@@ -94,6 +98,23 @@ final class DaemonMasterProcessRosterSignalDataTest extends TestCase
         $wrongPid = $good;
         $wrongPid['workers'][0]['pid'] = '101';
         $bad[] = $wrongPid;
+        $missingBusy = $good;
+        unset($missingBusy['workers'][0]['busy']);
+        $bad[] = $missingBusy;
+        foreach ([
+            false,
+            [],
+            ['what' => 'copy', 'untilMs' => 100],
+            ['agentId' => '', 'what' => 'copy', 'untilMs' => 100],
+            ['agentId' => 'a', 'what' => '', 'untilMs' => 100],
+            ['agentId' => 'a', 'what' => str_repeat('я', 121), 'untilMs' => 100],
+            ['agentId' => 'a', 'what' => 'copy', 'untilMs' => '100'],
+            ['agentId' => 'a', 'what' => 'copy'],
+        ] as $invalidBusy) {
+            $wrongBusy = $good;
+            $wrongBusy['workers'][0]['busy'] = $invalidBusy;
+            $bad[] = $wrongBusy;
+        }
         $wrongNode = $good;
         $wrongNode['nodeId'] = '';
         $bad[] = $wrongNode;

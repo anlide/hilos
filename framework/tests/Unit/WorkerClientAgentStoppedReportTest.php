@@ -303,6 +303,7 @@ final class WorkerClientAgentStoppedReportTest extends TestCase
         $client = new WorkerClient($sockets[0], $manager, $server);
         $client->setWorkerIndex(self::WORKER_INDEX);
         $client->setIsMonopolistic($isMonopolistic);
+        new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($client, true);
         $this->clients[] = $client;
 
         return $client;

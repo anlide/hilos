@@ -10,6 +10,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Daemon\Cron\CronRule;
@@ -142,6 +143,9 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
      * file whose visibility may be its owner alone, and nobody should be able to guess it.
      */
     private const int STORED_NAME_BYTES = 16;
+
+    /** Minimum transfer speed assumed when temporary and registry files live on different volumes. */
+    private const int STORE_FLOOR_BYTES_PER_SECOND = 1_048_576;
 
     private const string MESSAGE_CANNOT_KEEP = 'Cannot keep the file';
 
@@ -480,7 +484,7 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
                 return;
             } else {
                 $storedName = RandomHelper::secureHex(self::STORED_NAME_BYTES) . FsFile::extensionForMime($result->mimeType);
-                $this->storage()->storeFromTmp($storedName, $result->tmpIndex);
+                $this->storeTemporaryFile($this->storage(), $storedName, $result->tmpIndex);
                 $copy = Hilos::$db->fileVariants->findFor($result->fileId, $result->variant);
                 if ($copy === null) {
                     $copy = Hilos::$db->fileVariants->actions->create(
@@ -492,7 +496,7 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
                     $this->deleteKept($oldStoredName);
                 }
             }
-        } catch (FsException | DatabaseException | ValidationException $e) {
+        } catch (AgentException | FsException | DatabaseException | ValidationException $e) {
             $this->logAgentError("Cannot keep variant {$result->variant} of file {$result->fileId}: " . $e->getMessage());
             $this->discardImageTmp($result->tmpIndex);
             if ($storedName !== null) {
@@ -669,7 +673,7 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
         $published = [];
         foreach ($request->files as $index => $item) {
             try {
-                $storage->storeFromTmp($storedNames[$index], $item->tmpIndex);
+                $this->storeTemporaryFile($storage, $storedNames[$index], $item->tmpIndex);
                 $size = $storage->size($storedNames[$index])
                     ?? throw new FileNotFoundException("Stored upload {$storedNames[$index]} is missing");
                 $published[] = Hilos::$db->files->actions->create(
@@ -681,7 +685,7 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
                     $item->ownerUserId,
                     $visibility,
                 );
-            } catch (FsException | DatabaseException | ValidationException $failure) {
+            } catch (AgentException | FsException | DatabaseException | ValidationException $failure) {
                 $this->logAgentError(
                     "Cannot publish upload {$request->clientUploadIds[$index]} of {$request->acceptKey}: {$failure->getMessage()}",
                 );
@@ -702,6 +706,23 @@ abstract class AbstractFilesLibraryAgent extends AbstractAgent
             $fileIds[] = $file->id ?? throw new LogicException('A registered file has no id');
         }
         $this->sendToAgent($request->replySignal, FilesPublishedSignalData::published($request, $fileIds));
+    }
+
+    /**
+     * @param FilesStorageInterface $storage Destination of this publication
+     * @param string $storedName Name chosen by the library
+     * @param string $tmpIndex Temporary file handed over by the producer
+     * @throws AgentException When the worker cannot declare the transfer
+     * @throws FsException When the source cannot be measured or the destination cannot keep it
+     */
+    private function storeTemporaryFile(FilesStorageInterface $storage, string $storedName, string $tmpIndex): void
+    {
+        $tmp = (Hilos::$fs ?? throw new DirectoryNotFoundException('FS context is not configured'))->getTmp()[$tmpIndex];
+        $this->longOperation(
+            'store registry file',
+            max(1.0, ceil($tmp->size() / self::STORE_FLOOR_BYTES_PER_SECOND)),
+            static fn () => $storage->storeFromTmp($storedName, $tmpIndex),
+        );
     }
 
     /**

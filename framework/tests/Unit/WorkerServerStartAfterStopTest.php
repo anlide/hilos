@@ -1299,6 +1299,7 @@ final class StartAfterStopTestWorkerServer extends WorkerServer
         );
         new ReflectionProperty(WorkerClient::class, 'workerServer')->setValue($client, $this);
         $this->addClient($client);
+        $this->noteWorkerRegistered($client);
 
         return $client;
     }

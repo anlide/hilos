@@ -88,7 +88,7 @@ final class PageAgentRestartTransportIntegrationTest extends FrameworkIntegratio
         $this->writer = new PageAgentRestartSocketWriter($this->sockets[0]);
         $this->worker = new PageAgentRestartTestWorkerManager($this->writer);
         $this->receiver = new WorkerClient($this->sockets[1], $this->createMock(AgentManagerDaemon::class), $this->master->worker);
-        $this->writer->send(new WorkerRegisterDTO(3, false));
+        $this->writer->send(new WorkerRegisterDTO(3, false, 1));
         $this->writer->write();
         $this->receiver->read();
         $this->assertTrue($this->receiver->isRegistered());

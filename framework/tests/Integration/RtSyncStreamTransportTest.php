@@ -3006,7 +3006,7 @@ final class RtSyncStreamTransportTest extends TestCase
         // What the worker server hands a link it accepts, as it was handed it by the master.
         $link->setRtSyncStreamHold(new ReflectionProperty(WorkerServer::class, 'rtSyncStreamHold')->getValue($this->master->worker));
         $this->master->worker->adopt($link);
-        $worker->send(new WorkerRegisterDTO($workerIndex, false));
+        $worker->send(new WorkerRegisterDTO($workerIndex, false, 1));
         $link->read();
         $this->assertTrue($link->isRegistered());
         $link->write();

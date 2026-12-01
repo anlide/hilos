@@ -27,6 +27,7 @@ use Hilos\Hilos;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AwaitingWorkerAgent;
 use Hilos\Socket\Server\WorkerServer;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
@@ -129,15 +130,24 @@ final class WorkerServerPoolGrowthTest extends TestCase
      * direct start of another monopolistic agent comes in between: it leaves that worker to the
      * queue and orders its own, so neither agent is refused and no held frame is dropped.
      */
-    public function testADirectStartLeavesTheFreeWorkerToTheAgentWaitingForIt(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testADirectStartLeavesTheFreeWorkerToTheAgentWaitingForIt(bool $withExitedWorker): void
     {
         $manager = new PoolGrowthTestAgentManagerDaemon();
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
         $server->startAgentPublic(self::MONOPOLISTIC_TYPE);
+        $server->launchWorker(self::FIRST_WORKER_INDEX, true);
         $first = $server->addWorker(self::FIRST_WORKER_INDEX);
 
+        if ($withExitedWorker) {
+            $process = $server->launchWorker(20, true);
+            $server->addWorker(20);
+            new ReflectionProperty(Process::class, 'exitObserved')->setValue($process, true);
+            self::assertTrue($process->isInFlight());
+        }
         $server->startAgentPublic(self::SECOND_MONOPOLISTIC_TYPE);
 
         $this->assertSame([true, true], $server->orderedWorkers);
@@ -363,7 +373,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $server = $this->buildServer($manager);
         $failureSink = new PoolGrowthTestFailureSink();
         $server->setContainedFailureSink($failureSink);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
 
         $askedAt = hrtime(true) / 1e9;
         $server->startAgentPublic(self::REGULAR_TYPE);
@@ -393,7 +403,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::REGULAR_TYPE);
         $server->startAgentPublic(self::REGULAR_TYPE, self::AGENT_INDEX);
         $indexedAgentId = self::REGULAR_TYPE . AgentConstants::ID_SEPARATOR . self::AGENT_INDEX;
@@ -456,7 +466,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
 
         $this->assertNull($server->executePlacement(self::PLACED_REGULAR_TYPE, null));
         $this->assertTrue($server->awaitingWorker()[self::PLACED_REGULAR_TYPE]->placedByLeader);
@@ -472,7 +482,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
     public function testManyFramesForOneWaitingRegularAgentLeaveItsWaitAsItWas(): void
     {
         $server = $this->buildServer(new PoolGrowthTestAgentManagerDaemon());
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::REGULAR_TYPE);
         $register = $server->awaitingWorker();
 
@@ -497,7 +507,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $server = $this->buildServer($manager);
         $failureSink = new PoolGrowthTestFailureSink();
         $server->setContainedFailureSink($failureSink);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::MONOPOLISTIC_TYPE);
         $server->startAgentPublic(self::REGULAR_TYPE);
 
@@ -531,7 +541,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $server = $this->buildServer($manager);
         $failureSink = new PoolGrowthTestFailureSink();
         $server->setContainedFailureSink($failureSink);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::MONOPOLISTIC_TYPE);
         $server->startAgentPublic(self::REGULAR_TYPE);
 
@@ -574,7 +584,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::REGULAR_TYPE);
 
         $server->loseRegularWorker(self::REGULAR_WORKER_INDEX);
@@ -596,7 +606,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
     {
         $manager = new PoolGrowthTestAgentManagerDaemon();
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->markPreparingShutdown();
 
         $this->assertRefused($server, self::REGULAR_TYPE, null);
@@ -613,7 +623,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $this->assertNull($server->executePlacement(self::REGULAR_TYPE, null));
 
         $server->revokePlacement(self::REGULAR_TYPE, null);
@@ -633,7 +643,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::REGULAR_TYPE);
 
         $server->stopAgentsForProtectedMode(self::INITIATOR_TYPE, null);
@@ -658,7 +668,7 @@ final class WorkerServerPoolGrowthTest extends TestCase
         $startSink = new PoolGrowthTestStartSink();
         $manager->registerAgentStartSink($startSink);
         $server = $this->buildServer($manager);
-        $server->launchRegularWorker(self::REGULAR_WORKER_INDEX);
+        $server->launchWorker(self::REGULAR_WORKER_INDEX);
         $server->startAgentPublic(self::REGULAR_TYPE);
         $server->refuseRtClaim(self::REGULAR_TYPE, null);
 
@@ -767,20 +777,25 @@ final class PoolGrowthTestWorkerServer extends WorkerServer
     }
 
     /**
-     * Puts a running regular process on the roster, the way a launch does before the process connects.
+     * Puts a running process on the roster, the way a launch does before the process connects.
      *
      * @param int $workerIndex Index the process was launched with
+     * @param bool $monopolistic Whether the child serves the monopolistic pool
+     * @return PoolGrowthTestProcess Tracked child
      */
-    public function launchRegularWorker(int $workerIndex): void
+    public function launchWorker(int $workerIndex, bool $monopolistic = false): PoolGrowthTestProcess
     {
         $workers = new ReflectionProperty(WorkerServer::class, 'workers');
         $roster = $workers->getValue($this);
-        $roster[WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . $workerIndex] = [
-            WorkerConstants::FIELD_WORKER_PROCESS => new PoolGrowthTestProcess(),
-            WorkerConstants::FIELD_WORKER_TYPE => WorkerConstants::TYPE_REGULAR,
+        $type = $monopolistic ? WorkerConstants::TYPE_MONOPOLISTIC : WorkerConstants::TYPE_REGULAR;
+        $process = new PoolGrowthTestProcess();
+        $roster[$type . WorkerConstants::KEY_SEPARATOR . $workerIndex] = [
+            WorkerConstants::FIELD_WORKER_PROCESS => $process,
+            WorkerConstants::FIELD_WORKER_TYPE => $type,
             WorkerConstants::FIELD_WORKER_INDEX => $workerIndex,
         ];
         $workers->setValue($this, $roster);
+        return $process;
     }
 
     /**
@@ -856,6 +871,7 @@ final class PoolGrowthTestWorkerServer extends WorkerServer
         $client->setIsMonopolistic($isMonopolistic);
         new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($client, true);
         $this->addClient($client);
+        $this->noteWorkerRegistered($client);
 
         return $client;
     }

@@ -126,7 +126,7 @@ approval gate below.
 |---|---|
 | [agent-system/adding-agent.md](docs/agents/agent-system/adding-agent.md) | adding a new agent type to the project |
 | [agent-system/ontick-rule.md](docs/agents/agent-system/ontick-rule.md) | writing or reviewing onTick() implementation |
-| [agent-system/monopolistic-agent.md](docs/agents/agent-system/monopolistic-agent.md) | working with truth sources, shared state, long operations |
+| [agent-system/monopolistic-agent.md](docs/agents/agent-system/monopolistic-agent.md) | working with truth sources, shared state, declared long operations |
 
 ## Signals
 
@@ -292,7 +292,7 @@ rule — still goes back to the interview.
 ## Key rules (always apply)
 
 1. **Never** use Repository or Service on top of DbCollection — call `Hilos::$db->collection->actions->...` directly
-2. **Never** block in `onTick()` — must complete in < 0.1s
+2. Keep `onTick()` and signal handlers under 0.1 seconds except for work inside a [declared long operation](docs/agents/agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker).
 3. **Only the truth source agent** writes to its DB/RT collection, and only the operations its claim covers — a list of `TruthSourceOperation` (see [architecture/truth-source.md](docs/agents/architecture/truth-source.md))
 4. All PHP files: `declare(strict_types=1)` at top
 5. Signal routing is **declarative** in `SignalRouter` — do not add routing logic in agents

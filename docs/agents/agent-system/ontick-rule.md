@@ -1,8 +1,9 @@
 # onTick Rule: short work, bounded idle wait
 
-`onTick()` is work, not a timer. It must complete in under 0.1 seconds. A worker
-may wait between passes while it has no short work to do; that idle wait has a
-separate, explicit limit below. See [worker timing](../architecture/event-loop.md#timing).
+`onTick()` must complete in under 0.1 seconds unless the long work runs inside
+a [declared long operation](monopolistic-agent.md#timing-in-a-dedicated-worker).
+A worker may wait between passes while it has no short work to do. That idle
+wait has a separate limit below. See [worker timing](../architecture/event-loop.md#timing).
 
 ## Idle wait permission
 
@@ -124,9 +125,12 @@ in-memory queue where it arrives, and read the database in `onStart()` only for 
 
 **Option 1: Async LLM client** — use `AsyncChatLLMInterface`, call `tick()` in `onTick()`, consume the result when `hasResult()` is true.
 
-**Option 2: Monopolistic agent** — run the heavy work in a dedicated monopolistic worker that has no time pressure from WS signals.
+**Option 2: Monopolistic agent** — give declared long work a dedicated worker so other agents can answer signals.
 
 **Option 3: Chunked processing** — process one item per tick, keep a queue.
 What the screen sees between chunks and what happens after a failure → [work-in-portions.md](../signals/work-in-portions.md).
 
-**Option 4: Cron** — schedule infrequent heavy work via daemon cron, send signal to agent.
+**Option 4: Cron** — schedule infrequent work via daemon cron. The receiving agent's handler has the same time limit as a tick.
+
+**Option 5: Declared long operation** — wrap a blocking step in `longOperation()`
+with its own duration. See [Timing in a Dedicated Worker](monopolistic-agent.md#timing-in-a-dedicated-worker).

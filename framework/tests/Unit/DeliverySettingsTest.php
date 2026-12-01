@@ -60,7 +60,7 @@ final class DeliverySettingsTest extends TestCase
             self::assertSame(1000, $mirror->getWindowMs());
             $worker = new DeliverySettingsReceivingClient();
             $worker->setDeliverySettingsSink($mirror);
-            $worker->receive(new WorkerRegisterDTO(1));
+            $worker->receive(new WorkerRegisterDTO(1, false, 1));
             $worker->receive(new WorkerDeliverySettingsDTO(200));
             self::assertSame(200, $mirror->getWindowMs());
             try {
@@ -103,7 +103,7 @@ final class DeliverySettingsTest extends TestCase
         $mirror = new ReflectionProperty(WebSocketServer::class, 'deliverySettingsMirror')->getValue($webSockets);
         self::assertInstanceOf(DeliverySettingsMirror::class, $mirror);
         self::assertSame($mirror, new ReflectionProperty(WorkerServer::class, 'deliverySettingsSink')->getValue($workers));
-        $worker->receive(new WorkerRegisterDTO(1));
+        $worker->receive(new WorkerRegisterDTO(1, false, 1));
         $worker->receive(new WorkerDeliverySettingsDTO(80));
         self::assertSame(80, $mirror->getWindowMs());
     }

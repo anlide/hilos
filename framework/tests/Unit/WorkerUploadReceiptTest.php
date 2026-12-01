@@ -335,9 +335,9 @@ final class WorkerUploadReceiptTest extends TestCase
             } catch (InvalidFormatException) {
                 $this->assertSame([], $sink->workers);
             }
-            $worker->receive(new WorkerRegisterDTO(7));
+            $worker->receive(new WorkerRegisterDTO(7, false, 1));
             $other = new WorkerUploadReceiptReceivingClient();
-            $other->receive(new WorkerRegisterDTO(8));
+            $other->receive(new WorkerRegisterDTO(8, false, 1));
             $other->setUploadMemoryPoolSink($sink);
             $sink->bind($worker, 'regular:7:channel-1');
             $sink->bind($other, 'regular:8:channel-1');
@@ -364,7 +364,7 @@ final class WorkerUploadReceiptTest extends TestCase
 
             // Reusing the worker id on a new socket does not reuse its receipt channel incarnation.
             $replacement = new WorkerUploadReceiptReceivingClient();
-            $replacement->receive(new WorkerRegisterDTO(7));
+            $replacement->receive(new WorkerRegisterDTO(7, false, 1));
             $replacement->setUploadMemoryPoolSink($sink);
             $sink->bind($replacement, 'regular:7:channel-2');
             $replacement->receive(new WorkerUploadConsumedDTO([$first->id]));
@@ -409,7 +409,7 @@ final class WorkerUploadReceiptTest extends TestCase
 
             $sink = new WorkerUploadReceiptLedgerSink($pool);
             $worker = new WorkerUploadReceiptReceivingClient();
-            $worker->receive(new WorkerRegisterDTO(7));
+            $worker->receive(new WorkerRegisterDTO(7, false, 1));
             $worker->setUploadMemoryPoolSink($sink);
             $sink->bind($worker, 'regular:7:live');
             $worker->receive(new WorkerUploadConsumedDTO([$pending->id]));
@@ -420,7 +420,7 @@ final class WorkerUploadReceiptTest extends TestCase
             $this->assertSame(9, $pool->getUsedBytes());
 
             $replacement = new WorkerUploadReceiptReceivingClient();
-            $replacement->receive(new WorkerRegisterDTO(7));
+            $replacement->receive(new WorkerRegisterDTO(7, false, 1));
             $replacement->setUploadMemoryPoolSink($sink);
             $sink->bind($replacement, 'regular:7:replacement');
             $replacement->receive(new WorkerUploadConsumedDTO([$bound->id]));
@@ -461,7 +461,7 @@ final class WorkerUploadReceiptTest extends TestCase
 
             $sink = new WorkerUploadReceiptLedgerSink($pool);
             $worker = new WorkerUploadReceiptReceivingClient();
-            $worker->receive(new WorkerRegisterDTO(7));
+            $worker->receive(new WorkerRegisterDTO(7, false, 1));
             $worker->setUploadMemoryPoolSink($sink);
             $sink->bind($worker, 'regular:7:live');
             $worker->receive(new WorkerUploadConsumedDTO([$receipt->id]));
@@ -507,7 +507,7 @@ final class WorkerUploadReceiptTest extends TestCase
         Hilos::$cluster = null;
         try {
             $worker = new WorkerUploadReceiptReceivingClient();
-            $worker->receive(new WorkerRegisterDTO(1));
+            $worker->receive(new WorkerRegisterDTO(1, false, 1));
             $worker->receive(new WorkerUploadConsumedDTO(['unknown']));
             $this->assertTrue($worker->isRegistered());
             $this->assertNull(Hilos::$db);

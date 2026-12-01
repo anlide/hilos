@@ -355,7 +355,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertCount(1, new ReflectionProperty(WorkerServer::class, 'workers')->getValue($this->server));
         self::assertFalse($this->loop->hasReadyWork());
 
-        $this->send($peer, new WorkerRegisterDTO(8, false));
+        $this->send($peer, new WorkerRegisterDTO(8, false, 1));
         $this->pump();
         self::assertSame([new WorkerRegisteredDTO(8, false)->toArray(), new AgentStartDTO('regular')->toArray()],
             $this->peerFrames($peer));
@@ -427,7 +427,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         $this->pump();
         self::assertSame(2, $this->server->workerOrders);
         $before = $process->ticks;
-        $this->send($monoPeer, new WorkerRegisterDTO(8, true));
+        $this->send($monoPeer, new WorkerRegisterDTO(8, true, 1));
         $this->pump();
         self::assertSame([new WorkerRegisteredDTO(8, true)->toArray(), new AgentStartDTO('mono_a')->toArray()],
             $this->peerFrames($monoPeer));
@@ -438,7 +438,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
 
         [$plain, $plainPeer] = $this->acceptedWorker();
-        $this->send($plainPeer, new WorkerRegisterDTO(9, false));
+        $this->send($plainPeer, new WorkerRegisterDTO(9, false, 1));
         $this->pump();
         self::assertSame([new WorkerRegisteredDTO(9, false)->toArray(), new AgentStartDTO('regular')->toArray()],
             $this->peerFrames($plainPeer));
@@ -493,7 +493,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
 
         [$client, $peer] = $this->worker(1, false, false);
-        $this->send($peer, new WorkerRegisterDTO(1));
+        $this->send($peer, new WorkerRegisterDTO(1, false, 1));
         $this->pump();
 
         self::assertFalse($this->server->isAgentAwaitingWorker('regular'));
@@ -748,7 +748,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertSame(0, $journalProcess->stops);
 
         if (!$plainRegistered) {
-            $this->send($plainPeer, new WorkerRegisterDTO(1));
+            $this->send($plainPeer, new WorkerRegisterDTO(1, false, 1));
         }
         $this->send($plainPeer, new WorkerAgentMessageDTO(null, new SignalDTO(
             new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),

@@ -109,8 +109,8 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     /** Exact round whose captured participant roster and announcements are still being dispatched. */
     private ?int $reHydrateDispatchingRound = null;
 
-    /** @var array<string, true> Actual departures that a later preparation visit must not undo */
-    private array $reHydrateDepartedParticipants = [];
+    /** @var array<string, true> Answers and departures that a later preparation visit must not undo */
+    private array $reHydrateFinishedParticipants = [];
 
     /** @var ?string Agent that announced the swap on this node; null when another node announced it */
     private ?string $reHydrateInitiator = null;
@@ -870,7 +870,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $this->reHydrateReplyToNodeId = $replyToNodeId;
         $this->reHydrateReplyToRound = $replyToRound;
         $this->reHydrateDispatchingRound = null;
-        $this->reHydrateDepartedParticipants = [];
+        $this->reHydrateFinishedParticipants = [];
         $this->reHydrateWake?->__invoke();
 
         return $number;
@@ -896,12 +896,13 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     /**
      * @param int $round Exact still-dispatching round
      * @param string $participant One original live participant
+     * @param ?WorkerClient $worker Exact transport claiming a worker label at inclusion
      */
-    public function includeReHydrateParticipant(int $round, string $participant): void
+    public function includeReHydrateParticipant(int $round, string $participant, ?WorkerClient $worker = null): void
     {
         if ($this->reHydrateDispatchingRound === $round && $this->reHydrateRound?->round() === $round
-            && !isset($this->reHydrateDepartedParticipants[$participant]) && !$this->reHydrateRound->isPending($participant)) {
-            $this->reHydrateRound->includeParticipant($participant);
+            && !isset($this->reHydrateFinishedParticipants[$participant]) && !$this->reHydrateRound->isPending($participant)) {
+            $this->reHydrateRound->includeParticipant($participant, $worker);
             $this->reHydrateWake?->__invoke();
         }
     }
@@ -913,7 +914,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     {
         if ($this->reHydrateDispatchingRound === $round) {
             $this->reHydrateDispatchingRound = null;
-            $this->reHydrateDepartedParticipants = [];
+            $this->reHydrateFinishedParticipants = [];
             $this->reHydrateWake?->__invoke();
         }
     }
@@ -949,7 +950,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $this->reHydrateReplyToNodeId = null;
         $this->reHydrateReplyToRound = null;
         $this->reHydrateDispatchingRound = null;
-        $this->reHydrateDepartedParticipants = [];
+        $this->reHydrateFinishedParticipants = [];
         $this->reHydrateWake?->__invoke();
 
         return $verdict;
@@ -1021,6 +1022,9 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $pending = $openRound->isPending($participant);
         if ($openRound->ack($round, $participant, $ok, $error)) {
             if ($pending) {
+                if ($this->reHydrateDispatchingRound === $round) {
+                    $this->reHydrateFinishedParticipants[$participant] = true;
+                }
                 $this->reHydrateWake?->__invoke();
             }
             return;
@@ -1040,12 +1044,16 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * Takes a participant that disappeared off the open re-hydrate barrier.
      *
      * @param string $participant Participant label, from {@see ReHydrateRound}'s factories
+     * @param ?WorkerClient $worker Departing worker transport, absent for an explicit label release
      */
-    public function dropReHydrateParticipant(string $participant): void
+    public function dropReHydrateParticipant(string $participant, ?WorkerClient $worker = null): void
     {
+        if ($worker !== null && !$this->reHydrateRound?->expectsWorker($participant, $worker)) {
+            return;
+        }
         $changed = $this->reHydrateRound?->isPending($participant) ?? false;
-        if ($this->reHydrateDispatchingRound !== null && !isset($this->reHydrateDepartedParticipants[$participant])) {
-            $this->reHydrateDepartedParticipants[$participant] = true;
+        if ($this->reHydrateDispatchingRound !== null && !isset($this->reHydrateFinishedParticipants[$participant])) {
+            $this->reHydrateFinishedParticipants[$participant] = true;
             $changed = true;
         }
         $this->reHydrateRound?->drop($participant);
@@ -1060,17 +1068,15 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * The frame does not name its sender - it arrived on that worker's own link - so the index
      * comes from the {@see WorkerClient} that read it.
      *
-     * @param int $workerIndex Index of the worker that answered
+     * @param WorkerClient $worker Transport that received this answer
      * @param WorkerDbReHydratedDTO $dto That worker's verdict on re-reading its collections
      */
-    public function handleWorkerDbReHydrated(int $workerIndex, WorkerDbReHydratedDTO $dto): void
+    public function handleWorkerDbReHydrated(WorkerClient $worker, WorkerDbReHydratedDTO $dto): void
     {
-        $this->ackReHydrateParticipant(
-            $dto->round,
-            ReHydrateRound::workerParticipant($workerIndex),
-            $dto->ok,
-            $dto->error,
-        );
+        $participant = ReHydrateRound::workerParticipant($worker->getWorkerIndex());
+        if ($this->reHydrateRound?->expectsWorker($participant, $worker)) {
+            $this->ackReHydrateParticipant($dto->round, $participant, $dto->ok, $dto->error);
+        }
     }
 
     /**

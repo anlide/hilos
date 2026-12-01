@@ -25,16 +25,6 @@ class ArgumentHelper
     }
 
     /**
-     * Gets length of worker ID argument format string.
-     *
-     * @return int Format string length
-     */
-    private static function getWorkerIdArgFormatLength(): int
-    {
-        return strlen(self::getWorkerIdArgFormat());
-    }
-
-    /**
      * Gets monopolistic argument format string.
      *
      * @return string Format string (e.g., "--monopolistic")
@@ -56,38 +46,47 @@ class ArgumentHelper
      */
     public static function getWorkerIndex(array $argv): int
     {
-        $format = self::getWorkerIdArgFormat();
-        $formatLength = self::getWorkerIdArgFormatLength();
+        return self::positiveWorkerArgument($argv, WorkerConstants::WORKER_ID_ARG, 'worker index');
+    }
 
-        // Find worker ID argument
+    /**
+     * @param list<string> $argv Command line arguments
+     * @return int Positive launch number assigned to this worker
+     * @throws InvalidWorkerIdException When the launch argument is missing or malformed
+     */
+    public static function getWorkerLaunch(array $argv): int
+    {
+        return self::positiveWorkerArgument($argv, WorkerConstants::WORKER_LAUNCH_ARG, 'worker launch');
+    }
+
+    /**
+     * @param list<string> $argv Command line arguments
+     * @param string $name Argument name without dashes
+     * @param string $label Name of the value in a refusal
+     * @return int Positive integer in its canonical decimal form
+     * @throws InvalidWorkerIdException When the argument is missing or malformed
+     */
+    private static function positiveWorkerArgument(array $argv, string $name, string $label): int
+    {
+        $prefix = '--' . $name . '=';
         foreach ($argv as $arg) {
-            if (str_starts_with($arg, $format)) {
-                $workerIndexString = substr($arg, $formatLength);
-
-                // Check if value is empty
-                if ($workerIndexString === '') {
-                    throw new InvalidWorkerIdException('worker index value is empty');
-                }
-
-                // Parse as integer
-                $workerIndex = (int)$workerIndexString;
-
-                // Check if value was actually numeric (intval('abc') returns 0, but we need to check if original was numeric)
-                if ((string)$workerIndex !== $workerIndexString) {
-                    throw new InvalidWorkerIdException("worker index '{$workerIndexString}' is not a valid integer");
-                }
-
-                // Check if positive
-                if ($workerIndex <= 0) {
-                    throw new InvalidWorkerIdException("worker index must be positive, got {$workerIndex}");
-                }
-
-                return $workerIndex;
+            if (!str_starts_with($arg, $prefix)) {
+                continue;
             }
+            $value = substr($arg, strlen($prefix));
+            if ($value === '') {
+                throw new InvalidWorkerIdException("{$label} value is empty");
+            }
+            $number = (int)$value;
+            if ((string)$number !== $value) {
+                throw new InvalidWorkerIdException("{$label} '{$value}' is not a valid integer");
+            }
+            if ($number <= 0) {
+                throw new InvalidWorkerIdException("{$label} must be positive, got {$number}");
+            }
+            return $number;
         }
-
-        // Worker ID argument not found
-        throw new InvalidWorkerIdException('--worker-id argument is missing');
+        throw new InvalidWorkerIdException("--{$name} argument is missing");
     }
 
     /**
@@ -117,9 +116,10 @@ class ArgumentHelper
      *
      * @param int $workerIndex Worker index
      * @param bool $monopolistic Whether worker is monopolistic
+     * @param int $launch Number assigned to this launch by the master
      * @return list<string> Array of command line arguments
      */
-    public static function buildWorkerArgs(int $workerIndex, bool $monopolistic = false): array
+    public static function buildWorkerArgs(int $workerIndex, bool $monopolistic, int $launch): array
     {
         $args = [self::buildWorkerIdArg($workerIndex)];
 
@@ -127,6 +127,7 @@ class ArgumentHelper
             $args[] = self::getMonopolisticArgFormat();
         }
 
+        $args[] = '--' . WorkerConstants::WORKER_LAUNCH_ARG . '=' . $launch;
         return $args;
     }
 }

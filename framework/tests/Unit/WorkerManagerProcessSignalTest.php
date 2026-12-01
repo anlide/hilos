@@ -145,7 +145,7 @@ final class WorkerManagerProcessSignalTest extends TestCase
         $client = new WorkerProcessSignalRecordingClient();
         $this->withManager(function (WorkerProcessSignalManager $manager) use ($client, $signal): void {
             $peer = $this->connectPair($client);
-            $frame = new WorkerRegisterDTO(workerIndex: 1, monopolistic: false);
+            $frame = new WorkerRegisterDTO(workerIndex: 1, monopolistic: false, launch: 1);
             try {
                 $client->awaitReadable(0.0);
                 $wire = $frame->toJson() . "\n";
@@ -178,7 +178,7 @@ final class WorkerManagerProcessSignalTest extends TestCase
         $client = new WorkerProcessSignalFinalSendClient();
         $this->withManager(function (WorkerProcessSignalManager $manager) use ($client): void {
             $peer = $this->connectPair($client);
-            $frame = new WorkerRegisterDTO(workerIndex: 1, monopolistic: false);
+            $frame = new WorkerRegisterDTO(workerIndex: 1, monopolistic: false, launch: 1);
             $client->send($frame);
             try {
                 $manager->runCleanup();

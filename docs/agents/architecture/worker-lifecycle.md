@@ -52,12 +52,11 @@ enumeration of units is per process (`WorkerTickUnit` here, `MasterFailureUnit` 
 both `FailureUnit`). The master's side of it is
 [daemon-lifecycle.md](daemon-lifecycle.md#answering-a-contained-failure-hil-619).
 
-Off the master's loop is not off every loop. The hook runs on the worker's tick, so it
-is bound by the same bar as `onTick()` and every other signal handler — see
-[blocking-in-ontick.md](../antipatterns/blocking-in-ontick.md). What the worker buys
-you is the database and the project's own state, not permission to block: work that
-cannot finish promptly belongs on a queue drained an item per tick, or in a
-monopolistic agent.
+The hook runs on the worker's tick and follows the same time limit as
+`onTick()` and other signal handlers. Drain a queue one item per tick, or hand a blocking
+step to an agent that declares it with its own `longOperation()`. The worker
+manager’s database rereads run under the ordinary 60-second silence limit. See
+[blocking-in-ontick.md](../antipatterns/blocking-in-ontick.md).
 
 ## Agent management in worker
 
@@ -98,6 +97,30 @@ it no longer bounds the connection of a worker.
 
 Set via `$isMonopolistic` property in `WorkerManager` subclass.
 
+## Pulse and a silent worker
+
+After 10 seconds without a frame from a registered worker, the master sends
+`worker_ping` and keeps one question outstanding. Any complete incoming frame
+resets the silence count on its first read, including a frame held for RT.
+Replaying that frame later does not reset the count again.
+
+A [declared long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker)
+marks the whole worker busy. The master offers it no new agent until the first
+fresh frame clears the declaration or the connection closes. Without a
+declaration, the worker gets 60 seconds from its last frame. With one, it gets
+60 seconds from the declared deadline. If the master observes its timer more
+than 5 seconds late, it restarts the silence count. Once it sends SIGTERM, the
+grace period is fixed. After 5 seconds it sends SIGKILL if the worker is still
+running. The worker's loss and replacement follow the ordinary worker-death path.
+
+The worker's own re-read of the database (db_rehydrate, db_re_read) is not declared: past the strict allowance the worker is replaced, the re-hydrate barrier drops it like any worker that left mid-round, and its replacement opens the database already in place.
+The worker reloads only collections it had previously read in full. If it
+leaves while still pending, the barrier drops it without an error. If the
+barrier expires first (by default after 30 seconds), it records a timeout for
+that participant. Replacement does not clear that outcome. The master's
+silence report names the last database re-read order sent since the worker's
+last fresh frame. Replaying a frame held for RT preserves that record.
+
 ## Graceful shutdown
 
 A worker leaves through one door, `WorkerManager::cleanup()`, whatever made it leave: SIGTERM from
@@ -110,7 +133,8 @@ disconnects (HIL-1136).
 On SIGTERM or SIGINT, after the stop hooks' frames, the worker reports each stopped agent with
 `agent_stopped`; the master removes them as stopped before the connection closes. A "Worker #N died
 hosting ..." line and its loss chain mean the worker did not report them: it died, was killed at
-the shutdown timeout, became an orphan, lost the master first, or exited on its own error.
+the shutdown timeout, became an orphan, lost the master first, exited on its own error, or was
+replaced for silence.
 
 A node stops its workers in two waves when one of its agents asks for it
 (`AgentDaemonInterface::stopsAfterOtherWorkers()`, today the analytics journal agent of the node —

@@ -9,6 +9,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Catalog\CatalogProviderInterface;
@@ -73,6 +74,7 @@ use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use ReflectionProperty;
 
 /**
@@ -257,11 +259,18 @@ final class FilePublishIntegrationTest extends FrameworkIntegrationTestCase
 
     public function testACompleteUploadBecomesAnUnboundRowWithItsFileMovedIntoTheStorage(): void
     {
+        $declarations = [];
+        $record = static function (string $what, float $seconds) use (&$declarations): void {
+            $declarations[] = [$what, $seconds];
+        };
+        $this->uploads->bindLongOperation($record);
+        $this->library->bindLongOperation($record);
         $this->complete(self::SIGNED_IN, 'u1', 'hello');
         $tmp = $this->tmpFile(self::SIGNED_IN, 'u1');
 
         $answer = $this->publish(self::SIGNED_IN, ['u1']);
 
+        self::assertSame([['inspect upload metadata', 1.0], ['store registry file', 1.0]], $declarations);
         self::assertNull($answer->error);
         self::assertSame(self::SIGNED_IN, $answer->getAcceptKey());
         self::assertSame(['u1'], $answer->clientUploadIds);
@@ -453,6 +462,20 @@ final class FilePublishIntegrationTest extends FrameworkIntegrationTestCase
         $this->assertRefusedAndUntouched('This file is gone; upload it again', self::SIGNED_IN, ['u1'], []);
     }
 
+    public function testRefusedInspectionFailsTheUploadAndReleasesItsTemporaryFile(): void
+    {
+        $this->declare(self::SIGNED_IN, 'u1', size: 4);
+        $this->uploads->bindLongOperation(static function (string $what): void {
+            self::assertSame('inspect upload metadata', $what);
+            throw new AgentException('Cannot send long operation declaration');
+        });
+        $this->chunk(self::SIGNED_IN, 'u1', 'done');
+
+        self::assertSame(UploadPhase::FAILED, Hilos::$rt->hilosUploads->find(self::SIGNED_IN, 'u1')?->phase);
+        self::assertSame([], glob($this->tmpPath . '/*'));
+        $this->assertRefusedAndUntouched('This file is gone; upload it again', self::SIGNED_IN, ['u1'], []);
+    }
+
     public function testAnUploadStillArrivingIsRefused(): void
     {
         $this->complete(self::SIGNED_IN, 'u1', 'done');
@@ -561,19 +584,27 @@ final class FilePublishIntegrationTest extends FrameworkIntegrationTestCase
         $this->assertRefusedAndUntouched('Files are not kept here', self::SIGNED_IN, ['u1'], ['u1']);
     }
 
-    public function testAFailureOnTheSecondFileUndoesTheWholeRequest(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAFailureOnTheSecondFileUndoesTheWholeRequest(bool $refuseDeclaration): void
     {
         $deadline = TimeHelper::nowMs() + 60000;
         foreach (['u1' => 'first', 'u2' => 'second', 'u3' => 'third'] as $id => $bytes) {
             $this->complete(self::SIGNED_IN, $id, $bytes, FilePublishTestHilos::HELD);
             Hilos::$rt->hilosUploads->find(self::SIGNED_IN, $id)->actions->hold(self::HOLD_TOKEN, $deadline);
         }
-        $tmp = [
-            $this->tmpFile(self::SIGNED_IN, 'u1'),
-            $this->tmpFile(self::SIGNED_IN, 'u2'),
-            $this->tmpFile(self::SIGNED_IN, 'u3'),
-        ];
-        unlink($tmp[1]);
+        if ($refuseDeclaration) {
+            $calls = 0;
+            $this->library->bindLongOperation(function () use (&$calls): void {
+                if (++$calls === 2) {
+                    self::assertSame(1, self::rowCount());
+                    self::assertCount(1, glob($this->filesPath . '/*'));
+                    throw new AgentException('Cannot send long operation declaration');
+                }
+            });
+        } else {
+            unlink($this->tmpFile(self::SIGNED_IN, 'u2'));
+        }
 
         $answer = $this->publish(
             self::SIGNED_IN, ['u1', 'u2', 'u3'], FilePublishTestHilos::HELD,

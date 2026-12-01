@@ -74,7 +74,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
     private bool $readBufferReady = false;
 
     /** A terminal read waits only for already actionable parser portions, never for more input. */
-    private bool $readEnded = false;
+    protected private(set) bool $readEnded = false;
 
     /** Original read failure retained until the accepted prefix has been dispatched. */
     private ?SocketException $pendingReadFailure = null;
@@ -353,6 +353,15 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
 
         $this->shouldClose = true;
         $this->markReady();
+    }
+
+    /** Close after the actionable input already accepted from the transport, without reading more bytes. */
+    protected function closeAfterBufferedInput(): void
+    {
+        $this->readEnded = true;
+        if (!$this->readBufferReady) {
+            $this->markShouldClose();
+        }
     }
 
     /**

@@ -123,6 +123,9 @@ abstract class AbstractDataExportAgent extends AbstractAgent
     private const int STORED_NAME_BYTES = 16;
     private const string ZIP_EXTENSION = '.zip';
     private const string BUILDING_EXTENSION = '.building.zip';
+
+    /** One build includes every project section and attachment. Their total size is only known when the ZIP closes. */
+    private const int BUILD_ALLOWANCE_SECONDS = TimeConstants::SECONDS_PER_HOUR;
     private const string EXPIRE_RULE = CronRule::FRAMEWORK_NAME_PREFIX . 'data_export_expire';
     private const string EXPIRE_CRON = '0 * * * *';
 
@@ -486,12 +489,15 @@ abstract class AbstractDataExportAgent extends AbstractAgent
         $finalPath = $this->directory[$storedName]->getPath();
         try {
             $timeZone = TimeHelper::serverTextTimeZone($export->userId);
-            $archive = new DataExportArchive($buildingPath, $timeZone);
-            FrameworkDataExportSections::write($export->userId, $archive);
-            $this->applyAccountExport($export->userId, $archive);
-            $archive->text('README.txt', $this->readme($timeZone));
-            $size = $archive->close();
-            unset($archive);
+            $build = function () use ($buildingPath, $timeZone, $export): int {
+                $archive = new DataExportArchive($buildingPath, $timeZone);
+                FrameworkDataExportSections::write($export->userId, $archive);
+                $this->applyAccountExport($export->userId, $archive);
+                $archive->text('README.txt', $this->readme($timeZone));
+
+                return $archive->close();
+            };
+            $size = $this->longOperation('build data export', self::BUILD_ALLOWANCE_SECONDS, $build);
 
             if ($this->erasureReached($export->userId)) {
                 FsPath::delete($buildingPath);
@@ -508,12 +514,10 @@ abstract class AbstractDataExportAgent extends AbstractAgent
                 return;
             }
         } catch (WiringRefusal $e) {
-            unset($archive);
             FsPath::delete($buildingPath);
             FsPath::delete($finalPath);
             throw $e;
         } catch (HilosException $e) {
-            unset($archive);
             FsPath::delete($buildingPath);
             FsPath::delete($finalPath);
             if ($this->erasureReached($export->userId)) {

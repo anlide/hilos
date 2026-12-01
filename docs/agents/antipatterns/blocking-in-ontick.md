@@ -67,11 +67,11 @@ deadline has passed (`WorkerManager::releaseParkedFrames()`, HIL-1012). A
 `usleep()` loop inside the handler would hold every other frame of the link and
 every agent of the worker for as long as it lasts.
 
-### Monopolistic agent for heavy work
+### A declared long operation
 
-Isolate slow operations in a monopolistic agent.
-It still must not call `sleep()`, but it can take longer per tick
-since it doesn't handle real-time WS signals.
+Run a blocking step inside `longOperation()`. Any agent can declare one, but
+the step holds its whole worker. Give long work to a monopolistic agent so
+other agents can keep serving. See [Timing in a Dedicated Worker](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker).
 
 ### Cron for periodic heavy work
 

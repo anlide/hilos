@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Log;
 
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Generator;
@@ -61,6 +62,12 @@ final class LogLineReader
     /** Window growth step (bytes) for the backward tail scan and the anchor search. */
     private const int CHUNK_SIZE = 65536;
 
+    /** Length of the fixed-width "[YYYY-MM-DDTHH:MM:SS.mmmZ] " prefix used by the anchor search. */
+    private const int STAMP_PREFIX_BYTES = 27;
+
+    /** Allow one second per MiB examined on an archive volume, including line classification. */
+    private const int SCAN_FLOOR_BYTES_PER_SECOND = 1_048_576;
+
     /** Format of the timestamp {@see TIMESTAMP_PREFIX_PATTERN} matches, with milliseconds. */
     private const string TIMESTAMP_FORMAT = TimeConstants::ISO_UTC_MILLISECONDS_FORMAT;
 
@@ -91,10 +98,12 @@ final class LogLineReader
     /**
      * @param ?string $logDirectory Log root holding the live `*.log` files and the archive subtree, or null when it could not be resolved
      * @param ?LogStoreReader $store Store reader naming which streams carry only errors, or null when none are known
+     * @param ?Closure(string, float, Closure): mixed $longOperation Agent declaration around an extended file scan
      */
     public function __construct(
         private readonly ?string $logDirectory,
         private readonly ?LogStoreReader $store = null,
+        private readonly ?Closure $longOperation = null,
     ) {
     }
 
@@ -104,13 +113,14 @@ final class LogLineReader
      * A missing env value yields a reader whose {@see read()} returns {@see LogLinePage::unavailable()},
      * mirroring {@see LogStoreReader::fromEnv()} rather than raising.
      *
+     * @param ?Closure(string, float, Closure): mixed $longOperation Agent declaration around an extended file scan
      * @return self Reader bound to the configured log directory, or an unresolved reader
      */
-    public static function fromEnv(): self
+    public static function fromEnv(?Closure $longOperation = null): self
     {
         $store = LogStoreReader::fromEnv();
 
-        return new self($store->logDirectory(), $store);
+        return new self($store->logDirectory(), $store, $longOperation);
     }
 
     /**
@@ -293,49 +303,67 @@ final class LogLineReader
         }
 
         try {
-            return FsPath::readWith($path, static function ($handle) use ($atMs, $maxWindowBytes): ?int {
+            return FsPath::readWith($path, function ($handle) use ($atMs, $maxWindowBytes): ?int {
                 $fileSize = self::openFileSize($handle);
                 if ($fileSize === null || $fileSize === 0) {
                     return null;
                 }
 
-                $floor = max(0, $fileSize - max(1, $maxWindowBytes));
-                $chunkStart = $fileSize;
-                $unscannedEnd = $fileSize;
-                $placeOffset = null;
-                $placeStamp = null;
-                while (true) {
-                    $chunkStart = max($floor, $chunkStart - self::CHUNK_SIZE);
-                    fseek($handle, $chunkStart);
-                    $buffer = fread($handle, $unscannedEnd - $chunkStart);
-                    if ($buffer === false) {
-                        return null;
-                    }
-
-                    // Newest line first: the first line earlier than the moment is the boundary, and the place
-                    // is the line walked just before reaching it.
-                    foreach (array_reverse(iterator_to_array(self::stampedLines($buffer, $chunkStart)), true) as $offset => $stamp) {
-                        if ($stamp < $atMs) {
-                            return $placeOffset;
-                        }
-                        $placeOffset = $offset;
-                        $placeStamp = $stamp;
-                    }
-
-                    if ($chunkStart === $floor) {
-                        return $placeStamp === $atMs ? $placeOffset : null;
-                    }
-
-                    // The fragment in front of the chunk's first whole line is read again, whole, with the next chunk.
-                    $firstNewline = strpos($buffer, "\n");
-                    if ($firstNewline !== false) {
-                        $unscannedEnd = $chunkStart + $firstNewline + 1;
-                    }
-                }
+                $bytes = min($fileSize, max(1, $maxWindowBytes));
+                return $this->scanWindow(
+                    $bytes,
+                    static fn (): ?int => self::locateInWindow($handle, $atMs, $fileSize, $fileSize - $bytes),
+                );
             });
         } catch (FsException) {
             return null;
         }
+    }
+
+    /**
+     * @param resource $handle Open log stream
+     * @param int $atMs Timestamp sought, in Unix milliseconds
+     * @param int $end Measured end of the file
+     * @param int $floor Earliest offset the search may inspect
+     * @return ?int Proven start of the entry, or null when the window does not establish one
+     */
+    private static function locateInWindow($handle, int $atMs, int $end, int $floor): ?int
+    {
+        $fragment = '';
+        $placeOffset = null;
+        $placeStamp = null;
+        $foundNewline = false;
+        while ($end > $floor) {
+            $start = max($floor, $end - self::CHUNK_SIZE);
+            fseek($handle, $start);
+            $chunk = fread($handle, $end - $start);
+            if ($chunk === false) {
+                return null;
+            }
+
+            if (!$foundNewline) {
+                $lastNewline = strrpos($chunk, "\n");
+                if ($lastNewline === false) {
+                    $end = $start;
+                    continue;
+                }
+                $chunk = substr($chunk, 0, $lastNewline + 1);
+                $foundNewline = true;
+            }
+            $buffer = $chunk . $fragment;
+            foreach (array_reverse(iterator_to_array(self::stampedLines($buffer, $start)), true) as $offset => $stamp) {
+                if ($stamp < $atMs) {
+                    return $placeOffset;
+                }
+                $placeOffset = $offset;
+                $placeStamp = $stamp;
+            }
+
+            // Only the prefix of the split line can contribute to a stamp in the preceding chunk.
+            $fragment = substr($buffer, 0, strcspn($buffer, "\n", 0, self::STAMP_PREFIX_BYTES));
+            $end = $start;
+        }
+        return $placeStamp === $atMs ? $placeOffset : null;
     }
 
     /**
@@ -404,54 +432,84 @@ final class LogLineReader
     private function readHead(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
         try {
-            return FsPath::readWith($path, static function ($handle) use ($query, $limit, $errorStream): LogLinePage {
+            return FsPath::readWith($path, function ($handle) use ($query, $limit, $errorStream): LogLinePage {
                 $fileSize = self::openFileSize($handle);
+                if ($fileSize !== null && $query->headEnd !== null) {
+                    $fileSize = min($fileSize, $query->headEnd);
+                }
                 $start = max(0, $query->cursor ?? 0);
                 $currentLevel = $errorStream ? Logger::LEVEL_ERROR : ($query->inheritedLevel ?? Logger::LEVEL_INFO);
                 if ($fileSize === null || $start >= $fileSize) {
                     return new LogLinePage(true, [], null, false, $start, $query->inheritedLevel);
                 }
-                fseek($handle, $start);
+                $read = static function () use ($handle, $start, $query, $errorStream, $fileSize, $limit, $currentLevel): LogLinePage {
+                    fseek($handle, $start);
 
-                $lines = [];
-                $nextCursor = null;
-                $hasMore = false;
-                $endCursor = $start;
-                $endLevel = $query->inheritedLevel;
-                $first = true;
-                while (($raw = fgets($handle)) !== false) {
-                    if (!str_ends_with($raw, "\n")) {
-                        break;
-                    }
-                    $text = rtrim($raw, "\r\n");
-                    if ($first) {
-                        $first = false;
-                        if ($start > 0
-                            && $query->inheritedLevel === null
-                            && !$errorStream
-                            && self::isContinuation($text)
-                        ) {
-                            $currentLevel = self::entryLevelBefore($handle, $start) ?? Logger::LEVEL_INFO;
-                        }
-                    }
-                    [$currentLevel, $isContinuation] = self::classify($text, $currentLevel, $errorStream);
-                    $endCursor += strlen($raw);
-                    $endLevel = $currentLevel;
-                    if (self::passesFilter($text, $currentLevel, $query)) {
-                        $lines[] = new LogLine($text, $currentLevel, $isContinuation);
-                        if (count($lines) === $limit) {
-                            $hasMore = $endCursor < $fileSize;
-                            $nextCursor = $hasMore ? $endCursor : null;
+                    $lines = [];
+                    $nextCursor = null;
+                    $hasMore = false;
+                    $endCursor = $start;
+                    $endLevel = $query->inheritedLevel;
+                    $first = true;
+                    while ($endCursor < $fileSize) {
+                        $raw = self::readCompleteLine($handle, $fileSize - $endCursor);
+                        if ($raw === null) {
                             break;
                         }
+                        $text = rtrim($raw, "\r\n");
+                        if ($first) {
+                            $first = false;
+                            if ($start > 0
+                                && $query->inheritedLevel === null
+                                && !$errorStream
+                                && self::isContinuation($text)
+                            ) {
+                                $currentLevel = self::entryLevelBefore($handle, $start) ?? Logger::LEVEL_INFO;
+                            }
+                        }
+                        [$currentLevel, $isContinuation] = self::classify($text, $currentLevel, $errorStream);
+                        $endCursor += strlen($raw);
+                        $endLevel = $currentLevel;
+                        if (self::passesFilter($text, $currentLevel, $query)) {
+                            $lines[] = new LogLine($text, $currentLevel, $isContinuation);
+                            if (count($lines) === $limit) {
+                                $hasMore = $endCursor < $fileSize;
+                                $nextCursor = $hasMore ? $endCursor : null;
+                                break;
+                            }
+                        }
                     }
-                }
 
-                return new LogLinePage(true, $lines, $nextCursor, $hasMore, $endCursor, $endLevel);
+                    return new LogLinePage(true, $lines, $nextCursor, $hasMore, $endCursor, $endLevel);
+                };
+
+                return $this->scanWindow($fileSize - $start, $read);
             });
         } catch (FsException) {
             return LogLinePage::unavailable();
         }
+    }
+
+    /**
+     * @param resource $handle Open log stream at the next line
+     * @param int $remaining Bytes left before the measured end
+     * @return ?string Complete line including its newline, or null at a partial line or EOF
+     */
+    private static function readCompleteLine($handle, int $remaining): ?string
+    {
+        $line = '';
+        while ($remaining > 0) {
+            $chunk = fgets($handle, min($remaining, self::CHUNK_SIZE) + 1);
+            if ($chunk === false) {
+                break;
+            }
+            $line .= $chunk;
+            if (str_ends_with($chunk, "\n")) {
+                return $line;
+            }
+            $remaining -= strlen($chunk);
+        }
+        return null;
     }
 
     /**
@@ -473,7 +531,7 @@ final class LogLineReader
     private function readTail(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
         try {
-            return FsPath::readWith($path, static function ($handle) use ($query, $limit, $errorStream): LogLinePage {
+            return FsPath::readWith($path, function ($handle) use ($query, $limit, $errorStream): LogLinePage {
                 $fileSize = self::openFileSize($handle);
                 if ($fileSize === null) {
                     return LogLinePage::unavailable();
@@ -490,50 +548,97 @@ final class LogLineReader
                 while (true) {
                     $windowSize = min($ceiling, $windowSize + self::CHUNK_SIZE);
                     $windowStart = $end - $windowSize;
-                    fseek($handle, $windowStart);
-                    $buffer = fread($handle, $windowSize);
-                    if ($buffer === false) {
-                        return LogLinePage::unavailable();
-                    }
-
-                    $startLevel = $errorStream ? Logger::LEVEL_ERROR : Logger::LEVEL_INFO;
-                    if (!$errorStream && $windowStart > 0 && $query->maxWindowBytes === null) {
-                        $firstNewline = strpos($buffer, "\n");
-                        $firstWholePosition = $firstNewline === false ? strlen($buffer) : $firstNewline + 1;
-                        if ($firstWholePosition < strlen($buffer)) {
-                            $nextNewline = strpos($buffer, "\n", $firstWholePosition);
-                            $firstWholeEnd = $nextNewline === false ? strlen($buffer) : $nextNewline + 1;
-                            $firstWholeText = rtrim(
-                                substr($buffer, $firstWholePosition, $firstWholeEnd - $firstWholePosition),
-                                "\r\n",
-                            );
-                            if (self::isContinuation($firstWholeText)) {
-                                $startLevel = self::entryLevelBefore(
-                                    $handle,
-                                    $windowStart + $firstWholePosition,
-                                ) ?? Logger::LEVEL_INFO;
-                            }
-                        }
-                    }
-                    $matches = self::matchWindow(
-                        $buffer,
-                        $windowStart,
-                        $windowStart > 0,
-                        $query,
-                        $startLevel,
-                        $errorStream,
+                    $page = $this->scanWindow(
+                        $windowSize,
+                        static fn (): ?LogLinePage => self::tailWindow($handle, $query, $limit, $errorStream, $windowStart, $windowSize, $ceiling),
                     );
-                    if (count($matches) > $limit || $windowStart === 0) {
-                        return self::tailPageFromMatches($matches, $limit);
-                    }
-                    if ($windowSize === $ceiling) {
-                        return self::tailPageAtCeiling($matches, $buffer, $windowStart);
+                    if ($page !== null) {
+                        return $page;
                     }
                 }
             });
         } catch (FsException) {
             return LogLinePage::unavailable();
         }
+    }
+
+    /**
+     * @template T of LogLinePage|int|null
+     * @param int $bytes Bytes this pass can inspect
+     * @param Closure(): T $read One scan within the measured byte budget
+     * @return T Outcome of the scan
+     */
+    private function scanWindow(int $bytes, Closure $read): LogLinePage|int|null
+    {
+        // The small backward windows together read at most 8.5 MiB before the first declaration.
+        // Each wider pass rereads the overlap, so its allowance covers the complete window.
+        if ($this->longOperation === null || $bytes <= self::SCAN_FLOOR_BYTES_PER_SECOND) {
+            return $read();
+        }
+
+        return ($this->longOperation)('scan log file', ceil($bytes / self::SCAN_FLOOR_BYTES_PER_SECOND), $read);
+    }
+
+    /**
+     * @param resource $handle Open log stream
+     * @param LogReadQuery $query Filters and byte ceiling for this request
+     * @param int $limit Number of matching lines requested
+     * @param bool $errorStream Whether every line has the error level
+     * @param int $windowStart Offset of the first byte in this pass
+     * @param int $windowSize Number of bytes in this pass, including overlap with preceding passes
+     * @param int $ceiling Largest window this request permits
+     * @return ?LogLinePage Completed page, or null to continue growing the window
+     */
+    private static function tailWindow(
+        $handle,
+        LogReadQuery $query,
+        int $limit,
+        bool $errorStream,
+        int $windowStart,
+        int $windowSize,
+        int $ceiling,
+    ): ?LogLinePage {
+        fseek($handle, $windowStart);
+        $buffer = fread($handle, $windowSize);
+        if ($buffer === false) {
+            return LogLinePage::unavailable();
+        }
+
+        $startLevel = $errorStream ? Logger::LEVEL_ERROR : Logger::LEVEL_INFO;
+        if (!$errorStream && $windowStart > 0 && $query->maxWindowBytes === null) {
+            $firstNewline = strpos($buffer, "\n");
+            $firstWholePosition = $firstNewline === false ? strlen($buffer) : $firstNewline + 1;
+            if ($firstWholePosition < strlen($buffer)) {
+                $nextNewline = strpos($buffer, "\n", $firstWholePosition);
+                $firstWholeEnd = $nextNewline === false ? strlen($buffer) : $nextNewline + 1;
+                $firstWholeText = rtrim(
+                    substr($buffer, $firstWholePosition, $firstWholeEnd - $firstWholePosition),
+                    "\r\n",
+                );
+                if (self::isContinuation($firstWholeText)) {
+                    $startLevel = self::entryLevelBefore(
+                        $handle,
+                        $windowStart + $firstWholePosition,
+                    ) ?? Logger::LEVEL_INFO;
+                }
+            }
+        }
+        $matches = self::matchWindow(
+            $buffer,
+            $windowStart,
+            $windowStart > 0,
+            $query,
+            $startLevel,
+            $errorStream,
+        );
+        if (count($matches) > $limit || $windowStart === 0) {
+            return self::tailPageFromMatches($matches, $limit);
+        }
+        if ($windowSize === $ceiling) {
+            return self::tailPageAtCeiling($matches, $buffer, $windowStart);
+        }
+
+        return null;
     }
 
     /**

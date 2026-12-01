@@ -13,6 +13,7 @@ use Hilos\DaemonSection\ClusterDaemonNodeView;
 use Hilos\DaemonSection\ClusterDaemonPictureMirror;
 use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonProcessRoster;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\DaemonSection\DTO\DaemonClusterPicturePortionSignalData;
 use Hilos\DaemonSection\NodeDaemonPicture;
@@ -59,7 +60,7 @@ final class HilosDaemonWorkersTableTest extends TestCase
             new DaemonWorkerPicture(1, WorkerConstants::TYPE_REGULAR, 1234, 8192, [
                 new DaemonAgentPicture('agent:a', DaemonAgentPicture::SCOPE_CLUSTER, DaemonAgentPicture::PLACEMENT_POLICY),
                 new DaemonAgentPicture('agent:b', DaemonAgentPicture::SCOPE_CLUSTER, DaemonAgentPicture::PLACEMENT_POLICY),
-            ]),
+            ], new DaemonWorkerBusy('agent:b', 'ship rsync', 1_800_000_000_123)),
             new DaemonWorkerPicture(3, WorkerConstants::TYPE_MONOPOLISTIC, null, null, []),
         ], [], 0);
         $this->picture($this->node('n1', $roster, online: false));
@@ -72,6 +73,9 @@ final class HilosDaemonWorkersTableTest extends TestCase
             HilosDaemonWorkersTableRow::kind => 'regular',
             HilosDaemonWorkersTableRow::pid => 1234,
             HilosDaemonWorkersTableRow::memoryBytes => 8192,
+            HilosDaemonWorkersTableRow::busyAgentId => 'agent:b',
+            HilosDaemonWorkersTableRow::busyWhat => 'ship rsync',
+            HilosDaemonWorkersTableRow::busyUntilMs => 1_800_000_000_123,
             HilosDaemonWorkersTableRow::agentCount => 2,
             HilosDaemonWorkersTableRow::agentIds => ['agent:a', 'agent:b'],
             HilosDaemonWorkersTableRow::logStream => 'worker-regular-1.log',
@@ -81,6 +85,9 @@ final class HilosDaemonWorkersTableTest extends TestCase
         self::assertSame([], $rows[1]->agentIds);
         self::assertNull($rows[1]->pid);
         self::assertNull($rows[1]->memoryBytes);
+        self::assertNull($rows[1]->busyAgentId);
+        self::assertNull($rows[1]->busyWhat);
+        self::assertNull($rows[1]->busyUntilMs);
         self::assertSame(array_keys($rows[0]->toArray()), array_keys(new HilosDaemonWorkersTable()->wireFields()));
         self::assertNull(new HilosDaemonWorkersTable()->defaultSort());
 
@@ -88,6 +95,15 @@ final class HilosDaemonWorkersTableTest extends TestCase
         self::assertTrue(new HilosDaemonWorkersTable()->containsRow('regular:1', $query));
         self::assertFalse(new HilosDaemonWorkersTable()->containsRow('regular:3', $query));
         self::assertSame($rows[0]->toArray(), HilosDaemonWorkersTableRow::fromArray($rows[0]->toArray())->toArray());
+    }
+
+    public function testPartialBusyDeclarationIsRejected(): void
+    {
+        $row = new HilosDaemonWorkersTableRow('regular:1', 1, 'regular', null, null, 0, [], 'worker-regular-1.log');
+        $data = $row->toArray();
+        $data[HilosDaemonWorkersTableRow::busyUntilMs] = 100;
+        $this->expectException(InvalidFormatException::class);
+        HilosDaemonWorkersTableRow::fromArray($data);
     }
 
     public function testAgentIdsMustBeAStringList(): void

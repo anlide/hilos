@@ -27,6 +27,7 @@ use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonCronPicture;
 use Hilos\DaemonSection\DaemonCronRulePicture;
 use Hilos\DaemonSection\DaemonProcessRoster;
+use Hilos\DaemonSection\DaemonWorkerBusy;
 use Hilos\DaemonSection\DaemonWorkerPicture;
 use Hilos\DaemonSection\NodeDaemonPicture;
 use Hilos\Hilos;
@@ -190,8 +191,27 @@ final class HilosDaemonWorkersPageWindowTest extends TestCase
         self::assertSame([], $this->browser()->pageData);
     }
 
-    /** @return DaemonProcessRoster One worker whose RSS can change */
-    private function roster(int $memoryBytes, bool $secondAgent = false): DaemonProcessRoster
+    public function testDeclaringAndClearingBusyUpdatesTheOpenWindow(): void
+    {
+        $agent = new DaemonWorkersWindowTestAgent();
+        $idle = $this->roster(8192);
+        $busy = $this->roster(8192, busy: new DaemonWorkerBusy('agent:a', 'copy', 1_800_000_000_123));
+        $this->deliver($agent, $idle);
+        $this->browser()->mutations = [];
+        $this->browser()->pageData = [];
+        $this->deliver($agent, $busy);
+        $this->deliver($agent, $busy);
+        $this->deliver($agent, $idle);
+
+        self::assertSame([
+            [HilosPageConstants::HILOS_DAEMON_WORKERS, self::VIEWER],
+            [HilosPageConstants::HILOS_DAEMON_WORKERS, self::VIEWER],
+        ], $this->browser()->mutations);
+        self::assertSame([], $this->browser()->pageData);
+    }
+
+    /** @return DaemonProcessRoster One worker with the given RSS, agents and declaration */
+    private function roster(int $memoryBytes, bool $secondAgent = false, ?DaemonWorkerBusy $busy = null): DaemonProcessRoster
     {
         $agents = [new DaemonAgentPicture('agent:a', DaemonAgentPicture::SCOPE_CLUSTER, DaemonAgentPicture::PLACEMENT_POLICY)];
         if ($secondAgent) {
@@ -199,7 +219,7 @@ final class HilosDaemonWorkersPageWindowTest extends TestCase
         }
 
         return new DaemonProcessRoster([
-            new DaemonWorkerPicture(1, WorkerConstants::TYPE_REGULAR, 1234, $memoryBytes, $agents),
+            new DaemonWorkerPicture(1, WorkerConstants::TYPE_REGULAR, 1234, $memoryBytes, $agents, $busy),
         ], [], 0);
     }
 

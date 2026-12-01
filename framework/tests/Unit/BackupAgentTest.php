@@ -5,13 +5,20 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use DateTimeImmutable;
+use FilesystemIterator;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
 use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupCreator;
+use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\RestoreEnvDecision;
+use Hilos\Backup\Ship\BackupArchiveEncryptor;
+use Hilos\Backup\Ship\BackupShipCommand;
+use Hilos\Backup\Ship\BackupShipTarget;
+use Hilos\Backup\Ship\LocalBackupShipper;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
@@ -19,7 +26,9 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Process;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -38,10 +47,15 @@ use Hilos\Runtime\View\Actions\Item\BackupHistoryActions;
 use Hilos\Runtime\View\Collection\BackupHistories;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RestoreRuntime;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 
 /**
@@ -109,6 +123,216 @@ final class BackupAgentTest extends TestCase
         date_default_timezone_set($this->previousProcessZone);
 
         parent::tearDown();
+    }
+
+    public function testForcedShipDeclaresItsConfiguredStepTimeoutBeforeSpawning(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $scope = $root . '/' . BackupScope::FULL->value;
+        mkdir($scope, recursive: true);
+        $marker = $scope . '/previous.deleted';
+        touch($marker);
+        try {
+            Hilos::$env = $this->env([
+                EnvConstants::BACKUP_DIR->name => $root,
+                EnvConstants::BACKUP_SHIP_TARGET->name => 'file:///receiver',
+                EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name => '',
+                EnvConstants::BACKUP_SHIP_TIMEOUT->name => 217,
+            ]);
+            $this->mountIndex();
+            $agent = new BackupAgent();
+            $agent->bindLongOperation(static function (string $what, float $seconds): void {
+                self::assertSame('ship rsync', $what);
+                self::assertSame(217.0, $seconds);
+                throw new RuntimeException('Declaration stopped before spawning');
+            });
+            $this->expectException(RuntimeException::class);
+            $this->expectExceptionMessage('Declaration stopped before spawning');
+            $agent->onSignalCommand(new CommandRequestDTO('forced', BackupConstants::SHIP_COMMAND), 'test', BackupConstants::SHIP_COMMAND);
+        } finally {
+            unlink($marker);
+            rmdir($scope);
+            rmdir($root);
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testForcedShipDiscardsOnlyItsEncryptedCopyWhenTheArchiveDeclarationFails(bool $scheduledCopy): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $scope = $root . '/' . BackupScope::FULL->value;
+        mkdir($scope, recursive: true);
+        $id = self::AFTER_UTC_NEW_YEAR;
+        $base = BackupCreator::archiveBaseName($id, 'dev', BackupScope::FULL);
+        $source = $scope . '/' . $base . BackupCreator::ARCHIVE_EXTENSION;
+        $scheduled = BackupArchiveEncryptor::stagedArchivePath($scope, $base, getmypid());
+        $staged = $scheduledCopy ? dirname($scheduled) . '-forced/' . basename($scheduled) : $scheduled;
+        $recipients = $root . '/recipients';
+        file_put_contents($source, 'original archive');
+        file_put_contents($recipients, "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq\n");
+        try {
+            Hilos::$env = $this->env([
+                EnvConstants::BACKUP_DIR->name => $root,
+                EnvConstants::BACKUP_SHIP_TARGET->name => 'file://' . $root . '/receiver',
+                EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name => $recipients,
+                EnvConstants::BACKUP_SHIP_TIMEOUT->name => 217,
+            ]);
+            $this->mountIndex($this->indexRow($id));
+            $steps = [];
+            $refusal = new AgentException('Link closed before archive push');
+            $agent = new BackupAgent();
+            if ($scheduledCopy) {
+                mkdir(dirname($scheduled));
+                file_put_contents($scheduled, 'scheduled ciphertext');
+                new ReflectionProperty(BackupAgent::class, 'shipStagedPath')->setValue($agent, $scheduled);
+            }
+            $agent->bindLongOperation(static function (string $what, float $seconds) use (&$steps, $refusal, $staged): void {
+                $steps[] = $what;
+                self::assertSame(217.0, $seconds);
+                if ($what === 'ship rsync') {
+                    self::assertStringStartsWith('age-encryption.org/v1', file_get_contents($staged));
+                    throw $refusal;
+                }
+            });
+            try {
+                $agent->onSignalCommand(new CommandRequestDTO('forced', BackupConstants::SHIP_COMMAND), 'test', BackupConstants::SHIP_COMMAND);
+                self::fail('The archive push should have been refused before spawn');
+            } catch (AgentException $failure) {
+                self::assertSame($refusal, $failure);
+            }
+            self::assertSame(['ship age', 'ship rsync'], $steps);
+            self::assertDirectoryDoesNotExist(dirname($staged));
+            self::assertFileDoesNotExist($root . '/receiver');
+            self::assertSame('original archive', file_get_contents($source));
+            if ($scheduledCopy) {
+                self::assertSame('scheduled ciphertext', file_get_contents($scheduled));
+            }
+        } finally {
+            if ($scheduledCopy && is_file($scheduled)) {
+                unlink($scheduled);
+                rmdir(dirname($scheduled));
+            }
+            if (is_file($staged)) {
+                unlink($staged);
+            }
+            if (is_dir(dirname($staged))) {
+                rmdir(dirname($staged));
+            }
+            unlink($source);
+            unlink($recipients);
+            rmdir($scope);
+            rmdir($root);
+        }
+    }
+
+    public function testForcedShipWaitsForTheScheduledSidecarOfTheSameArchive(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $scope = $root . '/' . BackupScope::FULL->value;
+        mkdir($scope, recursive: true);
+        $id = self::AFTER_UTC_NEW_YEAR;
+        $otherId = self::BEFORE_UTC_NEW_YEAR;
+        $sidecar = $scope . '/' . BackupCreator::archiveBaseName($id, 'dev', BackupScope::FULL) . BackupCreator::SIDECAR_EXTENSION;
+        $recipients = $root . '/recipients';
+        try {
+            Hilos::$env = $this->env([
+                EnvConstants::BACKUP_DIR->name => $root,
+                EnvConstants::BACKUP_SHIP_TARGET->name => 'file://' . $root . '/receiver',
+                EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name => $recipients,
+                EnvConstants::BACKUP_SHIP_TIMEOUT->name => 10,
+            ]);
+            $this->mountIndex($this->indexRow($id), $this->indexRow($otherId));
+            RtTruthSourceRegistry::registerDaemon(StateBackupHistory::RT_COLLECTION);
+            foreach ([$id, $otherId] as $backupId) {
+                $stem = $scope . '/' . BackupCreator::archiveBaseName($backupId, 'dev', BackupScope::FULL);
+                file_put_contents($stem . BackupCreator::ARCHIVE_EXTENSION, $backupId);
+                file_put_contents($stem . BackupCreator::SIDECAR_EXTENSION, json_encode($this->indexRow($backupId)->toArray(), JSON_THROW_ON_ERROR));
+            }
+
+            $finished = $this->createStub(Process::class);
+            $finished->method('getStatus')->willReturn([Process::STATUS_RUNNING => false]);
+            $finished->method('getExitCode')->willReturn(0);
+            $commands = [];
+            $agent = new BackupAgent(static function (BackupShipCommand $command) use ($finished, &$commands): Process {
+                $commands[] = $command;
+                return $finished;
+            });
+            $poll = new ReflectionMethod(BackupAgent::class, 'pollShipping');
+            file_put_contents($recipients, "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq\n");
+            $firstKey = BackupArchiveEncryptor::fromEnv()->fingerprint();
+            $poll->invoke($agent); // Start encryption.
+            $poll->invoke($agent); // Encryption succeeded. Start pushing the archive.
+            $poll->invoke($agent); // Archive succeeded. The sidecar now occupies the scheduled slot.
+            self::assertEquals($this->shipCommands($scope, $id), $commands);
+
+            file_put_contents($recipients, "age1qgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpquuzgag\n");
+            $nextKey = BackupArchiveEncryptor::fromEnv()->fingerprint();
+            self::assertNotSame($firstKey, $nextKey);
+            $commands = [];
+            $this->assertForcedCounts($agent, 1, 1);
+            self::assertEquals($this->shipCommands($scope, $otherId), $commands);
+            self::assertSame($nextKey, $this->histories()[$otherId]->shipEncryption);
+            self::assertNull($this->histories()[$id]->shipOutcome);
+
+            $poll->invoke($agent); // Finish the scheduled sidecar with the original pass's key.
+            self::assertSame($firstKey, $this->histories()[$id]->shipEncryption);
+            self::assertSame($firstKey, json_decode(file_get_contents($sidecar), true, flags: JSON_THROW_ON_ERROR)[BackupMetadata::shipEncryption]);
+
+            $commands = [];
+            $this->assertForcedCounts($agent, 1, 0);
+            self::assertEquals($this->shipCommands($scope, $id), $commands);
+            self::assertSame($nextKey, json_decode(file_get_contents($sidecar), true, flags: JSON_THROW_ON_ERROR)[BackupMetadata::shipEncryption]);
+            self::assertSame($nextKey, $this->histories()[$id]->shipEncryption);
+            $commands = [];
+            $this->assertForcedCounts($agent, 0, 0);
+            self::assertSame([], $commands);
+        } finally {
+            foreach (new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            ) as $entry) {
+                $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            }
+            rmdir($root);
+        }
+    }
+
+    /** @return list<BackupShipCommand> Encryption and both transfers for precisely this archive */
+    private function shipCommands(string $scopeDir, string $id): array
+    {
+        $base = BackupCreator::archiveBaseName($id, 'dev', BackupScope::FULL);
+        $stem = $scopeDir . '/' . $base;
+        $staged = BackupArchiveEncryptor::stagedArchivePath($scopeDir, $base, getmypid());
+        $driver = new LocalBackupShipper(BackupShipTarget::fromEnv());
+        return [
+            BackupArchiveEncryptor::fromEnv()->encryptCommand($stem . BackupCreator::ARCHIVE_EXTENSION, $staged),
+            $driver->pushCommand($staged, BackupScope::FULL->value),
+            $driver->pushCommand($stem . BackupCreator::SIDECAR_EXTENSION, BackupScope::FULL->value),
+        ];
+    }
+
+    private function assertForcedCounts(BackupAgent $agent, int $shipped, int $failed): void
+    {
+        $agent->onSignalCommand(new CommandRequestDTO('forced', BackupConstants::SHIP_COMMAND), 'test', BackupConstants::SHIP_COMMAND);
+        $reply = $this->nextSignalOfType(SignalTypeConstants::COMMAND_REPLY);
+        self::assertInstanceOf(CommandReplyDTO::class, $reply);
+        self::assertSame([BackupConstants::FIELD_SHIPPED_COUNT => $shipped, BackupConstants::FIELD_SHIP_FAILED_COUNT => $failed], $reply->payload);
+    }
+
+    public function testShipTruncatesALongBinaryNameInTheDeclaration(): void
+    {
+        $agent = new BackupAgent();
+        $agent->bindLongOperation(static function (string $what, float $seconds): void {
+            self::assertSame('ship ' . str_repeat('日', 114) . '…', $what);
+            self::assertSame(217.0, $seconds);
+            throw new RuntimeException('Declaration stopped before spawning');
+        });
+
+        $command = new BackupShipCommand(str_repeat('日', 116), []);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Declaration stopped before spawning');
+        new ReflectionMethod(BackupAgent::class, 'runToCompletion')->invoke($agent, $command, 217.0);
     }
 
     public function testGenerateBackupIdIsTheSortableTimestampStem(): void
@@ -750,6 +974,7 @@ final class BackupAgentTest extends TestCase
                     EnvConstants::BACKUP_RETENTION_YEARLY->name => $integer,
                     EnvConstants::BACKUP_ERROR_RETENTION_COUNT->name => $integer,
                     EnvConstants::BACKUP_MAX_TOTAL_BYTES->name => $integer,
+                    EnvConstants::BACKUP_MIN_FREE_BYTES->name => $integer,
                 ];
             }
 

@@ -8,7 +8,7 @@ raises one worker per monopolistic agent that finds none free and must not raise
 ## When to use
 
 - Agent owns **shared mutable state** that must be consistent across workers
-- Agent performs **long or blocking operations** (LLM inference, heavy queries) — the only shape allowed for them: [../antipatterns/child-process-for-long-work.md](../antipatterns/child-process-for-long-work.md)
+- Agent performs **declared long operations** (`longOperation()`) and needs its own worker so other agents can keep serving.
 - Agent is the **truth source** for DB or RT collections
 - Only one logical instance should ever exist (e.g. `ChatAgent`, `ChatContextAnalyzerAgent`)
 
@@ -52,8 +52,20 @@ They must not write to collections owned by a monopolistic truth source.
 
 ## Timing in a Dedicated Worker
 
-A monopolistic worker follows the same tick and idle-wait rules as every other
-worker: each `onTick()` must finish in under 0.1 seconds. A longer idle wait is
-an explicit class allowance, granted only after the full obligation audit in
-the [onTick rule](ontick-rule.md). A dedicated worker does not make blocking
-tick work safe.
+A tick or signal handler must finish in under 0.1 seconds unless its long work
+runs inside `$this->longOperation($what, $seconds, $work)`. Any agent may use
+it. Name the step in `$what` and give that step a duration in seconds, including
+its margin. The framework applies no multiplier. The declaration marks the
+whole worker busy. In a regular worker every other agent waits for the step to
+return, so give long work to a monopolistic agent.
+
+The first fresh frame the master receives from the worker clears the
+declaration. It cannot be extended. After 60 seconds of silence without a
+declaration or 60 seconds past its deadline, the master sends SIGTERM. If the
+worker is still running 5 seconds later, the master sends SIGKILL. Replacement
+follows the ordinary [worker loss path](../architecture/worker-lifecycle.md#pulse-and-a-silent-worker).
+
+`sleep()` is forbidden even inside a declared operation. Polling a running
+[external binary](../antipatterns/child-process-for-long-work.md#two-allowed-shapes-for-an-external-binary)
+waits for that process to exit or reach its timeout. A worker's permission to
+wait *between* ticks is separate and requires the audit in the [onTick rule](ontick-rule.md).

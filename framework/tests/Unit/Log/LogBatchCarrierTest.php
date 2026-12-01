@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Log;
 
+use Closure;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LogRotationConstants;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Hilos;
 use Hilos\Log\LogBatchCarrier;
+use Hilos\Log\LogCarrierAgent;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -102,6 +107,60 @@ final class LogBatchCarrierTest extends TestCase
         $this->assertSame('two', file_get_contents($this->archivedFile(self::BATCH, 'worker-1.log')));
         $this->assertFalse(is_dir($incoming));
         $this->assertFalse(is_dir($this->stagingPath() . DIRECTORY_SEPARATOR . self::BATCH));
+    }
+
+    public function testDeclaresOneSizeBasedAllowanceAroundEachCopyAndRemoval(): void
+    {
+        $large = str_repeat('x', 1_048_577);
+        $this->stagedBatch(self::BATCH, ['a.log' => '', 'b.log' => $large]);
+        $source = $this->stagingPath() . DIRECTORY_SEPARATOR . self::BATCH;
+        $incoming = $this->archivePath() . DIRECTORY_SEPARATOR . LogRotationConstants::INCOMING_DIR_PREFIX . self::BATCH;
+        $this->makeDirectory($incoming);
+        $declared = [];
+        $report = new LogBatchCarrier($this->dir)->carry(
+            self::BATCH,
+            static function (string $what, float $seconds, Closure $work) use (&$declared, $incoming, $source): void {
+                $name = substr($what, strlen('carry log file '));
+                $declared[$what] = $seconds;
+                self::assertFileExists($source . DIRECTORY_SEPARATOR . $name);
+                self::assertFileDoesNotExist($incoming . DIRECTORY_SEPARATOR . $name);
+                $work();
+                self::assertFileDoesNotExist($source . DIRECTORY_SEPARATOR . $name);
+                self::assertFileExists($incoming . DIRECTORY_SEPARATOR . $name);
+            },
+        );
+
+        self::assertNull($report->failure);
+        self::assertSame(['carry log file a.log' => 1.0, 'carry log file b.log' => 2.0], $declared);
+        self::assertSame($large, file_get_contents($this->archivedFile(self::BATCH, 'b.log')));
+    }
+
+    public function testAgentDeclaresABoundedLabelAndCopiesTheFullFileName(): void
+    {
+        $name = str_repeat('я', 106) . '.log';
+        $this->stagedBatch(self::BATCH, [$name => 'contents']);
+        $this->makeDirectory($this->archivePath() . DIRECTORY_SEPARATOR . LogRotationConstants::INCOMING_DIR_PREFIX . self::BATCH);
+
+        $env = $this->createPartialMock(EnvAccessor::class, ['effectiveValueFor']);
+        $env->expects(self::once())->method('effectiveValueFor')->with(EnvConstants::DAEMON_LOG_FILE->name)
+            ->willReturn($this->dir . '/daemon.log');
+        $previousEnv = Hilos::$env;
+        try {
+            Hilos::$env = $env;
+            $agent = new LogCarrierAgent();
+            $declared = [];
+            $agent->bindLongOperation(static function (string $what, float $seconds) use (&$declared): void {
+                $declared[] = [$what, $seconds];
+            });
+            $agent->onStart();
+            $agent->onTick();
+
+            self::assertSame([['carry log file ' . str_repeat('я', 104) . '…', 1.0]], $declared);
+            self::assertSame('contents', file_get_contents($this->archivedFile(self::BATCH, $name)));
+            self::assertDirectoryDoesNotExist($this->stagingPath() . DIRECTORY_SEPARATOR . self::BATCH);
+        } finally {
+            Hilos::$env = $previousEnv;
+        }
     }
 
     public function testAHalfCarriedBatchIsNotABatchYet(): void

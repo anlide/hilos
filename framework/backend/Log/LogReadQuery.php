@@ -41,6 +41,7 @@ final class LogReadQuery
      *     from the stream or one read step behind the cut and then fall back to {@see Logger::LEVEL_INFO}
      * @param ?int $maxWindowBytes Furthest a backward scan reads back from where it starts, in bytes, or null to grow
      *     to the start of the file; ignored by a forward read
+     * @param ?int $headEnd Exclusive byte position already measured for a forward read, or null to use the open file size
      */
     public function __construct(
         public readonly string $anchor,
@@ -50,6 +51,7 @@ final class LogReadQuery
         public readonly ?string $substring = null,
         public readonly ?string $inheritedLevel = null,
         public readonly ?int $maxWindowBytes = null,
+        public readonly ?int $headEnd = null,
     ) {
     }
 }

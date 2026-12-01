@@ -168,6 +168,10 @@ final class ImageVariantIntegrationTest extends FrameworkIntegrationTestCase
     /** Exercises the library and renderer over real registry rows and files. */
     public function testFirstRequestRendersAndSecondServesTheStoredCopy(): void
     {
+        $declarations = [];
+        $this->images->bindLongOperation(static function (string $what, float $seconds) use (&$declarations): void {
+            $declarations[] = [$what, $seconds];
+        });
         $file = $this->publish();
         $request = $this->ask($file);
         self::assertSame([], $this->library->replies);
@@ -192,6 +196,7 @@ final class ImageVariantIntegrationTest extends FrameworkIntegrationTestCase
         $this->ask($file);
         self::assertCount(2, $this->library->replies);
         self::assertSame([], $this->library->renders);
+        self::assertSame([['read image source', 1.0]], $declarations);
         self::assertSame(1, $this->engine->renders);
         self::assertCount(1, Hilos::$db->fileVariants->forFile($file->id));
     }
