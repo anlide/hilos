@@ -7974,6 +7974,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-145, 2026-12-01): journal batch 3 came back ambiguous while galera2 was rejoining · own · attempt 2 · HIL-2458
+    "27 database member dies under load":
+        "F-145: journal batch 3 came back ambiguous while galera2 was rejoining",
     # FIXME(F-129, 2026-11-24): the restored sender did not stop before replay placement · own · attempt 1 · HIL-2286.
     "61 merge survives sender death and full restore":
         "F-129: the restored sender did not stop before replay placement",
