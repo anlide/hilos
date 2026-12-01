@@ -729,8 +729,8 @@ through which channel.
 - In the batches table, put `Weight` (`databaseBytes`) before `File size`
   (`fileBytes`); show an em dash (`—`) for File size until the file exists.
 - The Archive tab does not read the retention rule.
-  Use the same two numbers in the Overview's “In archive” tile (not in the code yet — HIL-2403).
-- Give the Overview an “In archive” tile and the retention rule (not in the code yet — HIL-2403).
+  Use the same two numbers in the Overview's “In archive” tile.
+- Give the Overview an “In archive” tile and the retention rule.
   In the retention modal, use the nightly transfer's own rule to count the
   batches leaving tonight (not in the code yet — HIL-2404).
 - Follow [What A New Admin Section Owes](admin-view-mode.md#what-a-new-admin-section-owes)

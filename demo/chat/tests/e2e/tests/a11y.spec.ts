@@ -1243,7 +1243,7 @@ test('Change Log names its section navigation and tables from one shared heading
   await grantAdminToSelf(expect, page)
   await gotoPage(expect, page, '/hilos/change-log')
   await expectChangeLogSectionHead(expect, page, 'hilos_change_log')
-  await expect(page.getByTestId(/^hilos-change-log-link-/)).toHaveCount(2)
+  await expect(page.getByTestId(/^hilos-change-log-link-/)).toHaveCount(3)
   await expect(page.getByTestId('hilos-change-log-link-feed')).toHaveRole(
     'link',
   )

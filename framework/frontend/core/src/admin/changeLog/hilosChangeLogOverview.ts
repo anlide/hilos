@@ -1,22 +1,36 @@
 import { z } from 'zod'
 
 import { formatBytes } from '../../format/bytes.js'
-import { formatMoment } from '../../format/moment.js'
+import { formatCalendarMonth, formatMoment } from '../../format/moment.js'
 import { formatNumber } from '../../format/number.js'
+import { hideable } from '../../state/hideableSchema.js'
 
-/** Page-data section containing the opening journal snapshot. */
+/** Page-data section containing the change-log snapshot. */
 export const CHANGE_LOG_OVERVIEW_SECTION = 'changeLogOverview'
 
-/** Journal snapshot carried in the change-log page response. */
+const changeLogArchiveSummarySchema = z.object({
+  batchCount: z.number().int().nonnegative(),
+  databaseBytes: z.number().int().nonnegative(),
+  fileBytes: z.number().int().nonnegative().nullable(),
+  oldestMonth: z
+    .string()
+    .regex(/^\d{4}-(?:0[1-9]|1[0-2])$/u)
+    .nullable(),
+})
+const retentionMonthsSchema = z.literal([0, 3, 6, 12, 24, 60])
+
+/** Journal snapshot with the additional fields carried only by the Overview. */
 export const changeLogOverviewSchema = z.looseObject({
   journalEntries: z.number().int(),
   journalBytes: z.number().int(),
   oldestAt: z.string().nullable(),
   journaledTables: z.array(z.string()),
   liveTables: z.number().int(),
+  archive: changeLogArchiveSummarySchema.optional(),
+  retentionMonths: hideable(retentionMonthsSchema).optional(),
 })
 
-/** Validated journal snapshot. */
+/** Validated change-log snapshot. */
 export type HilosChangeLogOverview = z.infer<typeof changeLogOverviewSchema>
 
 /** Explains where the journal comes from and what this section can do. */
@@ -25,12 +39,16 @@ export const CHANGE_LOG_SECTION_NOTE =
 
 /** Label of the journal-database tile. */
 export const CHANGE_LOG_TILE_JOURNAL_LABEL = 'In the journal database'
+/** Label of the archive tile and its link. */
+export const CHANGE_LOG_TILE_ARCHIVE_LABEL = 'In archive'
 /** Label of the tracked-table tile. */
 export const CHANGE_LOG_TILE_TRACKED_LABEL = 'Tracked'
 /** Note below the tracked-table figure. */
 export const CHANGE_LOG_TILE_TRACKED_NOTE = 'tables with the journal label'
 /** Link text for the tracked-tables page when no table is tracked. */
 export const CHANGE_LOG_OPEN_TABLES_LABEL = 'Open tables'
+/** Heading of the database retention section. */
+export const CHANGE_LOG_RETENTION_HEADING = 'Database retention'
 
 /**
  * Validate the page-data section before a view reads its figures.
@@ -64,6 +82,48 @@ export function changeLogJournalNote(overview: HilosChangeLogOverview): string {
   const since =
     formatMoment(overview.oldestAt, { kind: 'monthYear' }) ?? 'Invalid Date'
   return `${formatBytes(overview.journalBytes)} · since ${since}`
+}
+
+/**
+ * Write the archive tile's count and the two measures shown when it has batches.
+ *
+ * @param archive Archive summary, if the response carries one.
+ */
+export function formatChangeLogArchive(
+  archive: HilosChangeLogOverview['archive'],
+): { count: string; databaseNote?: string; fileNote?: string } {
+  if (archive === undefined) return { count: '—' }
+  if (archive.batchCount === 0) return { count: 'Empty' }
+
+  const batchLabel = archive.batchCount === 1 ? 'batch' : 'batches'
+  const weight = formatBytes(archive.databaseBytes)
+  const since = archive.oldestMonth
+    ? formatCalendarMonth(archive.oldestMonth)
+    : null
+  const files =
+    archive.fileBytes === null ? '—' : formatBytes(archive.fileBytes)
+
+  return {
+    count: `${formatNumber(archive.batchCount)} ${batchLabel}`,
+    databaseNote: `Database weight: ${weight}${since === null ? '' : ` · since ${since}`}`,
+    fileNote: `Files: ${files}`,
+  }
+}
+
+/**
+ * Describe the effective rule for retaining journal batches in the database.
+ *
+ * @param months The configured duration, zero for forever, or undefined while waiting.
+ */
+export function formatChangeLogRetention(
+  months: z.infer<typeof retentionMonthsSchema> | undefined,
+): string {
+  if (months === undefined) return '—'
+  if (months === 0) return 'Keep forever'
+
+  const duration = months < 12 ? months : months / 12
+  const unit = months < 12 ? 'months' : duration === 1 ? 'year' : 'years'
+  return `Keep in the database for ${formatNumber(duration)} ${unit}; older batches go to the archive`
 }
 
 /**

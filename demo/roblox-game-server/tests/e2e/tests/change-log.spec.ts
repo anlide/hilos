@@ -132,6 +132,21 @@ function expectFirstSectionReply(
       },
     })
   }
+  if (key === 'hilos_change_log') {
+    expect(first!.payload).toMatchObject({
+      data: {
+        changeLogOverview: {
+          archive: {
+            batchCount: 0,
+            databaseBytes: 0,
+            fileBytes: null,
+            oldestMonth: null,
+          },
+          retentionMonths: 0,
+        },
+      },
+    })
+  }
   const table =
     key === 'hilos_change_log_feed'
       ? 'hilosChangeLogFeed'
@@ -162,10 +177,14 @@ function expectFirstSectionReply(
   if (key === 'hilos_change_log_archive') {
     const windows = deliveryObject(deliveryObject(first!.payload).windows)
     expect(Object.keys(windows)).toEqual(['hilosChangeLogBatches'])
+    expect(windows.hilosChangeLogBatches).toMatchObject({
+      rows: expect.any(Array),
+      totalCount: expect.any(Number),
+    })
   }
 }
 
-test('navigates both overview tiles and all five native section links with Back', async ({
+test('shows the empty archive and default retention on Overview and navigates its tiles and section tabs with Back', async ({
   page,
 }) => {
   const observed = watchSectionReplies(page)
@@ -173,7 +192,23 @@ test('navigates both overview tiles and all five native section links with Back'
     await grantAdminToSelf(expect, page)
     await gotoPage(expect, page, CHANGE_LOG_PATH)
     await expectChangeLogOverview(expect, page)
-    await expect(page.getByTestId(/^hilos-change-log-link-/)).toHaveCount(2)
+    expectFirstSectionReply(observed.replies, SECTION[0].key)
+    await expect(page.getByTestId('hilos-change-log-tile-archive')).toHaveText(
+      'Empty',
+    )
+    const retention = page.getByTestId('hilos-change-log-retention-rule')
+    await expect(retention).toHaveText('Keep forever')
+    const archive = page.getByTestId('hilos-change-log-link-archive')
+    await expect(archive).toHaveRole('link')
+    await expect(archive).toHaveAccessibleName('In archive')
+    await expect(archive).toHaveAttribute('href', CHANGE_LOG_ARCHIVE_PATH)
+    await archive.click()
+    await expectChangeLogArchive(expect, page)
+    expectFirstSectionReply(observed.replies, SECTION[4].key)
+    await page.goBack()
+    await expectPageReady(expect, page)
+    await expectChangeLogOverview(expect, page)
+
     const feed = page.getByTestId('hilos-change-log-link-feed')
     await expect(feed).toHaveRole('link')
     await expect(feed).toHaveAttribute('href', CHANGE_LOG_FEED_PATH)
@@ -194,11 +229,16 @@ test('navigates both overview tiles and all five native section links with Back'
       SECTION[2],
       SECTION[4],
     ]) {
+      const repliesBeforeTab = observed.replies.length
       await page.getByTestId(`hilos-page-tab-${section.key}`).click()
       await expectPageReady(expect, page)
       await expect(page).toHaveURL(new RegExp(`${section.path}$`))
       await expectChangeLogSectionHead(expect, page, section.key)
-      expectFirstSectionReply(observed.replies, section.key)
+      const replies =
+        section.key === SECTION[4].key
+          ? observed.replies.slice(repliesBeforeTab)
+          : observed.replies
+      expectFirstSectionReply(replies, section.key)
     }
     expect(observed.replies.some((reply) => reply.page === 'hilos')).toBe(false)
   } finally {

@@ -11,10 +11,13 @@ use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Section\ChangeLogNoisyColumn;
 use Hilos\Database\ChangeLog\Section\ChangeLogOverview;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Entity\Item\Setting;
 use Hilos\Database\View\Collection\ChangeLogTables;
 use Hilos\Hilos;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
@@ -27,6 +30,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
+use Hilos\Status\StatusSettingsCatalog;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
@@ -65,6 +69,29 @@ final class HilosChangeLogSectionPagesTest extends TestCase
         ], AbstractHilosChangeLogFeedPage::ACTIONS);
         self::assertSame(array_keys(AbstractHilosChangeLogFeedPage::ACTIONS), AbstractHilosChangeLogFeedPage::READING_ACTIONS);
         self::assertFalse(is_subclass_of(AbstractHilosChangeLogFeedPage::class, AbstractHilosChangeLogDashboardPage::class));
+    }
+
+    public function testOverviewObservesArchiveAndPotentialRetentionChangesOnly(): void
+    {
+        $observes = AbstractHilosChangeLogDashboardPage::observesOverviewChange(...);
+        $batches = HilosDbContext::changeLogBatches;
+        $settings = HilosDbContext::settings;
+        $retention = [Setting::key => ChangeLogRetention::SETTING_KEY];
+        $unrelated = [Setting::key => StatusSettingsCatalog::PUBLISH_DELAY_SECONDS];
+
+        self::assertTrue($observes(SourceChange::dbCreated($batches, '2025-08', [])));
+        self::assertTrue($observes(SourceChange::dbUpdated($batches, '2025-08', [])));
+        self::assertTrue($observes(SourceChange::dbDeleted($batches, '2025-08')));
+        self::assertTrue($observes(SourceChange::dbCleared($batches)));
+        self::assertTrue($observes(SourceChange::dbCreated($settings, '1', $retention)));
+        self::assertTrue($observes(SourceChange::dbDeleted($settings, '1', $retention)));
+        self::assertTrue($observes(SourceChange::dbUpdated($settings, '1', [Setting::value => '12'])));
+        self::assertTrue($observes(SourceChange::dbUpdated($settings, '1', $unrelated, previous: $retention)));
+        self::assertTrue($observes(SourceChange::dbCleared($settings)));
+        self::assertFalse($observes(SourceChange::dbUpdated($settings, '2', $unrelated)));
+        self::assertFalse($observes(SourceChange::dbUpdated($settings, '2', [Setting::value => '15'], previous: $unrelated)));
+        self::assertFalse($observes(SourceChange::rtUpdated($batches, '2025-08', [])));
+        self::assertFalse($observes(SourceChange::dbCleared(HilosDbContext::changeLogTables)));
     }
 
     public function testDirectFeedBuildsItsOwnOverviewAndNoisySnapshotLivesOnNoisyOnly(): void

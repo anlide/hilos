@@ -1,4 +1,5 @@
 import { applyServerTime } from '../../../src/session/serverClock.js'
+import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { hilosTimeZone } from '../../../src/timeZone/timeZoneState.js'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -11,8 +12,10 @@ import {
   CHANGE_LOG_TILE_TRACKED_NOTE,
   changeLogFeedEmpty,
   changeLogJournalNote,
+  formatChangeLogArchive,
   formatChangeLogCoverage,
   formatChangeLogEntries,
+  formatChangeLogRetention,
   readHilosChangeLogOverview,
   type HilosChangeLogOverview,
 } from '../../../src/admin/changeLog/hilosChangeLogOverview.js'
@@ -23,6 +26,12 @@ const overview: HilosChangeLogOverview = {
   oldestAt: '2026-01-15T12:00:00.000Z',
   journaledTables: ['bot', 'hilos_user'],
   liveTables: 10,
+}
+const archive = {
+  batchCount: 1234,
+  databaseBytes: 2048,
+  fileBytes: 1024,
+  oldestMonth: '2025-09',
 }
 
 describe('change-log overview', () => {
@@ -35,6 +44,95 @@ describe('change-log overview', () => {
       readHilosChangeLogOverview({ ...overview, journaledTables: 2 }),
     ).toBeNull()
     expect(readHilosChangeLogOverview(null)).toBeNull()
+  })
+
+  it('reads the new overview fields and rejects invalid archive and retention values', () => {
+    const extended = { ...overview, archive, retentionMonths: 0 }
+    expect(readHilosChangeLogOverview(extended)).toEqual(extended)
+    const empty = {
+      batchCount: 0,
+      databaseBytes: 0,
+      fileBytes: null,
+      oldestMonth: null,
+    }
+    expect(
+      readHilosChangeLogOverview({ ...extended, archive: empty })?.archive,
+    ).toEqual(empty)
+    for (const invalid of [
+      { batchCount: 0.5 },
+      { databaseBytes: -1 },
+      { fileBytes: '1024' },
+      { fileBytes: -1 },
+      { oldestMonth: '2025-9' },
+      { oldestMonth: '2025-13' },
+    ]) {
+      expect(
+        readHilosChangeLogOverview({
+          ...extended,
+          archive: { ...archive, ...invalid },
+        }),
+      ).toBeNull()
+    }
+    expect(
+      readHilosChangeLogOverview({ ...extended, retentionMonths: 18 }),
+    ).toBeNull()
+    expect(
+      readHilosChangeLogOverview({ ...extended, retentionMonths: '12' }),
+    ).toBeNull()
+  })
+
+  it('preserves the public snapshot when the retention setting is hidden', () => {
+    const snapshot = { ...overview, archive, retentionMonths: HIDDEN_VALUE }
+    const parsed = readHilosChangeLogOverview({
+      ...snapshot,
+      retentionMonths: { ...HIDDEN_VALUE },
+    })
+    expect(parsed).toEqual(snapshot)
+    expect(parsed?.retentionMonths).toBe(HIDDEN_VALUE)
+  })
+
+  it('formats both archive sizes and keeps the calendar month in the reader zone', () => {
+    const zone = vi
+      .spyOn(hilosTimeZone, 'get')
+      .mockReturnValue('America/Los_Angeles')
+    try {
+      expect(formatChangeLogArchive(archive)).toEqual({
+        count: '1,234 batches',
+        databaseNote: 'Database weight: 2.0 KB · since September 2025',
+        fileNote: 'Files: 1.0 KB',
+      })
+      expect(
+        formatChangeLogArchive({
+          ...archive,
+          batchCount: 1,
+          fileBytes: 0,
+          oldestMonth: null,
+        }),
+      ).toEqual({
+        count: '1 batch',
+        databaseNote: 'Database weight: 2.0 KB',
+        fileNote: 'Files: 0 B',
+      })
+      expect(formatChangeLogArchive(undefined)).toEqual({ count: '—' })
+    } finally {
+      zone.mockRestore()
+    }
+  })
+
+  it('distinguishes unknown and unlimited retention from every finite duration', () => {
+    expect(formatChangeLogRetention(undefined)).toBe('—')
+    expect(formatChangeLogRetention(0)).toBe('Keep forever')
+    for (const [months, duration] of [
+      [3, '3 months'],
+      [6, '6 months'],
+      [12, '1 year'],
+      [24, '2 years'],
+      [60, '5 years'],
+    ] as const) {
+      expect(formatChangeLogRetention(months)).toBe(
+        `Keep in the database for ${duration}; older batches go to the archive`,
+      )
+    }
   })
 
   it('formats both tiles and keeps the section wording in the core', () => {

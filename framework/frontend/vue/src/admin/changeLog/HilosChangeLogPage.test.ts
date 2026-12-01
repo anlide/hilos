@@ -2,9 +2,11 @@ import { mount } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  HIDDEN_VALUE,
   HilosPages,
   ScopeManager,
   createSignal,
+  ingest,
   type HilosPageIdentity,
   type HilosRouter,
   type PageRouteMatch,
@@ -35,6 +37,11 @@ const TABS = [
     label: 'Noisy columns',
     path: '/hilos/change-log/noisy',
   },
+  {
+    page: HilosPages.CHANGE_LOG_ARCHIVE,
+    label: 'Archive',
+    path: '/hilos/change-log/archive',
+  },
 ]
 const OWNER = {
   page: HilosPages.CHANGE_LOG,
@@ -50,20 +57,34 @@ const OVERVIEW: HilosChangeLogOverview = {
   journaledTables: ['bot', 'hilos_user'],
   liveTables: 32,
 }
+const ARCHIVE = {
+  batchCount: 2,
+  databaseBytes: 2048,
+  fileBytes: 1024,
+  oldestMonth: '2025-09',
+}
 
 const mounted: ReturnType<typeof mount>[] = []
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
 })
 
-async function mountPage(
-  unresolved?: string,
-  unserved?: string,
+async function mountPage({
+  unresolved,
+  unserved,
   projectRoot = '/hilos',
-) {
+  snapshot = OVERVIEW,
+}: {
+  unresolved?: string
+  unserved?: string
+  projectRoot?: string
+  snapshot?: HilosChangeLogOverview | null
+} = {}) {
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.CHANGE_LOG)
-  scope.data.set(CHANGE_LOG_OVERVIEW_SECTION, OVERVIEW)
+  if (snapshot !== null) {
+    ingest(scope, { data: { [CHANGE_LOG_OVERVIEW_SECTION]: snapshot } })
+  }
   const connection = {
     registerTableWindow: vi.fn(),
     sendTableViewport: vi.fn(),
@@ -116,16 +137,17 @@ async function mountPage(
     stop: () => {},
   }
   const wrapper = mount(HilosChangeLogPage, {
+    attachTo: document.body,
     props: { context: markRaw(context) },
     global: { provide: { [hilosRouterKey as symbol]: router } },
   })
   mounted.push(wrapper)
   await nextTick()
-  return { wrapper, connection, router }
+  return { wrapper, connection, router, scope }
 }
 
 describe('HilosChangeLogPage', () => {
-  it('draws its own overview snapshot under the shared section head with two linked tiles', async () => {
+  it('draws its own overview snapshot under the shared section head with three linked tiles', async () => {
     const { wrapper, connection, router } = await mountPage()
     expect(wrapper.findAll('h1')).toHaveLength(1)
     expect(wrapper.get('h1').text()).toBe('Change Log')
@@ -171,7 +193,7 @@ describe('HilosChangeLogPage', () => {
     expect(feed.attributes('href')).toBe('/hilos/change-log/feed')
     expect(tables.attributes('href')).toBe('/hilos/change-log/tables')
     expect(wrapper.findAll('[data-id^="hilos-change-log-link-"]')).toHaveLength(
-      2,
+      3,
     )
     expect(feed.get('[data-id="hilos-change-log-tile-journal"]').text()).toBe(
       '12',
@@ -182,6 +204,9 @@ describe('HilosChangeLogPage', () => {
     expect(feed.text()).toContain('In the journal database')
     expect(feed.text()).toContain('since September 2026')
     expect(tables.text()).toContain('Tracked')
+    expect(
+      wrapper.get('[data-id="hilos-change-log-retention-rule"]').text(),
+    ).toBe('—')
     expect(wrapper.find('table').exists()).toBe(false)
     expect(wrapper.find('[data-id="hilos-viewport-table"]').exists()).toBe(
       false,
@@ -200,13 +225,16 @@ describe('HilosChangeLogPage', () => {
   })
 
   it('resolves tile addresses through the project router', async () => {
-    const { wrapper, router } = await mountPage(
-      undefined,
-      undefined,
-      '/project/admin',
-    )
+    const { wrapper, router } = await mountPage({
+      projectRoot: '/project/admin',
+    })
     const feed = wrapper.get('a[data-id="hilos-change-log-link-feed"]')
     expect(feed.attributes('href')).toBe('/project/admin/change-log/feed')
+    expect(
+      wrapper
+        .get('a[data-id="hilos-change-log-link-archive"]')
+        .attributes('href'),
+    ).toBe('/project/admin/change-log/archive')
     expect(
       wrapper
         .get('a[data-id="hilos-change-log-link-tables"]')
@@ -221,13 +249,15 @@ describe('HilosChangeLogPage', () => {
   it.each(['unresolved', 'unserved'] as const)(
     'keeps the figures without a fictitious link when a page is %s',
     async (reason) => {
-      const { wrapper } = await mountPage(
-        reason === 'unresolved' ? HilosPages.CHANGE_LOG_FEED : undefined,
-        reason === 'unserved' ? HilosPages.CHANGE_LOG_TABLES : undefined,
-      )
+      const { wrapper } = await mountPage({
+        unresolved:
+          reason === 'unresolved' ? HilosPages.CHANGE_LOG_FEED : undefined,
+        unserved:
+          reason === 'unserved' ? HilosPages.CHANGE_LOG_TABLES : undefined,
+      })
       expect(
         wrapper.findAll('[data-id^="hilos-change-log-link-"]'),
-      ).toHaveLength(1)
+      ).toHaveLength(2)
       expect(
         wrapper
           .find(
@@ -243,4 +273,138 @@ describe('HilosChangeLogPage', () => {
       ).toBe('2 of 32')
     },
   )
+
+  it('keeps existing batches visible under indefinite retention and links to Archive', async () => {
+    const { wrapper, router } = await mountPage({
+      snapshot: { ...OVERVIEW, archive: ARCHIVE, retentionMonths: 0 },
+    })
+    const link = wrapper.get('a[data-id="hilos-change-log-link-archive"]')
+    expect(link.attributes('aria-label')).toBe('In archive')
+    expect(link.attributes('href')).toBe('/hilos/change-log/archive')
+    expect(link.get('i').attributes('aria-hidden')).toBe('true')
+    expect(link.get('[data-id="hilos-change-log-tile-archive"]').text()).toBe(
+      '2 batches',
+    )
+    expect(link.text()).toContain(
+      'Database weight: 2.0 KB · since September 2025',
+    )
+    expect(link.text()).toContain('Files: 1.0 KB')
+    expect(wrapper.findAll('h2').map((heading) => heading.text())).toContain(
+      'Database retention',
+    )
+    expect(
+      wrapper.get('[data-id="hilos-change-log-retention-rule"]').text(),
+    ).toBe('Keep forever')
+    await link.trigger('click')
+    expect(router.navigate).toHaveBeenCalledWith('/hilos/change-log/archive')
+  })
+
+  it('links a confirmed empty archive and shows its finite retention independently', async () => {
+    const { wrapper, router } = await mountPage({
+      snapshot: {
+        ...OVERVIEW,
+        archive: {
+          batchCount: 0,
+          databaseBytes: 0,
+          fileBytes: null,
+          oldestMonth: null,
+        },
+        retentionMonths: 6,
+      },
+    })
+    const link = wrapper.get('a[data-id="hilos-change-log-link-archive"]')
+    expect(link.attributes('aria-label')).toBe('In archive')
+    expect(link.get('[data-id="hilos-change-log-tile-archive"]').text()).toBe(
+      'Empty',
+    )
+    expect(link.text()).not.toContain('Database weight:')
+    expect(link.text()).not.toContain('Files:')
+    expect(
+      wrapper.get('[data-id="hilos-change-log-retention-rule"]').text(),
+    ).toBe('Keep in the database for 6 months; older batches go to the archive')
+    await link.trigger('click')
+    expect(router.navigate).toHaveBeenCalledWith('/hilos/change-log/archive')
+  })
+
+  it('shows the public figures and Archive link when retention is hidden', async () => {
+    const { wrapper, router, scope } = await mountPage({ snapshot: null })
+    ingest(scope, {
+      data: {
+        [CHANGE_LOG_OVERVIEW_SECTION]: {
+          ...OVERVIEW,
+          archive: ARCHIVE,
+          retentionMonths: HIDDEN_VALUE,
+        },
+      },
+    })
+    await nextTick()
+    expect(
+      wrapper.get('[data-id="hilos-change-log-tile-journal"]').text(),
+    ).toBe('12')
+    expect(
+      wrapper.get('[data-id="hilos-change-log-tile-tracked"]').text(),
+    ).toBe('2 of 32')
+    const link = wrapper.get('a[data-id="hilos-change-log-link-archive"]')
+    expect(link.attributes('aria-label')).toBe('In archive')
+    expect(link.attributes('href')).toBe('/hilos/change-log/archive')
+    expect(link.get('[data-id="hilos-change-log-tile-archive"]').text()).toBe(
+      '2 batches',
+    )
+    const rule = wrapper.get('[data-id="hilos-change-log-retention-rule"]')
+    expect(rule.get('[data-id="hilos-hidden"]').text()).toBe('Hidden')
+    await link.trigger('click')
+    expect(router.navigate).toHaveBeenCalledWith('/hilos/change-log/archive')
+  })
+
+  it('updates the archive and rule on the same page scope without moving focus', async () => {
+    const { wrapper, router, scope } = await mountPage({ snapshot: null })
+    const link = wrapper.get<HTMLAnchorElement>(
+      'a[data-id="hilos-change-log-link-archive"]',
+    )
+    const count = link.get('[data-id="hilos-change-log-tile-archive"]')
+    const rule = wrapper.get('[data-id="hilos-change-log-retention-rule"]')
+    expect(count.text()).toBe('—')
+    expect(rule.text()).toBe('—')
+    link.element.focus()
+    expect(document.activeElement).toBe(link.element)
+
+    ingest(scope, {
+      data: {
+        [CHANGE_LOG_OVERVIEW_SECTION]: {
+          ...OVERVIEW,
+          archive: ARCHIVE,
+          retentionMonths: 0,
+        },
+      },
+    })
+    await nextTick()
+    expect(count.text()).toBe('2 batches')
+    expect(rule.text()).toBe('Keep forever')
+
+    ingest(scope, {
+      data: {
+        [CHANGE_LOG_OVERVIEW_SECTION]: {
+          ...OVERVIEW,
+          archive: {
+            ...ARCHIVE,
+            batchCount: 3,
+            databaseBytes: 4096,
+            fileBytes: null,
+            oldestMonth: '2025-08',
+          },
+          retentionMonths: 24,
+        },
+      },
+    })
+    await nextTick()
+    expect(count.text()).toBe('3 batches')
+    expect(link.text()).toContain('Database weight: 4.0 KB · since August 2025')
+    expect(link.text()).toContain('Files: —')
+    expect(rule.text()).toBe(
+      'Keep in the database for 2 years; older batches go to the archive',
+    )
+    expect(document.activeElement).toBe(link.element)
+    expect(router.currentPath.get()).toBe('/hilos/change-log')
+    expect(router.navigate).not.toHaveBeenCalled()
+  })
 })
