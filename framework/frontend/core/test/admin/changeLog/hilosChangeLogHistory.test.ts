@@ -113,6 +113,14 @@ describe('change-log history row', () => {
     expect(row.subjectLabel).toBe(HIDDEN_VALUE)
   })
 
+  it('resolves the archive month when the receipt is absent', () => {
+    const row = resolveHilosChangeLogHistoryRow(
+      rawRow('9', { receiptId: null, archivedReceiptMonth: '2026-08' }),
+    )
+    expect(row.receiptId).toBeNull()
+    expect(row.archivedReceiptMonth).toBe('2026-08')
+  })
+
   it('returns no changes when the slot list is malformed', () => {
     expect(
       resolveHilosChangeLogHistoryRow(rawRow('3', { changes: 1 })).changes,

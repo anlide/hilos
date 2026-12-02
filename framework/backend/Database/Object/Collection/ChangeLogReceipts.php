@@ -30,6 +30,7 @@ use Hilos\Database\ChangeLog\Section\ChangeLogFeedItem;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
 use Hilos\Database\ChangeLog\Section\ChangeLogPerson;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadSnapshot;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceiptHeader;
 use Hilos\Database\ChangeLog\Section\ChangeLogTouchedRecord;
@@ -50,8 +51,8 @@ use Hilos\Database\Object\Item\ChangeLogReceipt as ObjectChangeLogReceipt;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Hilos;
-use Hilos\HilosException;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\HilosException;
 
 /**
  * @extends Objects<ObjectChangeLogReceipt>
@@ -91,9 +92,10 @@ class ChangeLogReceipts extends Objects
      * @param TableAnchorDirection $direction Side of the anchor in newest-first order
      * @param int $limit Requested rows, capped at the section window limit
      * @param int $skip Nonnegative edge offset, at most the table count ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogFeedItem> Dense rows in canonical newest-first order
      * @throws InvalidArgumentException When a skip is used with an anchor
-     * @throws DatabaseException When journal or person SQL fails
+     * @throws HilosException When journal or person SQL fails
      */
     public function feedWindow(
         ChangeLogFeedFilter $filter,
@@ -101,6 +103,7 @@ class ChangeLogReceipts extends Objects
         TableAnchorDirection $direction,
         int $limit,
         int $skip = 0,
+        ?array $openReceiptMonths = null,
     ): ChangeLogReadCollection {
         if ($anchor !== null && $skip !== 0) {
             throw new InvalidArgumentException('Change log skip requires an edge');
@@ -110,70 +113,87 @@ class ChangeLogReceipts extends Objects
         if ($skip > TableConstants::COUNT_CEILING || $limit === 0) {
             return ChangeLogReadCollection::fromArray([]);
         }
-        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
-        $params = [];
-        $sources = $this->feedSources($filter, $params);
-        $anchorClause = self::feedAnchorClause($anchor, $direction, $params);
-        $order = $direction === TableAnchorDirection::After
-            ? 'created_at DESC, kind ASC, id DESC' : 'created_at ASC, kind DESC, id ASC';
-        $rows = Database::sql(
-            "SELECT feed.`created_at`, feed.`kind`, feed.`id` FROM ({$sources}) feed"
-            . " WHERE 1 = 1{$anchorClause} ORDER BY {$order} LIMIT {$limit} OFFSET {$skip}",
-            $params,
-            index: $binding->connectionIndex,
-        )->rows();
-        if ($direction === TableAnchorDirection::Before) {
-            $rows = array_reverse($rows);
-        }
-        $receiptIds = [];
-        $entryIds = [];
-        foreach ($rows as $row) {
-            if ($row['kind'] === ChangeLogFeedItemKind::RECEIPT->value) {
-                $receiptIds[] = (int)$row['id'];
-            } else {
-                $entryIds[] = (int)$row['id'];
-            }
-        }
-        $receipts = $this->sectionReceiptsByIds($receiptIds);
-        $entries = Hilos::$db->changeLogEntries->sectionEntriesByIds($entryIds, false);
-        $items = [];
-        foreach ($rows as $row) {
-            $kind = ChangeLogFeedItemKind::from((string)$row['kind']);
-            $id = (int)$row['id'];
-            $items[] = new ChangeLogFeedItem(
-                $kind,
-                (int)$row['created_at'],
-                $kind === ChangeLogFeedItemKind::RECEIPT ? $receipts->get($id) : null,
-                $kind === ChangeLogFeedItemKind::ENTRY ? $entries->get($id) : null,
-            );
-        }
-        return ChangeLogReadCollection::fromArray($items);
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($filter, $anchor, $direction, $limit, $skip): ChangeLogReadCollection {
+                $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+                $params = [];
+                $sources = $this->feedSources($filter, $params, $months);
+                $anchorClause = self::feedAnchorClause($anchor, $direction, $params);
+                $order = $direction === TableAnchorDirection::After
+                    ? 'created_at DESC, kind ASC, id DESC' : 'created_at ASC, kind DESC, id ASC';
+                $rows = Database::sql(
+                    "SELECT feed.`created_at`, feed.`kind`, feed.`id` FROM ({$sources}) feed"
+                    . " WHERE 1 = 1{$anchorClause} ORDER BY {$order} LIMIT {$limit} OFFSET {$skip}",
+                    $params,
+                    index: $binding->connectionIndex,
+                )->rows();
+                if ($direction === TableAnchorDirection::Before) {
+                    $rows = array_reverse($rows);
+                }
+                $receiptIds = [];
+                $entryIds = [];
+                foreach ($rows as $row) {
+                    if ($row['kind'] === ChangeLogFeedItemKind::RECEIPT->value) {
+                        $receiptIds[] = (int)$row['id'];
+                    } else {
+                        $entryIds[] = (int)$row['id'];
+                    }
+                }
+                $receipts = $this->sectionReceiptsByIds($receiptIds);
+                $entries = Hilos::$db->changeLogEntries->sectionEntriesByIds($entryIds, false, $months);
+                $items = [];
+                foreach ($rows as $row) {
+                    $kind = ChangeLogFeedItemKind::from((string)$row['kind']);
+                    $id = (int)$row['id'];
+                    $items[] = new ChangeLogFeedItem(
+                        $kind,
+                        (int)$row['created_at'],
+                        $kind === ChangeLogFeedItemKind::RECEIPT ? $receipts->get($id) : null,
+                        $kind === ChangeLogFeedItemKind::ENTRY ? $entries->get($id) : null,
+                    );
+                }
+                return ChangeLogReadCollection::fromArray($items);
+            },
+            $openReceiptMonths,
+        );
     }
 
     /**
      * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
      * @param int $ceiling Exact-count ceiling, clamped to the table ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return int Matching rows, capped at the clamped ceiling plus one without hydrating entries
-     * @throws DatabaseException When journal or person SQL fails
+     * @throws HilosException When journal or person SQL fails
      */
-    public function feedCount(ChangeLogFeedFilter $filter, int $ceiling = TableConstants::COUNT_CEILING): int
-    {
-        return $this->boundedFeedCount($filter, null, $ceiling);
+    public function feedCount(
+        ChangeLogFeedFilter $filter,
+        int $ceiling = TableConstants::COUNT_CEILING,
+        ?array $openReceiptMonths = null,
+    ): int {
+        return ChangeLogReadSnapshot::read(
+            fn (array $months): int => $this->boundedFeedCount($filter, null, $ceiling, $months),
+            $openReceiptMonths,
+        );
     }
 
     /**
      * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
      * @param ChangeLogFeedAnchor $anchor Complete row key
      * @param int $ceiling Exact-count ceiling, clamped to the table ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return int Strictly preceding rows in newest-first order, capped at the ceiling plus one
-     * @throws DatabaseException When journal or person SQL fails
+     * @throws HilosException When journal or person SQL fails
      */
     public function feedCountBefore(
         ChangeLogFeedFilter $filter,
         ChangeLogFeedAnchor $anchor,
         int $ceiling = TableConstants::COUNT_CEILING,
+        ?array $openReceiptMonths = null,
     ): int {
-        return $this->boundedFeedCount($filter, $anchor, $ceiling);
+        return ChangeLogReadSnapshot::read(
+            fn (array $months): int => $this->boundedFeedCount($filter, $anchor, $ceiling, $months),
+            $openReceiptMonths,
+        );
     }
 
     /**
@@ -580,10 +600,11 @@ class ChangeLogReceipts extends Objects
     /**
      * @param ChangeLogFeedFilter $filter Source filters
      * @param list<mixed> $params SQL boundary parameters in UNION source order
-     * @return string Receipt and optional bare-entry SQL sources
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
+     * @return string Receipt and optional unattributed-entry SQL sources
      * @throws DatabaseException When the binding or current name projection cannot be read
      */
-    private function feedSources(ChangeLogFeedFilter $filter, array &$params): string
+    private function feedSources(ChangeLogFeedFilter $filter, array &$params, array $openReceiptMonths): string
     {
         $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
         $receipts = $binding->getSqlTableName($this->getTableName());
@@ -615,6 +636,12 @@ class ChangeLogReceipts extends Objects
         }
         $entrySource = "SELECT l.`created_at`, 'entry' AS `kind`, l.`id` FROM {$entries} l";
         $entryWhere = ['l.`receipt_id` IS NULL'];
+        if ($openReceiptMonths !== []) {
+            $placeholders = implode(', ', array_fill(0, count($openReceiptMonths), '?'));
+            $entryWhere = ["(l.`receipt_id` IS NULL OR (l.`receipt_id` IN ({$placeholders})"
+                . " AND NOT EXISTS (SELECT 1 FROM {$receipts} r2 WHERE r2.`id` = l.`receipt_id`)))"];
+            array_push($params, ...array_keys($openReceiptMonths));
+        }
         if ($filter->table !== null) {
             $entrySource .= " JOIN {$tables} t ON t.`id` = l.`table_id`";
             $entryWhere[] = 't.`name` = ?';
@@ -651,14 +678,19 @@ class ChangeLogReceipts extends Objects
      * @param ChangeLogFeedFilter $filter Source filters
      * @param ?ChangeLogFeedAnchor $anchor Count strictly preceding rows when supplied
      * @param int $ceiling Exact-count ceiling
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
      * @return int SQL count capped at the clamped ceiling plus one
      * @throws DatabaseException When journal or person SQL fails
      */
-    private function boundedFeedCount(ChangeLogFeedFilter $filter, ?ChangeLogFeedAnchor $anchor, int $ceiling): int
-    {
+    private function boundedFeedCount(
+        ChangeLogFeedFilter $filter,
+        ?ChangeLogFeedAnchor $anchor,
+        int $ceiling,
+        array $openReceiptMonths,
+    ): int {
         $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
         $params = [];
-        $sources = $this->feedSources($filter, $params);
+        $sources = $this->feedSources($filter, $params, $openReceiptMonths);
         $anchorClause = self::feedAnchorClause($anchor, TableAnchorDirection::Before, $params);
         $limit = max(0, min($ceiling, TableConstants::COUNT_CEILING)) + 1;
         return (int)Database::sql(

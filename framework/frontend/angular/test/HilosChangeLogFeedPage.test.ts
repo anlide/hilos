@@ -73,6 +73,7 @@ function entry(entryId = 11): HilosChangeLogEntry {
   return {
     entryId,
     receiptId: 7,
+    archivedReceiptMonth: null,
     createdAt: '2026-10-09T10:11:12.123Z',
     table: 'bot',
     recordKey: [3],

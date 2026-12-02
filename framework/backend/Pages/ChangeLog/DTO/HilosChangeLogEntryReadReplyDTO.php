@@ -58,6 +58,9 @@ final class HilosChangeLogEntryReadReplyDTO extends ActionReplyDTO
             ),
             HilosChangeLogDetailWire::mutation => $mutation,
             HilosChangeLogDetailWire::changes => $parsed,
+            HilosChangeLogDetailWire::archivedReceiptMonth => HilosChangeLogTableParts::readArchivedReceiptMonth(
+                self::requireNullableString($entry, HilosChangeLogDetailWire::archivedReceiptMonth),
+            ),
         ]);
     }
 

@@ -954,7 +954,6 @@ PHP);
         $handed = $frame->data->receiptId;
         self::assertNull($this->receipt($handed));
         self::assertSame(0, $this->newReceiptCount());
-        $this->assertReceiptUpdated($handed, 1, 0);
         $this->assertReceiptUpdated($handed, 0, 1);
         $this->assertReceiptStored(SignalConstants::DB_SYNC_DELETED, $handed);
         self::assertNull($this->router->getNextQueuedSignal());
@@ -964,6 +963,7 @@ PHP);
         self::assertSame($now, self::property($agent, 'lastRotationAt'), 'An empty attempt still resets the age baseline');
         self::assertSame(0, $this->newReceiptCount());
         $emptyId = $this->assertReceiptStored(SignalConstants::DB_SYNC_CREATED, null);
+        $this->assertReceiptUpdated($emptyId, 0, 1);
         $this->assertReceiptStored(SignalConstants::DB_SYNC_DELETED, $emptyId);
         self::assertNull($this->router->getNextQueuedSignal());
         $this->assertClear();
@@ -1185,7 +1185,10 @@ PHP);
         self::assertSame($rowId, $frame->data->row[EntityChangeLogReceipt::id]);
         self::assertSame('cron', $frame->data->row[EntityChangeLogReceipt::channel]);
         self::assertSame('hilos_log_rotation', $frame->data->row[EntityChangeLogReceipt::action]);
-        self::assertSame(0, $frame->data->row[EntityChangeLogReceipt::open_handovers]);
+        self::assertSame(
+            $name === SignalConstants::DB_SYNC_CREATED ? 1 : 0,
+            $frame->data->row[EntityChangeLogReceipt::open_handovers],
+        );
 
         return $rowId;
     }

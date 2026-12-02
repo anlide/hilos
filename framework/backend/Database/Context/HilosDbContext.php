@@ -103,6 +103,7 @@ use Hilos\Database\View\Collection\UserVerifications as DbCollectionUserVerifica
 use Hilos\Database\View\Collection\VerifierCircleMembers as DbCollectionVerifierCircleMembers;
 use Hilos\Database\Actions\Collection\AccessLogEntriesActions;
 use Hilos\Database\Actions\Collection\AccountDeletionsActions;
+use Hilos\Database\Actions\Collection\ChangeLogBatchesActions;
 use Hilos\Database\Actions\Collection\ChangeLogReceiptsActions;
 use Hilos\Database\Actions\Collection\CountriesActions;
 use Hilos\Database\Actions\Collection\CountryNamesActions;
@@ -140,6 +141,7 @@ use Hilos\Database\Actions\Collection\UserRenamesActions;
 use Hilos\Database\Actions\Collection\UsersActions;
 use Hilos\Database\Actions\Collection\VerifierCircleMembersActions;
 use Hilos\Database\Actions\Item\AccountDeletionActions;
+use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\Actions\Item\ChangeLogReceiptActions;
 use Hilos\Database\Actions\Item\CountryActions;
 use Hilos\Database\Actions\Item\CountryNameActions;
@@ -736,7 +738,13 @@ abstract class HilosDbContext extends DbContext
             $this->mountFramework(self::changeLogEntries, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogEntries::class);
             $this->mountFramework(self::changeLogChanges, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogChanges::class);
             $this->mountFramework(self::changeLogValues, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogValues::class);
-            $this->mountFramework(self::changeLogBatches, Objects::LAZY_STRATEGY_KEY, DbCollectionChangeLogBatches::class);
+            $this->mountFramework(
+                self::changeLogBatches,
+                Objects::LAZY_STRATEGY_KEY,
+                DbCollectionChangeLogBatches::class,
+                ChangeLogBatchesActions::class,
+                ChangeLogBatchActions::class,
+            );
         }
 
         if (Hilos::hasFeature(HilosFeature::STATUS)) {

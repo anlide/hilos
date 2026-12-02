@@ -451,7 +451,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $this->assertNull(JournalReceiptScope::currentId());
             $this->assertSame(3, $this->logCount($receiptId));
             $frames = $this->drainDbFrames();
-            $this->assertCount(4, $frames);
+            $this->assertCount(5, $frames);
             $this->assertReceiptStoredFrame(
                 $frames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -460,6 +460,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 null,
                 null,
             );
+            $this->assertReceiptHoldReleased($frames[4], $receiptId);
             $settings = [$frames[1], $frames[2], $frames[3]];
             $this->assertSettingLifecycleFrames($settings, $key, $rowId, $receiptId, self::WRITER_AGENT_ID);
             foreach ($frames as $frame) {
@@ -506,7 +507,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $this->assertNotSame($outerId, $innerId);
             $this->assertNull(JournalReceiptScope::currentId());
             $frames = $this->drainDbFrames();
-            $this->assertCount(5, $frames);
+            $this->assertCount(7, $frames);
             $this->assertReceiptStoredFrame(
                 $frames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -525,7 +526,9 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 'journal_receipt_scope:',
             );
             $this->assertSettingsFrame($frames[3], SignalConstants::DB_SYNC_UPDATED, $rowId, $innerId, self::WRITER_AGENT_ID);
-            $this->assertSettingsFrame($frames[4], SignalConstants::DB_SYNC_DELETED, $rowId, $outerId, self::WRITER_AGENT_ID);
+            $this->assertReceiptHoldReleased($frames[4], $innerId, $outerId);
+            $this->assertSettingsFrame($frames[5], SignalConstants::DB_SYNC_DELETED, $rowId, $outerId, self::WRITER_AGENT_ID);
+            $this->assertReceiptHoldReleased($frames[6], $outerId);
             $this->assertSame(2, $this->logCount($outerId));
             $this->assertSame(1, $this->logCount($innerId));
         }, [$key]);
@@ -555,7 +558,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $this->assertNull(JournalReceiptScope::currentId());
             $this->assertSame(3, $this->logCount($receiptId));
             $frames = $this->drainDbFrames();
-            $this->assertCount(6, $frames);
+            $this->assertCount(5, $frames);
             $this->assertReceiptStoredFrame(
                 $frames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -564,23 +567,14 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 null,
                 null,
             );
-            $this->assertReceiptUpdatedFrame($frames[1], $receiptId, [
-                EntityChangeLogReceipt::open_handovers => 1,
-            ], [
-                EntityChangeLogReceipt::open_handovers => 0,
-            ]);
             $this->assertSettingLifecycleFrames(
-                [$frames[2], $frames[3], $frames[4]],
+                [$frames[1], $frames[2], $frames[3]],
                 $key,
                 $rowId,
                 $receiptId,
                 self::WRITER_AGENT_ID,
             );
-            $this->assertReceiptUpdatedFrame($frames[5], $receiptId, [
-                EntityChangeLogReceipt::open_handovers => 0,
-            ], [
-                EntityChangeLogReceipt::open_handovers => 1,
-            ]);
+            $this->assertReceiptHoldReleased($frames[4], $receiptId);
             $this->assertSame([
                 null, null, null, 'agent', 'setting.orm-handover', self::INITIATOR_AGENT_ID, self::INITIATOR_AGENT_ID,
             ], $this->receiptFields($receiptId));
@@ -614,7 +608,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $this->assertNotNull($rowId);
             $this->assertSame(3, $this->logCount($receiptId));
             $frames = $this->drainDbFrames();
-            $this->assertCount(4, $frames);
+            $this->assertCount(5, $frames);
             $this->assertReceiptStoredFrame(
                 $frames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -630,6 +624,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 $receiptId,
                 null,
             );
+            $this->assertReceiptHoldReleased($frames[4], $receiptId);
         }, [$key]);
     }
 
@@ -660,7 +655,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             }
 
             $frames = $this->drainDbFrames();
-            $this->assertCount(4, $frames);
+            $this->assertCount(5, $frames);
             $this->assertReceiptStoredFrame(
                 $frames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -669,6 +664,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 null,
                 null,
             );
+            $this->assertReceiptHoldReleased($frames[4], $receiptId);
             $settings = [$frames[1], $frames[2], $frames[3]];
             $this->assertSettingLifecycleFrames($settings, $key, $rowId, $receiptId, self::WRITER_AGENT_ID);
             foreach ($frames as $frame) {
@@ -729,7 +725,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             );
             $this->assertNotNull($emptyId);
             $emptyFrames = $this->drainDbFrames();
-            $this->assertCount(2, $emptyFrames);
+            $this->assertCount(3, $emptyFrames);
             $this->assertReceiptStoredFrame(
                 $emptyFrames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -738,8 +734,9 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 null,
                 null,
             );
+            $this->assertReceiptHoldReleased($emptyFrames[1], $emptyId);
             $this->assertReceiptStoredFrame(
-                $emptyFrames[1],
+                $emptyFrames[2],
                 SignalConstants::DB_SYNC_DELETED,
                 $emptyId,
                 'setting.orm-noop',
@@ -764,7 +761,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             }
             $this->assertNull(JournalReceiptScope::currentId());
             $failedFrames = $this->drainDbFrames();
-            $this->assertCount(2, $failedFrames);
+            $this->assertCount(3, $failedFrames);
             $this->assertReceiptStoredFrame(
                 $failedFrames[0],
                 SignalConstants::DB_SYNC_CREATED,
@@ -773,8 +770,9 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 null,
                 null,
             );
+            $this->assertReceiptHoldReleased($failedFrames[1], $failedId);
             $this->assertReceiptStoredFrame(
-                $failedFrames[1],
+                $failedFrames[2],
                 SignalConstants::DB_SYNC_DELETED,
                 $failedId,
                 'setting.orm-failed',
@@ -1588,8 +1586,23 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         $this->assertNull($frame->data->row[EntityChangeLogReceipt::actor_user_id]);
         $this->assertNull($frame->data->row[EntityChangeLogReceipt::subject_user_id]);
         $this->assertNull($frame->data->row[EntityChangeLogReceipt::session_id]);
-        $this->assertSame(0, $frame->data->row[EntityChangeLogReceipt::open_handovers]);
+        $this->assertSame(
+            $name === SignalConstants::DB_SYNC_CREATED ? 1 : 0,
+            $frame->data->row[EntityChangeLogReceipt::open_handovers],
+        );
         $this->assertIsInt($frame->data->row[EntityChangeLogReceipt::created_at]);
+    }
+
+    /** Receipt release publishes the atomic one-to-zero change. */
+    private function assertReceiptHoldReleased(SignalDTO $frame, int $id, ?int $outerReceipt = null): void
+    {
+        $this->assertReceiptUpdatedFrame(
+            $frame,
+            $id,
+            [EntityChangeLogReceipt::open_handovers => 0],
+            [EntityChangeLogReceipt::open_handovers => 1],
+            $outerReceipt,
+        );
     }
 
     /**
@@ -1597,16 +1610,21 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
      * @param int $id Receipt row id
      * @param array<string, int|string|null> $row Changed columns
      * @param array<string, int|string|null> $previous Previous values of those columns
+     * @param ?int $outerReceipt Surrounding attribution, if this update closes a nested scope
      */
-    private function assertReceiptUpdatedFrame(SignalDTO $frame, int $id, array $row, array $previous): void
+    private function assertReceiptUpdatedFrame(SignalDTO $frame, int $id, array $row, array $previous, ?int $outerReceipt = null): void
     {
         $this->assertSame(SignalConstants::DB_SYNC_UPDATED, $frame->signalType->getType());
         $this->assertSame(SignalConstants::DB_SYNC_UPDATED, $frame->signalName->getName());
         $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $frame->data);
         $this->assertSame(HilosDbContext::changeLogReceipts, $frame->data->collectionKey);
         $this->assertSame((string) $id, $frame->data->idString);
-        $this->assertNull($frame->data->receiptId);
-        $this->assertNull($frame->data->writerAgentId);
+        $this->assertSame($outerReceipt, $frame->data->receiptId);
+        if ($outerReceipt === null) {
+            $this->assertNull($frame->data->writerAgentId);
+        } else {
+            $this->assertStringStartsWith('journal_receipt_scope:', (string)$frame->data->writerAgentId);
+        }
         $this->assertSame($row, $frame->data->row);
         $this->assertSame($previous, $frame->data->previous);
     }

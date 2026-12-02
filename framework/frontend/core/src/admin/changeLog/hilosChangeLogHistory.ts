@@ -40,6 +40,8 @@ export const CHANGE_LOG_HISTORY_MUTATION_FIELD = 'mutation'
 export const CHANGE_LOG_HISTORY_CHANGES_FIELD = 'changes'
 /** Row payload key of the receipt number. */
 const CHANGE_LOG_HISTORY_RECEIPT_ID_FIELD = 'receiptId'
+/** Row payload key of the month carrying the archived receipt. */
+const CHANGE_LOG_HISTORY_ARCHIVED_RECEIPT_MONTH_FIELD = 'archivedReceiptMonth'
 /** Row payload key of the actor number. */
 const CHANGE_LOG_HISTORY_ACTOR_ID_FIELD = 'actorId'
 /** Row payload key of the actor label. */
@@ -85,6 +87,7 @@ export interface HilosChangeLogFieldChange {
 export interface HilosChangeLogHistoryRow extends HilosChangeLogPersonFields {
   readonly rowKey: number
   readonly createdAt: string
+  readonly archivedReceiptMonth: string | null
   readonly recordKey: readonly (number | string | null)[] | null
   readonly mutation: 'create' | 'update' | 'delete'
   readonly changes: readonly HilosChangeLogFieldChange[]
@@ -169,6 +172,10 @@ export function resolveHilosChangeLogHistoryRow(
       mutation === 'create' || mutation === 'delete' ? mutation : 'update',
     changes: changesList(slot[CHANGE_LOG_HISTORY_CHANGES_FIELD]),
     receiptId: readNumberOrNull(slot, CHANGE_LOG_HISTORY_RECEIPT_ID_FIELD),
+    archivedReceiptMonth: readStringOrNull(
+      slot,
+      CHANGE_LOG_HISTORY_ARCHIVED_RECEIPT_MONTH_FIELD,
+    ),
     actorId: readNumberOrNull(slot, CHANGE_LOG_HISTORY_ACTOR_ID_FIELD),
     actorLabel: readHideableStringOrNull(
       slot,

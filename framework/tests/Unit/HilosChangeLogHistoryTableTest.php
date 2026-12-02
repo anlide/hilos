@@ -40,10 +40,25 @@ final class HilosChangeLogHistoryTableTest extends TestCase
         self::assertTrue($row->actorDeleted);
         self::assertSame('long', $row->changes[1]['kind']);
         self::assertTrue($row->changes[1]['bodyOmitted']);
+        self::assertNull($row->archivedReceiptMonth);
         self::assertArrayNotHasKey('id', $row->toArray());
         self::assertSame($row->toArray(), HilosChangeLogHistoryTableRow::fromArray($row->toArray())->toArray());
         self::assertSame(array_keys($row->toArray()), array_keys(new HilosChangeLogHistoryTable()->wireFields()));
         self::assertSame(TableConstants::ORDER_DESC, new HilosChangeLogHistoryTable()->defaultSort()->last()->direction);
+    }
+
+    public function testArchivedReceiptMonthRoundTripsAndRefusesAnInvalidMonth(): void
+    {
+        $row = HilosChangeLogHistoryTableRow::fromItem(new ChangeLogHistoryRow(
+            new ChangeLogEntry(9, 1791504000000, null, 'bot', [3], 'delete', [], '2026-08'), null,
+        ));
+        self::assertNull($row->receiptId);
+        self::assertSame('2026-08', $row->archivedReceiptMonth);
+        $data = $row->toArray();
+        self::assertSame($data, HilosChangeLogHistoryTableRow::fromArray($data)->toArray());
+        $data[HilosChangeLogHistoryTableRow::archivedReceiptMonth] = '2026-13';
+        $this->expectException(InvalidFormatException::class);
+        HilosChangeLogHistoryTableRow::fromArray($data);
     }
 
     public function testMalformedChangeItemIsRefused(): void

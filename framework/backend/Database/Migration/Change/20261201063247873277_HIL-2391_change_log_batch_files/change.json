@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261201063247873277_HIL-2391_change_log_batch_files",
+    "parts": [
+        {
+            "unit": "change_log",
+            "up": "change_log.sql",
+            "down": "change_log_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261129233819038309_HIL-2390_change_log_batches",
+                    "unit": "change_log"
+                }
+            ],
+            "afterStubUpSha256": "f727be45b93374e670b60fa3b47807a8ed9a3f75fae43cb69ba6add35ab2421a",
+            "afterStubDownSha256": "9a0d4a4e394f4614adb304c7124ac0e56355f140024805e80e8dc4fec7ae7c0c"
+        }
+    ]
+}

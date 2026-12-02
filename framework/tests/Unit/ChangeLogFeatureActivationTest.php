@@ -15,7 +15,9 @@ use Hilos\Core\Feature\Definition\ChangeLogFeature;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\Actions\Collection\ChangeLogBatchesActions;
 use Hilos\Database\Actions\Collection\ChangeLogReceiptsActions;
+use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\Actions\Item\ChangeLogReceiptActions;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Context\FrameworkExtension;
@@ -114,6 +116,11 @@ final class ChangeLogFeatureActivationTest extends TestCase
                     if ($key === HilosDbContext::changeLogReceipts) {
                         self::assertSame(ChangeLogReceiptsActions::class, $context->frameworkRegistrations()[$key]->actions);
                         self::assertSame(ChangeLogReceiptActions::class, $context->frameworkRegistrations()[$key]->itemActions);
+                        continue;
+                    }
+                    if ($key === HilosDbContext::changeLogBatches) {
+                        self::assertSame(ChangeLogBatchesActions::class, $context->frameworkRegistrations()[$key]->actions);
+                        self::assertSame(ChangeLogBatchActions::class, $context->frameworkRegistrations()[$key]->itemActions);
                         continue;
                     }
                     self::assertNull($context->frameworkRegistrations()[$key]->actions);

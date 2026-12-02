@@ -84,6 +84,37 @@ describe('HilosChangeLogTableHistoryPage', () => {
     ).toBe(false)
   })
 
+  it('labels a history row whose receipt is in the archive in both cells', async () => {
+    const h = harness()
+    const { wrapper } = await mountPage(h)
+    h.pushWindow([
+      {
+        rowKey: '301',
+        slots: {
+          history: historySlot({
+            archivedReceiptMonth: '2026-08',
+            receiptId: null,
+            actorId: null,
+            actorLabel: null,
+            channel: null,
+          }),
+        },
+      },
+    ])
+    await nextTick()
+
+    const row = wrapper.get('table [data-id="hilos-table-row-301"]')
+    expect(
+      row.text().match(/Receipt in the archive: August 2026/g),
+    ).toHaveLength(2)
+    expect(row.text()).toContain('Unknown')
+    expect(row.text()).not.toContain(CHANGE_LOG_TABLE_COPY.pastApplication)
+    expect(row.text()).not.toContain(CHANGE_LOG_TABLE_COPY.noReceipt)
+    expect(
+      row.find('[data-id^="hilos-change-log-history-receipt-"]').exists(),
+    ).toBe(false)
+  })
+
   it('renders operations and field kinds through the real viewport without personal or long bodies', async () => {
     const h = harness()
     const { wrapper } = await mountPage(h)

@@ -1,11 +1,14 @@
 // @hilos/core/admin/changeLog: lazy section APIs.
 
+export { formatCalendarMonth } from '../../format/moment.js'
+
 export {
   CHANGE_LOG_FILTER_TABLE,
   CHANGE_LOG_FILTER_PERIOD,
   CHANGE_LOG_PERIODS,
   CHANGE_LOG_CHANNELS,
   CHANGE_LOG_NO_RECEIPT_TEXT,
+  formatChangeLogArchivedReceipt,
   formatChangeLogTime,
   changeLogChannelBadge,
   formatChangeLogWho,

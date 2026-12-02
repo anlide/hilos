@@ -21,6 +21,7 @@ use Hilos\Database\Exception\UnknownLazyStrategyException;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Item\ChangeLogReceipt;
+use Hilos\HilosException;
 
 /**
  * Addressed by global row id; set reads require a bounded query.
@@ -64,9 +65,10 @@ class ChangeLogReceipts extends DbCollection
      * @param TableAnchorDirection $direction Side of the anchor in newest-first order
      * @param int $limit Requested rows, capped at the section window limit
      * @param int $skip Nonnegative edge offset, at most the table count ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogFeedItem> Dense rows in canonical newest-first order
      * @throws InvalidArgumentException When a skip is used with an anchor
-     * @throws DatabaseException When journal or person SQL or moment decoding fails
+     * @throws HilosException When journal or person SQL or moment decoding fails
      */
     public function feedWindow(
         ChangeLogFeedFilter $filter,
@@ -74,35 +76,42 @@ class ChangeLogReceipts extends DbCollection
         TableAnchorDirection $direction,
         int $limit,
         int $skip = 0,
+        ?array $openReceiptMonths = null,
     ): ChangeLogReadCollection {
-        return $this->getObjectCollection()?->feedWindow($filter, $anchor, $direction, $limit, $skip)
+        return $this->getObjectCollection()?->feedWindow($filter, $anchor, $direction, $limit, $skip, $openReceiptMonths)
             ?? ChangeLogReadCollection::fromArray([]);
     }
 
     /**
      * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
      * @param int $ceiling Exact-count ceiling, clamped to the table ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return int Matching rows, capped at the clamped ceiling plus one
-     * @throws DatabaseException When journal or person SQL fails
+     * @throws HilosException When journal or person SQL fails
      */
-    public function feedCount(ChangeLogFeedFilter $filter, int $ceiling = TableConstants::COUNT_CEILING): int
-    {
-        return $this->getObjectCollection()?->feedCount($filter, $ceiling) ?? 0;
+    public function feedCount(
+        ChangeLogFeedFilter $filter,
+        int $ceiling = TableConstants::COUNT_CEILING,
+        ?array $openReceiptMonths = null,
+    ): int {
+        return $this->getObjectCollection()?->feedCount($filter, $ceiling, $openReceiptMonths) ?? 0;
     }
 
     /**
      * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
      * @param ChangeLogFeedAnchor $anchor Complete row key
      * @param int $ceiling Exact-count ceiling, clamped to the table ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return int Strictly preceding rows, capped at the clamped ceiling plus one
-     * @throws DatabaseException When journal or person SQL fails
+     * @throws HilosException When journal or person SQL fails
      */
     public function feedCountBefore(
         ChangeLogFeedFilter $filter,
         ChangeLogFeedAnchor $anchor,
         int $ceiling = TableConstants::COUNT_CEILING,
+        ?array $openReceiptMonths = null,
     ): int {
-        return $this->getObjectCollection()?->feedCountBefore($filter, $anchor, $ceiling) ?? 0;
+        return $this->getObjectCollection()?->feedCountBefore($filter, $anchor, $ceiling, $openReceiptMonths) ?? 0;
     }
 
     /**

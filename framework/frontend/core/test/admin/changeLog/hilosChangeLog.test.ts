@@ -15,7 +15,10 @@ import {
   formatChangeLogWho,
   type HilosChangeLogPersonFields,
 } from '../../../src/admin/changeLog/hilosChangeLog.js'
-import { changeLogMutationBadge } from '../../../src/admin/changeLog/index.js'
+import {
+  changeLogMutationBadge,
+  formatChangeLogArchivedReceipt,
+} from '../../../src/admin/changeLog/index.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 
 function person(
@@ -35,6 +38,15 @@ function person(
 }
 
 describe('change-log attribution and labels', () => {
+  it('labels the receipt with its calendar month', () => {
+    expect(formatChangeLogArchivedReceipt('2026-08')).toBe(
+      'Receipt in the archive: August 2026',
+    )
+    expect(formatChangeLogArchivedReceipt('2026-13')).toBe(
+      'Receipt in the archive: 2026-13',
+    )
+  })
+
   it('names people, guests, system work and bare entries', () => {
     expect(formatChangeLogWho(person())).toBe('Ada')
     expect(

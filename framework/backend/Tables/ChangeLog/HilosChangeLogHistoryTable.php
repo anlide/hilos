@@ -23,6 +23,7 @@ use Hilos\Core\Table\TableWindowPlan;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadSnapshot;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\View\Collection\ChangeLogEntries;
@@ -100,6 +101,7 @@ class HilosChangeLogHistoryTable extends TableDefinition implements ViewportTabl
             HilosChangeLogHistoryTableRow::subjectLabel => WireField::column(HilosDbContext::users, ObjectUser::name),
             HilosChangeLogHistoryTableRow::subjectDeleted => WireField::notPersonal(),
             HilosChangeLogHistoryTableRow::channel => WireField::notPersonal(),
+            HilosChangeLogHistoryTableRow::archivedReceiptMonth => WireField::notPersonal(),
         ];
     }
 
@@ -124,7 +126,7 @@ class HilosChangeLogHistoryTable extends TableDefinition implements ViewportTabl
      * @param TableQueryDTO $query Scoped viewport request
      * @return TableSnapshotDTO Frozen journal window
      * @throws InvalidArgumentException When a filter or anchor is invalid
-     * @throws HilosException When journal, dictionary, schema or person reads fail
+     * @throws HilosException When the snapshot or journal, dictionary, schema or person reads fail
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
@@ -150,48 +152,54 @@ class HilosChangeLogHistoryTable extends TableDefinition implements ViewportTabl
             since: $since,
         );
         $newestFirst = $query->sort === null || $query->sort->last()->direction === TableConstants::ORDER_DESC;
-        $count = Hilos::$db->changeLogEntries->historyCount($table, $filter);
-        $exact = $count <= TableConstants::COUNT_CEILING;
-        $total = min($count, TableConstants::COUNT_CEILING);
+        return ChangeLogReadSnapshot::read(static function (array $months) use (
+            $query, $table, $filter, $newestFirst, $anchor, $limit, $served,
+        ): TableSnapshotDTO {
+            $count = Hilos::$db->changeLogEntries->historyCount($table, $filter);
+            $exact = $count <= TableConstants::COUNT_CEILING;
+            $total = min($count, TableConstants::COUNT_CEILING);
 
-        $direction = $query->anchorDirection;
-        $skip = 0;
-        $take = $limit;
-        if ($query->pageIndex !== null) {
-            $plan = TableWindowPlan::numberedSlice($query->pageIndex, $limit, $total, $exact);
-            if ($plan === null) {
-                return new TableSnapshotDTO(
-                    totalCount: $total, totalExact: $exact, limit: $limit,
-                    rowsBefore: $exact ? TableWindowPlan::knownRowsBefore($served, null, $total) : null,
-                );
+            $direction = $query->anchorDirection;
+            $skip = 0;
+            $take = $limit;
+            if ($query->pageIndex !== null) {
+                $plan = TableWindowPlan::numberedSlice($query->pageIndex, $limit, $total, $exact);
+                if ($plan === null) {
+                    return new TableSnapshotDTO(
+                        totalCount: $total, totalExact: $exact, limit: $limit,
+                        rowsBefore: $exact ? TableWindowPlan::knownRowsBefore($served, null, $total) : null,
+                    );
+                }
+                $direction = $plan['direction'];
+                $skip = $plan['skip'];
+                $take = $plan['take'];
             }
-            $direction = $plan['direction'];
-            $skip = $plan['skip'];
-            $take = $plan['take'];
-        }
-        $items = Hilos::$db->changeLogEntries->historyWindow($table, $filter, $newestFirst, $anchor, $direction, $take, $skip);
-        $first = $items->isEmpty() ? null : self::anchorFor($items->first());
-        $last = $items->isEmpty() ? null : self::anchorFor($items->last());
-        $rowsBefore = null;
-        if ($exact) {
-            $rowsBefore = TableWindowPlan::knownRowsBefore($served, $first, $total);
-            if ($rowsBefore === null && $first !== null) {
-                $rowsBefore = Hilos::$db->changeLogEntries->historyCountBefore($table, $filter, $newestFirst, self::readAnchor($first));
+            $items = Hilos::$db->changeLogEntries->historyWindow(
+                $table, $filter, $newestFirst, $anchor, $direction, $take, $skip, $months,
+            );
+            $first = $items->isEmpty() ? null : self::anchorFor($items->first());
+            $last = $items->isEmpty() ? null : self::anchorFor($items->last());
+            $rowsBefore = null;
+            if ($exact) {
+                $rowsBefore = TableWindowPlan::knownRowsBefore($served, $first, $total);
+                if ($rowsBefore === null && $first !== null) {
+                    $rowsBefore = Hilos::$db->changeLogEntries->historyCountBefore($table, $filter, $newestFirst, self::readAnchor($first));
+                }
             }
-        }
-        $rows = [];
-        foreach ($items as $item) {
-            $rows[] = HilosChangeLogHistoryTableRow::fromItem($item);
-        }
-        return new TableSnapshotDTO(
-            rows: $rows,
-            totalCount: $total,
-            totalExact: $exact,
-            limit: $limit,
-            firstAnchor: $first,
-            lastAnchor: $last,
-            rowsBefore: $rowsBefore,
-        );
+            $rows = [];
+            foreach ($items as $item) {
+                $rows[] = HilosChangeLogHistoryTableRow::fromItem($item);
+            }
+            return new TableSnapshotDTO(
+                rows: $rows,
+                totalCount: $total,
+                totalExact: $exact,
+                limit: $limit,
+                firstAnchor: $first,
+                lastAnchor: $last,
+                rowsBefore: $rowsBefore,
+            );
+        });
     }
 
     /** Configures the browser row representation. */

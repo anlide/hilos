@@ -94,5 +94,8 @@ CREATE TABLE IF NOT EXISTS {{change_log_database}}.`hilos_change_log_batch` (
     `entries` BIGINT UNSIGNED NOT NULL DEFAULT 0,
     `database_bytes` BIGINT UNSIGNED NOT NULL DEFAULT 0,
     `file_bytes` BIGINT UNSIGNED NULL DEFAULT NULL,
+    `file_version` INT UNSIGNED NOT NULL DEFAULT 0,
+    `file_sha256` CHAR(64) NULL DEFAULT NULL,
+    `open_receipts` JSON NOT NULL DEFAULT '[]',
     PRIMARY KEY (`month`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

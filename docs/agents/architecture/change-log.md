@@ -196,14 +196,16 @@ also installs the active number on a replacement primary link before a replayed
 statement; it never sets it on the journal connection. A failed clear closes
 the primary link, so the next handler cannot inherit its value.
 
-A receipt under which nothing journaled was written is deleted after the scope,
-including a no-op or a handler error, unless an agent frame or an unfinished
-local attempt still holds it. Each outgoing agent frame increments
-`open_handovers`; each recipient decrements it after handling the frame. A local
-cron attempt uses the same counter, with one hold until its final part has
-returned. An empty receipt is deleted only when all holds are released. A lost
-frame, interrupted attempt or failed conclusion can leave an empty receipt hidden
-from the feed until its partition expires; the feed requires a journal row.
+Every application `JournalReceiptScope::run()` inserts its receipt with one
+local hold before calling the handler. When the callback exits, the scope
+restores the surrounding receipt stamp and applies one atomic delta to the
+stored counter, adding outgoing handovers and releasing the local hold. The
+outgoing frames leave the queue after this close. Each recipient releases its
+incoming hold when its handler finishes. A local cron attempt holds its receipt
+until its last part has returned. Empty receipts are deleted only once their
+holds are released. A lost frame, worker or failed conclusion can leave a hold
+behind under the existing orphan policy. The Feed requires at least one journal
+entry.
 
 The collection layer owns atomic changes to `open_handovers` and deletion
 conditioned on both no journal rows and no holders. The counter changes by a
@@ -226,9 +228,10 @@ or removing. The migration's failed marker stays outside the scope.
 The application uses `Hilos::$db->changeLogReceipts`. Before the facade is
 initialized, a migration takes a separate instance of that same collection,
 `ChangeLogReceipts::forMigration()`, for the one call. The factory does not
-call `Hilos::init` and does not assign `Hilos::$db`. An insert that does not
-keep a local hold does not name the `open_handovers` column. When the journal
-is configured, `Hilos::$db` is null and the channel is not migration,
+call `Hilos::init` and does not assign `Hilos::$db`. Offline migration scopes
+insert without a local hold and their empty-receipt cleanup does not name
+`open_handovers`, which is absent from early schemas. When the journal is
+configured, `Hilos::$db` is null and the channel is not migration,
 bookkeeping throws `DatabaseException`; the migration factory does not stand
 in for a business channel. When the journal is not configured, the scope calls
 the callback at once.
@@ -458,6 +461,37 @@ are:
 | `changeLogValues` | `ChangeLogValue` / `ChangeLogValues` | `hilos_change_log_value` | `true` |
 | `changeLogBatches` | `ChangeLogBatch` / `ChangeLogBatches` | `hilos_change_log_batch` | `false` |
 
+The batch columns `file_version` and `file_sha256` record the active file's
+version and its SHA-256 digest in 64 lowercase hexadecimal characters. Version
+`0` means the batch has never had a file, and a `NULL` digest means it has no
+active file. `open_receipts` holds the receipt numbers whose `open_handovers`
+was positive in the batch snapshot, in ascending order. It defaults to an
+empty JSON list.
+
+The cluster `change_log_archive` directory holds batch files named
+`<YYYY-MM>.v<N>.jsonl.gz`. The month is in UTC, and `N` is the positive
+file version for that month. A write uses the same name with `.part` appended
+in the same directory. Publishing a finished file uses an exclusive link.
+Each new version has its own filename, so earlier versions remain intact.
+
+The gzip stream contains one JSON object per line. The header records the
+`hilos-change-log-batch` format, format version `1`, month, file version and
+`writtenAt` in Unix epoch milliseconds. Each table line names the physical
+table and carries every live column by name. The four tables are
+`hilos_change_log_receipt`, `hilos_change_log`, `hilos_change_log_change`, and
+`hilos_change_log_value`. SQL nulls and integers use JSON nulls and numbers.
+Text stays a string, and the binary `record_key_hash` uses lowercase
+hexadecimal. An unsigned key above `PHP_INT_MAX` is written as an unquoted
+decimal integer and read as an exact decimal string for SQL. The final `end`
+object records the count for each of these tables, including zero counts.
+
+Receipts appear in `(created_at, id)` order. Each receipt is followed by its
+journal entries. Each entry is followed by its fields and each field by its
+long value, when present. Entries without receipts follow all receipt groups
+in `(created_at, id)` order, with the same field and value layout. A field
+belongs to an entry by `(log_id, created_at)`, and a long value belongs to a
+field by `(change_id, created_at)`.
+
 All seven Entities declare `_journaled = false` and `_setVia = Entity::SET_STANDALONE`.
 The five trigger-written collections refuse ORM writes; the receipt is written by
 the framework. The aggregate `change_log` schema unit uses
@@ -584,9 +618,12 @@ without connection 1 before the first import, because the journal must roll
 back with the data.
 
 Partitions, provisioning, schema DDL, trigger generation and installation,
-reset, dump/import and the primary migration chain remain infrastructure outside
-the Entity/DbCollection row API. Named-database collections do not replace them
-or change the data-plus-journal backup pair and its restore gates.
+reset, dump/import, the primary migration chain, and archive month transfer
+remain infrastructure outside the Entity/DbCollection row API. Trigger-owned
+journal rows have no application writer; receipts move through the same archive
+path, which admits only the archive batch owner. Named-database collections do
+not replace these mechanisms or change the data-plus-journal backup pair and its
+restore gates.
 
 The `hilos_change_log` section agent remains one cluster agent in a monopolistic
 worker. With `CHANGE_LOG` enabled, the framework's leader lifecycle starts the
@@ -633,18 +670,23 @@ across parts, a handover, or a write across midnight can put a receipt and its
 changes in different months. See
 [One Scheduled Attempt Across Parts](#one-scheduled-attempt-across-parts).
 
-- Group a batch by the receipts opened in one UTC month, including every change
-  under those receipts regardless of when it was written, and add changes without
-  a receipt whose own moment falls in that month ([Database Moment Storage](time-zones.md#database-moment-storage)) (not in the code yet — HIL-2391).
-- When moving an operation, take the changes written on the first of the next
-  month under its receipt out of that next month's history too (not in the code yet — HIL-2391).
-- Count receipts with all their changes when measuring a batch's records and
-  weight (not in the code yet — HIL-2391).
+The transfer reads one repeatable-read snapshot on the journal's ORM row
+connection. It selects receipts opened in the named UTC month and all entries
+under them, including entries written in another month, with their changes and
+long values. Entries with no receipt number and entries naming an already
+archived open receipt are selected by their own UTC moment. A receipt still in
+the database keeps its entries together. The same snapshot records the ids
+whose `open_handovers` is positive, even if a handler releases a hold while
+the file is being written. The batch records these ids in ascending numeric
+order. A held receipt outside the PHP integer range refuses the transfer before
+publication because the batch metadata holds a list of PHP integers. The value
+scan pages keys in snapshot order and fetches each matching `LONGTEXT` row by
+its unique `(change_id, created_at)` key. Its payload memory scales with the
+largest individual value row.
 
-Cutting by each row's own month would leave an operation's tail in the database.
-The Feed lists nonempty receipts and changes without a receipt, leaving that tail
-out of both groups. Table history would show the tail without who did it or
-through which channel.
+The entry count is the number of `hilos_change_log` rows. The estimated database
+weight uses each table's selected row count times its average data and index
+bytes per row. When its row estimate is zero, use the selected values' bytes.
 
 ### The Owner And Its Directory
 
@@ -654,8 +696,10 @@ through which channel.
   failure independently.
   A transfer can block for minutes, so running it in the section agent would
   leave the section's pages unanswered.
-- Declare a transfer as a long operation under the worker watchdog rule from
-  HIL-2360 (not in the code yet — HIL-2391).
+- Each transfer portion takes a separate worker watchdog declaration through the
+  archive owner's long operation executor. Each SHA-256 pass updates one digest
+  in declarations that read up to 4 MiB of compressed bytes. Listing interrupted
+  months takes its own declaration before the recovery scan.
   Declare a return under the same rule (not in the code yet — HIL-2392).
 - In a project with the journal, register the archive as a `$fs`
   [cluster directory](filesystem.md#node-or-cluster) and refuse startup if it is
@@ -676,18 +720,42 @@ through which channel.
 
 ### Moving A Month Out
 
-- Transfer one month's batch from the journal database into a file in the archive
-  and leave any changes from a returned neighboring batch in the database (not in the code yet — HIL-2391).
-- Mark the batch as moving to the archive during the transfer and as in the archive
-  when it completes (not in the code yet — HIL-2391).
-- Complete an interrupted transfer without loss or duplicates after a worker is
-  killed or the leader changes (not in the code yet — HIL-2391).
-- Keep the partitions in a shape `ChangeLogPartitions::ensure()` accepts (not in the code yet — HIL-2391).
-- Leave the whole month in the database if the transfer fails (not in the code yet — HIL-2391).
-  Retry the next night and report the failure only in the Daemon section's Cron
-  table and the node log (not in the code yet — HIL-2400).
-- Keep a later change under an archived receipt in the database at the change's
-  own moment and leave the archived batch file intact (not in the code yet — HIL-2391).
+The archive owner transfers a named month earlier than the current UTC month.
+An empty snapshot produces no batch row or published file. A new transfer
+writes a temporary file from the rows in the snapshot and closes the snapshot.
+It hashes the temporary file, verifies its structure, row counts and live
+columns, and compares its digest again before publishing it under its versioned
+name without replacement. It records
+that version, digest, weights, entry count and open receipts on a batch row in
+`transferring`. Until that row is recorded, all selected rows remain in the
+database. Retrying an unrecorded version discards its temporary or orphaned
+file. A later transfer of an unprotected returned month publishes the next
+version and retains the previous file.
+
+The published digest is checked against the batch row before deleting any
+keys. A deletion transaction removes only the recorded `(id, created_at)`
+keys. An operation that fits in one portion commits whole. A larger operation
+can span portions and keeps each parent until its children are removed. The owner marks the batch `archived` after the last commit.
+These deletes leave the partition layout to `ChangeLogPartitions::ensure()`.
+
+Physical file transfer is infrastructure outside row-level ORM, like backup.
+Trigger-owned journal rows have no ORM writer. Before deletion the mover
+checks the owner's `Update` right on batches and the journal connection's write
+gate. Batch metadata uses ordinary ORM actions and DB sync.
+
+Until the first deletion commit, the month remains whole in the database. After
+a deletion commit, the `transferring` row and verified file support recovery.
+A retry verifies structure and digest and reapplies the same keys safely. If
+recovery finds the file absent or damaged, deletion for that month does not
+proceed: the batch stays `transferring`, and the archive owner logs the month
+and reason before continuing with the remaining batches. The owner's first tick
+makes one recovery pass after each start.
+Nightly retry and reporting in the Cron table are pending
+(not in the code yet — HIL-2400).
+
+Entries committed after the snapshot stay in the database at their own moment.
+Vue's Feed, table history and entry detail identify a later change whose receipt
+is in the archive.
 
 ### The Nightly Transfer
 
@@ -718,10 +786,21 @@ through which channel.
 
 ### What The Screens See
 
-- Read Feed, table history, and the Overview counters from the database only (not in the code yet — HIL-2391).
-- In both Feed and table history, show a later change under an archived receipt
-  at the change's own time, omit the receipt, and label the change separately
-  with the archived receipt's month (not in the code yet — HIL-2391).
+- Feed, table history, entry and receipt details, and the Overview counters read
+  directly from the database. Each Feed or history window shares a journal
+  snapshot with its count and row position, and each detail shares a snapshot
+  across its related reads.
+- The journal snapshot supplies the archive batch map, the receipt's presence,
+  and the change itself. A live receipt takes precedence, including during
+  transfer and after return. If the receipt is absent and the batch lists it
+  as open, the reader exposes the change with a null receipt ID and the batch's
+  calendar month. Feed includes that change at its own time and excludes it
+  from person and channel filters. A fresh request sees the committed facts
+  without waiting for DB sync.
+- In Vue's Feed and table history, show a later change under an archived receipt
+  at the change's own time, omit the receipt control, and label the change with
+  the archived receipt's month. In the entry detail modal, give the bare change
+  an archived-receipt title and explain which month left for the archive.
 - Use a standard Hilos table for the batches. Place it on the section's Archive
   tab. In an unfiltered window, show the empty-archive message only when there
   are no batches, including when retention is forever. Search or the returned-
@@ -853,9 +932,11 @@ freshness and bounded-read contract is in
 [DbCollection](../orm/db-collection.md#collections-in-a-named-database). The
 ORM emits no sync frames for trigger inserts.
 
-Reads return typed values, not browser frames. The feed is nonempty receipts
-plus one row for each journal entry without a receipt; table history includes
-both. Windows use a complete time-and-row anchor and carry at most 50 rows.
+Reads return typed values, not browser frames. Feed returns nonempty receipts
+and one row for every journal entry whose receipt is absent from the database:
+it either never had a receipt, or its receipt left for the archive while still
+open. Table history includes both. Windows use a complete time-and-row anchor
+and carry at most 50 rows.
 Counts stop at the table count ceiling plus one, so a caller can show a bounded
 count without scanning an unbounded result into memory.
 

@@ -8,6 +8,7 @@ import {
   changeLogFeedEmpty,
   createHilosChangeLogFeedTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogFeedOpenLabel,
   formatChangeLogOnBehalfOf,
   formatChangeLogTime,
@@ -49,6 +50,10 @@ const readerDisplay = useSignal(hilosReaderDisplay)
 function time(moment: string): string {
   void readerDisplay.value
   return formatChangeLogTime(moment)
+}
+function receiptStatusText(month: string | null, fallback: string): string {
+  void readerDisplay.value
+  return month === null ? fallback : formatChangeLogArchivedReceipt(month)
 }
 const tablesPath = router?.resolvePath(HilosPages.CHANGE_LOG_TABLES, {})
 const feed = createHilosChangeLogFeedTable(props.context, {
@@ -128,9 +133,14 @@ onUnmounted(() => {
       </template>
       <template #cell-action="{ row }">
         <code v-if="row.receiptId !== null">{{ row.action ?? '—' }}</code>
-        <span v-else class="text-body-secondary small">{{
-          CHANGE_LOG_NO_RECEIPT_TEXT
-        }}</span>
+        <span v-else class="text-body-secondary small">
+          {{
+            receiptStatusText(
+              row.archivedReceiptMonth,
+              CHANGE_LOG_NO_RECEIPT_TEXT,
+            )
+          }}
+        </span>
       </template>
       <template #cell-touched="{ row }">
         <code class="small text-body-secondary">{{

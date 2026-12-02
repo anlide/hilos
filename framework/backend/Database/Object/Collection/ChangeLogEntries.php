@@ -16,8 +16,10 @@ use Hilos\Database\ChangeLog\Section\ChangeLogHistoryAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadSnapshot;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Collection\ChangeLogEntries as EntityChangeLogEntries;
@@ -67,60 +69,70 @@ class ChangeLogEntries extends Objects
     }
 
     /**
+     * A caller's application transaction on the journal row connection supplies the read isolation and sees its own writes.
+     *
      * @param int $receiptId Receipt whose journal rows are read
      * @param ?int $afterEntryId Last row of the preceding portion; must belong to this receipt
      * @param int $limit Requested rows, capped at the section window limit
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogEntry> Dense full entries ordered by source time and id; empty for an invalid cursor
-     * @throws DatabaseException When journal SQL fails
+     * @throws HilosException When journal SQL fails
      */
-    public function receiptEntries(int $receiptId, ?int $afterEntryId, int $limit): ChangeLogReadCollection
+    public function receiptEntries(int $receiptId, ?int $afterEntryId, int $limit, ?array $openReceiptMonths = null): ChangeLogReadCollection
     {
         $limit = max(0, min(ViewChangeLogEntries::MAX_WINDOW_ROWS, $limit));
         if ($limit === 0) {
             return ChangeLogReadCollection::fromArray([]);
         }
 
-        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
-        $table = $binding->getSqlTableName($this->getTableName());
-        $cursor = '';
-        $params = [$receiptId];
-        if ($afterEntryId !== null) {
-            $row = Database::sql(
-                "SELECT `created_at` FROM {$table} WHERE `id` = ? AND `receipt_id` = ? LIMIT 1",
-                [$afterEntryId, $receiptId],
-                index: $binding->connectionIndex,
-            )->row();
-            if ($row === null) {
-                return ChangeLogReadCollection::fromArray([]);
-            }
-            $cursor = ' AND (`created_at` > ? OR (`created_at` = ? AND `id` > ?))';
-            array_push($params, $row['created_at'], $row['created_at'], $afterEntryId);
-        }
-        $rows = Database::sql(
-            "SELECT `id` FROM {$table} WHERE `receipt_id` = ?{$cursor} ORDER BY `created_at` ASC, `id` ASC LIMIT {$limit}",
-            $params,
-            index: $binding->connectionIndex,
-        )->rows();
-        $ids = array_map(static fn(array $row): int => (int)$row['id'], $rows);
-        $entries = $this->sectionEntriesByIds($ids, true);
-        $orderedEntries = [];
-        foreach ($ids as $id) {
-            $entry = $entries->get($id);
-            if ($entry !== null) {
-                $orderedEntries[] = $entry;
-            }
-        }
-        return ChangeLogReadCollection::fromArray($orderedEntries);
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($receiptId, $afterEntryId, $limit): ChangeLogReadCollection {
+                $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+                $table = $binding->getSqlTableName($this->getTableName());
+                $cursor = '';
+                $params = [$receiptId];
+                if ($afterEntryId !== null) {
+                    $row = Database::sql(
+                        "SELECT `created_at` FROM {$table} WHERE `id` = ? AND `receipt_id` = ? LIMIT 1",
+                        [$afterEntryId, $receiptId],
+                        index: $binding->connectionIndex,
+                    )->row();
+                    if ($row === null) {
+                        return ChangeLogReadCollection::fromArray([]);
+                    }
+                    $cursor = ' AND (`created_at` > ? OR (`created_at` = ? AND `id` > ?))';
+                    array_push($params, $row['created_at'], $row['created_at'], $afterEntryId);
+                }
+                $rows = Database::sql(
+                    "SELECT `id` FROM {$table} WHERE `receipt_id` = ?{$cursor} ORDER BY `created_at` ASC, `id` ASC LIMIT {$limit}",
+                    $params,
+                    index: $binding->connectionIndex,
+                )->rows();
+                $ids = array_map(static fn(array $row): int => (int)$row['id'], $rows);
+                $entries = $this->sectionEntriesByIds($ids, true, $months);
+                $orderedEntries = [];
+                foreach ($ids as $id) {
+                    $entry = $entries->get($id);
+                    if ($entry !== null) {
+                        $orderedEntries[] = $entry;
+                    }
+                }
+                return ChangeLogReadCollection::fromArray($orderedEntries);
+            },
+            $openReceiptMonths,
+            reuseApplicationTransaction: true,
+        );
     }
 
     /**
      * @param int $entryId Journal row number
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ?ChangeLogEntry Complete entry with long values, or null when absent
-     * @throws DatabaseException When journal SQL fails
+     * @throws HilosException When journal SQL fails
      */
-    public function sectionEntry(int $entryId): ?ChangeLogEntry
+    public function sectionEntry(int $entryId, ?array $openReceiptMonths = null): ?ChangeLogEntry
     {
-        return $this->sectionEntriesByIds([$entryId], true)->get($entryId);
+        return $this->sectionEntriesByIds([$entryId], true, $openReceiptMonths)->get($entryId);
     }
 
     /**
@@ -128,42 +140,85 @@ class ChangeLogEntries extends Objects
      *
      * @param list<int> $ids Selected journal row numbers, omitting absent ids and deduplicating repeats
      * @param bool $includeLong Whether to fetch long-value bodies
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogEntry> Fresh entries keyed by journal row number
-     * @throws DatabaseException When journal SQL fails
+     * @throws HilosException When journal SQL fails
      */
-    public function sectionEntriesByIds(array $ids, bool $includeLong): ChangeLogReadCollection
+    public function sectionEntriesByIds(array $ids, bool $includeLong, ?array $openReceiptMonths = null): ChangeLogReadCollection
     {
         if ($ids === []) {
             return ChangeLogReadCollection::fromArray([]);
         }
 
-        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
-        $table = $binding->getSqlTableName($this->getTableName());
-        $tables = $binding->getSqlTableName(EntityChangeLogTable::_table);
-        $entries = [];
-        foreach (array_chunk(array_values(array_unique($ids)), ViewChangeLogEntries::MAX_WINDOW_ROWS) as $batch) {
-            $placeholders = implode(', ', array_fill(0, count($batch), '?'));
-            $rows = Database::sql(
-                'SELECT l.`id`, l.`created_at`, l.`receipt_id`, t.`name`, l.`record_key`, l.`mutation_type`'
-                . " FROM {$table} l JOIN {$tables} t ON t.`id` = l.`table_id` WHERE l.`id` IN ({$placeholders})",
-                $batch,
-                index: $binding->connectionIndex,
-            )->rows();
-            $changes = $this->changesByEntryIds($batch, $includeLong);
-            foreach ($rows as $row) {
-                $id = (int)$row['id'];
-                $entries[$id] = new ChangeLogEntry(
-                    $id,
-                    (int)$row['created_at'],
-                    $row['receipt_id'] === null ? null : (int)$row['receipt_id'],
-                    (string)$row['name'],
-                    self::recordKey($row['record_key']),
-                    (string)$row['mutation_type'],
-                    $changes->get($id)?->toArray() ?? [],
-                );
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($ids, $includeLong): ChangeLogReadCollection {
+                $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+                $table = $binding->getSqlTableName($this->getTableName());
+                $tables = $binding->getSqlTableName(EntityChangeLogTable::_table);
+                $entries = [];
+                foreach (array_chunk(array_values(array_unique($ids)), ViewChangeLogEntries::MAX_WINDOW_ROWS) as $batch) {
+                    $placeholders = implode(', ', array_fill(0, count($batch), '?'));
+                    $rows = Database::sql(
+                        'SELECT l.`id`, l.`created_at`, l.`receipt_id`, t.`name`, l.`record_key`, l.`mutation_type`'
+                        . " FROM {$table} l JOIN {$tables} t ON t.`id` = l.`table_id` WHERE l.`id` IN ({$placeholders})",
+                        $batch,
+                        index: $binding->connectionIndex,
+                    )->rows();
+                    $archived = $this->archivedReceiptMonths($rows, $months, $binding);
+                    $changes = $this->changesByEntryIds($batch, $includeLong);
+                    foreach ($rows as $row) {
+                        $id = (int)$row['id'];
+                        $receiptId = $row['receipt_id'] === null ? null : (int)$row['receipt_id'];
+                        $archivedMonth = $receiptId === null ? null : ($archived[$receiptId] ?? null);
+                        $entries[$id] = new ChangeLogEntry(
+                            $id,
+                            (int)$row['created_at'],
+                            $archivedMonth === null ? $receiptId : null,
+                            (string)$row['name'],
+                            self::recordKey($row['record_key']),
+                            (string)$row['mutation_type'],
+                            $changes->get($id)?->toArray() ?? [],
+                            $archivedMonth,
+                        );
+                    }
+                }
+                return ChangeLogReadCollection::fromArray($entries);
+            },
+            $openReceiptMonths,
+        );
+    }
+
+    /**
+     * @param list<array<string, mixed>> $rows Bounded journal rows selected for hydration
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
+     * @param DatabaseBinding $binding Binding for the same journal snapshot
+     * @return array<int, string> Archive months of selected receipts absent from the database
+     * @throws DatabaseException When receipt SQL fails
+     */
+    private function archivedReceiptMonths(array $rows, array $openReceiptMonths, DatabaseBinding $binding): array
+    {
+        $archived = [];
+        foreach ($rows as $row) {
+            $receiptId = $row['receipt_id'];
+            if ($receiptId !== null && isset($openReceiptMonths[$receiptId])) {
+                $archived[$receiptId] = $openReceiptMonths[$receiptId];
             }
         }
-        return ChangeLogReadCollection::fromArray($entries);
+        if ($archived === []) {
+            return [];
+        }
+
+        $table = $binding->getSqlTableName(EntityChangeLogReceipt::_table);
+        $placeholders = implode(', ', array_fill(0, count($archived), '?'));
+        $live = Database::sql(
+            "SELECT `id` FROM {$table} WHERE `id` IN ({$placeholders})",
+            array_keys($archived),
+            index: $binding->connectionIndex,
+        )->rows();
+        foreach ($live as $row) {
+            unset($archived[$row['id']]);
+        }
+        return $archived;
     }
 
     /**
@@ -176,6 +231,7 @@ class ChangeLogEntries extends Objects
      * @param TableAnchorDirection $direction Side of the anchor in canonical order
      * @param int $limit Requested rows, capped at the section window limit
      * @param int $skip Edge offset, clamped to nonnegative and bounded by the count ceiling
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogHistoryRow> Dense rows in canonical order, omitting vanished entries
      * @throws InvalidArgumentException When the record key is invalid or a skip is used with an anchor
      * @throws HilosException When journal, dictionary, schema or person reads fail
@@ -188,6 +244,7 @@ class ChangeLogEntries extends Objects
         TableAnchorDirection $direction,
         int $limit,
         int $skip = 0,
+        ?array $openReceiptMonths = null,
     ): ChangeLogReadCollection {
         if ($anchor !== null && $skip !== 0) {
             throw new InvalidArgumentException('Change log skip requires an edge');
@@ -196,47 +253,52 @@ class ChangeLogEntries extends Objects
         if ($skip > TableConstants::COUNT_CEILING) {
             return ChangeLogReadCollection::fromArray([]);
         }
-        $tableId = Hilos::$db->changeLogTables->sectionIdByName($table);
-        $limit = max(0, min(ViewChangeLogEntries::MAX_WINDOW_ROWS, $limit));
-        if ($tableId === null || $limit === 0) {
-            return ChangeLogReadCollection::fromArray([]);
-        }
-        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
-        $entriesTable = $binding->getSqlTableName($this->getTableName());
-        $params = [];
-        $where = $this->historyWhere($tableId, $table, $filter, $params);
-        $cursor = self::historyAnchorClause($anchor, $newestFirst, $direction, $params);
-        $descending = $newestFirst === ($direction === TableAnchorDirection::After);
-        $order = $descending ? 'DESC' : 'ASC';
-        $selected = Database::sql(
-            "SELECT l.`id` FROM {$entriesTable} l"
-            . " WHERE {$where}{$cursor} ORDER BY l.`created_at` {$order}, l.`id` {$order} LIMIT {$limit} OFFSET {$skip}",
-            $params,
-            index: $binding->connectionIndex,
-        )->rows();
-        $ids = array_map(static fn(array $row): int => (int)$row['id'], $selected);
-        if ($direction === TableAnchorDirection::Before) {
-            $ids = array_reverse($ids);
-        }
-        $entries = $this->sectionEntriesByIds($ids, false);
-        $receiptIds = [];
-        foreach ($entries as $entry) {
-            if ($entry->receiptId !== null) {
-                $receiptIds[$entry->receiptId] = true;
-            }
-        }
-        $headers = Hilos::$db->changeLogReceipts->sectionHeadersByIds(array_keys($receiptIds));
-        $rows = [];
-        foreach ($ids as $id) {
-            $entry = $entries->get($id);
-            if ($entry !== null) {
-                $rows[] = new ChangeLogHistoryRow(
-                    $entry,
-                    $entry->receiptId === null ? null : $headers->get($entry->receiptId),
-                );
-            }
-        }
-        return ChangeLogReadCollection::fromArray($rows);
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($table, $filter, $newestFirst, $anchor, $direction, $limit, $skip): ChangeLogReadCollection {
+                $tableId = Hilos::$db->changeLogTables->sectionIdByName($table);
+                $limit = max(0, min(ViewChangeLogEntries::MAX_WINDOW_ROWS, $limit));
+                if ($tableId === null || $limit === 0) {
+                    return ChangeLogReadCollection::fromArray([]);
+                }
+                $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+                $entriesTable = $binding->getSqlTableName($this->getTableName());
+                $params = [];
+                $where = $this->historyWhere($tableId, $table, $filter, $params);
+                $cursor = self::historyAnchorClause($anchor, $newestFirst, $direction, $params);
+                $descending = $newestFirst === ($direction === TableAnchorDirection::After);
+                $order = $descending ? 'DESC' : 'ASC';
+                $selected = Database::sql(
+                    "SELECT l.`id` FROM {$entriesTable} l"
+                    . " WHERE {$where}{$cursor} ORDER BY l.`created_at` {$order}, l.`id` {$order} LIMIT {$limit} OFFSET {$skip}",
+                    $params,
+                    index: $binding->connectionIndex,
+                )->rows();
+                $ids = array_map(static fn(array $row): int => (int)$row['id'], $selected);
+                if ($direction === TableAnchorDirection::Before) {
+                    $ids = array_reverse($ids);
+                }
+                $entries = $this->sectionEntriesByIds($ids, false, $months);
+                $receiptIds = [];
+                foreach ($entries as $entry) {
+                    if ($entry->receiptId !== null) {
+                        $receiptIds[$entry->receiptId] = true;
+                    }
+                }
+                $headers = Hilos::$db->changeLogReceipts->sectionHeadersByIds(array_keys($receiptIds));
+                $rows = [];
+                foreach ($ids as $id) {
+                    $entry = $entries->get($id);
+                    if ($entry !== null) {
+                        $rows[] = new ChangeLogHistoryRow(
+                            $entry,
+                            $entry->receiptId === null ? null : $headers->get($entry->receiptId),
+                        );
+                    }
+                }
+                return ChangeLogReadCollection::fromArray($rows);
+            },
+            $openReceiptMonths,
+        );
     }
 
     /**

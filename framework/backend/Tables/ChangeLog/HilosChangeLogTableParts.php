@@ -11,6 +11,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableSearchTerm;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Section\ChangeLogPerson;
 use Hilos\Utils\Helpers\UtcMoment;
 
@@ -74,6 +75,16 @@ final class HilosChangeLogTableParts
     public static function person(?ChangeLogPerson $person): array
     {
         return ['id' => $person?->userId, 'label' => $person?->label, 'deleted' => $person?->deleted ?? false];
+    }
+
+    /**
+     * @param ?string $month Archive calendar key carried by a journal row
+     * @return ?string Valid YYYY-MM key or null
+     * @throws InvalidFormatException When the key is not a valid archive month
+     */
+    public static function readArchivedReceiptMonth(?string $month): ?string
+    {
+        return $month === null ? null : ChangeLogMonth::fromString($month)->toString();
     }
 
     /**

@@ -362,7 +362,7 @@ The change-log database Entity verdicts are:
 | `ChangeLogEntry` | `record_key`: `AnonymizationStrategy::MASK`; `record_key_hash`: `AnonymizationStrategy::NULLIFY` | `id`, `created_at`, `receipt_id`, `table_id`, `mutation_type` |
 | `ChangeLogChange` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present` |
 | `ChangeLogValue` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `change_id` |
-| `ChangeLogBatch` | `[]` | `month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_bytes` |
+| `ChangeLogBatch` | `[]` | `month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_bytes`, `file_version`, `file_sha256`, `open_receipts` |
 
 How to choose a strategy, and what the gates of a restore and of a startup refuse
 on:

@@ -18,14 +18,15 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadSnapshot;
 use Hilos\Database\View\Collection\ChangeLogEntries;
 use Hilos\Hilos;
-use Hilos\HilosException;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadReplyDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadReplyDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableParts;
+use Hilos\HilosException;
 
 /**
  * Change Log feed page served by the hilos_change_log agent.
@@ -64,7 +65,7 @@ abstract class AbstractHilosChangeLogFeedPage extends AbstractHilosPage
      * @throws InvalidActionPayloadException When the DTO does not match the action
      * @throws ValidationException When the detail or receipt cursor is unavailable
      * @throws LogicException When the browser context cannot judge the requesting viewer
-     * @throws HilosException When the journal or current person names cannot be read
+     * @throws HilosException When the snapshot or journal or person reads fail
      */
     public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
     {
@@ -117,35 +118,41 @@ abstract class AbstractHilosChangeLogFeedPage extends AbstractHilosPage
      * @return HilosChangeLogReceiptReadReplyDTO Fresh header and bounded full entries
      * @throws ValidationException When the receipt is missing or empty, or the cursor belongs elsewhere
      * @throws LogicException When the browser context is not initialized
-     * @throws HilosException When journal or person SQL fails
+     * @throws HilosException When the snapshot or journal or person reads fail
      */
     private function receiptRead(string $acceptKey, HilosChangeLogReceiptReadActionDTO $dto): HilosChangeLogReceiptReadReplyDTO
     {
         if (Hilos::$browser === null) {
             throw new LogicException('Change log reading requires a browser context');
         }
-        $receipt = Hilos::$db->changeLogReceipts->sectionReceipt($dto->receiptId);
-        if ($receipt === null) {
-            throw new ValidationException('Receipt not found');
-        }
-        if ($dto->afterEntryId !== null
-            && Hilos::$db->changeLogEntries->sectionEntry($dto->afterEntryId)?->receiptId !== $dto->receiptId) {
-            throw new ValidationException('Invalid receipt cursor');
-        }
-        $entries = Hilos::$db->changeLogEntries->receiptEntries($dto->receiptId, $dto->afterEntryId, ChangeLogEntries::MAX_WINDOW_ROWS);
-        $lastId = $entries->last()?->id;
-        $next = $lastId !== null
-            && !Hilos::$db->changeLogEntries->receiptEntries($dto->receiptId, $lastId, self::CONTINUATION_PROBE_ROWS)->isEmpty()
-            ? $lastId : null;
-        $header = HilosChangeLogDetailWire::receipt($receipt);
-        if (Hilos::$browser->isAdminViewModeViewer(static::ACCESS_LEVEL, $acceptKey)) {
-            $header = Hilos::$browser->hideForViewer($header, HilosChangeLogDetailWire::receiptFields());
-        }
-        $wireEntries = [];
-        foreach ($entries as $entry) {
-            $wireEntries[] = HilosChangeLogDetailWire::entry($entry);
-        }
-        return new HilosChangeLogReceiptReadReplyDTO($header, $wireEntries, $next);
+        return ChangeLogReadSnapshot::read(static function (array $months) use ($acceptKey, $dto): HilosChangeLogReceiptReadReplyDTO {
+            $receipt = Hilos::$db->changeLogReceipts->sectionReceipt($dto->receiptId);
+            if ($receipt === null) {
+                throw new ValidationException('Receipt not found');
+            }
+            if ($dto->afterEntryId !== null
+                && Hilos::$db->changeLogEntries->sectionEntry($dto->afterEntryId, $months)?->receiptId !== $dto->receiptId) {
+                throw new ValidationException('Invalid receipt cursor');
+            }
+            $entries = Hilos::$db->changeLogEntries->receiptEntries(
+                $dto->receiptId, $dto->afterEntryId, ChangeLogEntries::MAX_WINDOW_ROWS, $months,
+            );
+            $lastId = $entries->last()?->id;
+            $next = $lastId !== null
+                && !Hilos::$db->changeLogEntries->receiptEntries(
+                    $dto->receiptId, $lastId, self::CONTINUATION_PROBE_ROWS, $months,
+                )->isEmpty()
+                ? $lastId : null;
+            $header = HilosChangeLogDetailWire::receipt($receipt);
+            if (Hilos::$browser->isAdminViewModeViewer(static::ACCESS_LEVEL, $acceptKey)) {
+                $header = Hilos::$browser->hideForViewer($header, HilosChangeLogDetailWire::receiptFields());
+            }
+            $wireEntries = [];
+            foreach ($entries as $entry) {
+                $wireEntries[] = HilosChangeLogDetailWire::entry($entry);
+            }
+            return new HilosChangeLogReceiptReadReplyDTO($header, $wireEntries, $next);
+        });
     }
 
     /**
@@ -154,20 +161,22 @@ abstract class AbstractHilosChangeLogFeedPage extends AbstractHilosPage
      * @return HilosChangeLogEntryReadReplyDTO Full policy-filtered journal values
      * @throws ValidationException When the entry is missing or belongs to a receipt
      * @throws LogicException When the browser context is not initialized
-     * @throws HilosException When journal SQL fails
+     * @throws HilosException When the snapshot or journal reads fail
      */
     private function entryRead(string $acceptKey, HilosChangeLogEntryReadActionDTO $dto): HilosChangeLogEntryReadReplyDTO
     {
         if (Hilos::$browser === null) {
             throw new LogicException('Change log reading requires a browser context');
         }
-        $entry = Hilos::$db->changeLogEntries->sectionEntry($dto->entryId);
-        if ($entry === null) {
-            throw new ValidationException('Change not found');
-        }
-        if ($entry->receiptId !== null) {
-            throw new ValidationException('This change belongs to a receipt');
-        }
-        return new HilosChangeLogEntryReadReplyDTO(HilosChangeLogDetailWire::entry($entry));
+        return ChangeLogReadSnapshot::read(static function (array $months) use ($dto): HilosChangeLogEntryReadReplyDTO {
+            $entry = Hilos::$db->changeLogEntries->sectionEntry($dto->entryId, $months);
+            if ($entry === null) {
+                throw new ValidationException('Change not found');
+            }
+            if ($entry->receiptId !== null) {
+                throw new ValidationException('This change belongs to a receipt');
+            }
+            return new HilosChangeLogEntryReadReplyDTO(HilosChangeLogDetailWire::entry($entry));
+        });
     }
 }

@@ -107,12 +107,14 @@ describe('change-log feed row', () => {
       rawRow('entry:8', {
         kind: 'entry',
         entryId: 8,
+        archivedReceiptMonth: '2026-08',
         touched: 'not a list',
       }),
     )
     expect(row.rowKey).toBe('entry:8')
     expect(row.receiptId).toBeNull()
     expect(row.entryId).toBe(8)
+    expect(row.archivedReceiptMonth).toBe('2026-08')
     expect(row.touched).toEqual([])
   })
 

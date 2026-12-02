@@ -22,6 +22,7 @@ use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
 use Hilos\Database\Object\Item\ChangeLogReceipt as ObjectChangeLogReceipt;
 use Hilos\Database\Object\Objects;
@@ -290,7 +291,9 @@ final class JournalReceiptActionsTest extends TestCase
         self::assertSame(self::BUSINESS, $during);
         $this->assertOuterFrame();
         self::assertCount(1, $objects->created);
-        self::assertSame(['deleteIfEmpty'], $objects->created[0]->calls);
+        self::assertTrue($objects->retainLocal);
+        self::assertSame(['adjustHandovers', 'deleteIfEmpty'], $objects->created[0]->calls);
+        self::assertSame([-1], $objects->created[0]->deltas);
         $insertAgent = $objects->insertAgents[0] ?? null;
         self::assertIsString($insertAgent);
         $this->assertRunner($insertAgent);
@@ -326,7 +329,9 @@ final class JournalReceiptActionsTest extends TestCase
 
         $this->assertOuterFrame();
         self::assertCount(1, $objects->created);
-        self::assertSame(['deleteIfEmpty'], $objects->created[0]->calls);
+        self::assertTrue($objects->retainLocal);
+        self::assertSame(['adjustHandovers', 'deleteIfEmpty'], $objects->created[0]->calls);
+        self::assertSame([-1], $objects->created[0]->deltas);
         $insertAgent = $objects->insertAgents[0] ?? null;
         self::assertIsString($insertAgent);
         $this->assertRunner($insertAgent);
@@ -372,10 +377,61 @@ final class JournalReceiptActionsTest extends TestCase
             self::assertIsString($receipt->cleanupAgent);
             $this->assertRunner($receipt->cleanupAgent);
             self::assertNotSame($objects->insertAgents[$index], $receipt->cleanupAgent);
-            self::assertSame(['deleteIfEmpty'], $receipt->calls);
+            self::assertSame(['adjustHandovers', 'deleteIfEmpty'], $receipt->calls);
+            self::assertSame([-1], $receipt->deltas);
         }
         self::assertFalse(Database::isConnected(0));
         self::assertFalse(Database::isConnected(1));
+    }
+
+    /** A failed release keeps the handler failure and never repeats the counter update. */
+    public function testRunPreservesTheHandlerFailureWhenTheHoldCannotBeReleased(): void
+    {
+        $objects = $this->mountSeam();
+        $businessFailure = new RuntimeException('business failed');
+        $this->underCaller(function () use ($objects, $businessFailure): void {
+            try {
+                JournalReceiptScope::run(
+                    JournalReceiptData::agent('run-release-failed', self::BUSINESS),
+                    static function () use ($objects, $businessFailure): void {
+                        $objects->created[0]->releaseFailure = new DatabaseException('receipt update outcome was lost');
+                        throw $businessFailure;
+                    },
+                );
+                self::fail('The handler failure was lost');
+            } catch (RuntimeException $caught) {
+                self::assertSame($businessFailure, $caught);
+            }
+
+            self::assertSame([-1], $objects->created[0]->deltas);
+            self::assertSame(['adjustHandovers'], $objects->created[0]->calls);
+            $this->assertCallerFrame();
+        });
+        self::assertNull(JournalReceiptScope::currentId());
+    }
+
+    /** One outgoing frame takes over the local hold, while several increase the counter once. */
+    public function testRunPublishesOnlyItsNetHandoverDelta(): void
+    {
+        $objects = $this->mountSeam();
+        $this->underCaller(function () use ($objects): void {
+            foreach ([1 => 0, 3 => 2] as $outgoing => $delta) {
+                $id = JournalReceiptScope::run(
+                    JournalReceiptData::agent('run-handover', self::BUSINESS),
+                    static function () use ($outgoing): ?int {
+                        $id = JournalReceiptScope::currentId();
+                        for ($frame = 0; $frame < $outgoing; ++$frame) {
+                            self::assertSame($id, JournalReceiptScope::stampHandover());
+                        }
+                        return $id;
+                    },
+                );
+                $receipt = $objects[(string)$id];
+                self::assertTrue($objects->retainLocal);
+                self::assertSame(['adjustHandovers'], $receipt->calls);
+                self::assertSame([$delta], $receipt->deltas);
+            }
+        });
     }
 
     /** Existing parts publish only their net handover delta under the short-lived runner. */
@@ -552,6 +608,8 @@ final class JournalReceiptSeam extends ObjectChangeLogReceipt
 
     public ?string $cleanupRequest = null;
 
+    public ?DatabaseException $releaseFailure = null;
+
     /** Marks the row stored so an item action asks for update or remove, not create. */
     public function standAsStored(): void
     {
@@ -567,6 +625,9 @@ final class JournalReceiptSeam extends ObjectChangeLogReceipt
         $this->calls[] = 'adjustHandovers';
         $this->delta = $delta;
         $this->deltas[] = $delta;
+        if ($this->releaseFailure !== null) {
+            throw $this->releaseFailure;
+        }
     }
 
     public function standInserted(int $id): void

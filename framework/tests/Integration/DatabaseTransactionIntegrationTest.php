@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Closure;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\LogicException;
@@ -594,6 +595,57 @@ final class DatabaseTransactionIntegrationTest extends HilosSessionIntegrationTe
             Database::close();
             Database::connect();
         }
+    }
+
+    /** The executor owns the actual commit and rollback, and cleanup preserves the read failure. */
+    public function testReadSnapshotFinalizesInsideTheExecutor(): void
+    {
+        $finished = 0;
+        $finish = static function (Closure $work) use (&$finished): void {
+            self::assertTrue(Database::hasOpenTransactions());
+            $work();
+            self::assertFalse(Database::hasOpenTransactions());
+            ++$finished;
+        };
+        $read = static fn (): mixed => Database::sql('SELECT @@in_transaction AS active')->field('active');
+        self::assertSame(1, (int)Database::readSnapshot(DatabaseNames::PRIMARY, $read, $finish));
+        self::assertSame(1, $finished);
+
+        $refusal = new RuntimeException('read interrupted');
+        try {
+            Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($read, $refusal): void {
+                $read();
+                throw $refusal;
+            }, $finish);
+            self::fail('The snapshot callback must preserve its refusal');
+        } catch (RuntimeException $failure) {
+            self::assertSame($refusal, $failure);
+        }
+        self::assertSame(2, $finished);
+    }
+
+    /** A refused finalizer cannot leak the snapshot or replace the read failure. */
+    public function testReadSnapshotClosesWhenTheExecutorRefusesRollback(): void
+    {
+        $refusal = new RuntimeException('read interrupted');
+        try {
+            Database::readSnapshot(
+                DatabaseNames::PRIMARY,
+                static function () use ($refusal): void {
+                    Database::sql('SELECT 1');
+                    throw $refusal;
+                },
+                static function (Closure $work): void {
+                    self::assertTrue(Database::hasOpenTransactions());
+                    throw new RuntimeException('executor stopped');
+                },
+            );
+            self::fail('The snapshot callback must preserve its refusal');
+        } catch (RuntimeException $failure) {
+            self::assertSame($refusal, $failure);
+        }
+        self::assertFalse(Database::hasOpenTransactions());
+        self::assertSame(0, (int)Database::sql('SELECT @@in_transaction AS active')->field('active'));
     }
 
     /** Failure to open a snapshot leaves no application level and allows the next query to get a live session. */

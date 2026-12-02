@@ -52,7 +52,10 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             'old_present', 'new_present', 'old_value', 'new_value',
         ],
         'hilos_change_log_value' => ['id', 'created_at', 'change_id', 'old_value', 'new_value'],
-        'hilos_change_log_batch' => ['month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes'],
+        'hilos_change_log_batch' => [
+            'month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes',
+            'file_version', 'file_sha256', 'open_receipts',
+        ],
     ];
 
     /** @var array<string, array<string, string>> Required indexes in column order. */

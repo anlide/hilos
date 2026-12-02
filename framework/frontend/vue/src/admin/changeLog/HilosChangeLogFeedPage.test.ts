@@ -90,6 +90,7 @@ function entry(entryId = 11): HilosChangeLogEntry {
   return {
     entryId,
     receiptId: 7,
+    archivedReceiptMonth: null,
     createdAt: '2026-10-09T10:11:12.123Z',
     table: 'bot',
     recordKey: [3],
@@ -553,6 +554,37 @@ describe('HilosChangeLogFeedPage', () => {
         (badge) => !badge.closest('[inert]'),
       ),
     ).toHaveLength(0)
+  })
+
+  it('labels a bare change whose receipt is in the archive', async () => {
+    await mountPage(
+      harness(OVERVIEW, [
+        {
+          rowKey: 'entry:11',
+          slots: {
+            feed: receipt({
+              kind: 'entry',
+              receiptId: null,
+              entryId: 11,
+              archivedReceiptMonth: '2026-08',
+              actorId: null,
+              actorLabel: null,
+              subjectId: null,
+              subjectLabel: null,
+              channel: null,
+              action: null,
+            }),
+          },
+        },
+      ]),
+    )
+    const row = document.querySelector(
+      'table [data-id="hilos-table-row-entry:11"]',
+    ) as HTMLElement
+    expect(row.textContent).toContain('Receipt in the archive: August 2026')
+    expect(row.textContent).not.toContain(
+      'Changed past the application — no receipt',
+    )
   })
 
   it('keeps viewer figures and marks hidden people beside their numbers', async () => {

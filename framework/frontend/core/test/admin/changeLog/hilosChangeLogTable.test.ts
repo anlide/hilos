@@ -105,6 +105,7 @@ function historyRow(
     mutation: 'update',
     changes: [],
     receiptId: 7,
+    archivedReceiptMonth: null,
     actorId: null,
     actorLabel: null,
     actorDeleted: false,

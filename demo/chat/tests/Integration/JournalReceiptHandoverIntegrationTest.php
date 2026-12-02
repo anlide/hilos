@@ -417,6 +417,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
         $this->assertInstanceOf(SignalDTO::class, $frame);
         $this->assertInstanceOf(AgentSignalData::class, $frame->data);
         $this->assertNull($frame->data->receiptId);
+        $this->assertReceiptBookkeepingFrame(SignalConstants::DB_SYNC_UPDATED, $receiptId);
         $this->assertReceiptBookkeepingFrame(SignalConstants::DB_SYNC_DELETED, $receiptId);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
@@ -602,7 +603,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * @param string $name Created or deleted receipt frame
+     * @param string $name Created, updated or deleted receipt frame
      * @param int $id Receipt row
      */
     private function assertReceiptBookkeepingFrame(string $name, int $id): void
@@ -613,16 +614,25 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
         $this->assertSame($name, $frame->signalName->getName());
         $this->assertInstanceOf(match ($name) {
             SignalConstants::DB_SYNC_CREATED => DbSyncCreatedSignalData::class,
+            SignalConstants::DB_SYNC_UPDATED => DbSyncUpdatedSignalData::class,
             SignalConstants::DB_SYNC_DELETED => DbSyncDeletedSignalData::class,
         }, $frame->data);
         $this->assertSame(HilosDbContext::changeLogReceipts, $frame->data->collectionKey);
         $this->assertSame((string) $id, $frame->data->idString);
         $this->assertNull($frame->data->receiptId);
         $this->assertNull($frame->data->writerAgentId);
+        if ($frame->data instanceof DbSyncUpdatedSignalData) {
+            $this->assertSame([EntityChangeLogReceipt::open_handovers => 0], $frame->data->row);
+            $this->assertSame([EntityChangeLogReceipt::open_handovers => 1], $frame->data->previous);
+            return;
+        }
         $this->assertSame($id, $frame->data->row[EntityChangeLogReceipt::id]);
         $this->assertSame('web', $frame->data->row[EntityChangeLogReceipt::channel]);
         $this->assertSame('receipt.non-agent', $frame->data->row[EntityChangeLogReceipt::action]);
-        $this->assertSame(0, $frame->data->row[EntityChangeLogReceipt::open_handovers]);
+        $this->assertSame(
+            $name === SignalConstants::DB_SYNC_CREATED ? 1 : 0,
+            $frame->data->row[EntityChangeLogReceipt::open_handovers],
+        );
     }
 
     /** @return ?array<string, mixed> Receipt row, or null after its deletion */

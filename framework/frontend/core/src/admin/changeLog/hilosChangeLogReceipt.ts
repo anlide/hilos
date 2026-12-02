@@ -55,6 +55,10 @@ const entrySchema = z.strictObject({
   entryId: positiveIdSchema,
   createdAt: z.string(),
   receiptId: positiveIdSchema.nullable(),
+  archivedReceiptMonth: z
+    .string()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+    .nullable(),
   table: z.string(),
   recordKey: z
     .array(z.union([z.number().int(), z.string(), z.null()]))
@@ -91,6 +95,7 @@ export interface HilosChangeLogEntry {
   readonly entryId: number
   readonly createdAt: string
   readonly receiptId: number | null
+  readonly archivedReceiptMonth: string | null
   readonly table: string
   readonly recordKey: readonly (number | string | null)[] | null
   readonly mutation: 'create' | 'update' | 'delete'
@@ -177,6 +182,8 @@ export const CHANGE_LOG_RECEIPT_COPY = {
   impersonation: 'Impersonation: at the keyboard',
   noReceipt:
     'No receipt: this change was made past the application, for example directly in the database.',
+  archivedReceipt:
+    'Its receipt left with {month} for the archive. Return that month to see the whole operation.',
   created: 'Created as a fact; values belong to the record itself.',
   deleted: 'Snapshot before deletion:',
   personal: 'Personal — no value',
@@ -195,16 +202,29 @@ export const CHANGE_LOG_RECEIPT_COPY = {
  * Title the dialog after the receipt or the bare journal entry it reads.
  *
  * @param dialog The current lazy snapshot, or null when closed.
+ * @param showArchivedReceipt Whether the view distinguishes archived receipts
+ *   and leaves an unresolved entry neutral.
  */
 export function formatChangeLogReceiptTitle(
   dialog: HilosChangeLogReceiptDialog | null,
+  showArchivedReceipt = false,
 ): string {
   if (dialog === null) {
     return ''
   }
-  return dialog.kind === 'receipt'
-    ? `Receipt #${dialog.receiptId}`
-    : `Change #${dialog.entryId} past the application`
+  if (dialog.kind === 'receipt') {
+    return `Receipt #${dialog.receiptId}`
+  }
+  if (showArchivedReceipt && dialog.entries[0] === undefined) {
+    return `Change #${dialog.entryId}`
+  }
+  if (
+    showArchivedReceipt &&
+    (dialog.entries[0]?.archivedReceiptMonth ?? null) !== null
+  ) {
+    return `Change #${dialog.entryId} — receipt in the archive`
+  }
+  return `Change #${dialog.entryId} past the application`
 }
 
 /**

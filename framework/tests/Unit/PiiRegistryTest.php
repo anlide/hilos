@@ -157,6 +157,7 @@ final class PiiRegistryTest extends TestCase
         ]];
         yield 'Batch' => [ChangeLogBatch::class, [], [
             'month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes',
+            'file_version', 'file_sha256', 'open_receipts',
         ]];
     }
 

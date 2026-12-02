@@ -24,6 +24,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
     public const string subjectLabel = 'subjectLabel';
     public const string subjectDeleted = 'subjectDeleted';
     public const string channel = 'channel';
+    public const string archivedReceiptMonth = 'archivedReceiptMonth';
 
     public const string changeField = 'field';
     public const string changeKind = 'kind';
@@ -48,6 +49,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
         public ?string $subjectLabel,
         public bool $subjectDeleted,
         public ?string $channel,
+        public ?string $archivedReceiptMonth = null,
     ) {
     }
 
@@ -84,6 +86,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
             $subject['label'],
             $subject['deleted'],
             $receipt?->channel,
+            $entry->archivedReceiptMonth,
         );
     }
 
@@ -116,6 +119,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
             self::subjectLabel => $this->subjectLabel,
             self::subjectDeleted => $this->subjectDeleted,
             self::channel => $this->channel,
+            self::archivedReceiptMonth => $this->archivedReceiptMonth,
         ];
     }
 
@@ -159,6 +163,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
             self::optionalString($data, self::subjectLabel),
             self::requireBool($data, self::subjectDeleted),
             self::optionalString($data, self::channel),
+            HilosChangeLogTableParts::readArchivedReceiptMonth(self::requireNullableString($data, self::archivedReceiptMonth)),
         );
     }
 }

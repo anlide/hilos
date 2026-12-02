@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Closure;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use DateTimeImmutable;
 use Demo\Chat\Database\ChatDbContext;
@@ -43,9 +44,12 @@ use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
+use Hilos\Database\ConnectionReadBoundary;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Item\ChangeLogBatch;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\SqlRuntime\TableNotFoundException;
 use Hilos\Database\Exception\UnboundedCollectionReadException;
 use Hilos\Database\Exception\UnplacedJournalColumnException;
@@ -65,7 +69,9 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Testing\BreaksOrmState;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
+use RuntimeException;
 
 /** Schema and trigger DDL belong outside the managed rollback root; case rows never escape it. */
 abstract class ChangeLogCollectionsEnvironment extends RollbackIntegrationTestCase
@@ -89,7 +95,7 @@ abstract class ChangeLogCollectionsEnvironment extends RollbackIntegrationTestCa
         foreach ([
             HilosDbContext::users, HilosDbContext::changeLogTables, HilosDbContext::changeLogFields,
             HilosDbContext::changeLogReceipts, HilosDbContext::changeLogEntries,
-            HilosDbContext::changeLogChanges, HilosDbContext::changeLogValues,
+            HilosDbContext::changeLogChanges, HilosDbContext::changeLogValues, HilosDbContext::changeLogBatches,
         ] as $key) {
             SourceInterestRegistry::register(SourceChange::KIND_DB, $key, 'change-log-collections-test');
             SourceInterestRegistry::markReady(SourceChange::KIND_DB, $key);
@@ -185,6 +191,167 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
+
+    /** @return iterable<string, array{bool, bool, bool, ?bool}> Ways to finish a snapshot with a deferred SELECT failure */
+    public static function deferredSelectExitPaths(): iterable
+    {
+        yield 'callback failure' => [true, false, false, null];
+        yield 'commit failure' => [false, false, false, null];
+        yield 'deferred SELECT and unwritable log' => [true, true, false, null];
+        yield 'undo failures and unwritable log' => [true, true, true, null];
+        yield 'rollback finalizer fails before work' => [true, true, false, true];
+        yield 'rollback finalizer fails after work' => [true, true, false, false];
+        yield 'commit finalizer fails after work' => [false, false, false, false];
+        yield 'commit cleanup has undo failures and an unwritable log' => [false, true, true, null];
+    }
+
+    /**
+     * @param bool $callbackFails Whether the read throws before finalization
+     * @param bool $logUnavailable Whether diagnostic writes raise a file warning
+     * @param bool $undoFails Whether the last two registered undo steps fail
+     * @param ?bool $finalizerThrowsBeforeWork When the finalizer throws, or null to omit it
+     */
+    #[DataProvider('deferredSelectExitPaths')]
+    public function testDeferredSelectFailurePreservesTheOuterRollbackScope(
+        bool $callbackFails,
+        bool $logUnavailable,
+        bool $undoFails,
+        ?bool $finalizerThrowsBeforeWork,
+    ): void {
+        $insert = 'INSERT INTO hilos_collections_history_string (code) VALUES (?)';
+        Database::sql($insert, ['outer']);
+        $sessionId = Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+        $outerMemoryRestored = false;
+        Database::onRollback(static function () use (&$outerMemoryRestored): void {
+            $outerMemoryRestored = true;
+        });
+        $readFailure = $callbackFails ? new RuntimeException('Read interrupted') : null;
+        $finalizerFailure = new RuntimeException('Finalizer interrupted');
+        $commitFailure = null;
+        $readCalls = 0;
+        $undoOrder = [];
+        $read = static function () use ($insert, $sessionId, $readFailure, $undoFails, &$readCalls, &$undoOrder): void {
+            $readCalls++;
+            Database::sql($insert, ['snapshot']);
+            foreach (['oldest', 'middle', 'newest'] as $step) {
+                Database::onRollback(static function () use ($undoFails, $step, &$undoOrder): void {
+                    $undoOrder[] = $step;
+                    if ($undoFails && $step !== 'oldest') {
+                        throw new RuntimeException('Cannot restore ' . $step);
+                    }
+                });
+            }
+            self::assertSame($sessionId, Database::sql('SELECT CONNECTION_ID() AS id; SELECT missing_column')->field('id'));
+            if ($readFailure !== null) {
+                throw $readFailure;
+            }
+        };
+        $finish = $finalizerThrowsBeforeWork === null ? null : static function (Closure $work) use (
+            $finalizerThrowsBeforeWork,
+            $finalizerFailure,
+            &$commitFailure,
+        ): void {
+            if ($finalizerThrowsBeforeWork) {
+                throw $finalizerFailure;
+            }
+            try {
+                $work();
+            } catch (DatabaseRuntimeException $failure) {
+                $commitFailure = $failure;
+                throw $failure;
+            } finally {
+                throw $finalizerFailure;
+            }
+        };
+        $assertFailure = static function () use ($read, $finish, $readFailure, &$commitFailure): void {
+            try {
+                Database::readSnapshot(DatabaseNames::PRIMARY, $read, $finish);
+                self::fail('Snapshot finalization must report a failure');
+            } catch (RuntimeException | DatabaseRuntimeException $failure) {
+                if ($readFailure !== null) {
+                    self::assertSame($readFailure, $failure);
+                } else {
+                    self::assertInstanceOf(DatabaseRuntimeException::class, $failure);
+                    self::assertStringContainsString('Unknown column', $failure->getMessage());
+                    if ($finish !== null) {
+                        self::assertSame($commitFailure, $failure);
+                    }
+                }
+            }
+        };
+
+        if ($logUnavailable) {
+            self::assertGreaterThan(0, SnapshotDiagnosticLog::withUnwritableFile($assertFailure));
+        } else {
+            $assertFailure();
+        }
+
+        self::assertSame(1, $readCalls);
+        self::assertSame(['newest', 'middle', 'oldest'], $undoOrder);
+        $session = Database::sql('SELECT CONNECTION_ID() AS id, @@in_transaction AS active')->row();
+        self::assertSame($sessionId, $session['id']);
+        self::assertSame(1, (int) $session['active']);
+        self::assertSame([['code' => 'outer']], Database::sql('SELECT code FROM hilos_collections_history_string')->rows());
+        self::assertFalse($outerMemoryRestored);
+    }
+
+    /** Deferred SQL errors leave both the delivery and its parent rollback scope usable. */
+    public function testDeferredSelectErrorDoesNotCloseTheDelivery(): void
+    {
+        $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $boundary = new ConnectionReadBoundary();
+        $query = 'SELECT CONNECTION_ID() AS id; SELECT missing_column';
+        Database::withSqlReadBoundary($index, $boundary, static function () use ($index, $boundary, $query): void {
+            Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($index, $boundary, $query): void {
+                $result = Database::sql($query);
+                $sessionId = $result->firstRow()['id'];
+                try {
+                    Database::nextResult($index);
+                    self::fail('The deferred statement error must reach its reader');
+                } catch (DatabaseRuntimeException $failure) {
+                    self::assertSame($query, $failure->getQuery());
+                    self::assertStringContainsString('Unknown column', $failure->getMessage());
+                }
+                self::assertNull($boundary->failure());
+                self::assertFalse(Database::nextResult($index));
+
+                Database::sql($query);
+                $session = Database::sql('SELECT CONNECTION_ID() AS id, @@in_transaction AS active')->row();
+                self::assertSame($sessionId, $session['id']);
+                self::assertSame(1, (int) $session['active']);
+                self::assertNull($boundary->failure());
+            });
+        });
+    }
+
+    /** A finalizer failure after RELEASE leaves the committed savepoint in the outer scope. */
+    public function testFinalizerFailureAfterSuccessfulSnapshotCommitLeavesItsWorkInTheOuterScope(): void
+    {
+        $finalizerFailure = new RuntimeException('Finalizer interrupted');
+        $readCalls = 0;
+        $finishCalls = 0;
+        $sessionId = Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+        try {
+            Database::readSnapshot(DatabaseNames::PRIMARY, static function () use (&$readCalls): void {
+                $readCalls++;
+                Database::sql('INSERT INTO hilos_collections_history_string (code) VALUES (?)', ['snapshot']);
+            }, static function (Closure $work) use ($finalizerFailure, &$finishCalls): never {
+                $finishCalls++;
+                $work();
+                throw $finalizerFailure;
+            });
+            self::fail('The snapshot must propagate the finalizer failure');
+        } catch (RuntimeException $failure) {
+            self::assertSame($finalizerFailure, $failure);
+        }
+
+        self::assertSame(1, $readCalls);
+        self::assertSame(1, $finishCalls);
+        $session = Database::sql('SELECT CONNECTION_ID() AS id, @@in_transaction AS active')->row();
+        self::assertSame($sessionId, $session['id']);
+        self::assertSame(1, (int) $session['active']);
+        self::assertSame([['code' => 'snapshot']], Database::sql('SELECT code FROM hilos_collections_history_string')->rows());
+    }
 
     /** Empty reads become fresh after real writes; earlier typed snapshots and empty ORM maps stay unchanged. */
     public function testOverviewCatalogAndActivitySeeTriggerWritesWithoutSync(): void
@@ -861,7 +1028,7 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         try {
             $before = self::selectCount();
             $map = Hilos::$db->changeLogEntries->sectionEntriesByIds([...array_reverse($ids), $ids[0], PHP_INT_MAX], false);
-            $this->assertSame(9, self::selectCount() - $before, 'Two bounded batches, two reads each, with guard probes');
+            $this->assertSame(11, self::selectCount() - $before, 'One archive map and two bounded batches with two reads each, with guard probes');
             $this->assertCount(55, $map);
             $this->assertEqualsCanonicalizing($ids, array_keys($map->toArray()));
             $this->assertNull($map->get(PHP_INT_MAX));
@@ -1397,7 +1564,7 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         foreach ([[500, 501], [999, 501], [2, 3], [0, 1], [-5, 1]] as [$ceiling, $expected]) {
             $beforeCount = self::selectCount();
             $this->assertSame($expected, Hilos::$db->changeLogReceipts->feedCount($filter, $ceiling));
-            $this->assertSame(3, self::selectCount() - $beforeCount, 'Count never reads headers or hydrates entries');
+            $this->assertSame(5, self::selectCount() - $beforeCount, 'Archive map and count only, with guard probes');
         }
         $first = Hilos::$db->changeLogReceipts->feedWindow($filter, null, TableAnchorDirection::After, 999);
         $this->assertCount(50, $first);
@@ -1460,7 +1627,7 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         $filter = new ChangeLogFeedFilter(table: 'hilos_moderation_rule');
         $before = self::selectCount();
         $feed = Hilos::$db->changeLogReceipts->feedWindow($filter, null, TableAnchorDirection::After, 50);
-        $this->assertSame(7, self::selectCount() - $before, 'Feed, entry and field queries only, with guard probes');
+        $this->assertSame(9, self::selectCount() - $before, 'Archive map, feed, entry and field queries only, with guard probes');
         $this->assertCount(3, $feed);
         $this->assertSame(['delete', 'update', 'create'], array_map(
             static fn(ChangeLogFeedItem $row): string => $row->entry->mutation, $feed->toArray(),
@@ -2118,15 +2285,16 @@ final class VanishingHistoryEntryObjects extends ObjectChangeLogEntries
     /**
      * @param list<int> $ids Selected entry ids
      * @param bool $includeLong Whether to include long-value bodies
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
      * @return ChangeLogReadCollection<ChangeLogEntry> Remaining entries keyed by id
      */
-    public function sectionEntriesByIds(array $ids, bool $includeLong): ChangeLogReadCollection
+    public function sectionEntriesByIds(array $ids, bool $includeLong, ?array $openReceiptMonths = null): ChangeLogReadCollection
     {
         if ($ids !== []) {
             $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
             Database::sql("DELETE FROM {$journal}.`hilos_change_log` WHERE `id` = ?", [$ids[0]], index: 0);
         }
-        return parent::sectionEntriesByIds($ids, $includeLong);
+        return parent::sectionEntriesByIds($ids, $includeLong, $openReceiptMonths);
     }
 }
 

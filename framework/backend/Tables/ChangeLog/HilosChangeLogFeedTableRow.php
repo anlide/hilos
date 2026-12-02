@@ -26,6 +26,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
     public const string channel = 'channel';
     public const string action = 'action';
     public const string touched = 'touched';
+    public const string archivedReceiptMonth = 'archivedReceiptMonth';
 
     public const string touchedTable = 'table';
     public const string touchedRecords = 'records';
@@ -49,6 +50,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
         public ?string $channel,
         public ?string $action,
         public array $touched,
+        public ?string $archivedReceiptMonth = null,
     ) {
     }
 
@@ -96,6 +98,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
             $receipt?->channel,
             $receipt?->action,
             $touched,
+            $item->kind === ChangeLogFeedItemKind::ENTRY ? $entry?->archivedReceiptMonth : null,
         );
     }
 
@@ -129,6 +132,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
             self::channel => $this->channel,
             self::action => $this->action,
             self::touched => $this->touched,
+            self::archivedReceiptMonth => $this->archivedReceiptMonth,
         ];
     }
 
@@ -171,6 +175,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
             self::optionalString($data, self::channel),
             self::optionalString($data, self::action),
             $parsed,
+            HilosChangeLogTableParts::readArchivedReceiptMonth(self::requireNullableString($data, self::archivedReceiptMonth)),
         );
     }
 }

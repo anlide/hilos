@@ -20,6 +20,9 @@ class ChangeLogBatch extends Entity
     public const string entries = 'entries';
     public const string database_bytes = 'database_bytes';
     public const string file_bytes = 'file_bytes';
+    public const string file_version = 'file_version';
+    public const string file_sha256 = 'file_sha256';
+    public const string open_receipts = 'open_receipts';
 
     public const string _table = 'hilos_change_log_batch';
     public const string _database = DatabaseNames::CHANGE_LOG;
@@ -31,6 +34,9 @@ class ChangeLogBatch extends Entity
         self::entries,
         self::database_bytes,
         self::file_bytes,
+        self::file_version,
+        self::file_sha256,
+        self::open_receipts,
     ];
 
     public const array _types = [
@@ -40,6 +46,9 @@ class ChangeLogBatch extends Entity
         self::entries => PhpType::INTEGER->value,
         self::database_bytes => PhpType::INTEGER->value,
         self::file_bytes => PhpType::INTEGER->value,
+        self::file_version => PhpType::INTEGER->value,
+        self::file_sha256 => PhpType::STRING->value,
+        self::open_receipts => PhpType::JSON->value,
     ];
 
     public const bool _journaled = false;
@@ -56,6 +65,9 @@ class ChangeLogBatch extends Entity
         self::entries,
         self::database_bytes,
         self::file_bytes,
+        self::file_version,
+        self::file_sha256,
+        self::open_receipts,
     ];
 
     public string $month;
@@ -64,4 +76,7 @@ class ChangeLogBatch extends Entity
     public int $entries;
     public int $database_bytes;
     public ?int $file_bytes = null;
+    public int $file_version;
+    public ?string $file_sha256 = null;
+    public string $open_receipts;
 }

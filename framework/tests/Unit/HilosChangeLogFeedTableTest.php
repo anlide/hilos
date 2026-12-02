@@ -43,6 +43,7 @@ final class HilosChangeLogFeedTableTest extends TestCase
         self::assertSame('2026-10-09T10:11:12.123Z', $row->createdAt);
         self::assertSame('Deleted user #4', $row->subjectLabel);
         self::assertTrue($row->subjectDeleted);
+        self::assertNull($row->archivedReceiptMonth);
         self::assertSame([
             ['table' => 'bot', 'records' => 1, 'recordKey' => [3], 'mutation' => 'update', 'changedFields' => 2],
             ['table' => 'hilos_user', 'records' => 2, 'recordKey' => null, 'mutation' => null, 'changedFields' => null],
@@ -64,9 +65,26 @@ final class HilosChangeLogFeedTableTest extends TestCase
         self::assertNull($row->receiptId);
         self::assertSame(7, $row->entryId);
         self::assertNull($row->actorLabel);
+        self::assertNull($row->archivedReceiptMonth);
+        self::assertSame($row->toArray(), HilosChangeLogFeedTableRow::fromArray($row->toArray())->toArray());
         self::assertSame([
             ['table' => 'bot', 'records' => 1, 'recordKey' => [3], 'mutation' => 'delete', 'changedFields' => 0],
         ], $row->touched);
+    }
+
+    public function testArchivedReceiptMonthRoundTripsAndRefusesAnInvalidMonth(): void
+    {
+        $entry = new ChangeLogEntry(7, self::time(), null, 'bot', [3], 'delete', [], '2026-08');
+        $row = HilosChangeLogFeedTableRow::fromItem(
+            new ChangeLogFeedItem(ChangeLogFeedItemKind::ENTRY, self::time(), null, $entry),
+        );
+        self::assertNull($row->receiptId);
+        self::assertSame('2026-08', $row->archivedReceiptMonth);
+        $data = $row->toArray();
+        self::assertSame($data, HilosChangeLogFeedTableRow::fromArray($data)->toArray());
+        $data[HilosChangeLogFeedTableRow::archivedReceiptMonth] = '2026-13';
+        $this->expectException(InvalidFormatException::class);
+        HilosChangeLogFeedTableRow::fromArray($data);
     }
 
     public function testMalformedTouchedItemIsRefused(): void

@@ -2987,7 +2987,7 @@ final class CartStateTest extends IntegrationTestCase
         $replies = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             $frame = $signal->data;
-            if ($frame instanceof DbSyncUpdatedSignalData) {
+            if ($frame instanceof DbSyncUpdatedSignalData && $frame->collectionKey !== HilosDbContext::changeLogReceipts) {
                 $facts[] = $frame;
             } elseif ((($action === self::VOUCHER_ACTION && $frame instanceof DbSyncCreatedSignalData)
                 || ($action === self::REMOVE_VOUCHER_ACTION && $frame instanceof DbSyncDeletedSignalData))

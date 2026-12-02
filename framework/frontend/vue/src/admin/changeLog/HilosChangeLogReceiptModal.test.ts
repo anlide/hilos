@@ -53,6 +53,7 @@ function entry(
   return {
     entryId: 11,
     receiptId: 7,
+    archivedReceiptMonth: null,
     createdAt: '2026-10-09T10:11:12.123Z',
     table: 'bot',
     recordKey: [3],
@@ -177,6 +178,95 @@ async function render(
 }
 
 describe('HilosChangeLogReceiptModal', () => {
+  it.each([
+    [
+      'archived',
+      '2026-08',
+      'Change #11 — receipt in the archive',
+      'Its receipt left with August 2026 for the archive. Return that month to see the whole operation.',
+    ],
+    [
+      'ordinary',
+      null,
+      'Change #11 past the application',
+      'No receipt: this change was made past the application, for example directly in the database.',
+    ],
+  ] as const)(
+    'shows an %s bare change with its accessible title and explanation',
+    async (_kind, archivedReceiptMonth, expectedTitle, expectedExplanation) => {
+      const snapshot = {
+        ...dialog([entry({ receiptId: null, archivedReceiptMonth })]),
+        kind: 'entry' as const,
+        entryId: 11,
+        header: null,
+      }
+      const { detail } = await render(snapshot)
+      const modal = document.querySelector('[role="dialog"]')!
+      const heading = modal.querySelector('h5')!
+      const who = detail.querySelectorAll('dd')[1]!
+
+      expect(modal.getAttribute('aria-label')).toBe(expectedTitle)
+      expect(heading.tagName).toBe('H5')
+      expect(heading.textContent?.trim()).toBe(expectedTitle)
+      expect(who.textContent?.replace(/\s+/g, ' ').trim()).toContain('Unknown')
+      expect(who.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+        expectedExplanation,
+      )
+    },
+  )
+
+  it('keeps the accessible title neutral through refusal and retry until the archive is confirmed', async () => {
+    const pending: HilosChangeLogReceiptDialog = {
+      kind: 'entry',
+      entryId: 11,
+      busyInitial: true,
+      busyMore: false,
+      refusal: null,
+      outcome: null,
+      header: null,
+      entries: [],
+      nextAfterEntryId: null,
+      expanded: false,
+    }
+    const { detail, reader, wrapper } = await render(pending)
+    const expectTitle = (expected: string) => {
+      const modal = document.querySelector('[role="dialog"]')!
+      const heading = modal.querySelector('h5')!
+      expect(modal.getAttribute('aria-label')).toBe(expected)
+      expect(heading.textContent?.trim()).toBe(expected)
+    }
+
+    expectTitle('Change #11')
+
+    await wrapper.setProps({
+      dialog: {
+        ...pending,
+        busyInitial: false,
+        outcome: 'fail',
+        refusal: 'Could not read the journal',
+      },
+    })
+    expectTitle('Change #11')
+    expect(detail.textContent).toContain('Could not read the journal')
+
+    const retryButton = detail.querySelector(
+      '[data-id="hilos-change-log-retry"]',
+    ) as HTMLButtonElement
+    retryButton.click()
+    expect(reader.retry).toHaveBeenCalledOnce()
+    await wrapper.setProps({ dialog: pending })
+    expectTitle('Change #11')
+
+    await wrapper.setProps({
+      dialog: {
+        ...pending,
+        busyInitial: false,
+        entries: [entry({ receiptId: null, archivedReceiptMonth: '2026-08' })],
+      },
+    })
+    expectTitle('Change #11 — receipt in the archive')
+  })
+
   it.each(['receipt', 'entry'] as const)(
     'updates an open %s from UTC to Kyiv to Automatic without replacing its snapshot or dialog',
     async (kind) => {

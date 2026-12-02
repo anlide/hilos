@@ -12,6 +12,7 @@ import {
   changeLogRecordRouteParam,
   createHilosChangeLogHistoryTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogOnBehalfOf,
   formatChangeLogRecordKey,
   formatChangeLogTime,
@@ -69,6 +70,10 @@ const readerDisplay = useSignal(hilosReaderDisplay)
 function time(moment: string): string {
   void readerDisplay.value
   return formatChangeLogTime(moment)
+}
+function receiptStatusText(month: string | null, fallback: string): string {
+  void readerDisplay.value
+  return month === null ? fallback : formatChangeLogArchivedReceipt(month)
 }
 const tablePath = computed(() =>
   router.resolvePath(HilosPages.CHANGE_LOG_TABLE_HISTORY, {
@@ -264,7 +269,12 @@ onUnmounted(() => {
               v-if="row.receiptId === null"
               class="small text-body-secondary"
             >
-              {{ copy.pastApplication }}
+              {{
+                receiptStatusText(
+                  row.archivedReceiptMonth,
+                  copy.pastApplication,
+                )
+              }}
             </div>
             <div
               v-if="row.subjectId !== null"
@@ -304,7 +314,7 @@ onUnmounted(() => {
               {{ copy.receipt }}
             </button>
             <span v-else class="small text-body-secondary text-nowrap">{{
-              copy.noReceipt
+              receiptStatusText(row.archivedReceiptMonth, copy.noReceipt)
             }}</span>
           </template>
         </HilosViewportTable>

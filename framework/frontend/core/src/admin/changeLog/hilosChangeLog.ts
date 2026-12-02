@@ -1,5 +1,5 @@
 import { type HilosConnection } from '../../connection/HilosConnection.js'
-import { formatMoment } from '../../format/moment.js'
+import { formatCalendarMonth, formatMoment } from '../../format/moment.js'
 import { type ScopeManager } from '../../state/ScopeManager.js'
 import { type Hideable, isHiddenValue } from '../../state/hiddenValue.js'
 import { type HilosTableFilterOption } from '../../table/tableFrame.js'
@@ -30,6 +30,15 @@ export const CHANGE_LOG_CHANNELS: readonly HilosTableFilterOption[] = [
 /** Explanation for a journal row without an application receipt. */
 export const CHANGE_LOG_NO_RECEIPT_TEXT =
   'Changed past the application — no receipt'
+
+/**
+ * Label the archived receipt by its calendar month in the reader's region.
+ *
+ * @param month The archive batch key as YYYY-MM.
+ */
+export function formatChangeLogArchivedReceipt(month: string): string {
+  return `Receipt in the archive: ${formatCalendarMonth(month) ?? month}`
+}
 
 /**
  * Show a journal moment in the reader's local date and time.

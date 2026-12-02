@@ -25,9 +25,11 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Entity\Item\ChangeLogReceipt as EntityChangeLogReceipt;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
@@ -174,7 +176,19 @@ final class IntegrationsServiceKeyResetActionTest extends IntegrationTestCase
             $browserFrames,
             implode(', ', array_map(static fn (SignalDTO $frame): string => $frame->signalName->getName(), $frames)),
         );
-        self::assertSame([], $this->framesNamed($frames, SignalConstants::DB_SYNC_UPDATED));
+        $dbSyncFrames = $this->framesNamed($frames, SignalConstants::DB_SYNC_UPDATED);
+        self::assertCount(1, $dbSyncFrames);
+        self::assertSame(SignalConstants::DB_SYNC_UPDATED, $dbSyncFrames[0]->signalType->getType());
+        self::assertInstanceOf(DbSyncUpdatedSignalData::class, $dbSyncFrames[0]->data);
+        self::assertSame(HilosDbContext::changeLogReceipts, $dbSyncFrames[0]->data->collectionKey);
+        self::assertSame(
+            [EntityChangeLogReceipt::open_handovers => 0],
+            $dbSyncFrames[0]->data->row,
+        );
+        self::assertSame(
+            [EntityChangeLogReceipt::open_handovers => 1],
+            $dbSyncFrames[0]->data->previous,
+        );
 
         return $this->successAck($frames, $request->getAction())->reply;
     }

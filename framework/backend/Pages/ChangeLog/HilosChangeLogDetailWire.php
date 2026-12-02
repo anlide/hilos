@@ -35,6 +35,7 @@ final class HilosChangeLogDetailWire
     public const string recordKey = 'recordKey';
     public const string mutation = 'mutation';
     public const string changes = 'changes';
+    public const string archivedReceiptMonth = 'archivedReceiptMonth';
 
     /**
      * @param ChangeLogReceipt $receipt Header reread for this request
@@ -111,6 +112,7 @@ final class HilosChangeLogDetailWire
             self::recordKey => $entry->recordKey,
             self::mutation => $entry->mutation,
             self::changes => $changes,
+            self::archivedReceiptMonth => $entry->archivedReceiptMonth,
         ];
     }
 }

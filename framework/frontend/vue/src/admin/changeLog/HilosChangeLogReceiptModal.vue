@@ -13,6 +13,7 @@ import {
   changeLogReceiptAttribution,
   changeLogReceiptPagination,
   changeLogRecordRouteParam,
+  formatCalendarMonth,
   formatChangeLogReceiptTitle,
   formatChangeLogTime,
   type HilosChangeLogEntry,
@@ -40,7 +41,7 @@ const props = defineProps<{
 const router = inject(hilosRouterKey, undefined)
 const readerDisplay = useSignal(hilosReaderDisplay)
 
-const title = computed(() => formatChangeLogReceiptTitle(props.dialog))
+const title = computed(() => formatChangeLogReceiptTitle(props.dialog, true))
 const attribution = computed(() => {
   void readerDisplay.value
   return props.dialog?.header
@@ -51,6 +52,19 @@ const entryTime = computed(() => {
   void readerDisplay.value
   const first = props.dialog?.entries[0]
   return first ? formatChangeLogTime(first.createdAt) : ''
+})
+const entryReceiptExplanation = computed(() => {
+  void readerDisplay.value
+  const month =
+    props.dialog?.kind === 'entry'
+      ? (props.dialog.entries[0]?.archivedReceiptMonth ?? null)
+      : null
+  return month === null
+    ? copy.noReceipt
+    : copy.archivedReceipt.replace(
+        '{month}',
+        formatCalendarMonth(month) ?? month,
+      )
 })
 const entries = computed(() =>
   (props.dialog?.entries ?? []).map((entry) => ({
@@ -210,7 +224,9 @@ async function hide(): Promise<void> {
         <dt class="col-sm-4">{{ copy.who }}</dt>
         <dd class="col-sm-8">
           {{ copy.unknownPerson }}
-          <div class="small text-body-secondary">{{ copy.noReceipt }}</div>
+          <div class="small text-body-secondary">
+            {{ entryReceiptExplanation }}
+          </div>
         </dd>
       </dl>
 

@@ -143,6 +143,7 @@ function entry(
     entryId,
     createdAt: '2026-10-14T10:00:00.123Z',
     receiptId: 42,
+    archivedReceiptMonth: null,
     table: 'bot',
     recordKey: [9],
     mutation: 'update',
@@ -208,6 +209,28 @@ describe('change-log detail schemas', () => {
         entry: entry(5, { receiptId: null }),
       }).entry.entryId,
     ).toBe(5)
+  })
+
+  it('reads an archive month or null and refuses a month outside the calendar', () => {
+    const bare = entry(5, { receiptId: null })
+    expect(
+      changeLogEntryReadReplySchema.parse({ entry: bare }).entry
+        .archivedReceiptMonth,
+    ).toBeNull()
+    const archived = { ...bare, archivedReceiptMonth: '2026-08' }
+    expect(
+      changeLogEntryReadReplySchema.parse({ entry: archived }).entry
+        .archivedReceiptMonth,
+    ).toBe('2026-08')
+    expect(
+      changeLogEntryReadReplySchema.safeParse({
+        entry: { ...bare, archivedReceiptMonth: '2026-13' },
+      }).success,
+    ).toBe(false)
+    expect(
+      changeLogReceiptReadReplySchema.parse(portion(1)).entries[0]
+        ?.archivedReceiptMonth,
+    ).toBeNull()
   })
 
   it('requires every header, entry, change, and reply field without coercing defaults', () => {
@@ -971,7 +994,7 @@ describe('change-log detail copy and projections', () => {
     expect(HILOS_CHANGE_LOG_ENTRY_READ).toBe('hilos_change_log_entry_read')
   })
 
-  it('titles the dialog by its receipt or bare entry, and leaves a closed one blank', () => {
+  it('keeps unresolved entries neutral and preserves receipt titles for other views', () => {
     const reading = {
       busyInitial: true,
       busyMore: false,
@@ -996,6 +1019,26 @@ describe('change-log detail copy and projections', () => {
     expect(formatChangeLogReceiptTitle(bare)).toBe(
       'Change #11 past the application',
     )
+    expect(formatChangeLogReceiptTitle(bare, true)).toBe('Change #11')
     expect(formatChangeLogReceiptTitle(null)).toBe('')
+    const archived = {
+      ...bare,
+      entries: [
+        entry(11, { receiptId: null, archivedReceiptMonth: '2026-08' }),
+      ],
+    }
+    expect(formatChangeLogReceiptTitle(archived, true)).toBe(
+      'Change #11 — receipt in the archive',
+    )
+    expect(formatChangeLogReceiptTitle(archived)).toBe(
+      'Change #11 past the application',
+    )
+    const confirmedWithoutReceipt = {
+      ...bare,
+      entries: [entry(11, { receiptId: null, archivedReceiptMonth: null })],
+    }
+    expect(formatChangeLogReceiptTitle(confirmedWithoutReceipt, true)).toBe(
+      'Change #11 past the application',
+    )
   })
 })

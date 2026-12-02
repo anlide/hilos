@@ -73,7 +73,11 @@ final class HilosChangeLogDetailDTOTest extends TestCase
             ],
         ));
         self::assertSame('2026-10-14T10:13:14.123Z', $entry['createdAt']);
-        self::assertSame(['entryId', 'createdAt', 'receiptId', 'table', 'recordKey', 'mutation', 'changes'], array_keys($entry));
+        self::assertSame(
+            ['entryId', 'createdAt', 'receiptId', 'table', 'recordKey', 'mutation', 'changes', 'archivedReceiptMonth'],
+            array_keys($entry),
+        );
+        self::assertNull($entry['archivedReceiptMonth']);
         $payload = ['entry' => $entry];
         self::assertSame($payload, HilosChangeLogEntryReadReplyDTO::fromArray($payload)->toArray());
         self::assertSame($payload, HilosChangeLogEntryReadReplyDTO::fromJson(
@@ -102,6 +106,7 @@ final class HilosChangeLogDetailDTOTest extends TestCase
         $entry = HilosChangeLogDetailWire::entry(new ChangeLogEntry(
             51, 1791972794000, 12, 'bot', null, 'delete', [],
         ));
+        self::assertNull($entry['archivedReceiptMonth']);
         foreach ([false, true] as $hidden) {
             if ($hidden) {
                 $header['actorLabel'] = HiddenValue::mark();
@@ -130,6 +135,18 @@ final class HilosChangeLogDetailDTOTest extends TestCase
         self::assertSame($reply->toArray(), HilosChangeLogReceiptReadReplyDTO::fromArray($reply->toArray())->toArray());
     }
 
+    public function testArchivedReceiptMonthRoundTripsInTheEntryReply(): void
+    {
+        $entry = HilosChangeLogDetailWire::entry(new ChangeLogEntry(
+            51, 1791972794000, null, 'bot', [3], 'update', [], '2026-08',
+        ));
+        self::assertNull($entry['receiptId']);
+        self::assertSame('2026-08', $entry['archivedReceiptMonth']);
+        $reply = new HilosChangeLogEntryReadReplyDTO($entry);
+        self::assertSame($reply->toArray(), HilosChangeLogEntryReadReplyDTO::fromArray($reply->toArray())->toArray());
+        self::assertSame($reply->toArray(), HilosChangeLogEntryReadReplyDTO::fromJson($reply->toJson())->toArray());
+    }
+
     #[DataProvider('invalidReplies')]
     public function testReplyReadersRejectMalformedShapes(string $dtoClass, array $payload): void
     {
@@ -141,12 +158,21 @@ final class HilosChangeLogDetailDTOTest extends TestCase
     public static function invalidReplies(): iterable
     {
         $entry = ['entryId' => 1, 'createdAt' => '2026-10-14T10:13:14Z', 'receiptId' => null,
-            'table' => 'bot', 'recordKey' => [1], 'mutation' => 'update', 'changes' => []];
-        foreach (['entryId' => '1', 'recordKey' => [true], 'mutation' => 'unknown', 'changes' => [false]] as $key => $value) {
+            'table' => 'bot', 'recordKey' => [1], 'mutation' => 'update', 'changes' => [], 'archivedReceiptMonth' => null];
+        foreach ([
+            'entryId' => '1',
+            'recordKey' => [true],
+            'mutation' => 'unknown',
+            'changes' => [false],
+            'archivedReceiptMonth' => '2026-13',
+        ] as $key => $value) {
             yield $key => [HilosChangeLogEntryReadReplyDTO::class, ['entry' => array_replace($entry, [$key => $value])]];
         }
         yield 'missing entry' => [HilosChangeLogEntryReadReplyDTO::class, []];
         yield 'missing record key' => [HilosChangeLogEntryReadReplyDTO::class, ['entry' => array_diff_key($entry, ['recordKey' => true])]];
+        yield 'missing archive month field' => [
+            HilosChangeLogEntryReadReplyDTO::class, ['entry' => array_diff_key($entry, ['archivedReceiptMonth' => true])],
+        ];
         yield 'invalid cursor' => [HilosChangeLogReceiptReadReplyDTO::class, ['entries' => [], 'nextAfterEntryId' => 0]];
         yield 'mistyped cursor' => [HilosChangeLogReceiptReadReplyDTO::class, ['entries' => [], 'nextAfterEntryId' => '1']];
         yield 'invalid entries' => [HilosChangeLogReceiptReadReplyDTO::class, ['entries' => [false]]];

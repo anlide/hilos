@@ -22,12 +22,14 @@ use Hilos\Database\ChangeLog\Section\ChangeLogFeedAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedItem;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadSnapshot;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Item\User as ObjectUser;
 use Hilos\Database\View\Collection\ChangeLogEntries;
 use Hilos\Core\Table\TableWindowPlan;
 use Hilos\Hilos;
+use Hilos\HilosException;
 
 /** Frozen, server-windowed feed of nonempty receipts and bare journal writes. */
 class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
@@ -89,6 +91,7 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
                 HilosChangeLogFeedTableRow::touchedMutation => WireField::notPersonal(),
                 HilosChangeLogFeedTableRow::touchedChangedFields => WireField::notPersonal(),
             ]),
+            HilosChangeLogFeedTableRow::archivedReceiptMonth => WireField::notPersonal(),
         ];
     }
 
@@ -107,7 +110,7 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
      * @param TableQueryDTO $query Scoped viewport request
      * @return TableSnapshotDTO Frozen journal window
      * @throws InvalidArgumentException When a filter or anchor is invalid
-     * @throws DatabaseException When journal or current person reads fail
+     * @throws HilosException When the snapshot or journal or person reads fail
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
@@ -125,48 +128,50 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
         if ($who === false) {
             return new TableSnapshotDTO(limit: $limit, rowsBefore: 0);
         }
-        $count = Hilos::$db->changeLogReceipts->feedCount($filter);
-        $exact = $count <= TableConstants::COUNT_CEILING;
-        $total = min($count, TableConstants::COUNT_CEILING);
+        return ChangeLogReadSnapshot::read(static function (array $months) use ($query, $filter, $anchor, $limit, $served): TableSnapshotDTO {
+            $count = Hilos::$db->changeLogReceipts->feedCount($filter, openReceiptMonths: $months);
+            $exact = $count <= TableConstants::COUNT_CEILING;
+            $total = min($count, TableConstants::COUNT_CEILING);
 
-        $direction = $query->anchorDirection;
-        $skip = 0;
-        $take = $limit;
-        if ($query->pageIndex !== null) {
-            $plan = TableWindowPlan::numberedSlice($query->pageIndex, $limit, $total, $exact);
-            if ($plan === null) {
-                return new TableSnapshotDTO(
-                    totalCount: $total, totalExact: $exact, limit: $limit,
-                    rowsBefore: $exact ? TableWindowPlan::knownRowsBefore($served, null, $total) : null,
-                );
+            $direction = $query->anchorDirection;
+            $skip = 0;
+            $take = $limit;
+            if ($query->pageIndex !== null) {
+                $plan = TableWindowPlan::numberedSlice($query->pageIndex, $limit, $total, $exact);
+                if ($plan === null) {
+                    return new TableSnapshotDTO(
+                        totalCount: $total, totalExact: $exact, limit: $limit,
+                        rowsBefore: $exact ? TableWindowPlan::knownRowsBefore($served, null, $total) : null,
+                    );
+                }
+                $direction = $plan['direction'];
+                $skip = $plan['skip'];
+                $take = $plan['take'];
             }
-            $direction = $plan['direction'];
-            $skip = $plan['skip'];
-            $take = $plan['take'];
-        }
-        $items = Hilos::$db->changeLogReceipts->feedWindow($filter, $anchor, $direction, $take, $skip);
-        $first = $items->isEmpty() ? null : self::anchorFor($items->first());
-        $last = $items->isEmpty() ? null : self::anchorFor($items->last());
-        $rowsBefore = null;
-        if ($exact) {
-            $rowsBefore = TableWindowPlan::knownRowsBefore($served, $first, $total);
-            if ($rowsBefore === null && $first !== null) {
-                $rowsBefore = Hilos::$db->changeLogReceipts->feedCountBefore($filter, self::readAnchor($first));
+            $items = Hilos::$db->changeLogReceipts->feedWindow($filter, $anchor, $direction, $take, $skip, $months);
+            $first = $items->isEmpty() ? null : self::anchorFor($items->first());
+            $last = $items->isEmpty() ? null : self::anchorFor($items->last());
+            $rowsBefore = null;
+            if ($exact) {
+                $rowsBefore = TableWindowPlan::knownRowsBefore($served, $first, $total);
+                if ($rowsBefore === null && $first !== null) {
+                    $rowsBefore = Hilos::$db->changeLogReceipts->feedCountBefore($filter, self::readAnchor($first), openReceiptMonths: $months);
+                }
             }
-        }
-        $rows = [];
-        foreach ($items as $item) {
-            $rows[] = HilosChangeLogFeedTableRow::fromItem($item);
-        }
-        return new TableSnapshotDTO(
-            rows: $rows,
-            totalCount: $total,
-            totalExact: $exact,
-            limit: $limit,
-            firstAnchor: $first,
-            lastAnchor: $last,
-            rowsBefore: $rowsBefore,
-        );
+            $rows = [];
+            foreach ($items as $item) {
+                $rows[] = HilosChangeLogFeedTableRow::fromItem($item);
+            }
+            return new TableSnapshotDTO(
+                rows: $rows,
+                totalCount: $total,
+                totalExact: $exact,
+                limit: $limit,
+                firstAnchor: $first,
+                lastAnchor: $last,
+                rowsBefore: $rowsBefore,
+            );
+        });
     }
 
     /** Configures the browser row representation. */

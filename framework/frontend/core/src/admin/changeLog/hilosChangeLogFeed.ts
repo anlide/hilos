@@ -35,6 +35,8 @@ export const CHANGE_LOG_FEED_FILTER_CHANNEL = 'channel'
 const CHANGE_LOG_FEED_KIND_FIELD = 'kind'
 /** Row payload key of the receipt number. */
 const CHANGE_LOG_FEED_RECEIPT_ID_FIELD = 'receiptId'
+/** Row payload key of the month carrying the archived receipt. */
+const CHANGE_LOG_FEED_ARCHIVED_RECEIPT_MONTH_FIELD = 'archivedReceiptMonth'
 /** Row payload key of the bare journal entry number. */
 const CHANGE_LOG_FEED_ENTRY_ID_FIELD = 'entryId'
 /** Row payload key of the creation instant. */
@@ -74,6 +76,7 @@ export interface HilosChangeLogFeedRow extends HilosChangeLogPersonFields {
   readonly rowKey: string
   readonly kind: 'receipt' | 'entry'
   readonly entryId: number | null
+  readonly archivedReceiptMonth: string | null
   readonly createdAt: string
   readonly action: string | null
   readonly touched: readonly HilosChangeLogTouched[]
@@ -155,6 +158,10 @@ export function resolveHilosChangeLogFeedRow(
         ? 'receipt'
         : 'entry',
     receiptId: readNumberOrNull(slot, CHANGE_LOG_FEED_RECEIPT_ID_FIELD),
+    archivedReceiptMonth: readStringOrNull(
+      slot,
+      CHANGE_LOG_FEED_ARCHIVED_RECEIPT_MONTH_FIELD,
+    ),
     entryId: readNumberOrNull(slot, CHANGE_LOG_FEED_ENTRY_ID_FIELD),
     createdAt: readString(slot, CHANGE_LOG_FEED_CREATED_AT_FIELD),
     actorId: readNumberOrNull(slot, CHANGE_LOG_FEED_ACTOR_ID_FIELD),

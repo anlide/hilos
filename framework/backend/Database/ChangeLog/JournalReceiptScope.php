@@ -102,12 +102,13 @@ final class JournalReceiptScope implements TruthSourceOwner
         $previousIndex = Database::getCurrentIndex();
         $opened = null;
         $pushed = false;
+        $migration = $data->channel === JournalReceiptData::CHANNEL_MIGRATION;
 
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
             try {
                 $opened = self::underRunner(
-                    static fn (): DbChangeLogReceipt => self::receiptCollection($data)->actions->createReceipt($data, false),
+                    static fn (): DbChangeLogReceipt => self::receiptCollection($data)->actions->createReceipt($data, !$migration),
                 );
             } catch (HilosException $failure) {
                 self::clearDeadReceiptLink();
@@ -137,21 +138,24 @@ final class JournalReceiptScope implements TruthSourceOwner
                     Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
                     try {
                         Database::setJournalReceiptId(self::currentId());
-                    } finally {
-                        $receipt = $frame[self::FRAME_RECEIPT] ?? null;
-                        if ($receipt instanceof DbChangeLogReceipt) {
-                            self::underRunner(static function () use ($frame, $data, $receipt): void {
-                                if ($frame[self::FRAME_HANDOVERS] > 0) {
-                                    $receipt->actions->adjustHandovers($frame[self::FRAME_HANDOVERS]);
-                                    return;
+                    } catch (DatabaseException $failure) {
+                        Logger::error("Cannot restore journal receipt after {$id}: {$failure->getMessage()}");
+                    }
+
+                    try {
+                        self::underRunner(static function () use ($frame, $migration, $opened): void {
+                            $outgoing = $frame[self::FRAME_HANDOVERS];
+                            $opened->actions->adjustHandovers($outgoing - (int)!$migration);
+                            if ($outgoing === 0) {
+                                if ($migration) {
+                                    $opened->actions->deleteEmptyMigrationReceipt();
+                                } else {
+                                    $opened->actions->deleteIfEmpty();
                                 }
-                                if ($data->channel === JournalReceiptData::CHANNEL_MIGRATION) {
-                                    $receipt->actions->deleteEmptyMigrationReceipt();
-                                    return;
-                                }
-                                $receipt->actions->deleteIfEmpty();
-                            });
-                        }
+                            }
+                        });
+                    } catch (HilosException $failure) {
+                        Logger::error("Cannot conclude journal receipt {$id}: {$failure->getMessage()}");
                     }
                 }
             } finally {

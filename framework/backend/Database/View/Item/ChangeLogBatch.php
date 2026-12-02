@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\View\Item;
 
+use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\HilosException;
 
@@ -17,13 +18,17 @@ use Hilos\HilosException;
  * @property-read int $entries
  * @property-read int $database_bytes
  * @property-read ?int $file_bytes
+ * @property-read int $fileVersion
+ * @property-read ?string $fileSha256
+ * @property-read list<int> $openReceipts
+ * @property-read ChangeLogBatchActions $actions Batch writes
  */
 class ChangeLogBatch extends DbItem
 {
     /**
-     * @param string $name Column name
-     * @return mixed Scalar column value
-     * @throws HilosException When the property does not exist or cannot be accessed
+     * @param string $name Property name
+     * @return mixed Batch field value
+     * @throws HilosException When the property cannot be read or the open receipt snapshot is malformed
      */
     public function __get(string $name): mixed
     {
@@ -34,6 +39,9 @@ class ChangeLogBatch extends DbItem
             ObjectChangeLogBatch::entries => $this->_object->entries,
             ObjectChangeLogBatch::database_bytes => $this->_object->database_bytes,
             ObjectChangeLogBatch::file_bytes => $this->_object->file_bytes,
+            ObjectChangeLogBatch::fileVersion => $this->_object->fileVersion,
+            ObjectChangeLogBatch::fileSha256 => $this->_object->fileSha256,
+            ObjectChangeLogBatch::openReceipts => $this->_object->openReceipts,
             default => parent::__get($name),
         };
     }
