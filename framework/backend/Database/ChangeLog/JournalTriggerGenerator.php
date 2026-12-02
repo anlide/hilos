@@ -45,20 +45,17 @@ final class JournalTriggerGenerator
      *
      * @internal
      * @param Closure(int, array<string, true>): list<CustomTriggerFile> $readCustomFiles Reader given the applied level and exact primary table names
+     * @param bool $readOnly Whether to plan against successful migration history without the rollout check
      * @return array{list<JournalTriggerFile>, list<CustomTriggerFile>, int} Service plan, checked custom files and applied migration level
      * @throws HilosException When migration, schema, placement, or file preflight fails
      */
-    public static function planWithCustomFiles(Closure $readCustomFiles): array
+    public static function planWithCustomFiles(Closure $readCustomFiles, bool $readOnly = false): array
     {
         EntityDatabaseStartupGuard::assertMountedBindings();
         $originalIndex = Database::getCurrentIndex();
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            $status = Migration::getStatus();
-            if ($status['failed_migrations'] !== [] || $status['pending_count'] !== 0) {
-                throw new DatabaseException('Journal trigger generation requires all migrations applied and none failed');
-            }
-            $migrationIndex = $status['current_index'];
+            $migrationIndex = self::migrationIndex($readOnly);
             self::assertJournalDatabase();
 
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -82,7 +79,7 @@ final class JournalTriggerGenerator
                 $placements[$table] = JournalColumnPolicy::forTable($entityClass, $schemas[$table], $pii);
             }
             $customFiles = $readCustomFiles($migrationIndex, $liveTables);
-            $placements = CustomTriggerJournal::place($customFiles, $placements, $liveTables);
+            $placements = CustomTriggerJournal::place($customFiles, $placements, $liveTables, $entities);
 
             $files = [];
             foreach (array_keys($entities) as $table) {
@@ -99,6 +96,25 @@ final class JournalTriggerGenerator
         } finally {
             Database::useConnection($originalIndex);
         }
+    }
+
+    /**
+     * @param bool $readOnly Whether to read only successful migration history
+     * @return int Migration level for the trigger plan
+     * @throws DatabaseException When migration history cannot be read or the strict rollout check fails
+     */
+    private static function migrationIndex(bool $readOnly): int
+    {
+        if ($readOnly) {
+            $applied = Migration::appliedIndices();
+            return $applied === [] ? 0 : max($applied);
+        }
+
+        $status = Migration::getStatus();
+        if ($status['failed_migrations'] !== [] || $status['pending_count'] !== 0) {
+            throw new DatabaseException('Journal trigger generation requires all migrations applied and none failed');
+        }
+        return $status['current_index'];
     }
 
     /**

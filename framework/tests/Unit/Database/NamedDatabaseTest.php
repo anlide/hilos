@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Database;
 
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseNames;
@@ -17,6 +19,8 @@ use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Exception\Transaction\TransactionNotOpenException;
 use Hilos\Database\Transaction\TestRollbackScope;
 use Hilos\Database\Transaction\TransactionLevel;
+use Hilos\Hilos;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -33,10 +37,13 @@ final class NamedDatabaseTest extends TestCase
     /** @var array<string, mixed> Process configuration to restore after each case */
     private array $previousConfiguration = [];
 
+    private ?TriggerSourceState $triggerSource = null;
+
     /** Isolates the same private configuration maps that configure() changes. */
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerSource = new TriggerSourceState();
         foreach (self::CONFIGURATION_PROPERTIES as $property) {
             $reflection = new ReflectionProperty(Database::class, $property);
             $this->previousConfiguration[$property] = $reflection->getValue();
@@ -64,6 +71,7 @@ final class NamedDatabaseTest extends TestCase
             foreach ($this->previousConfiguration as $property => $value) {
                 new ReflectionProperty(Database::class, $property)->setValue(null, $value);
             }
+            $this->triggerSource?->restore();
             parent::tearDown();
         }
     }
@@ -308,6 +316,26 @@ final class NamedDatabaseTest extends TestCase
         self::assertSame(0, $binding->connectionIndex);
         self::assertSame('piece_1-change-log', $binding->getDatabaseName());
         self::assertSame('`piece_1-change-log`.`rows`', $binding->getSqlTableName('rows'));
+    }
+
+    public function testVerificationAcceptsAnIndependentDatabaseInSlotOne(): void
+    {
+        $appClass = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousAppClass = $appClass->getValue();
+
+        try {
+            $appClass->setValue(null, Hilos::class);
+            JournalTriggerFiles::setPath(__DIR__ . '/absent-trigger-directory');
+            Database::configure(database: 'piece_1');
+            $index = ChangeLogDatabase::CONNECTION_INDEX;
+            Database::configure(index: $index, database: 'archive');
+            Database::useConnection($index);
+
+            self::assertSame([], JournalTriggerInstaller::verify());
+            self::assertSame($index, Database::getCurrentIndex());
+        } finally {
+            $appClass->setValue(null, $previousAppClass);
+        }
     }
 
     public function testUnconfiguredJournalHasNoMetadataFallback(): void

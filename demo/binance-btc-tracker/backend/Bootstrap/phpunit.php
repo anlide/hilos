@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Composer\Autoload\ClassLoader;
+use Composer\InstalledVersions;
 use Demo\BinanceBtcTracker\Hilos;
 use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\ExitCode;
@@ -29,6 +31,10 @@ if (!is_file($autoload)) {
     exit(1);
 }
 require_once $autoload;
+
+// Composer does not register a dependency's dev autoload entries.
+$loader = ClassLoader::getRegisteredLoaders()[$projectRoot . '/vendor'];
+$loader->addPsr4('Hilos\\Tests\\Fixtures\\', InstalledVersions::getInstallPath('anlide/hilos') . '/framework/tests/Fixtures');
 
 try {
     $envTest = $projectRoot . '/tests/.env';

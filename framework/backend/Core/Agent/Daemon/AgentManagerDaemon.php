@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Core\Agent\Daemon;
 
 use Hilos\Cluster\Placement\PlacementRecovery;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
@@ -896,15 +898,33 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     /**
      * @param int $round Exact still-dispatching round
      * @param string $participant One original live participant
-     * @param ?WorkerClient $worker Exact transport claiming a worker label at inclusion
+     * @param WorkerClient|PeerNodeSession|null $owner Exact worker channel or peer session owning the label
      */
-    public function includeReHydrateParticipant(int $round, string $participant, ?WorkerClient $worker = null): void
+    public function includeReHydrateParticipant(int $round, string $participant, WorkerClient|PeerNodeSession|null $owner = null): void
     {
         if ($this->reHydrateDispatchingRound === $round && $this->reHydrateRound?->round() === $round
             && !isset($this->reHydrateFinishedParticipants[$participant]) && !$this->reHydrateRound->isPending($participant)) {
-            $this->reHydrateRound->includeParticipant($participant, $worker);
+            $this->reHydrateRound->includeParticipant($participant, $owner);
             $this->reHydrateWake?->__invoke();
         }
+    }
+
+    /**
+     * @param PeerNodeSession $peer Captured peer session
+     * @return bool Whether the open round is waiting on this session
+     */
+    public function expectsReHydratePeer(PeerNodeSession $peer): bool
+    {
+        return $this->reHydrateRound?->expectsPeer($peer) ?? false;
+    }
+
+    /**
+     * @param PeerNodeSession $peer Selected peer session
+     * @param ?string $refusal Why its announcement did not reach a transport queue, null if queued
+     */
+    public function noteReHydratePeerDelivery(PeerNodeSession $peer, ?string $refusal): void
+    {
+        $this->reHydrateRound?->notePeerDelivery($peer, $refusal);
     }
 
     /**
@@ -1076,6 +1096,39 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $participant = ReHydrateRound::workerParticipant($worker->getWorkerIndex());
         if ($this->reHydrateRound?->expectsWorker($participant, $worker)) {
             $this->ackReHydrateParticipant($dto->round, $participant, $dto->ok, $dto->error);
+        }
+    }
+
+    /**
+     * @param int $round Round echoed by the peer
+     * @param PeerNodeSession $peer Session delivering the application answer
+     * @param bool $ok Whether the peer's processes confirmed the replacement
+     * @param ?string $error Peer diagnostics if any process could not confirm the replacement
+     */
+    public function ackReHydratePeer(int $round, PeerNodeSession $peer, bool $ok, ?string $error): void
+    {
+        if ($this->reHydrateRound?->acceptsPeerAnswer($peer)) {
+            $this->ackReHydrateParticipant($round, ReHydrateRound::nodeParticipant($peer->nodeId), $ok, $error);
+        }
+    }
+
+    /**
+     * A fresh process verifies its catalog before connecting. Other session ends leave the
+     * same process's catalog unconfirmed and the old session unable to answer.
+     *
+     * @param PeerNodeSession $peer Session that can no longer deliver its answer
+     * @param PeerSessionEndReason $reason Why the session ended
+     */
+    public function endReHydratePeerSession(PeerNodeSession $peer, PeerSessionEndReason $reason): void
+    {
+        if (!$this->expectsReHydratePeer($peer)) {
+            return;
+        }
+        $participant = ReHydrateRound::nodeParticipant($peer->nodeId);
+        if ($reason === PeerSessionEndReason::NewStart) {
+            $this->dropReHydrateParticipant($participant);
+        } else {
+            $this->ackReHydrateParticipant($this->currentReHydrateRound(), $participant, false, 'peer session ended: ' . $reason->value);
         }
     }
 

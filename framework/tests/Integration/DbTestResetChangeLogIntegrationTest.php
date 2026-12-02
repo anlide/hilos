@@ -13,13 +13,11 @@ use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Topology\Exception\InvalidTopologyException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
+use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
-use Hilos\Database\DatabaseBinding;
-use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
-use Hilos\Database\Schema\Schema;
 use Hilos\Database\Seed;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Fs\ClusterDirectoryMarker;
@@ -27,6 +25,8 @@ use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Hilos;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use LogicException;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -44,19 +44,11 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
     ];
 
     private EnvAccessor $previousEnv;
+    private ?DbContext $previousDb = null;
     private string $previousAppClass;
     private ?FsContext $previousFs;
     private ?ClusterContext $previousCluster;
-    /** @var array<int, DatabaseConnectionConfig> Connections to restore */
-    private array $previousConfigurations;
-    /** @var array<string, DatabaseBinding> Logical project registrations to restore */
-    private array $previousDatabaseBindings;
-    private ?int $previousTransactionIndex;
-    /** @var list<int> Connections open on entry */
-    private array $previousConnected;
-    private int $previousIndex;
-    /** @var array<string, mixed> Migration settings to restore */
-    private array $previousMigration;
+    private ?DatabaseFixtureScope $databaseScope = null;
     private ?string $previousSeedPath;
     private mysqli $server;
     private string $primaryName;
@@ -67,20 +59,14 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
     {
         parent::setUp();
         $this->previousEnv = Hilos::$env;
+        $this->previousDb = Hilos::$db;
         $this->previousAppClass = Hilos::appClass();
         $this->previousFs = Hilos::$fs;
         $this->previousCluster = Hilos::$cluster;
         Hilos::$fs = null;
         Hilos::$cluster = null;
-        $this->previousConfigurations = new ReflectionProperty(Database::class, 'configurations')->getValue();
-        $this->previousDatabaseBindings = new ReflectionProperty(Database::class, 'databaseBindings')->getValue();
-        $this->previousTransactionIndex = new ReflectionProperty(Database::class, 'transactionIndex')->getValue();
-        $this->previousConnected = array_values(array_filter(Database::getConfiguredIndices(), Database::isConnected(...)));
-        $this->previousIndex = Database::getCurrentIndex();
-        $this->previousMigration = [];
-        foreach (['migrationListPath', 'migrationName', 'initialized'] as $property) {
-            $this->previousMigration[$property] = new ReflectionProperty(Migration::class, $property)->getValue();
-        }
+        Hilos::$db = null;
+        $this->databaseScope = new DatabaseFixtureScope();
         $this->previousSeedPath = Seed::getSeedPath();
         $this->primaryName = 'hilos-reset-' . bin2hex(random_bytes(6));
         $this->journalName = ChangeLogDatabase::name($this->primaryName);
@@ -100,10 +86,6 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
             '',
             Hilos::$env[EnvConstants::DB_PORT]->int(),
         );
-        foreach (Database::getConfiguredIndices() as $index) {
-            Database::close($index);
-            Schema::reset($index);
-        }
         new ReflectionProperty(Database::class, 'configurations')->setValue(null, []);
         new ReflectionProperty(Database::class, 'databaseBindings')->setValue(null, []);
         new ReflectionProperty(Database::class, 'transactionIndex')->setValue(null, null);
@@ -116,42 +98,43 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
 
     protected function tearDown(): void
     {
-        try {
-            foreach (Database::getConfiguredIndices() as $index) {
-                Database::close($index);
-                Schema::reset($index);
-            }
-            if (isset($this->server)) {
-                $this->server->query('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($this->primaryName));
-                $this->server->query('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($this->journalName));
-                $this->server->close();
-            }
-            if (is_dir($this->temporaryPath)) {
-                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->temporaryPath, FilesystemIterator::SKIP_DOTS),
-                    RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
-                    $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        FixtureCleanup::run(
+            function (): void {
+                if (isset($this->server)) {
+                    $this->server->query('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($this->primaryName));
                 }
-                rmdir($this->temporaryPath);
-            }
-        } finally {
-            Hilos::$env = $this->previousEnv;
-            Hilos::$fs = $this->previousFs;
-            Hilos::$cluster = $this->previousCluster;
-            ResetChangeLogEnabledHilos::$filesystem = null;
-            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
-            foreach ($this->previousMigration as $property => $value) {
-                new ReflectionProperty(Migration::class, $property)->setValue(null, $value);
-            }
-            new ReflectionProperty(Seed::class, 'seedPath')->setValue(null, $this->previousSeedPath);
-            new ReflectionProperty(Database::class, 'configurations')->setValue(null, $this->previousConfigurations);
-            new ReflectionProperty(Database::class, 'databaseBindings')->setValue(null, $this->previousDatabaseBindings);
-            new ReflectionProperty(Database::class, 'transactionIndex')->setValue(null, $this->previousTransactionIndex);
-            foreach ($this->previousConnected as $index) {
-                Database::connect($index);
-            }
-            new ReflectionProperty(Database::class, 'currentIndex')->setValue(null, $this->previousIndex);
-            parent::tearDown();
-        }
+            },
+            function (): void {
+                if (isset($this->server)) {
+                    $this->server->query('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($this->journalName));
+                }
+            },
+            function (): void {
+                if (isset($this->server)) {
+                    $this->server->close();
+                }
+            },
+            function (): void {
+                if (isset($this->temporaryPath) && is_dir($this->temporaryPath)) {
+                    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->temporaryPath, FilesystemIterator::SKIP_DOTS),
+                        RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+                        $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+                    }
+                    rmdir($this->temporaryPath);
+                }
+            },
+            function (): void {
+                Hilos::$env = $this->previousEnv;
+                Hilos::$db = $this->previousDb;
+                Hilos::$fs = $this->previousFs;
+                Hilos::$cluster = $this->previousCluster;
+                ResetChangeLogEnabledHilos::$filesystem = null;
+                new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
+                new ReflectionProperty(Seed::class, 'seedPath')->setValue(null, $this->previousSeedPath);
+            },
+            fn () => $this->databaseScope?->restore(),
+            fn () => parent::tearDown(),
+        );
     }
 
     public function testRepeatedFeatureResetClearsBothDatabasesAndPreparesPartitions(): void

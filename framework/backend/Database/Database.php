@@ -7,6 +7,7 @@ namespace Hilos\Database;
 use Closure;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseParamsException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
@@ -191,6 +192,7 @@ class Database
         if ($index === DatabaseConnectionDefaults::PRIMARY_INDEX) {
             self::$databaseBindings = [];
             self::$transactionIndex = null;
+            CustomTriggerWriteColumnSource::invalidate();
         }
         self::$configurations[$index] = new DatabaseConnectionConfig(
             $host,

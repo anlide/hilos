@@ -1253,11 +1253,25 @@ abstract class WorkerServer extends AbstractServer implements
             $this->processLinks[spl_object_id($process)] ??= $client;
         }
         $this->registeredClients[spl_object_id($client)] = $client->getWorkerIndex();
-        $this->registrationWork?->markReady();
-        $this->noteWorkerCapacityChanged();
+        if (!$client->awaitingRegistrationDbReHydrate()) {
+            $this->noteWorkerReadyForWork();
+        }
         if ($this->secondStopWave !== []) {
             $this->secondStopWork?->markReady();
         }
+    }
+
+    /** Re-probes startup readiness and agent starts after the channel can take work. */
+    public function noteWorkerReadyForWork(): void
+    {
+        $this->registrationWork?->markReady();
+        $this->noteWorkerCapacityChanged();
+    }
+
+    /** @return ?int Latest child launch, null when the process roster does not track launches */
+    public function workerLaunchSnapshot(): ?int
+    {
+        return $this->launchesIssued === 0 ? null : $this->launchesIssued;
     }
 
     /**
@@ -1267,11 +1281,12 @@ abstract class WorkerServer extends AbstractServer implements
      * @param int $round Number issued by the barrier owner
      * @param string $frame Encoded announcement shared by physical delivery and late registration
      * @param ?int $lastSlot Last transport slot of the original snapshot, null if empty
+     * @param ?int $lastLaunch Last child launched before capture, null when launches are not tracked
      * @param bool $localCatchUp Whether the opening belongs to the local catch-up effect
      */
-    public function rememberDbReHydrate(int $round, string $frame, ?int $lastSlot, bool $localCatchUp): void
+    public function rememberDbReHydrate(int $round, string $frame, ?int $lastSlot, ?int $lastLaunch, bool $localCatchUp): void
     {
-        $announcement = new WorkerReHydrateAnnouncement($round, $frame, $lastSlot);
+        $announcement = new WorkerReHydrateAnnouncement($round, $frame, $lastSlot, $lastLaunch);
         if ($localCatchUp) {
             $this->catchUpReHydrate = $announcement;
         } else {
@@ -1279,19 +1294,39 @@ abstract class WorkerServer extends AbstractServer implements
         }
     }
 
-    /** @param WorkerClient $client Exact newly accepted connection, after its registration ACK is queued */
-    public function sendRegistrationDbReHydrate(WorkerClient $client): void
+    /**
+     * @param WorkerClient $client Exact newly accepted connection, after its registration ACK is queued
+     * @param int $launch Accepted launch whose bootstrap may have read the preceding database
+     */
+    public function sendRegistrationDbReHydrate(WorkerClient $client, int $launch): void
+    {
+        $latest = $this->registrationDbReHydrateFor($client, $launch);
+        if ($latest !== null) {
+            $client->sendDbReHydrate($latest->round, $latest->frame, registration: true);
+        }
+    }
+
+    /**
+     * Registration and its eventual answer both use the same published launch and socket cohorts.
+     *
+     * @internal
+     * @param WorkerClient $client Accepted connection whose registration needs confirmation
+     * @param int $launch Accepted launch whose bootstrap may have read the preceding database
+     * @return ?WorkerReHydrateAnnouncement Latest applicable publication, even before its dispatch has visited the connection
+     */
+    public function registrationDbReHydrateFor(WorkerClient $client, int $launch): ?WorkerReHydrateAnnouncement
     {
         $latest = null;
         foreach ([$this->signalReHydrate, $this->catchUpReHydrate] as $announcement) {
-            if ($announcement !== null && $this->isClientInSnapshot($client, $announcement->lastSlot)
+            if ($announcement !== null
+                && ($announcement->lastLaunch === null || $launch <= $announcement->lastLaunch
+                    || $this->isClientInSnapshot($client, $announcement->lastSlot))
                 && ($latest === null || $announcement->round > $latest->round)) {
                 $latest = $announcement;
             }
         }
-        if ($latest !== null) {
-            $client->sendDbReHydrate($latest->round, $latest->frame);
-        }
+
+        return $latest;
     }
 
     /** @return array<int, int> Original registered worker indexes, without retaining another payload roster */
@@ -1590,7 +1625,7 @@ abstract class WorkerServer extends AbstractServer implements
             $registeredMonopolistic = 0;
 
             foreach ($this->clients as $client) {
-                if (!$client instanceof WorkerClient || !$client->isRegistered()) {
+                if (!$client instanceof WorkerClient || !$client->isRegistered() || $client->awaitingRegistrationDbReHydrate()) {
                     continue;
                 }
 

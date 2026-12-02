@@ -7,7 +7,6 @@ namespace Demo\Chat\Tests\Integration;
 use Hilos\Auth\WebAuthn\PasskeyAlgorithm;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
@@ -17,17 +16,13 @@ use Hilos\Database\Schema\Schema;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /** Exercises the three sign-in moment migrations on legacy rows with live identity journal triggers. */
-final class SignInMomentsMigrationTest extends IntegrationTestCase
+final class SignInMomentsMigrationTest extends ChatMigrationTestCase
 {
     private const int MIGRATION_BEFORE = 148;
     private const int MIGRATION_IDENTITY = 149;
     private const int MIGRATION_OAUTH_PROVIDER = 150;
     private const int MIGRATION_PASSKEY = 151;
     private const string PROVIDER_KEY = 'oauth:sign-in-moments-fixture';
-    private const array JOURNAL_CLEANUP_ORDER = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
     private const array COLUMNS = [
         'hilos_identity' => [
             'id', 'user_id', 'type', 'identifier', 'secret', 'provider', 'verified',
@@ -46,11 +41,11 @@ final class SignInMomentsMigrationTest extends IntegrationTestCase
     ];
 
     private ?int $latestMigrationIndex = null;
+
     private ?int $userId = null;
     private ?int $providerId = null;
 
-    /** @var array<string, int> Journal boundaries before any fixture writes or migration receipts */
-    private array $journalBaseline = [];
+    private int $journalBaseline = 0;
 
     /** UP converts seconds to ms without journal noise; DOWN restores the legacy schema and the original rows. */
     public function testAllPartsConvertLegacyRowsAndKeepTheIdentityJournalWorking(): void
@@ -160,52 +155,17 @@ final class SignInMomentsMigrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
         $this->latestMigrationIndex = Migration::getCurrentIndex();
         self::assertGreaterThanOrEqual(self::MIGRATION_PASSKEY, $this->latestMigrationIndex);
-        $this->restoreMigrationLevel();
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            $this->journalBaseline[$table] = (int)Database::sql(
-                'SELECT COALESCE(MAX(`id`), 0) AS `last_id` FROM `' . $table . '`',
-                index: ChangeLogDatabase::CONNECTION_INDEX,
-            )->field('last_id');
-        }
+        $this->installCurrentJournal();
+        $this->journalBaseline = (int)Database::sql(
+            'SELECT COALESCE(MAX(`id`), 0) AS last_id FROM `hilos_change_log`',
+            index: ChangeLogDatabase::CONNECTION_INDEX,
+        )->field('last_id');
     }
 
-    /** Removes fixture rows, repairs refused DOWN markers and restores the schema and triggers even after a failed case. */
-    protected function tearDown(): void
-    {
-        try {
-            if ($this->userId !== null) {
-                Database::sqlRun('DELETE FROM `hilos_passkey_credential` WHERE `user_id` = ?', [$this->userId]);
-                Database::sqlRun('DELETE FROM `hilos_identity` WHERE `user_id` = ?', [$this->userId]);
-                Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$this->userId]);
-            }
-            if ($this->providerId !== null) {
-                Database::sqlRun('DELETE FROM `hilos_oauth_provider` WHERE `id` = ?', [$this->providerId]);
-            }
-            Database::sqlRun(
-                'UPDATE `migration` SET `failed` = 0 WHERE `index` IN (?, ?, ?)',
-                [self::MIGRATION_IDENTITY, self::MIGRATION_OAUTH_PROVIDER, self::MIGRATION_PASSKEY],
-            );
-            if ($this->latestMigrationIndex !== null) {
-                $this->restoreMigrationLevel();
-            }
-        } finally {
-            try {
-                foreach ($this->journalBaseline as $table => $lastId) {
-                    Database::sqlRun('DELETE FROM `' . $table . '` WHERE `id` > ?', [$lastId], index: ChangeLogDatabase::CONNECTION_INDEX);
-                }
-            } finally {
-                parent::tearDown();
-            }
-        }
-    }
-
-    /** Restores the original schema level and the canonical triggers under the migration claim. */
-    private function restoreMigrationLevel(): void
+    /** Installs the canonical triggers on the current catalog under the migration claim. */
+    private function installCurrentJournal(): void
     {
         Migration::migrateUp($this->latestMigrationIndex, afterRollout: static function (): void {
             Schema::reset();
@@ -321,7 +281,7 @@ final class SignInMomentsMigrationTest extends IntegrationTestCase
             'SELECT l.`id`, l.`mutation_type` FROM `hilos_change_log` l '
             . 'JOIN `hilos_change_log_table` t ON t.`id` = l.`table_id` '
             . 'WHERE t.`name` = ? AND l.`id` > ? ORDER BY l.`id`',
-            ['hilos_identity', $this->journalBaseline['hilos_change_log']],
+            ['hilos_identity', $this->journalBaseline],
             index: ChangeLogDatabase::CONNECTION_INDEX,
         )->rows();
     }

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\NotificationsLibraryAgent;
 use Demo\Chat\Agents\Hilos\SessionsLibraryAgent;
@@ -21,7 +23,6 @@ use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Library\DTO\ProfileNameSetActionDTO;
 use Hilos\Auth\StepUp\StepUpOperationKey;
-use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Http\RequestQueryParams;
@@ -137,13 +138,7 @@ use Throwable;
  */
 abstract class IntegrationTestCase extends TestCase
 {
-    /**
-     * Root password of the chat test MariaDB when the suite is not given one.
-     * demo/chat/docker/docker-compose.test.yml uses it unless MYSQL_ROOT_PASSWORD is set.
-     */
-    protected const string STAND_ROOT_PASSWORD = 'hilos_root_pass';
-
-    private const string TEST_AGENT_ID = 'test-agent';
+    protected const string INTEGRATION_WRITER = 'test-agent';
 
     /** @var bool Whether the database has been initialized for this test process */
     protected static bool $dbInitialized = false;
@@ -166,9 +161,7 @@ abstract class IntegrationTestCase extends TestCase
     /** @return string Root password from the environment, or the chat stand's compose default */
     protected function rootPassword(): string
     {
-        $configured = Hilos::$env[EnvConstants::DB_ROOT_PASSWORD]->string();
-
-        return $configured !== '' ? $configured : self::STAND_ROOT_PASSWORD;
+        return ChatDatabasePair::rootPassword();
     }
 
     /**
@@ -181,36 +174,36 @@ abstract class IntegrationTestCase extends TestCase
             Database::initialize(initHilos: true);
             self::$dbInitialized = true;
         }
-        TruthSourceRegistry::register(ChatDbContext::users, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(ChatDbContext::events, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(ChatDbContext::eventMessages, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(ChatDbContext::eventUserRegistrations, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::userRenames, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(ChatDbContext::eventAttachments, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(ChatDbContext::bots, TruthSourceKeys::all(), self::TEST_AGENT_ID);
+        TruthSourceRegistry::register(ChatDbContext::users, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(ChatDbContext::events, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(ChatDbContext::eventMessages, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(ChatDbContext::eventUserRegistrations, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::userRenames, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(ChatDbContext::eventAttachments, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(ChatDbContext::bots, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         // Framework tables these cases write through their real writers - a login, a code, a
         // notification, a merge - and not through the library that owns them. The guard asks on every
         // table since HIL-716, while a test process runs the writers under this harness id
         // rather than under a library's, so the harness claims them once for everybody.
-        TruthSourceRegistry::register(HilosDbContext::sessions, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::identities, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::verifications, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::registrationReservations, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::passkeyCredentials, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::authBlocks, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::notifications, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::notificationDeliveries, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::notificationPreferences, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::legalAcceptances, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::accessLogEntries, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::stepUps, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        TruthSourceRegistry::register(HilosDbContext::userMerges, TruthSourceKeys::all(), self::TEST_AGENT_ID);
+        TruthSourceRegistry::register(HilosDbContext::sessions, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::identities, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::verifications, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::registrationReservations, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::passkeyCredentials, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::authBlocks, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::notifications, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::notificationDeliveries, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::notificationPreferences, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::legalAcceptances, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::accessLogEntries, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::stepUps, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        TruthSourceRegistry::register(HilosDbContext::userMerges, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         // The registry rows a case attaches to a message, as the files library would have published them (HIL-144).
-        TruthSourceRegistry::register(HilosDbContext::files, TruthSourceKeys::all(), self::TEST_AGENT_ID);
-        RtTruthSourceRegistry::register(ChatRtContext::userStates, TruthSourceKeys::all(), self::TEST_AGENT_ID);
+        TruthSourceRegistry::register(HilosDbContext::files, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        RtTruthSourceRegistry::register(ChatRtContext::userStates, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         // Owned by the framework rather than the project (HIL-582), and written by any case
         // that drives a login, so the harness claims it once for everybody.
-        RtTruthSourceRegistry::register(StateHilosSessionRotation::RT_COLLECTION, TruthSourceKeys::all(), self::TEST_AGENT_ID);
+        RtTruthSourceRegistry::register(StateHilosSessionRotation::RT_COLLECTION, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         Database::handlerStart();
     }
 
@@ -920,6 +913,32 @@ abstract class IntegrationTestCase extends TestCase
      */
     protected function tearDown(): void
     {
+        TriggerFixtureState::cleanUp(
+            $this->releaseProfileNameFixtures(...),
+            function (): void {
+                $stops = [];
+                foreach ([$this->usersLibrary, $this->sessionsLibrary, $this->notificationsLibrary, ...$this->personAgents] as $agent) {
+                    if ($agent !== null) {
+                        $stops[] = fn () => $this->stopFixtureAgent($agent);
+                    }
+                }
+                TriggerFixtureState::cleanUp(...$stops);
+            },
+            static function (): void {
+                $owed = Database::handlerEnd();
+                if ($owed !== []) {
+                    self::fail(implode("\n", array_map(static fn (Throwable $failure): string => $failure->getMessage(), $owed)));
+                }
+            },
+            static fn () => TruthSourceRegistry::unregisterAgent(self::INTEGRATION_WRITER),
+            static fn () => RtTruthSourceRegistry::unregisterAgent(self::INTEGRATION_WRITER),
+            fn () => parent::tearDown(),
+        );
+    }
+
+    /** Removes the runtime rows while their fixture contexts and libraries remain active. */
+    private function releaseProfileNameFixtures(): void
+    {
         if ($this->profileNameHolder !== null) {
             $sessions = $this->sessionsLibrary();
             $this->underAgent($sessions, static function (): void {
@@ -936,26 +955,25 @@ abstract class IntegrationTestCase extends TestCase
                 }
             });
         }
-        foreach ([$this->usersLibrary, $this->sessionsLibrary, $this->notificationsLibrary, ...$this->personAgents] as $agent) {
-            if ($agent === null) {
-                continue;
-            }
-            try {
-                $this->underAgent($agent, static fn () => $agent->onStop());
-            } finally {
-                TruthSourceRegistry::unregisterAgent($agent->getId());
-                RtTruthSourceRegistry::unregisterAgent($agent->getId());
-                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($agent->getId()));
-            }
-        }
-        $owed = Database::handlerEnd();
-        TruthSourceRegistry::unregisterAgent(self::TEST_AGENT_ID);
-        RtTruthSourceRegistry::unregisterAgent(self::TEST_AGENT_ID);
-        parent::tearDown();
+    }
 
-        if ($owed !== []) {
-            self::fail(implode("\n", array_map(static fn (Throwable $failure): string => $failure->getMessage(), $owed)));
-        }
+    /** @param AbstractAgent $agent Fixture agent whose start may have acquired claims before failing */
+    protected function stopFixtureAgent(AbstractAgent $agent): void
+    {
+        TriggerFixtureState::cleanUp(
+            fn () => $this->underAgent($agent, $agent->onStop(...)),
+            static fn () => self::releaseFixtureClaims($agent->getId()),
+        );
+    }
+
+    /** @param string $id Owner id used by the fixture when it acquired its claims */
+    protected static function releaseFixtureClaims(string $id): void
+    {
+        TriggerFixtureState::cleanUp(
+            static fn () => TruthSourceRegistry::unregisterAgent($id),
+            static fn () => RtTruthSourceRegistry::unregisterAgent($id),
+            static fn () => SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($id)),
+        );
     }
 
     /**

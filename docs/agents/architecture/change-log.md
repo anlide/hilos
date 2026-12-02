@@ -1392,6 +1392,8 @@ END;
   them. Refuse a table the schema lacks or a column the table lacks.
 - Refuse a custom trigger that writes a record key because the journal identifies
   the row by it.
+- Refuse a custom trigger that writes to the target Entity's `_setVia` or
+  `_setShortPath` column. The create guard checks row ownership before INSERT.
 - Use the mode *written by a custom trigger* in
   [What An Entity Declares](#what-an-entity-declares) for each column it writes,
   including a counter that would otherwise be noisy.
@@ -1407,13 +1409,20 @@ END;
 
 ### One Writer Per Column
 
-- Treat a column a custom trigger writes as read-only in code and omit it from
-  ORM inserts and updates, including updates without a column list (not in the code yet — HIL-2420).
-- By the owner's decision of 2026-11-29, give an error in plain words when code
-  explicitly names such a column in a write (not in the code yet — HIL-2420).
-- Before the column exclusion described here, `Entity::saveUpdate()` writes
-  every non-key column from memory when it receives no column list. An admin
-  edit of a bot could then put back the message count read before the last message.
+- Treat the columns in an active custom trigger's `writes` declaration as
+  read-only in application code. The ORM omits them from implicit inserts and
+  updates. The ORM sends no UPDATE when every column is excluded.
+- An explicit column list on insert or update is refused in full at the first
+  trigger-owned column. An accepted insert list states write intent, and the
+  ORM still inserts all eligible mapped columns. A diff is refused if it
+  changes a trigger-owned value relative to its snapshot. An unchanged value
+  can be stale and still allows edits to ordinary columns.
+- After an insert that omitted mapped columns, the ORM reads their stored
+  values once by the full primary key on the insert connection, in the same
+  transaction. The first snapshot and creation announcement carry those values.
+- A configured primary trigger source without a verified catalog blocks ORM
+  inserts, updates, and deletes. The confirmation applies to the physical
+  primary schema, including aliases to it.
 
 ### A Substituted Row Is Read Back
 

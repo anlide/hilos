@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Entity\Item;
 
+use Closure;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\Exception\ExternalWriterException;
+use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseException;
@@ -15,11 +18,16 @@ use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Collection\EntityCollection;
 use Hilos\Database\Exception\DatabaseParamsException;
 use Hilos\Database\Exception\NamedDatabaseException;
+use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
+use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
+use Hilos\Database\Exception\Transaction\TransactionNotOpenException;
+use Hilos\Database\Exception\TriggerOwnedColumnException;
 use Hilos\Database\PhpType;
 use Hilos\Database\SqlParam;
 use Hilos\Database\SqlIndexType;
 use Hilos\Database\SqlParamCollection;
 use Hilos\Database\SqlSortDirection;
+use Throwable;
 
 /**
  * Base Entity class for representing a row in a database table.
@@ -158,20 +166,31 @@ abstract class Entity
     /**
      * Save entity to database.
      *
-     * @param list<string> $columns Specific columns to save (empty = all changed columns)
+     * @param list<string> $columns Explicit write intent, selecting update columns when nonempty
      * @return bool Always true on success
      * @throws DatabaseException When the write fails or a foreign application transaction forbids it
      * @throws ExternalWriterException When the table is written outside the application
+     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
+     * @throws TriggerOwnedColumnException When an explicit column belongs to a custom trigger
+     * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
+     * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
     public function save(array $columns = []): bool
     {
         self::assertApplicationWritable();
-        Database::assertCanWrite(static::getDatabase()->connectionIndex);
+        $binding = static::getDatabase();
+        Database::assertCanWrite($binding->connectionIndex);
+        $triggerColumns = self::triggerWriteColumns($binding);
+        foreach ($columns as $column) {
+            if (isset($triggerColumns[$column])) {
+                throw new TriggerOwnedColumnException(static::_table, $column);
+            }
+        }
 
         if ($this->_related) {
-            $this->saveUpdate($columns);
+            $this->saveUpdate($binding, $columns, $triggerColumns);
         } else {
-            $this->saveInsert();
+            $this->saveInsert($binding, $triggerColumns);
         }
         return true;
     }
@@ -183,17 +202,26 @@ abstract class Entity
      * @return bool True if saved (or no changes)
      * @throws DatabaseException When the write fails or a foreign application transaction forbids it, even for an unchanged diff
      * @throws ExternalWriterException When the table is written outside the application, even for an unchanged diff
+     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed for a changed diff
+     * @throws TriggerOwnedColumnException When a changed column belongs to a custom trigger
+     * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
+     * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
     public function saveDiff(Entity $originalEntity): bool
     {
         self::assertApplicationWritable();
         Database::assertCanWrite(static::getDatabase()->connectionIndex);
 
+        $before = $this->_related ? null : $originalEntity->snapshotInitializedColumns();
+        $after = $this->_related ? null : $this->snapshotInitializedColumns();
         $changedColumns = [];
-        $columns = static::_columns;
 
-        foreach ($columns as $column) {
-            if ($this->$column !== $originalEntity->$column) {
+        foreach (static::_columns as $column) {
+            $changed = $before === null
+                ? $this->$column !== $originalEntity->$column
+                : array_key_exists($column, $before) !== array_key_exists($column, $after)
+                    || ($before[$column] ?? null) !== ($after[$column] ?? null);
+            if ($changed) {
                 $changedColumns[] = $column;
             }
         }
@@ -208,62 +236,157 @@ abstract class Entity
     /**
      * Insert new row and update auto-increment primary key.
      *
-     * @throws DatabaseException When SQL execution fails
+     * @param DatabaseBinding $binding Physical row target
+     * @param array<string, true> $triggerColumns Columns owned by custom triggers
+     * @throws DatabaseException When the insert or its read-back fails
+     * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
+     * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
-    private function saveInsert(): void
+    private function saveInsert(DatabaseBinding $binding, array $triggerColumns): void
     {
-        $table = static::getSqlTableName();
-        $connectionIndex = static::getDatabase()->connectionIndex;
-        $columns = static::_columns;
-        $types = static::_types;
-
+        $table = $binding->getSqlTableName(static::_table);
+        $primaryKeys = (array)static::_primary;
         $insertColumns = [];
+        $omittedColumns = [];
         $params = SqlParamCollection::empty();
 
-        foreach ($columns as $column) {
+        foreach (static::_columns as $column) {
+            if (isset($triggerColumns[$column])) {
+                $omittedColumns[] = $column;
+                continue;
+            }
             $value = $this->$column;
 
             // Skip auto-increment primary keys if null
-            $primaryKeys = is_array(static::_primary) ? static::_primary : [static::_primary];
             if (in_array($column, $primaryKeys, true) && $value === null) {
                 continue;
             }
 
             $insertColumns[] = "`{$column}`";
-            $params->add(self::createParam($value, $types[$column]));
+            $params->add(self::createParam($value, static::_types[$column]));
         }
 
         $placeholders = implode(', ', array_fill(0, count($insertColumns), '?'));
         $sql = "INSERT INTO {$table} (" . implode(', ', $insertColumns) . ") VALUES ({$placeholders})";
 
-        Database::sql($sql, $params, index: $connectionIndex);
+        $index = $binding->connectionIndex;
+        $insert = function () use ($sql, $params, $index, $primaryKeys): void {
+            Database::sql($sql, $params, index: $index);
+            $primaryKey = $primaryKeys[0];
+            $this->$primaryKey ??= Database::lastInsertId($index);
+        };
 
-        // Update primary key if auto-increment
-        $primaryKey = is_array(static::_primary) ? static::_primary[0] : static::_primary;
-        if ($this->$primaryKey === null) {
-            $this->$primaryKey = Database::lastInsertId($connectionIndex);
+        if ($omittedColumns === []) {
+            $insert();
+            $row = $this->toArray();
+        } else {
+            try {
+                $row = Database::withoutReconnectRetries(
+                    fn (): array => $this->insertWithReadBack($insert, $table, $index, $primaryKeys, $omittedColumns),
+                    $index,
+                );
+            } catch (DatabaseException | TransactionNotOpenException | AnnouncementFailedException $failure) {
+                throw $failure;
+            } catch (Throwable $failure) {
+                throw new DatabaseException('The insert with trigger read-back failed.', previous: $failure);
+            }
         }
 
         $this->_related = true;
-        $this->_originalData = $this->toArray();
+        $this->_originalData = $row;
+    }
+
+    /**
+     * Joins the caller's row transaction or owns one through insert, read-back and commit.
+     *
+     * @param Closure(): void $insert Executes the INSERT and sets the generated key
+     * @param string $table Quoted physical table used by the insert
+     * @param int $index Connection used by the insert
+     * @param list<string> $primaryKeys All declared key columns
+     * @param list<string> $omittedColumns Mapped columns omitted from the insert
+     * @return array<string, mixed> Full row with the omitted mapped values restored from storage
+     * @throws DatabaseException When starting the local transaction, writing or reading back the row fails
+     * @throws TransactionNotOpenException When the local transaction cannot commit its level
+     * @throws AnnouncementFailedException When an announcement released at local commit fails
+     */
+    private function insertWithReadBack(Closure $insert, string $table, int $index, array $primaryKeys, array $omittedColumns): array
+    {
+        $before = $this->snapshotInitializedColumns();
+        $localTransaction = Database::runtimeTransactionLevel($index) === null;
+        if ($localTransaction) {
+            try {
+                Database::transactionStart(index: $index);
+            } catch (NestedTransactionRefusedException $failure) {
+                throw new DatabaseException('The insert read-back transaction could not start.', previous: $failure);
+            }
+        }
+
+        try {
+            $insert();
+            $this->readInsertedColumns($table, $index, $primaryKeys, $omittedColumns);
+            $row = $this->toArray();
+            if ($localTransaction) {
+                Database::transactionCommit(index: $index);
+            } else {
+                // Object_ registers its synced-copy undo after this, so rollback runs that one first.
+                Database::onRollback(fn () => $this->restoreStored($before, related: false), index: $index);
+            }
+            return $row;
+        } catch (Throwable $failure) {
+            if ($localTransaction) {
+                Database::transactionRollbackSilent(index: $index);
+            }
+            $this->restoreStored($before, related: false);
+            throw $failure;
+        }
+    }
+
+    /**
+     * Hydrates only the omitted mapped values before the row can become related.
+     *
+     * @param string $table Quoted physical table used by the insert
+     * @param int $index Connection used by the insert
+     * @param list<string> $primaryKeys All declared key columns
+     * @param list<string> $omittedColumns Mapped columns omitted from the insert
+     * @throws DatabaseException When the inserted row cannot be read back
+     */
+    private function readInsertedColumns(string $table, int $index, array $primaryKeys, array $omittedColumns): void
+    {
+        $key = [];
+        foreach ($primaryKeys as $column) {
+            $key[$column] = $this->$column;
+        }
+        [$where, $params] = self::buildWhere($key);
+        $columns = implode(', ', array_map(static fn (string $column): string => "`{$column}`", $omittedColumns));
+        $row = Database::sql("SELECT {$columns} FROM {$table}{$where}", $params, index: $index)->first()?->first();
+        if ($row === null) {
+            throw new DatabaseException('The inserted row could not be read back from ' . static::_table . '.');
+        }
+
+        foreach ($omittedColumns as $column) {
+            $this->$column = self::castValue($row[$column], static::_types[$column]);
+        }
     }
 
     /**
      * Update existing row.
      *
-     * @param list<string> $columns Columns to update (empty = all non-primary columns)
+     * @param DatabaseBinding $binding Physical row target
+     * @param list<string> $columns Columns to update (empty = all writable non-primary columns)
+     * @param array<string, true> $triggerColumns Columns owned by custom triggers
      * @throws DatabaseException When SQL execution fails
      */
-    private function saveUpdate(array $columns = []): void
+    private function saveUpdate(DatabaseBinding $binding, array $columns, array $triggerColumns): void
     {
-        $table = static::getSqlTableName();
-        $allColumns = static::_columns;
+        $table = $binding->getSqlTableName(static::_table);
         $types = static::_types;
-        $primaryKeys = is_array(static::_primary) ? static::_primary : [static::_primary];
+        $primaryKeys = (array)static::_primary;
 
-        // Determine which columns to update
-        if (empty($columns)) {
-            $columns = array_diff($allColumns, $primaryKeys);
+        if ($columns === []) {
+            $columns = array_diff(static::_columns, $primaryKeys, array_keys($triggerColumns));
+            if ($columns === []) {
+                return;
+            }
         }
 
         $updateParts = [];
@@ -284,7 +407,7 @@ abstract class Entity
 
         $sql = "UPDATE {$table} SET " . implode(', ', $updateParts) . " WHERE " . implode(' AND ', $whereParts);
 
-        Database::sql($sql, $params, index: static::getDatabase()->connectionIndex);
+        Database::sql($sql, $params, index: $binding->connectionIndex);
 
         $this->_originalData = $this->toArray();
     }
@@ -294,17 +417,20 @@ abstract class Entity
      *
      * @throws DatabaseException When the entity is unrelated, SQL fails, or a foreign application transaction forbids the write
      * @throws ExternalWriterException When the table is written outside the application
+     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
      */
     public function delete(): void
     {
         self::assertApplicationWritable();
-        Database::assertCanWrite(static::getDatabase()->connectionIndex);
+        $binding = static::getDatabase();
+        Database::assertCanWrite($binding->connectionIndex);
 
         if (!$this->_related) {
             throw new DatabaseException("Cannot delete entity that is not related to database");
         }
 
-        $table = static::getSqlTableName();
+        self::triggerWriteColumns($binding);
+        $table = $binding->getSqlTableName(static::_table);
         $primaryKeys = is_array(static::_primary) ? static::_primary : [static::_primary];
         $types = static::_types;
 
@@ -318,10 +444,21 @@ abstract class Entity
 
         $sql = "DELETE FROM {$table} WHERE " . implode(' AND ', $whereParts);
 
-        Database::sql($sql, $params, index: static::getDatabase()->connectionIndex);
+        Database::sql($sql, $params, index: $binding->connectionIndex);
 
         $this->_related = false;
         $this->_originalData = [];
+    }
+
+    /**
+     * @param DatabaseBinding $binding Physical row target
+     * @return array<string, true> Columns owned by custom triggers on the verified table
+     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
+     * @throws NamedDatabaseException When the physical identity cannot be resolved
+     */
+    private static function triggerWriteColumns(DatabaseBinding $binding): array
+    {
+        return CustomTriggerWriteColumnSource::admitWrite($binding)?->forTable($binding, static::_table) ?? [];
     }
 
     /**
@@ -396,12 +533,12 @@ abstract class Entity
     /**
      * Puts a stored state back into this very instance, keeping or cutting its tie to the row.
      *
-     * The values are written as they come, without the cast a database row goes through: they are
-     * {@see toArray()} of an entity of the same class, typed already. A clone cannot do this job -
+     * The values are written as they come, already typed by the entity of the same class.
+     * In a new row's snapshot, missing columns were uninitialized. A clone cannot do this job -
      * {@see __clone()} cuts the tie to the row, and that rule stays - so a row going back to what
      * the table holds goes back here, in place, and the next save of it writes the difference.
      *
-     * @param array<string, mixed> $row Column name => value, as toArray() of this class gives it
+     * @param array<string, mixed> $row Full stored row or {@see snapshotInitializedColumns()} of a new row
      * @param bool $related Whether this instance stands for a row the table holds
      */
     public function restoreStored(array $row, bool $related): void
@@ -409,6 +546,8 @@ abstract class Entity
         foreach (static::_columns as $column) {
             if (array_key_exists($column, $row)) {
                 $this->$column = $row[$column];
+            } elseif (!$related) {
+                unset($this->$column);
             }
         }
 
@@ -782,6 +921,17 @@ abstract class Entity
             $data[$column] = $this->$column;
         }
         return $data;
+    }
+
+    /**
+     * Captures a draft's initialized mapped properties for comparison or rollback, including assigned null values.
+     *
+     * @internal
+     * @return array<string, mixed> Initialized columns and their values
+     */
+    public function snapshotInitializedColumns(): array
+    {
+        return array_intersect_key(get_object_vars($this), array_flip(static::_columns));
     }
 
     /**

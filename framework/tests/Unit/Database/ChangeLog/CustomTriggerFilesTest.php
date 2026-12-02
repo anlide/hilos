@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Database\ChangeLog;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\DatabaseException;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -28,11 +29,13 @@ END;
 SQL;
     private const string DROP_STATEMENT = 'DROP TRIGGER IF EXISTS `chat_bot_message_count`;';
 
+    private TriggerSourceState $triggerSource;
     private string $path;
 
     /** Configures an empty trigger directory for each case. */
     protected function setUp(): void
     {
+        $this->triggerSource = new TriggerSourceState();
         $this->path = sys_get_temp_dir() . '/hilos-custom-trigger-files-' . getmypid();
         mkdir($this->path);
         JournalTriggerFiles::setPath($this->path);
@@ -41,10 +44,14 @@ SQL;
     /** Removes this case's trigger files. */
     protected function tearDown(): void
     {
-        foreach (glob($this->path . '/*') ?: [] as $file) {
-            unlink($file);
+        try {
+            foreach (glob($this->path . '/*') ?: [] as $file) {
+                unlink($file);
+            }
+            rmdir($this->path);
+        } finally {
+            $this->triggerSource->restore();
         }
-        rmdir($this->path);
     }
 
     public function testReadsDeclarationsInHeaderOrderAndKeepsTheAfterStatement(): void

@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Database\Database as ChatDatabase;
 use Demo\Chat\Database\Entity\Item\Bot;
 use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -40,6 +42,7 @@ use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
+use Throwable;
 
 /** The chat migration schema satisfies the Entity declarations the daemon judges. */
 final class JournalCoverageTest extends IntegrationTestCase
@@ -59,12 +62,14 @@ final class JournalCoverageTest extends IntegrationTestCase
     /** Direct CLI/worker initialization connects the journal even when facade initialization is deferred. */
     public function testDeferredFacadeInitializationLeavesPrimarySelected(): void
     {
-        Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
-        ChatDatabase::initialize(initHilos: false);
-        $this->assertTrue(Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX));
-        $this->assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
-        $this->assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
-        $this->assertSame(ChangeLogDatabase::configuredName(), Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX)->database);
+        DatabaseFixtureScope::run(function (): void {
+            Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
+            ChatDatabase::initialize(initHilos: false);
+            $this->assertTrue(Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX));
+            $this->assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
+            $this->assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
+            $this->assertSame(ChangeLogDatabase::configuredName(), Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX)->database);
+        });
     }
 
     public function testExactlySixConfigurationTablesPassOnTheLiveSchema(): void
@@ -110,8 +115,11 @@ final class JournalCoverageTest extends IntegrationTestCase
         $botId = null;
         $ruleId = null;
         $library = new ModerationRulesLibraryAgent();
-        $this->startAgent($library);
+        $installationStarted = false;
+        $failure = null;
         try {
+            $this->startAgent($library);
+            $installationStarted = true;
             JournalTriggerInstaller::apply();
             $botReceiptId = JournalReceiptScope::run(
                 JournalReceiptData::web(1453, null, 1453, 'configuration.crud', 'test-agent'),
@@ -184,22 +192,33 @@ final class JournalCoverageTest extends IntegrationTestCase
                     $this->assertSame($changed->newValue, $snapshot['rule']->oldValue);
                 }
             }
-        } finally {
-            try {
-                $this->closeJournalScratch($scratch, function () use (&$botId, &$ruleId, $library): void {
-                    if (isset(Hilos::$db->bots[$botId])) {
-                        Hilos::$db->bots[$botId]->actions->delete();
-                    }
-                    if (isset(Hilos::$db->moderationRules[$ruleId])) {
-                        $this->underAgent($library, fn () => Hilos::$db->moderationRules[$ruleId]->actions->delete());
-                    }
-                });
-            } finally {
-                $library->onStop();
-                TruthSourceRegistry::unregisterAgent($library->getId());
-                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($library->getId()));
-            }
+        } catch (Throwable $caught) {
+            $failure = $caught;
         }
+        TriggerFixtureState::cleanUp(
+            static function () use ($failure): void {
+                if ($failure !== null) {
+                    throw $failure;
+                }
+            },
+            function () use ($scratch, $botId, $ruleId, $library, $installationStarted): void {
+                $this->closeJournalScratch($scratch, function () use ($botId, $ruleId, $library): void {
+                    TriggerFixtureState::cleanUp(
+                        static function () use ($botId): void {
+                            if ($botId !== null && isset(Hilos::$db->bots[$botId])) {
+                                Hilos::$db->bots[$botId]->actions->delete();
+                            }
+                        },
+                        function () use ($ruleId, $library): void {
+                            if ($ruleId !== null && isset(Hilos::$db->moderationRules[$ruleId])) {
+                                $this->underAgent($library, fn () => Hilos::$db->moderationRules[$ruleId]->actions->delete());
+                            }
+                        },
+                    );
+                }, $installationStarted);
+            },
+            fn () => $this->stopFixtureAgent($library),
+        );
     }
 
     /**
@@ -264,12 +283,20 @@ final class JournalCoverageTest extends IntegrationTestCase
             }
             $this->assertSame(0, $this->journalRowsNaming($scratch, $zones));
             $this->assertSame(0, $this->receiptsOfAction($scratch, 'person.zone.same'));
+        } catch (Throwable $failure) {
+            throw $failure;
         } finally {
-            $this->closeJournalScratch($scratch, static function () use (&$personId): void {
-                if ($personId !== null && isset(Hilos::$db->users[$personId])) {
-                    Hilos::$db->users[$personId]->actions->delete();
+            try {
+                $this->closeJournalScratch($scratch, static function () use (&$personId): void {
+                    if ($personId !== null && isset(Hilos::$db->users[$personId])) {
+                        Hilos::$db->users[$personId]->actions->delete();
+                    }
+                });
+            } catch (Throwable $cleanupFailure) {
+                if (!isset($failure)) {
+                    throw $cleanupFailure;
                 }
-            });
+            }
         }
     }
 
@@ -314,16 +341,13 @@ final class JournalCoverageTest extends IntegrationTestCase
     /**
      * Points the journal at this project's trigger files and remembers what the schema and the journal held.
      *
-     * @return array{triggers: list<array<string, mixed>>, baseline: array<string, int>} Triggers present
+     * @return array{triggers: list<array<string, mixed>>, baseline: array<string, int>, source: TriggerFixtureState} Triggers present
      *     and the largest id of each journal table before the test wrote anything
      */
     private function openJournalScratch(): array
     {
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        Database::sql('SELECT * FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()');
-        $triggers = Database::rows();
+        $source = new TriggerFixtureState();
+        $triggers = TriggerFixtureState::catalog();
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $baseline = [];
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
@@ -331,33 +355,36 @@ final class JournalCoverageTest extends IntegrationTestCase
             $baseline[$table] = (int)Database::field('id');
         }
 
-        return ['triggers' => $triggers, 'baseline' => $baseline];
+        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
+        Migration::setMigrationName('Schema');
+        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
+
+        return ['triggers' => $triggers, 'baseline' => $baseline, 'source' => $source];
     }
 
     /**
      * Gives the schema and the journal back as openJournalScratch() found them.
      *
-     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>} $scratch What openJournalScratch() returned
-     * @param callable $removeRows Removes the rows the test wrote, called while no trigger is installed
+     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>, source: TriggerFixtureState} $scratch Saved fixture
+     * @param callable(): void $removeRows Removes the rows the test wrote while no trigger is installed
+     * @param bool $installationStarted Whether the live catalog may have been changed
      */
-    private function closeJournalScratch(array $scratch, callable $removeRows): void
+    private function closeJournalScratch(array $scratch, callable $removeRows, bool $installationStarted = true): void
     {
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        Database::sql('SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()');
-        foreach (Database::rows() as $trigger) {
-            Database::sql('DROP TRIGGER `' . $trigger['TRIGGER_NAME'] . '`');
-        }
-        $removeRows();
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$journal}.`{$table}` WHERE `id` > ?", [$scratch['baseline'][$table]]);
-        }
-        foreach ($scratch['triggers'] as $trigger) {
-            Database::sql('CREATE TRIGGER `' . $trigger['TRIGGER_NAME'] . '` ' . $trigger['ACTION_TIMING']
-                . ' ' . $trigger['EVENT_MANIPULATION'] . ' ON `' . $trigger['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $trigger['ACTION_STATEMENT']);
-        }
+        TriggerFixtureState::cleanUp(
+            static function () use ($scratch, $removeRows, $installationStarted): void {
+                if ($installationStarted) {
+                    TriggerFixtureState::cleanUpJournal(
+                        $scratch['baseline'],
+                        static fn () => TriggerFixtureState::replaceCatalog([]),
+                        $removeRows,
+                    );
+                }
+            },
+            static fn () => $scratch['source']->restoreAfter($installationStarted
+                ? static fn () => TriggerFixtureState::replaceCatalog($scratch['triggers'])
+                : null),
+        );
     }
 
     /**
@@ -373,7 +400,7 @@ final class JournalCoverageTest extends IntegrationTestCase
     /**
      * Counts what the journal stored since openJournalScratch() in the places a value could land: changes and receipts.
      *
-     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>} $scratch What openJournalScratch() returned
+     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>, source: TriggerFixtureState} $scratch Saved fixture
      * @param list<string> $needles Strings that must not be there
      * @return int Rows holding any of them
      */
@@ -401,7 +428,7 @@ final class JournalCoverageTest extends IntegrationTestCase
     }
 
     /**
-     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>} $scratch What openJournalScratch() returned
+     * @param array{triggers: list<array<string, mixed>>, baseline: array<string, int>, source: TriggerFixtureState} $scratch Saved fixture
      * @param string $action Action name the receipt was opened with
      * @return int Receipts of that action the journal still holds since openJournalScratch()
      */

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Closure;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Database\Database;
@@ -97,6 +98,10 @@ final class JournalReceiptMaintenanceIntegrationTest extends IntegrationTestCase
 
     /** @var array<string, int> Pre-case journal high water marks */
     private array $baseline = [];
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Pre-case trigger definitions */
     private array $originalTriggers = [];
     private ?EnvAccessor $previousEnv;
@@ -117,6 +122,7 @@ final class JournalReceiptMaintenanceIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         $this->previousEnv = Hilos::$env;
         $this->previousSettings = Hilos::$setting;
         $this->previousRouter = Hilos::$sr;
@@ -151,67 +157,78 @@ PHP);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_TABLES as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int)Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
     }
 
     /** Stops children and watches before removing fixtures and restoring process globals. */
     protected function tearDown(): void
     {
-        $this->environment->onRead = null;
-        $this->router->onSignal = null;
-        if ($this->backup !== null) {
-            // A fault-injection double has already proved its failing halt; cleanup must be total.
-            $child = self::property($this->backup, 'childProcess');
-            if ($child !== null && $child::class !== Process::class) {
-                self::setProperty($this->backup, 'childProcess', null);
-            }
-            self::setProperty($this->backup, 'shipProcess', null);
-            self::setProperty($this->backup, 'pendingScope', null);
-            $this->underAgent($this->backup, fn () => $this->backup->onStop());
-        }
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        if ($this->recipientSettingKey !== null) {
-            try {
-                ExecutionContext::run(new ExecutionFrame('receipt-resumed-recipient'), function (): void {
-                    if (isset(Hilos::$db->settings[$this->recipientSettingKey])) {
-                        Hilos::$db->settings[$this->recipientSettingKey]->actions->delete();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (isset($this->environment, $this->router)) {
+                    $this->environment->onRead = null;
+                    $this->router->onSignal = null;
+                }
+                if ($this->backup !== null) {
+                    // A fault-injection double has already proved its failing halt; cleanup must be total.
+                    $child = self::property($this->backup, 'childProcess');
+                    if ($child !== null && $child::class !== Process::class) {
+                        self::setProperty($this->backup, 'childProcess', null);
                     }
-                });
-            } finally {
-                TruthSourceRegistry::unregister(HilosDbContext::settings, 'receipt-resumed-recipient');
-            }
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_TABLES as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        Hilos::$env = $this->previousEnv;
-        Hilos::$setting = $this->previousSettings;
-        Hilos::$sr = $this->previousRouter;
-        ExecutionContext::setCurrentAgentId($this->previousAgentId);
-        if ($this->previousBrowser === null) {
-            Hilos::resetBrowser();
-        } else {
-            Hilos::initBrowser($this->previousBrowser);
-        }
-        $this->removeTree($this->directory);
-        parent::tearDown();
+                    self::setProperty($this->backup, 'shipProcess', null);
+                    self::setProperty($this->backup, 'pendingScope', null);
+                    $this->underAgent($this->backup, fn () => $this->backup->onStop());
+                }
+            },
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                TriggerFixtureState::cleanUpJournal(
+                    $this->baseline,
+                    function (): void {
+                        if ($this->recipientSettingKey !== null) {
+                            ExecutionContext::run(new ExecutionFrame('receipt-resumed-recipient'), function (): void {
+                                if (isset(Hilos::$db->settings[$this->recipientSettingKey])) {
+                                    Hilos::$db->settings[$this->recipientSettingKey]->actions->delete();
+                                }
+                            });
+                        }
+                    },
+                    function (): void {
+                        if ($this->recipientSettingKey !== null) {
+                            TruthSourceRegistry::unregister(HilosDbContext::settings, 'receipt-resumed-recipient');
+                        }
+                    },
+                    static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']),
+                );
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    Hilos::$env = $this->previousEnv;
+                    Hilos::$setting = $this->previousSettings;
+                    Hilos::$sr = $this->previousRouter;
+                    Hilos::$browser = $this->previousBrowser;
+                    ExecutionContext::setCurrentAgentId($this->previousAgentId);
+                }
+            },
+            function (): void {
+                if (isset($this->directory) && is_dir($this->directory)) {
+                    $this->removeTree($this->directory);
+                }
+            },
+            fn () => parent::tearDown(),
+        );
     }
 
     /** @return array<string, array{bool}> Both production schedule entrances */
@@ -1263,14 +1280,6 @@ PHP);
     private static function setProperty(object $object, string $name, mixed $value): void
     {
         new ReflectionProperty($object, $name)->setValue($object, $value);
-    }
-
-    /** @return list<array<string, mixed>> Triggers restored after this case */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
     }
 
     /** @param string $path Temporary fixture path */

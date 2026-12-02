@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\BotAgent;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Constants\ChatSignalConstants;
@@ -57,6 +58,10 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
 
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
+
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
 
     /** @var list<array<string, mixed>> Trigger definitions present before the case */
     private array $originalTriggers = [];
@@ -282,18 +287,20 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
         $this->previousRouter = Hilos::$sr;
         $this->previousAgentId = ExecutionContext::currentAgentId();
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int) Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
         Hilos::initSignalRouter(new ChatSignalRouter());
         $this->writer = new JournalAgentReceiptTestAgent();
@@ -314,46 +321,57 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
      */
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        if ($this->recipient !== null) {
-            Database::sql('SELECT `event_id` FROM `event_message` WHERE `author_bot_id` = ?', [$this->botId]);
-            $eventIds = array_map(static fn (array $row): int => (int) $row['event_id'], Database::rows());
-            $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteByIds($eventIds));
-            TruthSourceRegistry::unregisterAgent($this->recipient->getId());
-            RtTruthSourceRegistry::unregisterAgent($this->recipient->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->recipient->getId()));
-        }
-        if ($this->botId !== null && isset(Hilos::$db->bots[$this->botId])) {
-            Hilos::$db->bots[$this->botId]->actions->delete();
-        }
-        if (isset($this->settingKey)) {
-            $this->underAgent($this->writer, function (): void {
-                if (isset(Hilos::$db->settings[$this->settingKey])) {
-                    Hilos::$db->settings[$this->settingKey]->actions->delete();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
                 }
-            });
-        }
-        if (isset($this->writer)) {
-            $this->writer->onStop();
-            TruthSourceRegistry::unregisterAgent($this->writer->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->writer->getId()));
-        }
-        ExecutionContext::setCurrentAgentId($this->previousAgentId);
-        Hilos::$sr = $this->previousRouter;
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        parent::tearDown();
+                TriggerFixtureState::cleanUpJournal(
+                    $this->baseline,
+                    function (): void {
+                        if ($this->recipient !== null) {
+                            $rows = Database::sql('SELECT `event_id` FROM `event_message` WHERE `author_bot_id` = ?', [$this->botId])->rows();
+                            $eventIds = array_map(static fn (array $row): int => (int)$row['event_id'], $rows);
+                            $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteByIds($eventIds));
+                        }
+                    },
+                    function (): void {
+                        if ($this->botId !== null && isset(Hilos::$db->bots[$this->botId])) {
+                            Hilos::$db->bots[$this->botId]->actions->delete();
+                        }
+                    },
+                    function (): void {
+                        if (isset($this->settingKey)) {
+                            $this->underAgent($this->writer, function (): void {
+                                if (isset(Hilos::$db->settings[$this->settingKey])) {
+                                    Hilos::$db->settings[$this->settingKey]->actions->delete();
+                                }
+                            });
+                        }
+                    },
+                );
+            },
+            function (): void {
+                if ($this->recipient !== null) {
+                    self::releaseFixtureClaims($this->recipient->getId());
+                }
+            },
+            function (): void {
+                if (isset($this->writer)) {
+                    $this->stopFixtureAgent($this->writer);
+                }
+            },
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    ExecutionContext::setCurrentAgentId($this->previousAgentId);
+                    Hilos::$sr = $this->previousRouter;
+                }
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+        );
     }
 
     /**
@@ -458,19 +476,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         return (int) Database::field('count');
     }
 
-    /**
-     * @return list<array<string, mixed>> Primary schema trigger definitions
-     * @throws DatabaseException When the trigger catalog cannot be read
-     */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
-    }
-}
 
-/** The declared owner used for autonomous settings writes. */
+}/** The declared owner used for autonomous settings writes. */
 final class JournalAgentReceiptTestAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = 'journal_agent_receipt_test_agent';

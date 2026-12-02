@@ -12,7 +12,6 @@ use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Database;
@@ -22,8 +21,8 @@ use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
 use Hilos\Database\Schema\Schema;
 
-/** DDL runs outside rollback scopes, with the shared schema and trigger catalog restored afterward. */
-final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
+/** Runs a legacy retirement and replay on a disposable primary and journal pair. */
+final class ChatModerationRetirementMigrationTest extends ChatMigrationTestCase
 {
     private const int MIGRATION_INDEX = 110;
     private const int BEFORE_RETIREMENT = 109;
@@ -43,51 +42,18 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
         'chat_moderation_extra_fixture' => 'Unrelated setting with the same prefix',
     ];
 
-    private const array JOURNAL_CLEANUP_ORDER = [
+    private const array JOURNAL_TABLES = [
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 
-    private ?int $latestMigrationIndex = null;
-    private ?int $ruleId = null;
-
-    /** @var list<array<string, mixed>> Trigger catalog before the fixture installed current and legacy triggers */
-    private array $originalTriggers = [];
-
-    /** @var list<array<string, mixed>> Original values of settings populated by this fixture */
-    private array $originalSettings = [];
-
-    /** @var array<string, int> Journal high water marks before any fixture writes */
-    private array $journalBaseline = [];
-
-    /** Captures shared state before rewinding only the retirement migration. */
-    protected function setUp(): void
-    {
-        parent::setUp();
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->latestMigrationIndex = Migration::getCurrentIndex();
-        $this->originalTriggers = self::triggerCatalog();
-        $this->originalSettings = Database::sql(
-            'SELECT * FROM `hilos_setting` WHERE `key` IN (?, ?, ?, ?) ORDER BY `id`',
-            array_keys(self::PRESERVED_SETTINGS),
-        )->rows();
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            $this->journalBaseline[$table] = (int)Database::sql(
-                "SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$journal}.`{$table}`",
-            )->field('id');
-        }
-    }
-
     /** Filled legacy data disappears; framework data and all pre-upgrade journal rows survive both upgrades. */
     public function testPopulatedLegacyUpgradeDownAndRepeatedUpgradePreserveFrameworkDataAndHistory(): void
     {
-        self::assertGreaterThanOrEqual(self::MIGRATION_INDEX, $this->latestMigrationIndex);
+        $latestMigrationIndex = Migration::getCurrentIndex();
+        self::assertGreaterThanOrEqual(self::MIGRATION_INDEX, $latestMigrationIndex);
         JournalTriggerInstaller::apply();
-        self::assertSame($this->latestMigrationIndex - self::BEFORE_RETIREMENT, Migration::migrateDown(self::BEFORE_RETIREMENT));
+        self::assertSame($latestMigrationIndex - self::BEFORE_RETIREMENT, Migration::migrateDown(self::BEFORE_RETIREMENT));
         Schema::reset();
         $this->assertEmptyLegacyStructure();
         $this->assertNullableLegacySettings();
@@ -105,7 +71,6 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
         }
         Database::sql('INSERT INTO `hilos_moderation_rule` (`kind`, `rule`) VALUES (?, ?)',
             [ChatModerationKindKey::MESSAGE_PICTURE, 'Administrator rule survives retirement']);
-        $this->ruleId = Database::lastInsertId();
 
         $rules = Database::sql('SELECT * FROM `hilos_moderation_rule` ORDER BY `id`')->rows();
         self::assertGreaterThanOrEqual(7, count($rules), 'The six framework seed rules and an administrator rule are populated');
@@ -137,12 +102,12 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
         self::assertSame($rules, Database::sql('SELECT * FROM `hilos_moderation_rule` ORDER BY `id`')->rows());
         self::assertSame($settings, self::preservedSettingRows());
         $this->assertHistoryPreserved($history);
-        self::assertSame($this->latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($this->latestMigrationIndex));
-        self::assertSame($this->latestMigrationIndex, Migration::getCurrentIndex());
+        self::assertSame($latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($latestMigrationIndex));
+        self::assertSame($latestMigrationIndex, Migration::getCurrentIndex());
         $this->assertHistoryPreserved($milliseconds);
         JournalTriggerInstaller::apply();
 
-        self::assertSame($this->latestMigrationIndex - self::BEFORE_RETIREMENT, Migration::migrateDown(self::BEFORE_RETIREMENT));
+        self::assertSame($latestMigrationIndex - self::BEFORE_RETIREMENT, Migration::migrateDown(self::BEFORE_RETIREMENT));
         $this->assertEmptyLegacyStructure();
         $this->assertNullableLegacySettings();
         self::assertSame([], self::legacyTriggerNames());
@@ -151,51 +116,13 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
         self::assertSame($rules, Database::sql('SELECT * FROM `hilos_moderation_rule` ORDER BY `id`')->rows());
         self::assertSame($settings, self::preservedSettingRows());
         $this->assertHistoryPreserved(self::convertedJournalHistory($history, milliseconds: false));
-        self::assertSame($this->latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($this->latestMigrationIndex));
-        self::assertSame($this->latestMigrationIndex, Migration::getCurrentIndex());
+        self::assertSame($latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($latestMigrationIndex));
+        self::assertSame($latestMigrationIndex, Migration::getCurrentIndex());
         $this->assertHistoryPreserved($milliseconds);
         JournalTriggerInstaller::apply();
     }
 
     /** Restores the migration level, fixture data, journal and exact trigger catalog even after a failed assertion. */
-    protected function tearDown(): void
-    {
-        try {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Database::setJournalReceiptId(null);
-            if ($this->latestMigrationIndex !== null) {
-                Migration::migrateUp($this->latestMigrationIndex);
-            }
-            foreach (self::triggerCatalog() as $trigger) {
-                Database::sql('DROP TRIGGER `' . $trigger['TRIGGER_NAME'] . '`');
-            }
-            Database::sqlRun('DELETE FROM `hilos_moderation_rule` WHERE `id` = ?', [$this->ruleId]);
-            foreach (self::PRESERVED_SETTINGS as $key => $_value) {
-                $original = array_column($this->originalSettings, null, 'key')[$key] ?? null;
-                if ($original === null) {
-                    Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
-                } else {
-                    Database::sqlRun('UPDATE `hilos_setting` SET `type` = ?, `value` = ? WHERE `key` = ?',
-                        [$original['type'], $original['value'], $key]);
-                }
-            }
-            $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-            foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-                Database::sqlRun("DELETE FROM {$journal}.`{$table}` WHERE `id` > ?", [$this->journalBaseline[$table]]);
-            }
-            foreach ($this->originalTriggers as $trigger) {
-                Database::sql('CREATE TRIGGER `' . $trigger['TRIGGER_NAME'] . '` ' . $trigger['ACTION_TIMING']
-                    . ' ' . $trigger['EVENT_MANIPULATION'] . ' ON `' . $trigger['EVENT_OBJECT_TABLE']
-                    . '` FOR EACH ROW ' . $trigger['ACTION_STATEMENT']);
-            }
-            Schema::reset();
-            Schema::initialize();
-            Hilos::$db->forgetLoadedDataForTest();
-        } finally {
-            parent::tearDown();
-        }
-    }
-
     /** Recreates the retired trigger contract only on this migration fixture's legacy schema. */
     private function installLegacyTriggers(): void
     {
@@ -306,7 +233,7 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
     {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $history = [];
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
+        foreach (self::JOURNAL_TABLES as $table) {
             $history[$table] = Database::sql("SELECT * FROM {$journal}.`{$table}` ORDER BY `id`")->rows();
         }
         return $history;
@@ -348,12 +275,5 @@ final class ChatModerationRetirementMigrationTest extends IntegrationTestCase
         return array_column(Database::sql('SELECT TRIGGER_NAME FROM information_schema.TRIGGERS'
             . ' WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME', [self::LEGACY_TABLE])->rows(),
             'TRIGGER_NAME');
-    }
-
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        return Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME')->rows();
     }
 }

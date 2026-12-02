@@ -20,6 +20,9 @@ use Hilos\Constants\ExitCode;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Process;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Database\Context\DbContext;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
 use Hilos\Database\DTO\DbReHydrateOutcome;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
@@ -70,12 +73,15 @@ final class BackupAgentRestoreBarrierTest extends TestCase
 
     private ?ClusterContext $previousCluster = null;
 
+    private ?DbContext $previousDb = null;
+
     protected function setUp(): void
     {
         parent::setUp();
 
         $this->previousEnv = Hilos::$env;
         $this->previousCluster = Hilos::$cluster;
+        $this->previousDb = Hilos::$db;
         Hilos::$env = new EnvAccessor();
         Hilos::$cluster = new ClusterContext();
         Hilos::$sr = new SignalRouter();
@@ -96,6 +102,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         Hilos::$sr = null;
         Hilos::$env = $this->previousEnv;
         Hilos::$cluster = $this->previousCluster;
+        Hilos::$db = $this->previousDb;
 
         parent::tearDown();
     }
@@ -212,6 +219,28 @@ final class BackupAgentRestoreBarrierTest extends TestCase
 
         $this->assertContains(SignalTypeConstants::DB_REHYDRATE, $this->queuedSignalTypes());
         $this->assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
+    }
+
+    public function testALocalReadFailureIsReportedByTheRoundAfterEitherChildOutcome(): void
+    {
+        $db = $this->createStub(HilosDbContext::class);
+        $db->method('reHydrateDbBackedCollections')->willThrowException(new DatabaseException('fixture database is unavailable'));
+        Hilos::$db = $db;
+
+        foreach ([ExitCode::SUCCESS, ExitCode::ERROR] as $childExitCode) {
+            $agent = $this->admittedRestore();
+            $this->endRestoreChild($agent, $childExitCode);
+
+            $signals = $this->queuedSignalTypes();
+            $this->assertContains(SignalTypeConstants::DB_REHYDRATE, $signals);
+            $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $signals);
+            $this->assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
+
+            $problem = 'worker #2: fixture database is unavailable';
+            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(false, [$problem]));
+            $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $this->queuedSignalTypes());
+            $this->assertStringContainsString($problem, (string)$this->restoreRow()->failureReason);
+        }
     }
 
     public function testTheVerificationWindowIsNotAskedForBeforeTheBarrierAnswers(): void

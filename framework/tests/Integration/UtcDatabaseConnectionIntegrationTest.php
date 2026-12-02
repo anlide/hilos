@@ -7,13 +7,19 @@ namespace Hilos\Tests\Integration;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Bootstrap\EntrypointPrelude;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Migration;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Exception\FileDeleteException;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use mysqli;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 
 /**
@@ -50,18 +56,25 @@ final class UtcDatabaseConnectionIntegrationTest extends FrameworkIntegrationTes
 
     protected function tearDown(): void
     {
-        try {
-            parent::tearDown();
-        } finally {
-            date_default_timezone_set($this->timezoneBefore);
-        }
+        FixtureCleanup::run(
+            fn () => parent::tearDown(),
+            fn () => date_default_timezone_set($this->timezoneBefore),
+        );
+    }
+
+    /** @return array<string, array{bool}> Normal cleanup and a refused premature directory removal */
+    public static function preludeCleanupCases(): array
+    {
+        return ['ordinary cleanup' => [false], 'directory still contains the env files' => [true]];
     }
 
     /**
+     * @param bool $removeEarly Whether the fixture first attempts to remove the directory while it still contains files
      * @throws DatabaseException When a probe query fails
      * @throws EnvException When the isolated prelude cannot read its env file
      */
-    public function testPrimarySessionIsUtcWhilePhpStartsInKyiv(): void
+    #[DataProvider('preludeCleanupCases')]
+    public function testPrimarySessionIsUtcWhilePhpStartsInKyiv(bool $removeEarly): void
     {
         $this->assertNotSame('+00:00', date('P'));
         $this->assertSessionUtc();
@@ -78,46 +91,79 @@ final class UtcDatabaseConnectionIntegrationTest extends FrameworkIntegrationTes
         $migrationName = new ReflectionProperty(Migration::class, 'migrationName');
         $previousMigrationPath = $migrationPath->getValue();
         $previousMigrationName = $migrationName->getValue();
-        $replaced = false;
+        $triggerPath = new ReflectionProperty(JournalTriggerFiles::class, 'path');
+        $previousTriggerPath = $triggerPath->getValue();
+        $triggerSource = new TriggerSourceState();
+        $timezone = date_default_timezone_get();
+        $connectionId = $this->currentConnectionId();
+        $connection = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        Database::registerDatabase('prelude_primary', DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $binding = Database::getDatabase('prelude_primary');
 
-        try {
-            if (!mkdir($root) && !is_dir($root)) {
-                $this->fail("Cannot create {$root}");
-            }
-            if (!mkdir($root . '/tests') && !is_dir($root . '/tests')) {
-                $this->fail("Cannot create {$root}/tests");
-            }
-            if (file_put_contents($root . '/.env', "HILOS_PROJECT_TIME_ZONE=Europe/Kyiv\n") === false) {
-                $this->fail('Cannot write .env');
-            }
-            if (file_put_contents($root . '/tests/.env', "APP_ENV=test\n") === false) {
-                $this->fail('Cannot write tests/.env');
-            }
+        $steps = [
+            function () use ($root): void {
+                if (!mkdir($root) && !is_dir($root)) {
+                    $this->fail("Cannot create {$root}");
+                }
+                if (!mkdir($root . '/tests') && !is_dir($root . '/tests')) {
+                    $this->fail("Cannot create {$root}/tests");
+                }
+                if (file_put_contents($root . '/.env', "HILOS_PROJECT_TIME_ZONE=Europe/Kyiv\n") === false) {
+                    $this->fail('Cannot write .env');
+                }
+                if (file_put_contents($root . '/tests/.env', "APP_ENV=test\n") === false) {
+                    $this->fail('Cannot write tests/.env');
+                }
 
-            Hilos::$env = null;
-            $replaced = true;
-            EntrypointPrelude::initEnvironment(Hilos::class, $root);
+                Hilos::$env = null;
+                EntrypointPrelude::initEnvironment(Hilos::class, $root);
 
-            $this->assertSame(TimeConstants::UTC_TIME_ZONE, date_default_timezone_get());
-            $this->assertSame('+00:00', date('P'));
-            $second = time();
-            $this->assertContains(date('Y-m-d H:i:s'), [
-                gmdate('Y-m-d H:i:s', $second - 1),
-                gmdate('Y-m-d H:i:s', $second),
-                gmdate('Y-m-d H:i:s', $second + 1),
-            ]);
-        } finally {
-            if ($replaced) {
+                $this->assertSame(TimeConstants::UTC_TIME_ZONE, date_default_timezone_get());
+                $this->assertSame('+00:00', date('P'));
+                $second = time();
+                $this->assertContains(date('Y-m-d H:i:s'), [
+                    gmdate('Y-m-d H:i:s', $second - 1),
+                    gmdate('Y-m-d H:i:s', $second),
+                    gmdate('Y-m-d H:i:s', $second + 1),
+                ]);
+            },
+            static function () use ($removeEarly, $root): void {
+                if ($removeEarly) {
+                    FsPath::removeDirectory($root);
+                }
+            },
+            static function () use ($previousEnv, $previousLlm, $previousCluster, $previousAppClass): void {
                 Hilos::$env = $previousEnv;
                 Hilos::$llm = $previousLlm;
                 Hilos::$cluster = $previousCluster;
                 new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previousAppClass);
-                $migrationPath->setValue(null, $previousMigrationPath);
-                $migrationName->setValue(null, $previousMigrationName);
+            },
+            static fn () => $migrationPath->setValue(null, $previousMigrationPath),
+            static fn () => $migrationName->setValue(null, $previousMigrationName),
+            static fn () => date_default_timezone_set($timezone),
+            $triggerSource->restore(...),
+            static fn () => FixtureCleanup::removeTree($root),
+        ];
+        $cleanupFailed = false;
+        try {
+            FixtureCleanup::run(...$steps);
+        } catch (FileDeleteException $failure) {
+            if (!$removeEarly || $failure->getMessage() !== "Cannot remove directory: {$root}") {
+                throw $failure;
             }
-            $this->removePreludeRoot($root);
+            $cleanupFailed = true;
         }
 
+        $this->assertSame($removeEarly, $cleanupFailed);
+        $this->assertDirectoryDoesNotExist($root);
+        $this->assertSame($timezone, date_default_timezone_get());
+        $this->assertSame($previousEnv, Hilos::$env);
+        $this->assertSame($previousMigrationPath, $migrationPath->getValue());
+        $this->assertSame($previousMigrationName, $migrationName->getValue());
+        $this->assertSame($previousTriggerPath, $triggerPath->getValue());
+        $this->assertSame($binding, Database::getDatabase('prelude_primary'));
+        $this->assertSame($connectionId, $this->currentConnectionId());
+        $this->assertSame($connection, Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX));
         $this->assertSessionUtc();
         $this->assertSame($globalZone, $this->globalZone());
         $this->assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
@@ -272,22 +318,5 @@ final class UtcDatabaseConnectionIntegrationTest extends FrameworkIntegrationTes
         );
         $killer->query('KILL ' . $connectionId);
         $killer->close();
-    }
-
-    private function removePreludeRoot(string $root): void
-    {
-        $testEnv = $root . '/tests/.env';
-        if (is_file($testEnv)) {
-            unlink($testEnv);
-        }
-        if (is_dir($root . '/tests')) {
-            rmdir($root . '/tests');
-        }
-        if (is_file($root . '/.env')) {
-            unlink($root . '/.env');
-        }
-        if (is_dir($root)) {
-            rmdir($root);
-        }
     }
 }

@@ -10,6 +10,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Bootstrap\EntrypointPrelude;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
@@ -24,6 +25,7 @@ use Hilos\Fs\Exception\LfsPointerException;
 use Hilos\Fs\FsException;
 use Hilos\Hilos;
 use Hilos\LLM\Routing\LlmRouter;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -56,6 +58,8 @@ final class EntrypointPreludeTest extends TestCase
 
     private string $previousMigrationName;
 
+    private ?TriggerSourceState $triggerSource = null;
+
     private string $previousTimezone;
 
     private string|false $previousTz;
@@ -77,6 +81,7 @@ final class EntrypointPreludeTest extends TestCase
         $migrationName = new ReflectionProperty(Migration::class, 'migrationName');
         $this->previousMigrationPath = $migrationPath->getValue();
         $this->previousMigrationName = $migrationName->getValue();
+        $this->triggerSource = new TriggerSourceState();
         $this->previousTimezone = date_default_timezone_get();
         $this->previousTz = getenv('TZ');
         $this->previousZone = getenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
@@ -124,8 +129,12 @@ final class EntrypointPreludeTest extends TestCase
             putenv(EnvConstants::HILOS_SERVER_TEXT_TIME_ZONE_MODE->name
                 . ($this->previousMode === false ? '' : '=' . $this->previousMode));
         }
-        $this->removeRoot();
-        parent::tearDown();
+        try {
+            $this->removeRoot();
+        } finally {
+            $this->triggerSource?->restore();
+            parent::tearDown();
+        }
     }
 
     public function testInitEnvironmentSetsUtcWithoutJudgingTheProjectZone(): void
@@ -135,6 +144,7 @@ final class EntrypointPreludeTest extends TestCase
         EntrypointPrelude::initEnvironment(EntrypointPreludeTestHilos::class, $this->root());
 
         $this->assertClockIsUtc();
+        $this->assertSame($this->root() . '/backend/Database/Migration/Triggers', JournalTriggerFiles::path());
         $this->assertSame(
             'Europe/Warsaw',
             Hilos::$env[EnvConstants::HILOS_PROJECT_TIME_ZONE]->string(),

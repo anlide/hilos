@@ -10,8 +10,8 @@ use Hilos\Core\Bootstrap\EntrypointPrelude;
 use Hilos\Core\CLI\Commands\CommandExecution;
 use Hilos\Core\CLI\Commands\CommandExecutionSite;
 use Hilos\Core\CLI\Commands\DatabaseFreeCommand;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Database;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Seed;
 use Hilos\Hilos;
 use Hilos\Log\LogWriteLevelApplier;
@@ -79,9 +79,6 @@ final class CliApplication
 
             LogWriteLevelApplier::applyFromEnv();
 
-            // The schema track is named by the prelude; this entrypoint configures the files
-            // written by the trigger generator and applied by the seed command.
-            JournalTriggerFiles::setPath($bootstrapDir . '/../Database/Migration/Triggers');
             Seed::setSeedPath($bootstrapDir . '/../Database/Migration/Seed');
 
             $cliManager = new $cliManagerClass($argv);
@@ -91,13 +88,17 @@ final class CliApplication
                 exit($answered);
             }
 
-            $refusal = self::refuseOfflineWriteBesideALiveDaemon($cliManager->execution($command), $command);
+            $execution = $cliManager->execution($command);
+            $refusal = self::refuseOfflineWriteBesideALiveDaemon($execution, $command);
             if ($refusal !== null) {
                 exit($refusal);
             }
 
             if ($cliManager->requiresDatabase($command)) {
                 $databaseInit();
+                if ($execution?->site === CommandExecutionSite::CLI_OFFLINE_WRITE) {
+                    CustomTriggerWriteColumnSource::allowOfflinePreparation();
+                }
 
                 // Only here: a command that never opens the database has no setting to read, and
                 // it lives for one command anyway, with a person watching its output.

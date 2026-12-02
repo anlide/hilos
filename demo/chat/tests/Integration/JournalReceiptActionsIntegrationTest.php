@@ -6,6 +6,7 @@ namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\LogicException;
@@ -67,7 +68,9 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
     /** @var list<array<string, mixed>> Trigger definitions present before this case */
     private array $originalTriggers = [];
 
-    private bool $triggersInstalled = false;
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $installationStarted = false;
 
     private bool $grantHeld = false;
 
@@ -88,6 +91,7 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         $this->previousRouter = Hilos::$sr;
         $this->routerReplaced = true;
         Hilos::$sr = new SignalRouter();
@@ -99,51 +103,49 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = $this->journalDatabase();
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int)Database::field('id');
         }
+        $this->installationStarted = true;
         JournalTriggerInstaller::apply();
-        $this->triggersInstalled = true;
-        OwnershipDeclaration::claimDb(JournalReceiptScope::class, self::OWNER_ID);
         $this->grantHeld = true;
+        OwnershipDeclaration::claimDb(JournalReceiptScope::class, self::OWNER_ID);
     }
 
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        if ($this->grantHeld) {
-            TruthSourceRegistry::unregisterAgent(self::OWNER_ID);
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent(self::OWNER_ID));
-        }
-        if ($this->reactionsSaved) {
-            new ReflectionProperty(SourceChangeBus::class, 'reactions')->setValue(null, $this->previousReactions);
-        }
-        if ($this->routerReplaced) {
-            Hilos::$sr = $this->previousRouter;
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        if ($this->triggersInstalled) {
-            foreach (self::triggerCatalog() as $row) {
-                Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-            }
-            $database = $this->journalDatabase();
-            foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-                Database::sqlRun(
-                    "DELETE FROM {$database}.`{$table}` WHERE `id` > ?",
-                    [$this->baseline[$table]],
-                );
-            }
-            foreach ($this->originalTriggers as $row) {
-                Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                    . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                    . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-            }
-        }
-        parent::tearDown();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if ($this->grantHeld) {
+                    self::releaseFixtureClaims(self::OWNER_ID);
+                }
+            },
+            function (): void {
+                if ($this->reactionsSaved) {
+                    new ReflectionProperty(SourceChangeBus::class, 'reactions')->setValue(null, $this->previousReactions);
+                }
+            },
+            function (): void {
+                if ($this->routerReplaced) {
+                    Hilos::$sr = $this->previousRouter;
+                }
+            },
+            function (): void {
+                if ($this->installationStarted) {
+                    TriggerFixtureState::cleanUpJournal(
+                        $this->baseline,
+                        static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']),
+                    );
+                }
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->installationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+        );
     }
 
     /** The real row connection performs no SELECT, including on the null-to-writer transition. */
@@ -759,19 +761,8 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
         $killer->close();
     }
 
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql(
-            'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME',
-        );
 
-        return Database::rows();
-    }
-}
-
-/** Records local receipt announcements and nothing else. */
+}/** Records local receipt announcements and nothing else. */
 final class JournalReceiptActionObserver implements SourceChangeSubscriberInterface
 {
     /** @var list<SourceChange> Receipt mutations, in announcement order */

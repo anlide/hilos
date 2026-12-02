@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
@@ -11,9 +12,15 @@ use Hilos\Core\Agent\Exception\AgentCreationFailedException;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumns;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\DTO\DbReHydrateOutcome;
 use Hilos\Hilos;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
@@ -23,7 +30,9 @@ use Hilos\Socket\Worker\DTO\WorkerDbReReadMessageDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RuntimeException;
 
 /**
@@ -53,6 +62,8 @@ final class WorkerManagerDbReHydrateAckTest extends TestCase
     /** @var ?DbContext Database context to restore after the test */
     private ?DbContext $previousDb = null;
 
+    private ?TriggerSourceState $triggerSource = null;
+
     /** Temporary main log file the undelivered-verdict case reads its line back from */
     private string $logFile = '';
 
@@ -61,22 +72,26 @@ final class WorkerManagerDbReHydrateAckTest extends TestCase
         parent::setUp();
 
         $this->previousDb = Hilos::$db;
+        $this->triggerSource = new TriggerSourceState();
         $this->logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-db-rehydrate-ack');
         Logger::setLogFile($this->logFile);
     }
 
     protected function tearDown(): void
     {
-        Logger::resetLogFile();
-        if (is_file($this->logFile)) {
-            unlink($this->logFile);
+        try {
+            Logger::resetLogFile();
+            if (is_file($this->logFile)) {
+                unlink($this->logFile);
+            }
+        } finally {
+            Hilos::$db = $this->previousDb;
+            Hilos::$sr = null;
+            Hilos::$ac = null;
+            $this->triggerSource?->restore();
+
+            parent::tearDown();
         }
-
-        Hilos::$db = $this->previousDb;
-        Hilos::$sr = null;
-        Hilos::$ac = null;
-
-        parent::tearDown();
     }
 
     public function testAWorkerThatReReadItsCollectionsAnswersThatItDid(): void
@@ -164,6 +179,72 @@ final class WorkerManagerDbReHydrateAckTest extends TestCase
         );
     }
 
+    public function testTheWorkerReplacesItsSnapshotOnlyOnAConfirmedDatabaseReplacement(): void
+    {
+        $previousConfiguration = [];
+        foreach (['configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql', 'closedByHand', 'transactionIndex'] as $name) {
+            $property = new ReflectionProperty(Database::class, $name);
+            $previousConfiguration[] = [$property, $property->getValue()];
+        }
+        $directory = sys_get_temp_dir() . '/hilos-rehydrate-triggers-' . getmypid();
+        mkdir($directory);
+        $source = $directory . '/retired_invoice_total.sql';
+        try {
+            Database::configure(database: 'replacement_fixture');
+            JournalTriggerFiles::setPath($directory);
+            $primary = Database::getDatabase(DatabaseNames::PRIMARY);
+            $identity = $primary->getIdentity();
+            CustomTriggerWriteColumnSource::verifyAndPublish();
+            $oldSnapshot = CustomTriggerWriteColumnSource::forWrite($primary);
+            self::assertInstanceOf(CustomTriggerWriteColumns::class, $oldSnapshot);
+
+            $db = $this->createMock(HilosDbContext::class);
+            $db->expects($this->exactly(3))->method('reHydrateDbBackedCollections');
+            Hilos::$db = $db;
+
+            file_put_contents($source, "-- valid from migration #1\nDROP TRIGGER IF EXISTS `retired_invoice_total`;\n");
+            $manager = new WorkerManagerDbReHydrateAckTestManager();
+            $manager->handleDaemonMessage(new WorkerDbReReadMessageDTO());
+            self::assertSame($oldSnapshot, CustomTriggerWriteColumnSource::forWrite($primary));
+
+            $manager->handleDaemonMessage(new WorkerDbReHydrateMessageDTO('backup', self::ROUND));
+            $answer = $manager->singleAnswer();
+            self::assertFalse($answer->ok);
+            self::assertSame('Custom trigger files need the change log: retired_invoice_total.sql', $answer->error);
+            try {
+                CustomTriggerWriteColumnSource::forWrite($primary);
+                self::fail('The snapshot of the replaced database is unavailable after verification fails');
+            } catch (WriteNotAllowedException $failure) {
+                self::assertStringContainsString('installed triggers have not been verified', $failure->getMessage());
+            }
+
+            unlink($source);
+            $manager = new WorkerManagerDbReHydrateAckTestManager(static function (WorkerDbReHydratedDTO $answer) use (
+                $primary,
+                $oldSnapshot,
+            ): void {
+                self::assertTrue($answer->ok);
+                $snapshot = CustomTriggerWriteColumnSource::forWrite($primary);
+                self::assertInstanceOf(CustomTriggerWriteColumns::class, $snapshot);
+                self::assertNotSame($oldSnapshot, $snapshot);
+            });
+            $manager->handleDaemonMessage(new WorkerDbReHydrateMessageDTO('backup', self::ROUND + 1));
+            self::assertSame(self::ROUND + 1, $manager->singleAnswer()->round);
+            self::assertSame($identity, $primary->getIdentity());
+        } finally {
+            try {
+                if (is_file($source)) {
+                    unlink($source);
+                }
+                rmdir($directory);
+            } finally {
+                foreach ($previousConfiguration as [$property, $value]) {
+                    $property->setValue(null, $value);
+                }
+            }
+        }
+    }
+
     public function testTheVerdictReachesTheAgentThatAnnouncedTheSwap(): void
     {
         $manager = new WorkerManagerDbReHydrateAckTestManager();
@@ -242,11 +323,12 @@ final class WorkerManagerDbReHydrateAckTestManager extends WorkerManager
     /** Everything this worker handed to the daemon */
     private readonly WorkerManagerDbReHydrateAckTestDaemonClient $recorder;
 
-    public function __construct()
+    /** @param (Closure(WorkerDbReHydratedDTO): void)|null $onAnswer Observation made as the acknowledgement is sent */
+    public function __construct(?Closure $onAnswer = null)
     {
         parent::__construct(1);
 
-        $this->recorder = new WorkerManagerDbReHydrateAckTestDaemonClient();
+        $this->recorder = new WorkerManagerDbReHydrateAckTestDaemonClient($onAnswer);
         $this->daemonClient = $this->recorder;
     }
 
@@ -335,7 +417,8 @@ final class WorkerManagerDbReHydrateAckTestDaemonClient extends WorkerDaemonClie
     /** @var list<WorkerDTO|array<string, mixed>> Everything the worker handed to the daemon */
     public array $sent = [];
 
-    public function __construct()
+    /** @param (Closure(WorkerDbReHydratedDTO): void)|null $onAnswer Observation made as the acknowledgement is sent */
+    public function __construct(private readonly ?Closure $onAnswer)
     {
     }
 
@@ -350,6 +433,9 @@ final class WorkerManagerDbReHydrateAckTestDaemonClient extends WorkerDaemonClie
     public function send(WorkerDTO|array $data): void
     {
         $this->sent[] = $data;
+        if ($data instanceof WorkerDbReHydratedDTO && $this->onAnswer !== null) {
+            ($this->onAnswer)($data);
+        }
     }
 }
 

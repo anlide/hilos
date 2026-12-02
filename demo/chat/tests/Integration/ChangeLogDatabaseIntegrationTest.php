@@ -6,6 +6,9 @@ namespace Demo\Chat\Tests\Integration;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\Exception\BackupException;
@@ -191,16 +194,35 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
     /** A matching primary decoy cannot hide type, nullability or missing-column drift in the journal. */
     public function testJournalSchemaMismatchRefusesAndFixtureIsRestored(): void
     {
+        $pair = new ChatDatabasePair();
+        TriggerFixtureState::cleanUp(
+            function () use ($pair): void {
+                $pair->open($this->rootPassword());
+                $pair->migrateProject();
+                $this->assertJournalSchemaMismatch();
+            },
+            $pair->close(...),
+            $pair->close(...),
+        );
+    }
+
+    /** The matching decoy stays present during each audit of the disposable journal schema. */
+    private function assertJournalSchemaMismatch(): void
+    {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $original = Database::sql("SHOW CREATE TABLE {$journal}.`hilos_change_log_receipt`")->field('Create Table');
         Database::sql("CREATE TABLE `hilos_change_log_receipt` LIKE {$journal}.`hilos_change_log_receipt`");
-        try {
-            foreach ([
-                "MODIFY `open_handovers` VARCHAR(20) NOT NULL DEFAULT '0'",
-                'MODIFY `open_handovers` INT NULL DEFAULT 0',
-                'CHANGE `open_handovers` `fixture_handovers` INT NOT NULL DEFAULT 0',
-            ] as $alter) {
-                Database::sql("ALTER TABLE {$journal}.`hilos_change_log_receipt` {$alter}");
-                try {
+        foreach ([
+            "MODIFY `open_handovers` VARCHAR(20) NOT NULL DEFAULT '0'",
+            'MODIFY `open_handovers` INT NULL DEFAULT 0',
+            'CHANGE `open_handovers` `fixture_handovers` INT NOT NULL DEFAULT 0',
+        ] as $alter) {
+            Database::sql("ALTER TABLE {$journal}.`hilos_change_log_receipt` {$alter}");
+            $restore = str_starts_with($alter, 'CHANGE')
+                ? 'CHANGE `fixture_handovers` `open_handovers` INT NOT NULL DEFAULT 0'
+                : 'MODIFY `open_handovers` INT NOT NULL DEFAULT 0';
+            TriggerFixtureState::cleanUp(
+                function () use ($alter): void {
                     Schema::reset(ChangeLogDatabase::CONNECTION_INDEX);
                     $mismatches = EntitySchemaAudit::audit([ChangeLogReceipt::class], ChangeLogDatabase::CONNECTION_INDEX);
                     $this->assertNotEmpty($mismatches, $alter);
@@ -215,19 +237,14 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
                         $this->assertStringContainsString('schema connection 1, table hilos_change_log_receipt', $refusal->getMessage());
                         $this->assertStringContainsString('open_handovers', $refusal->getMessage());
                     }
-                } finally {
-                    $restore = str_starts_with($alter, 'CHANGE')
-                        ? 'CHANGE `fixture_handovers` `open_handovers` INT NOT NULL DEFAULT 0'
-                        : 'MODIFY `open_handovers` INT NOT NULL DEFAULT 0';
-                    Database::sql("ALTER TABLE {$journal}.`hilos_change_log_receipt` {$restore}");
-                    Schema::reset(ChangeLogDatabase::CONNECTION_INDEX);
-                }
-                $this->assertSame([], EntitySchemaAudit::audit([ChangeLogReceipt::class], ChangeLogDatabase::CONNECTION_INDEX));
-            }
-        } finally {
-            Database::sql('DROP TABLE `hilos_change_log_receipt`');
-            Schema::reset(ChangeLogDatabase::CONNECTION_INDEX);
+                },
+                static fn () => Database::sql("ALTER TABLE {$journal}.`hilos_change_log_receipt` {$restore}"),
+                static fn () => Schema::reset(ChangeLogDatabase::CONNECTION_INDEX),
+            );
+            $this->assertSame($original, Database::sql("SHOW CREATE TABLE {$journal}.`hilos_change_log_receipt`")->field('Create Table'));
+            $this->assertSame([], EntitySchemaAudit::audit([ChangeLogReceipt::class], ChangeLogDatabase::CONNECTION_INDEX));
         }
+        Database::sql('DROP TABLE `hilos_change_log_receipt`');
         EntityDatabaseStartupGuard::assertMountedSchemasMatch();
     }
 
@@ -240,8 +257,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
     {
         $config = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
         $missing = ChangeLogDatabase::name('hilos-chat-missing-provision');
-        Database::close(ChangeLogDatabase::CONNECTION_INDEX);
-        try {
+        DatabaseFixtureScope::run(function () use ($config, $missing): void {
             Database::configure(
                 ChangeLogDatabase::CONNECTION_INDEX,
                 $config->host,
@@ -257,18 +273,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             } catch (DatabaseConnectionException $refusal) {
                 $this->assertStringContainsString($missing, $refusal->getMessage());
             }
-        } finally {
-            Database::configure(
-                ChangeLogDatabase::CONNECTION_INDEX,
-                $config->host,
-                $config->user,
-                $config->password,
-                $config->database,
-                $config->port,
-                $config->charset,
-            );
-            Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
-        }
+        }, ChangeLogDatabase::CONNECTION_INDEX);
     }
 
     /**

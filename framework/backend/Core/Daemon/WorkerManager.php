@@ -24,6 +24,7 @@ use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -1960,17 +1961,22 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * database was replaced whether or not the re-read succeeds (HIL-910); the barrier then admits
      * verifiers only once every collector of the node has let go of the old ids.
      *
+     * The trigger snapshot is discarded before the collection re-read. Both the re-read and
+     * confirmation of the replacement's trigger catalog must succeed before the positive answer.
+     *
      * @param WorkerDbReHydrateMessageDTO $dto Announcement carrying the round to answer under
      */
     private function handleDbReHydrateMessage(WorkerDbReHydrateMessageDTO $dto): void
     {
+        CustomTriggerWriteColumnSource::invalidate();
         Hilos::$ac?->forgetReplacedDatabase();
 
         try {
             DbSyncApplicator::applyReHydrate();
+            CustomTriggerWriteColumnSource::verifyAndPublish();
             $this->sendToDaemon(new WorkerDbReHydratedDTO(round: $dto->round, ok: true));
-        } catch (DatabaseException | LogicException $e) {
-            Logger::error('handleDbReHydrateMessage - could not re-read the database: ' . $e->getMessage());
+        } catch (HilosException | LogicException $e) {
+            Logger::error('handleDbReHydrateMessage - could not confirm the database replacement: ' . $e->getMessage());
             $this->sendToDaemon(
                 new WorkerDbReHydratedDTO(round: $dto->round, ok: false, error: $e->getMessage()),
             );
@@ -1980,8 +1986,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /**
      * Stops trusting the database rows this worker holds, after its node linked to a peer.
      *
-     * The same re-read as {@see handleDbReHydrateMessage()} and deliberately without its two
-     * companions (HIL-670). Nothing is answered, because nothing is waiting: the database was
+     * Shares the collection re-read with {@see handleDbReHydrateMessage()} (HIL-670).
+     * Nothing is answered, because nothing is waiting: the database was
      * not replaced, no freeze is being held open, and there is no barrier to close. And the
      * failure is only logged for the same reason it is there — a worker that dies because one
      * query failed costs its node the agents and connections it was holding, while the rows it

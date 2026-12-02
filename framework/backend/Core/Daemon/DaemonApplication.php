@@ -12,6 +12,7 @@ use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\Bootstrap\EntrypointPrelude;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\DatabaseGuaranteeStartupGuard;
 use Hilos\Database\Schema\EntityDatabaseStartupGuard;
 use Hilos\Database\Schema\FrameworkExtensionGuard;
@@ -74,6 +75,8 @@ final class DaemonApplication
     ): void {
         try {
             EntrypointPrelude::run($hilosClass, $projectRoot, $persistenceInit);
+            CustomTriggerWriteColumnSource::verifyAndPublish();
+
             // Every process of a project with analytics collects, the master included until HIL-1156;
             // the framework starts the collector so the project's bootstrap has nothing to forget.
             if ($hilosClass::hasFeature(HilosFeature::ANALYTICS)) {

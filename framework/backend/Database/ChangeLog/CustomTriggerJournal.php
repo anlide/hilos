@@ -6,8 +6,10 @@ namespace Hilos\Database\ChangeLog;
 
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
+use Hilos\Database\Schema\SetTree;
 
 /** Places the columns custom triggers write and refuses a write the change log would not see. */
 final class CustomTriggerJournal
@@ -16,11 +18,12 @@ final class CustomTriggerJournal
      * @param list<CustomTriggerFile> $files Custom trigger files in filename order
      * @param array<string, array<string, JournalColumnPlacement>> $placements Entity placements by journaled live table
      * @param array<string, true> $liveTables Primary-schema base tables
+     * @param array<string, class-string<Entity>> $entities Mounted Entities by journaled live table
      * @return array<string, array<string, JournalColumnPlacement>> The placements with every column a custom trigger writes in TRIG
      * @throws DatabaseException When a custom trigger writes outside the change log, naming every problem at once
      * @throws InvalidArgumentException When a custom trigger placement cannot carry its storage mode
      */
-    public static function place(array $files, array $placements, array $liveTables): array
+    public static function place(array $files, array $placements, array $liveTables, array $entities): array
     {
         $problems = [];
         foreach ($files as $file) {
@@ -36,6 +39,8 @@ final class CustomTriggerJournal
                     continue;
                 }
 
+                $setColumn = SetTree::setColumnOf($entities[$table]);
+                $shortPathColumn = SetTree::shortPathOf($entities[$table]);
                 foreach ($columns as $column) {
                     $target = "{$filename}: writes {$table}.{$column}";
                     $placement = $placements[$table][$column] ?? null;
@@ -48,6 +53,12 @@ final class CustomTriggerJournal
                         case JournalColumnMode::VALUE:
                         case JournalColumnMode::PERSONAL:
                         case JournalColumnMode::BINARY:
+                            if ($column === $setColumn || $column === $shortPathColumn) {
+                                $declaration = $column === $setColumn ? Entity::META_SET_VIA : Entity::META_SET_SHORT_PATH;
+                                $problems[] = "{$target}, which {$declaration} uses for row ownership; "
+                                    . 'a custom trigger cannot write a row ownership column';
+                                break;
+                            }
                             $placements[$table][$column] = new JournalColumnPlacement(JournalColumnMode::TRIG, storedAs: $placement->mode);
                             break;
                         case JournalColumnMode::TRIG:

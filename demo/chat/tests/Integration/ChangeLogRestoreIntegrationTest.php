@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
 use Hilos\Backup\Anonymization\AnonymizationStartupGuard;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
@@ -23,6 +26,7 @@ use Hilos\Backup\RestorePhase;
 use Hilos\Constants\AppEnv;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
@@ -39,8 +43,10 @@ use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Closure;
+use Error;
 use JsonException;
 use mysqli;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 
@@ -101,11 +107,20 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
 
     private ?BackupMetadata $baseline = null;
 
-    /** @var array<string, array<string, mixed>> Primary trigger definitions before the case */
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    /** @var list<array<string, mixed>> Primary trigger definitions before the case */
     private array $originalTriggers = [];
 
     /** @var array<int, array<string, list<array<string, mixed>>>> Original rows in both databases */
     private array $originalContents = [];
+
+    /** @var array<int, array<string, string>> Original table definitions in both physical schemas */
+    private array $originalDefinitions = [];
+
+    private ?DatabaseConnectionConfig $ordinaryJournal = null;
+
+    private ?ChatDatabasePair $historicalPair = null;
 
     /**
      * Test-local DBA leases; neither database accounts nor these handles are application DB/RT rows.
@@ -114,7 +129,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      *     indices: list<int>, currentIndex: int, configs: array<int, DatabaseConnectionConfig>,
      *     connected: array<int, bool>, sessions: array<int, array<string, mixed>>,
      *     control: ?mysqli, account: ?string,
-     *     prior: ?array{privileges: list<string>, clauses: list<string>}, added: list<string>, refresh: bool
+     *     prior: ?array{privileges: list<string>, clauses: list<string>}, added: list<string>, refresh: bool,
+     *     rootPassword: string, grantsRestored: bool, restoredSlots: array<int, true>
      * }>
      */
     private array $visibilityLeases = [];
@@ -127,6 +143,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      */
     public function testFullRestoreAnonymizesBeforeInstallingTriggers(): void
     {
+        $this->prepareStandBaseline();
         $this->assertInstalledTriggersMatchFiles();
         $previousTriggerPath = JournalTriggerFiles::path();
         $triggerPath = $this->storeRoot . '/triggers';
@@ -238,17 +255,46 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 . " JOIN {$journal}.`hilos_change_log_table` t ON t.`id` = l.`table_id`"
                 . ' WHERE l.`record_key` = JSON_ARRAY(?) ORDER BY l.`id` DESC LIMIT 1', [$userId]);
             $this->assertSame(['mutation_type' => 'update', 'name' => 'hilos_user'], Database::row());
+        } catch (Throwable $failure) {
+            throw $failure;
         } finally {
             JournalTriggerFiles::setPath($previousTriggerPath);
-            $this->removeTree($triggerPath);
+            try {
+                FixtureCleanup::removeTree($triggerPath);
+            } catch (Throwable $cleanupFailure) {
+                if (!isset($failure)) {
+                    throw $cleanupFailure;
+                }
+            }
         }
     }
 
     /** A production archive predating retirement passes preflight and migrates before anonymization. */
     public function testFullProductionRestoreRetiresHistoricalModerationTable(): void
     {
-        $this->assertOrdinaryVisibilityBoundary();
-        $this->acquireVisibility();
+        $this->assertOrdinaryVisibilityBoundary(onProbe: true);
+        $pair = $this->historicalPair = new ChatDatabasePair();
+        TriggerFixtureState::cleanUp(
+            function () use ($pair): void {
+                $pair->open($this->rootPassword(), applicationUser: true);
+                $pair->migrateProject();
+                JournalTriggerInstaller::apply();
+                $this->assertOrdinaryVisibilityBoundary();
+                $lease = $this->acquireVisibility();
+                TriggerFixtureState::cleanUp(
+                    $this->restoreHistoricalArchive(...),
+                    fn () => $this->releaseVisibility($lease),
+                );
+            },
+            $this->releaseVisibilityLeases(...),
+            $this->closeHistoricalPair(...),
+            $this->closeHistoricalPair(...),
+        );
+    }
+
+    /** Rewinds, archives and restores only the disposable pair mounted by the case. */
+    private function restoreHistoricalArchive(): void
+    {
         $this->assertSame(179, Migration::getCurrentIndex());
         $this->assertSame(70, Migration::migrateDown(109));
         Schema::reset();
@@ -309,16 +355,17 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** An exception in the elevated body still returns both sessions and the ordinary grants. */
     public function testVisibilityLeaseRestoresOrdinaryBoundaryAfterFailure(): void
     {
+        $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
         Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
         $lease = $this->acquireVisibility();
         $failure = new RuntimeException('Expected failure inside the visibility lease');
         try {
-            try {
-                throw $failure;
-            } finally {
-                $this->releaseVisibility($lease);
-            }
+            TriggerFixtureState::cleanUp(
+                static fn () => throw $failure,
+                fn () => $this->releaseVisibility($lease),
+                $this->releaseVisibilityLeases(...),
+            );
         } catch (RuntimeException $caught) {
             $this->assertTrue($caught === $failure, 'Cleanup must preserve the expected body failure');
         }
@@ -330,6 +377,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** A partial acquire owns its cleanup even when it cannot return a lease to the caller. */
     public function testVisibilityLeaseCleansUpWhenAcquireFailsAfterGrant(): void
     {
+        $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
         $failure = new RuntimeException('Expected failure immediately after the visibility grant');
         try {
@@ -340,46 +388,82 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         } catch (RuntimeException $caught) {
             $this->assertTrue($caught === $failure, 'Partial acquire must preserve the expected failure');
         }
+        $this->releaseVisibilityLeases();
         $this->assertTrue($this->visibilityLeases === [], 'Partial acquire must release its control handle and lease');
+        $this->assertOrdinaryVisibilityBoundary();
+    }
+
+    /** A lost control connection cannot release the outer lease before the inner one is verified. */
+    public function testVisibilityLeaseRetriesWithAReplacementControlConnection(): void
+    {
+        $this->prepareStandBaseline();
+        $this->assertOrdinaryVisibilityBoundary();
+        $outer = $this->acquireVisibility(['SELECT']);
+        FixtureCleanup::run(
+            function () use ($outer): void {
+                $inner = $this->acquireVisibility();
+                $this->visibilityLeases[$inner]['control']->close();
+                try {
+                    $this->releaseVisibility($inner);
+                    $this->fail('The unavailable control connection must be reported');
+                } catch (Error $failure) {
+                    $this->assertStringContainsString('mysqli object is already closed', $failure->getMessage());
+                }
+                $this->assertSame([$outer, $inner], array_keys($this->visibilityLeases));
+                $this->assertFalse(Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX));
+                $this->assertFalse(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
+                $this->assertNull(new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'snapshot')->getValue());
+                $this->releaseVisibilityLeases($inner);
+                $this->assertSame([$outer], array_keys($this->visibilityLeases));
+                $this->assertVisibilityGranted($outer);
+            },
+            fn () => $this->releaseVisibilityLeases($outer),
+        );
         $this->assertOrdinaryVisibilityBoundary();
     }
 
     /** A link opened only for the lease must return to its original closed state. */
     public function testVisibilityLeaseRestoresOriginallyClosedJournalLink(): void
     {
+        $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
-        Database::close(ChangeLogDatabase::CONNECTION_INDEX);
-        try {
-            $lease = $this->acquireVisibility();
-            try {
-                $this->assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
-            } finally {
-                $this->releaseVisibility($lease);
-            }
-            $this->assertFalse(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
-        } finally {
-            Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
-        }
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                $this->ordinaryJournal = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
+                Database::close(ChangeLogDatabase::CONNECTION_INDEX);
+                $lease = $this->acquireVisibility();
+                TriggerFixtureState::cleanUp(
+                    fn () => $this->assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX)),
+                    fn () => $this->releaseVisibility($lease),
+                );
+                $this->assertFalse(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
+            },
+            $this->releaseVisibilityLeases(...),
+            $this->restoreOrdinaryJournal(...),
+        );
         $this->assertOrdinaryVisibilityBoundary();
     }
 
     /** The inner lease may revoke only its missing subset; the outer fixture returns the stand. */
     public function testVisibilityLeasePreservesPreexistingGlobalPrivilege(): void
     {
+        $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
         $outer = $this->acquireVisibility(['SELECT']);
-        try {
-            $inner = $this->acquireVisibility();
-            try {
-                $this->assertSame(['SELECT'], $this->visibilityLeases[$inner]['prior']['privileges']);
-                $this->assertSame(['EVENT', 'SHOW VIEW', 'TRIGGER'], $this->visibilityLeases[$inner]['added']);
-            } finally {
-                $this->releaseVisibility($inner);
-            }
-            $this->assertVisibilityGranted($outer);
-        } finally {
-            $this->releaseVisibility($outer);
-        }
+        TriggerFixtureState::cleanUp(
+            function () use ($outer): void {
+                $inner = $this->acquireVisibility();
+                TriggerFixtureState::cleanUp(
+                    function () use ($inner): void {
+                        $this->assertSame(['SELECT'], $this->visibilityLeases[$inner]['prior']['privileges']);
+                        $this->assertSame(['EVENT', 'SHOW VIEW', 'TRIGGER'], $this->visibilityLeases[$inner]['added']);
+                    },
+                    fn () => $this->releaseVisibility($inner),
+                );
+                $this->assertVisibilityGranted($outer);
+            },
+            fn () => $this->releaseVisibilityLeases($outer),
+        );
         $this->assertOrdinaryVisibilityBoundary();
     }
 
@@ -390,6 +474,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      */
     public function testSchemaOnlyRestoreKeepsTheJournalEmptyAndUnmigrated(): void
     {
+        $this->prepareStandBaseline();
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Schema archive person']);
         $this->assertGreaterThan(0, $this->journalCounts()['hilos_change_log']);
         $archive = new BackupCreator()->create(self::ARCHIVE_ID, BackupScope::SCHEMA_ONLY);
@@ -411,6 +496,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      */
     public function testArchiveWithoutJournalRefusesBeforeTouchingEitherDatabase(): void
     {
+        $this->prepareStandBaseline();
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Keep this person']);
         $this->publishArchiveWithoutJournal();
         $before = $this->databaseContents();
@@ -441,23 +527,26 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertSame($triggers, self::triggerCatalog());
     }
 
-    /**
-     * Capture the baseline before any fixture write or trigger installation.
-     *
-     * @throws HilosException When bootstrap, the baseline dump or trigger installation fails
-     */
+    /** Sets the source track and private archive store before either pair is used. */
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
+        $this->previousBackupDir = getenv('BACKUP_DIR');
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
-        $this->originalContents = $this->databaseContents();
-        $this->storeRoot = sys_get_temp_dir() . '/hilos-chat-change-log-restore-' . getmypid();
-        $this->previousBackupDir = getenv('BACKUP_DIR');
+        $this->storeRoot = sys_get_temp_dir() . '/hilos-chat-change-log-restore-' . bin2hex(random_bytes(6));
         putenv('BACKUP_DIR=' . $this->storeRoot);
+    }
+
+    /** Acquires the stand baseline only for cases whose body uses that pair. */
+    private function prepareStandBaseline(): void
+    {
+        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalContents = $this->databaseContents();
+        $this->originalDefinitions = $this->databaseDefinitions();
         $this->baseline = new BackupCreator()->create(self::BASELINE_ID, BackupScope::FULL);
         JournalTriggerInstaller::apply();
     }
@@ -469,44 +558,59 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      */
     protected function tearDown(): void
     {
-        try {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            if ($this->baseline !== null) {
-                new BackupRestorer()->restore($this->baseline->id, BackupScope::FULL, RestoreEnvDecision::ALLOW);
-                Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
-                Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
-                foreach (self::triggerCatalog() as $row) {
-                    Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
+        $databaseRestored = $this->baseline === null;
+        FixtureCleanup::run(
+            $this->releaseVisibilityLeases(...),
+            $this->releaseVisibilityLeases(...),
+            fn () => $this->closeHistoricalPair(final: true),
+            fn () => $this->closeHistoricalPair(final: true),
+            $this->restoreOrdinaryJournal(...),
+            function () use (&$databaseRestored): void {
+                if ($this->baseline === null || $this->visibilityLeases !== [] || $this->ordinaryJournal !== null) {
+                    return;
                 }
-                foreach ($this->originalTriggers as $row) {
-                    Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                        . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                        . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-                }
-                $this->assertSame($this->originalTriggers, self::triggerCatalog());
-                $this->assertSame($this->originalContents, $this->databaseContents(), 'Both databases must return to their original rows');
-            }
-        } finally {
-            try {
-                // Historical recovery needs the same visibility until its rows and triggers are back.
-                $failures = [];
-                foreach (array_reverse(array_keys($this->visibilityLeases)) as $lease) {
-                    try {
-                        $this->releaseVisibility($lease);
-                    } catch (Throwable $failure) {
-                        $failures[] = $failure;
-                    }
-                }
-                $this->assertVisibilityCleanupSucceeded($failures);
-            } finally {
-                try {
+                TriggerFixtureState::cleanUp(
+                    function (): void {
+                        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                        new BackupRestorer()->restore($this->baseline->id, BackupScope::FULL, RestoreEnvDecision::ALLOW);
+                    },
+                    fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers),
+                    static function (): void {
+                        Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                        Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                    },
+                    fn () => $this->assertSame($this->originalDefinitions, $this->databaseDefinitions(),
+                        'Both schemas must return to their original table definitions and partitions'),
+                    fn () => $this->assertSame($this->originalContents, $this->databaseContents(),
+                        'Both schemas must return to their original rows, including the migration history'),
+                );
+                $databaseRestored = true;
+            },
+            function () use (&$databaseRestored): void {
+                $this->triggerFixture?->restore($databaseRestored && $this->visibilityLeases === [] && $this->ordinaryJournal === null);
+            },
+            function (): void {
+                if ($this->storeRoot !== '') {
                     $this->previousBackupDir === false ? putenv('BACKUP_DIR') : putenv('BACKUP_DIR=' . $this->previousBackupDir);
-                    $this->removeTree($this->storeRoot);
-                } finally {
-                    parent::tearDown();
                 }
-            }
+            },
+            function (): void {
+                if ($this->storeRoot !== '') {
+                    FixtureCleanup::removeTree($this->storeRoot);
+                }
+            },
+            fn () => parent::tearDown(),
+        );
+    }
+
+    /** @param bool $final Whether to discard the disposable slots even with an unresolved server obligation */
+    private function closeHistoricalPair(bool $final = false): void
+    {
+        if ($this->historicalPair === null || (!$final && $this->visibilityLeases !== [])) {
+            return;
         }
+        $this->historicalPair->close($this->visibilityLeases === []);
+        $this->historicalPair = null;
     }
 
     /**
@@ -526,6 +630,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->visibilityLeases[$leaseId] = [
             'indices' => $indices, 'currentIndex' => Database::getCurrentIndex(), 'configs' => [],
             'connected' => [], 'sessions' => [], 'control' => null, 'account' => null, 'prior' => null, 'added' => [], 'refresh' => false,
+            'rootPassword' => $this->rootPassword(), 'grantsRestored' => false, 'restoredSlots' => [],
         ];
         $lease = &$this->visibilityLeases[$leaseId];
         foreach ($indices as $index) {
@@ -544,12 +649,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 $this->assertTrue($session['account'] === $primary['account'], 'Both app links must use the same actual account');
                 $this->assertTrue($this->visibilityServer($session) === $this->visibilityServer($primary), 'App links must share a server');
             }
-            $config = $lease['configs'][DatabaseConnectionDefaults::PRIMARY_INDEX];
-            $control = new mysqli($config->host, 'root', $this->rootPassword(), 'information_schema', $config->port, $config->socket);
-            $lease['control'] = $control;
-            $control->set_charset($config->charset);
-            $server = $control->query('SELECT @@hostname AS host, @@port AS port, @@server_id AS server_id')->fetch_assoc();
-            $this->assertTrue($server === $this->visibilityServer($primary), 'Control must answer on the actual app server');
+            $control = $this->openVisibilityControl($leaseId);
             $separator = strrpos($primary['account'], '@');
             $this->assertNotFalse($separator, 'CURRENT_USER must identify both the user and host');
             $lease['account'] = "'" . $control->real_escape_string(substr($primary['account'], 0, $separator))
@@ -568,108 +668,165 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $this->assertVisibilityGranted($leaseId);
             return $leaseId;
         } catch (Throwable $failure) {
-            try {
-                $this->releaseVisibility($leaseId);
-            } catch (Throwable $cleanup) {
-                throw new RuntimeException('Visibility acquire and cleanup both failed: ' . $cleanup->getMessage(), previous: $failure);
-            }
+            TriggerFixtureState::cleanUp(
+                static fn () => throw $failure,
+                fn () => $this->releaseVisibility($leaseId),
+            );
             throw $failure;
         }
     }
 
     /**
-     * Attempt every revoke, both links and control close even after an earlier cleanup failure.
-     *
-     * @param int $leaseId Lease whose missing privileges alone may be revoked
+     * @param int $leaseId Lease whose config and server identity the control session must match
+     * @return mysqli Control session on the leased server
      */
+    private function openVisibilityControl(int $leaseId): mysqli
+    {
+        $lease = &$this->visibilityLeases[$leaseId];
+        $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $config = $lease['configs'][$index];
+        $control = new mysqli($config->host, 'root', $lease['rootPassword'], 'information_schema', $config->port, $config->socket);
+        $lease['control'] = $control;
+        $control->set_charset($config->charset);
+        $server = $control->query('SELECT @@hostname AS host, @@port AS port, @@server_id AS server_id')->fetch_assoc();
+        $this->assertTrue($server === $this->visibilityServer($lease['sessions'][$index]), 'Control must answer on the actual app server');
+        return $control;
+    }
+
+    /** @param ?int $through Outermost lease owned by the caller, or null for the case teardown */
+    private function releaseVisibilityLeases(?int $through = null): void
+    {
+        $steps = [];
+        foreach (array_reverse(array_keys($this->visibilityLeases)) as $leaseId) {
+            if ($through !== null && $leaseId < $through) {
+                break;
+            }
+            $steps[] = function () use ($leaseId): void {
+                if ($leaseId === array_key_last($this->visibilityLeases)) {
+                    $this->releaseVisibility($leaseId);
+                }
+            };
+        }
+        FixtureCleanup::run(...$steps);
+    }
+
+    /** Returns the suite-owned journal link once the lease that inherited it closed has gone. */
+    private function restoreOrdinaryJournal(): void
+    {
+        if ($this->ordinaryJournal === null || $this->visibilityLeases !== []) {
+            return;
+        }
+        $index = ChangeLogDatabase::CONNECTION_INDEX;
+        $this->assertSame($this->ordinaryJournal, Database::getConnectionConfig($index));
+        try {
+            if (!Database::isConnected($index)) {
+                Database::connect($index);
+            }
+            $this->assertSame([], $this->appVisibilityGrants($index)['privileges']);
+            $this->ordinaryJournal = null;
+        } catch (Throwable $failure) {
+            FixtureCleanup::run(static fn () => throw $failure, static fn () => Database::close($index));
+        }
+    }
+
+    /** @param int $leaseId Innermost lease, retained until grants and both app slots are proven restored */
     private function releaseVisibility(int $leaseId): void
     {
-        $lease = $this->visibilityLeases[$leaseId];
-        $failures = [];
-        $attempt = static function (Closure $cleanup) use (&$failures): void {
-            try {
-                $cleanup();
-            } catch (Throwable $failure) {
-                $failures[] = $failure;
-            }
-        };
-        try {
-            foreach ($lease['added'] as $privilege) {
-                $attempt(function () use ($lease, $privilege): void {
-                    $current = $this->visibilityGrants($lease['control'], $lease['account']);
-                    if (in_array($privilege, $current['privileges'], true)) {
-                        $lease['control']->query('REVOKE ' . $privilege . ' ON *.* FROM ' . $lease['account']);
-                    }
-                });
-            }
-            $attempt(function () use ($lease): void {
-                if ($lease['prior'] !== null) {
-                    $this->assertTrue($lease['prior'] === $this->visibilityGrants($lease['control'], $lease['account']),
-                        'Release must restore every prior global, schema, authentication and role clause');
+        $lease = &$this->visibilityLeases[$leaseId];
+        $sessionsRestored = false;
+        FixtureCleanup::run(
+            function () use ($leaseId, &$lease): void {
+                if ($lease['grantsRestored'] || $lease['prior'] === null) {
+                    $lease['grantsRestored'] = true;
+                    return;
                 }
-            });
-            // Do not leave new elevated sessions alive if privilege cleanup itself failed.
-            $grantsRestored = $failures === [];
-            $attempt(fn () => $this->renewVisibilitySessions($leaseId, true, $grantsRestored));
-        } finally {
-            if ($lease['control'] !== null) {
-                $attempt(static fn () => $lease['control']->close());
-            }
-            unset($this->visibilityLeases[$leaseId]);
-        }
-        $this->assertVisibilityCleanupSucceeded($failures);
+                $control = $lease['control'] ?? $this->openVisibilityControl($leaseId);
+                $steps = [];
+                foreach ($lease['added'] as $privilege) {
+                    $steps[] = function () use ($control, &$lease, $privilege): void {
+                        $current = $this->visibilityGrants($control, $lease['account']);
+                        if (in_array($privilege, $current['privileges'], true)) {
+                            $control->query('REVOKE ' . $privilege . ' ON *.* FROM ' . $lease['account']);
+                        }
+                    };
+                }
+                $steps[] = function () use ($control, &$lease): void {
+                    $this->assertTrue($lease['prior'] === $this->visibilityGrants($control, $lease['account']),
+                        'Release must restore every prior global, schema, authentication and role clause');
+                    $lease['grantsRestored'] = true;
+                };
+                FixtureCleanup::run(...$steps);
+            },
+            function () use ($leaseId, &$lease, &$sessionsRestored): void {
+                $this->renewVisibilitySessions($leaseId, true, $lease['grantsRestored']);
+                $sessionsRestored = $lease['grantsRestored'];
+            },
+            static function () use (&$lease): void {
+                $control = $lease['control'];
+                $lease['control'] = null;
+                $control?->close();
+            },
+            function () use ($leaseId, &$sessionsRestored): void {
+                if ($sessionsRestored) {
+                    unset($this->visibilityLeases[$leaseId]);
+                } else {
+                    CustomTriggerWriteColumnSource::invalidate();
+                }
+            },
+        );
     }
 
     /**
      * @param int $leaseId Snapshot of both app connections
      * @param bool $restoring Whether to restore the original open/closed states
-     * @param bool $reopen Whether grants are safe enough to open ordinary sessions
+     * @param bool $reopen Whether the grant state is confirmed and ordinary logins are allowed
      */
     private function renewVisibilitySessions(int $leaseId, bool $restoring, bool $reopen = true): void
     {
-        $lease = $this->visibilityLeases[$leaseId];
-        $failures = [];
+        $lease = &$this->visibilityLeases[$leaseId];
+        $steps = [];
         foreach ($lease['indices'] as $index) {
-            try {
-                // A refusal before GRANT must not destroy a preexisting raw transaction.
-                $renew = !$restoring || $lease['refresh'] || !$lease['connected'][$index];
-                if ($renew) {
-                    Database::close($index);
-                }
-                $this->assertTrue($lease['configs'][$index] === Database::getConnectionConfig($index), 'Connection config must stay unchanged');
-                if ($renew && $reopen && (!$restoring || $lease['connected'][$index])) {
-                    Database::connect($index);
-                    $session = $this->visibilitySession($index);
-                    $before = $lease['sessions'][$index];
-                    $this->assertTrue($session['account'] === $before['account'], 'Renewal must retain the actual app identity');
-                    $this->assertTrue($this->visibilityServer($session) === $this->visibilityServer($before), 'Renewal must retain the server');
-                    $this->assertNotSame($before['connection_id'], $session['connection_id'], 'Renewal must replace the physical session');
-                    if (!$restoring) {
-                        $this->visibilityLeases[$leaseId]['sessions'][$index] = $session;
-                    }
-                    if ($restoring && $lease['prior'] !== null) {
-                        $this->assertTrue($lease['prior'] === $this->appVisibilityGrants($index),
-                            'Each renewed app session must return to all of its prior grants');
-                    }
-                }
-                $this->assertSame($reopen && (!$restoring || $lease['connected'][$index]), Database::isConnected($index));
-            } catch (Throwable $failure) {
-                $failures[] = $failure;
-                try {
-                    Database::close($index);
-                } catch (Throwable $closeFailure) {
-                    $failures[] = $closeFailure;
-                }
+            if ($restoring && isset($lease['restoredSlots'][$index])) {
+                continue;
             }
+            $steps[] = function () use (&$lease, $index, $restoring, $reopen): void {
+                try {
+                    // A refusal before GRANT must not destroy a preexisting raw transaction.
+                    $renew = !$restoring || $lease['refresh'] || !$lease['connected'][$index];
+                    if ($renew) {
+                        Database::close($index);
+                    }
+                    $this->assertSame($lease['configs'][$index], Database::getConnectionConfig($index));
+                    $shouldConnect = $reopen && (!$restoring || $lease['connected'][$index]);
+                    if ($renew && $shouldConnect) {
+                        Database::connect($index);
+                        $session = $this->visibilitySession($index);
+                        $before = $lease['sessions'][$index];
+                        $this->assertTrue($session['account'] === $before['account'], 'Renewal must retain the actual app identity');
+                        $this->assertTrue($this->visibilityServer($session) === $this->visibilityServer($before), 'Renewal must retain the server');
+                        $this->assertNotSame($before['connection_id'], $session['connection_id'], 'Renewal must replace the physical session');
+                        if (!$restoring) {
+                            $lease['sessions'][$index] = $session;
+                        } elseif ($lease['prior'] !== null) {
+                            $this->assertTrue($lease['prior'] === $this->appVisibilityGrants($index),
+                                'Each renewed app session must return to all of its prior grants');
+                        }
+                    }
+                    $this->assertSame($shouldConnect, Database::isConnected($index));
+                    if ($restoring && $reopen) {
+                        $lease['restoredSlots'][$index] = true;
+                    }
+                } catch (Throwable $failure) {
+                    FixtureCleanup::run(static fn () => throw $failure, static fn () => Database::close($index));
+                }
+            };
         }
-        try {
+        $steps[] = function () use (&$lease): void {
             Database::useConnection($lease['currentIndex']);
             $this->assertSame($lease['currentIndex'], Database::getCurrentIndex());
             $this->assertSame($lease['indices'], Database::getConfiguredIndices());
-        } catch (Throwable $failure) {
-            $failures[] = $failure;
-        }
-        $this->assertVisibilityCleanupSucceeded($failures);
+        };
+        FixtureCleanup::run(...$steps);
     }
 
     /** @param int $leaseId Lease whose precise privilege delta and app sessions must be visible */
@@ -686,11 +843,14 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         }
     }
 
-    /** Ordinary cases must never inherit a previous test's temporary global privileges. */
-    private function assertOrdinaryVisibilityBoundary(): void
+    /** @param bool $onProbe Whether to leave the incoming application's SQL state untouched */
+    private function assertOrdinaryVisibilityBoundary(bool $onProbe = false): void
     {
         foreach (Database::getConfiguredIndices() as $index) {
-            $grants = $this->appVisibilityGrants($index);
+            $grants = $onProbe ? ChatDatabasePair::withAppProbe(
+                Database::getConnectionConfig($index),
+                fn (mysqli $probe) => $this->normalizeVisibilityGrants(array_column($probe->query('SHOW GRANTS')->fetch_all(), 0)),
+            ) : $this->appVisibilityGrants($index);
             $this->assertTrue($grants['privileges'] === [], 'Ordinary app sessions must have no direct global elevation');
         }
     }
@@ -701,7 +861,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
      */
     private function appVisibilityGrants(int $index): array
     {
-        $rows = Database::sql('SHOW GRANTS', index: $index)->rows();
+        $rows = Database::sql('SHOW GRANTS', tryReconnect: false, index: $index)->rows();
         return $this->normalizeVisibilityGrants(array_column($rows, array_key_first($rows[0])));
     }
 
@@ -712,7 +872,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     private function visibilitySession(int $index): array
     {
         $session = Database::sql('SELECT CURRENT_USER() AS account, @@hostname AS host, @@port AS port, @@server_id AS server_id,'
-            . ' DATABASE() AS schema_name, CONNECTION_ID() AS connection_id, @@in_transaction AS in_transaction', index: $index)->row();
+            . ' DATABASE() AS schema_name, CONNECTION_ID() AS connection_id, @@in_transaction AS in_transaction',
+            tryReconnect: false, index: $index)->row();
         $this->assertNotNull($session);
         $this->assertSame(0, (int)$session['in_transaction'], 'A raw transaction must not be lost during renewal');
         $this->assertTrue($session['schema_name'] === Database::getConnectionConfig($index)->database, 'App schema must match its config');
@@ -759,15 +920,6 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         sort($privileges);
         sort($clauses);
         return ['privileges' => $privileges, 'clauses' => $clauses];
-    }
-
-    /** @param list<Throwable> $failures Cleanup errors collected after all resources received an attempt */
-    private function assertVisibilityCleanupSucceeded(array $failures): void
-    {
-        if ($failures !== []) {
-            throw new RuntimeException('Visibility cleanup failed: '
-                . implode(', ', array_map(static fn (Throwable $failure): string => $failure::class, $failures)), previous: $failures[0]);
-        }
     }
 
     /**
@@ -858,6 +1010,23 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         return $contents;
     }
 
+    /** @return array<int, array<string, string>> Physical definitions of the pair's tables */
+    private function databaseDefinitions(): array
+    {
+        $definitions = [];
+        foreach ([DatabaseConnectionDefaults::PRIMARY_INDEX, ChangeLogDatabase::CONNECTION_INDEX] as $index) {
+            $database = Database::getConnectionConfig($index)->database;
+            $definitions[$index] = [];
+            foreach ($this->tableNames($database) as $table) {
+                $definitions[$index][$table] = Database::sql(
+                    'SHOW CREATE TABLE ' . ChangeLogDatabase::identifier($database) . '.`' . $table . '`',
+                    index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+                )->field('Create Table');
+            }
+        }
+        return $definitions;
+    }
+
     /** @param ?string $customTriggerName Expected project trigger when the scenario adds one */
     private function assertInstalledTriggersMatchFiles(?string $customTriggerName = null): void
     {
@@ -939,19 +1108,5 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         );
     }
 
-    /** @param string $path Temporary fixture path to remove recursively */
-    private function removeTree(string $path): void
-    {
-        if (!is_dir($path)) {
-            return;
-        }
-        foreach (scandir($path) ?: [] as $entry) {
-            if ($entry === '.' || $entry === '..') {
-                continue;
-            }
-            $child = $path . '/' . $entry;
-            is_dir($child) ? $this->removeTree($child) : unlink($child);
-        }
-        rmdir($path);
-    }
+
 }

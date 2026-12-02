@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database;
 
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\Socket\Client\WorkerClient;
@@ -33,11 +34,8 @@ use Hilos\Socket\Client\WorkerClient;
  * re-read holds caches of a database that no longer exists, and letting a verifier in to read those
  * would confirm a fiction. Fail-closed is the same choice the freeze entry already makes.
  *
- * Every round carries a number, because its participants do not carry anything else (HIL-694).
- * A label - 'daemon', 'worker #2', a node id - names the same process in every round there ever
- * is, so an answer that arrives late is indistinguishable from the answer the current round is
- * waiting for, and crediting it would close a barrier nobody actually passed. The number is what
- * {@see ack()} checks first: an answer to a round that is over changes nothing.
+ * The same worker channel or peer session can serve several rounds (HIL-694).
+ * {@see ack()} checks the round number so an answer to a round that is over changes nothing.
  */
 final class ReHydrateRound
 {
@@ -57,10 +55,13 @@ final class ReHydrateRound
     private int $round = 0;
 
     /**
-     * @var array<string, WorkerClient|bool> Pending labels. A worker included during dispatch owns its entry by identity.
-     * True denotes an explicit starting label, false a participant included without a worker transport (such as a peer).
+     * @var array<string, WorkerClient|PeerNodeSession|bool> Pending labels and their exact local channel or peer session.
+     * Boolean entries belong to labels opened without a transport.
      */
     private array $pending = [];
+
+    /** @var array<string, true|string> Whether the session accepted its announcement, or the refusal to quote at the deadline */
+    private array $peerDelivery = [];
 
     /** @var list<string> Human-readable problems, one per participant that failed or went quiet */
     private array $problems = [];
@@ -101,8 +102,7 @@ final class ReHydrateRound
     /**
      * Opens the round over the roster fixed at announcement time.
      *
-     * The roster is a snapshot by design: a participant that appears afterwards is reading the
-     * database that is already in place, so it has nothing to confirm.
+     * The roster is a snapshot. Later worker registrations confirm their own catalog separately.
      *
      * @param int $round Number this round answers under, issued by whoever owns the barrier
      * @param list<string> $participants Human-readable participant labels ('daemon', 'worker #2', 'node-b')
@@ -112,6 +112,7 @@ final class ReHydrateRound
     {
         $this->round = $round;
         $this->pending = array_fill_keys($participants, true);
+        $this->peerDelivery = [];
         $this->problems = [];
         $this->deadline = $deadline;
     }
@@ -120,11 +121,11 @@ final class ReHydrateRound
      * The master holds verdict polling while its captured roster is prepared in portions.
      *
      * @param string $participant One original participant, before any announcement is sent
-     * @param ?WorkerClient $worker Exact worker transport included under this label, absent for a non-worker
+     * @param WorkerClient|PeerNodeSession|null $owner Exact worker channel or peer session included under this label
      */
-    public function includeParticipant(string $participant, ?WorkerClient $worker = null): void
+    public function includeParticipant(string $participant, WorkerClient|PeerNodeSession|null $owner = null): void
     {
-        $this->pending[$participant] = $worker ?? false;
+        $this->pending[$participant] = $owner ?? false;
     }
 
     /**
@@ -162,6 +163,35 @@ final class ReHydrateRound
     }
 
     /**
+     * @param PeerNodeSession $peer Session carrying a reply or whose request could not be sent
+     * @return bool Whether that exact session still owes its node's answer
+     */
+    public function expectsPeer(PeerNodeSession $peer): bool
+    {
+        return ($this->pending[self::nodeParticipant($peer->nodeId)] ?? null) === $peer;
+    }
+
+    /**
+     * @param PeerNodeSession $peer Session delivering its node's answer
+     * @return bool Whether that exact session accepted the request and still owes an answer
+     */
+    public function acceptsPeerAnswer(PeerNodeSession $peer): bool
+    {
+        return $this->expectsPeer($peer) && ($this->peerDelivery[self::nodeParticipant($peer->nodeId)] ?? null) === true;
+    }
+
+    /**
+     * @param PeerNodeSession $peer Session selected for the announcement
+     * @param ?string $refusal Why the announcement could not be sent, null if queued
+     */
+    public function notePeerDelivery(PeerNodeSession $peer, ?string $refusal): void
+    {
+        if ($this->expectsPeer($peer)) {
+            $this->peerDelivery[self::nodeParticipant($peer->nodeId)] = $refusal ?? true;
+        }
+    }
+
+    /**
      * Records one participant's answer.
      *
      * An answer from somebody the round is not waiting for is ignored rather than recorded: a late
@@ -191,7 +221,7 @@ final class ReHydrateRound
             return true;
         }
 
-        unset($this->pending[$participant]);
+        unset($this->pending[$participant], $this->peerDelivery[$participant]);
 
         if ($ok) {
             return true;
@@ -208,15 +238,14 @@ final class ReHydrateRound
     /**
      * Takes a participant that disappeared off the count.
      *
-     * Not a problem and not a timeout: a worker whose socket closed cannot answer with a fiction,
-     * and whatever starts in its place reads the database that is already in place. Waiting for it
-     * would only delay the verdict by the full deadline.
+     * A departed worker or a replaced peer process cannot answer. Its replacement checks
+     * the installed catalog when it starts.
      *
      * @param string $participant Participant label, as passed to {@see start()}
      */
     public function drop(string $participant): void
     {
-        unset($this->pending[$participant]);
+        unset($this->pending[$participant], $this->peerDelivery[$participant]);
     }
 
     /**
@@ -234,9 +263,12 @@ final class ReHydrateRound
         }
 
         foreach (array_keys($this->pending) as $participant) {
-            $this->problems[] = $participant . ': ' . self::REASON_TIMEOUT;
+            $delivery = $this->peerDelivery[$participant] ?? null;
+            $reason = is_string($delivery) ? self::REASON_TIMEOUT . ': ' . $delivery : self::REASON_TIMEOUT;
+            $this->problems[] = $participant . ': ' . $reason;
         }
         $this->pending = [];
+        $this->peerDelivery = [];
     }
 
     /**

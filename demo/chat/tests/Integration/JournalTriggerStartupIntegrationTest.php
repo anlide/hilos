@@ -4,9 +4,26 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Closure;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Error;
 use Hilos\Backup\Anonymization\LiveTableSchema;
+use Hilos\Constants\ExitCode;
+use Hilos\Constants\SignalConstants;
+use Hilos\Core\CLI\Commands\MigrationUpCommand;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumns;
 use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalTriggerFile;
@@ -18,34 +35,52 @@ use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
+use Hilos\Database\Exception\TriggerOwnedColumnException;
 use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
 use Hilos\Database\MigrationClaimHolder;
+use Hilos\Database\MigrationHistory;
+use Hilos\Database\Object\Item\Object_;
+use Hilos\Database\Object\Objects;
 use Hilos\Database\PhpType;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Throwable;
 
 /** Exercises complete preflight and reconciliation against the live MariaDB catalog. */
 final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 {
     private const string PROBE_TABLE = 'hilos_trigger_startup_probe';
     private const string WRITE_TARGET = 'hilos_trigger_startup_target';
+    private const string PROBE_OWNER = 'journal-startup-probe';
 
     private const array JOURNAL_CLEANUP_ORDER = [
         'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
         'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 
-    private string $path;
+    private string $path = '';
+
+    private bool $directoryCreated = false;
 
     private ?DbContext $originalContext;
 
+    private ?SignalRouter $originalRouter;
+
     private ?int $fixtureMigration = null;
+
+    private ?ChatDatabasePair $pair = null;
+
+    private ?TriggerFixtureState $triggerFixture = null;
 
     /** @var array<string, int> Journal row ids before the case */
     private array $journalBaseline = [];
@@ -53,64 +88,155 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** @var list<JournalTriggerFile> */
     private array $plan;
 
-    /** @var list<array<string, mixed>> Original trigger metadata restored after each case */
-    private array $original;
+    /** @var list<array<string, mixed>>|null Original catalog once this fixture starts changing triggers */
+    private ?array $original = null;
+
+    /** @var array<string, string> Acquired probe objects paired with their drop statements */
+    private array $probeDrops = [];
+
+    /** @var ?array<string, mixed> Session state before the test's DDL or reconnect */
+    private ?array $originalSession = null;
+
+    private ?MigrationHistory $originalHistory = null;
+
+    private bool $historyRenamed = false;
+
+    private ?DatabaseConnectionConfig $preparedStatementEndpoint = null;
+
+    private ?int $originalPreparedStatementLimit = null;
 
     /** Prepares isolated source files and remembers the database's original trigger set. */
     protected function setUp(): void
     {
         parent::setUp();
+        $this->pair = new ChatDatabasePair();
+        $this->pair->open($this->rootPassword());
+        $this->pair->migrateProject();
+        $this->originalContext = HilosFacade::$db;
+        $this->originalRouter = HilosFacade::$sr;
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
-        $this->path = sys_get_temp_dir() . '/hilos-trigger-startup-' . getmypid();
-        mkdir($this->path);
+        $this->path = sys_get_temp_dir() . '/hilos-trigger-startup-' . bin2hex(random_bytes(6));
+        $this->directoryCreated = mkdir($this->path);
         JournalTriggerFiles::setPath($this->path);
         $this->plan = JournalTriggerGenerator::plan();
         JournalTriggerFiles::write($this->plan);
-        $this->original = self::catalog();
-        $this->originalContext = HilosFacade::$db;
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql('SELECT COALESCE(MAX(`id`), 0) AS `id` FROM ' . $database . '.`' . $table . '`');
             $this->journalBaseline[$table] = (int)Database::field('id');
         }
+        $this->originalHistory = Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $this->originalSession = $this->sessionState();
+        $this->original = TriggerFixtureState::catalog();
         self::dropTriggers();
     }
 
     /** Restores the original catalog so another integration class sees the same stand. */
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        self::dropTriggers();
-        Database::sql('DROP TABLE IF EXISTS `' . self::WRITE_TARGET . '`');
-        Database::sql('DROP TABLE IF EXISTS `' . self::PROBE_TABLE . '`');
-        if ($this->fixtureMigration !== null) {
-            Database::sql('DELETE FROM `migration` WHERE `index` = ?', [$this->fixtureMigration]);
+        TriggerFixtureState::cleanUp(
+            $this->restorePreparedStatementLimit(...),
+            $this->restorePreparedStatementLimit(...),
+            static function (): void {
+                $owed = Database::handlerEnd();
+                if ($owed !== []) {
+                    throw $owed[0];
+                }
+            },
+            fn () => TriggerFixtureState::removeJournalRows($this->journalBaseline),
+            static fn () => TruthSourceRegistry::unregisterAgent(self::PROBE_OWNER),
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    HilosFacade::$sr = $this->originalRouter;
+                    HilosFacade::$db = $this->originalContext;
+                }
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->original === null
+                ? null
+                : function (): void {
+                    $drops = [];
+                    foreach (array_reverse(array_keys($this->probeDrops)) as $name) {
+                        $drops[] = fn () => $this->dropProbe($name);
+                    }
+                    TriggerFixtureState::cleanUp(
+                        ...[
+                            ...$drops,
+                            $this->restoreHistoryTable(...),
+                            function (): void {
+                                if ($this->fixtureMigration !== null) {
+                                    Database::sql('DELETE FROM `migration` WHERE `index` = ?', [$this->fixtureMigration],
+                                        index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+                                }
+                                $this->assertEquals($this->originalHistory, Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX));
+                            },
+                            $this->restoreSession(...),
+                            fn () => TriggerFixtureState::replaceCatalog($this->original),
+                            fn () => $this->assertNull($this->originalPreparedStatementLimit),
+                        ],
+                    );
+                }),
+            function (): void {
+                if ($this->directoryCreated) {
+                    FixtureCleanup::removeTree($this->path);
+                }
+            },
+            fn () => $this->pair?->close($this->originalPreparedStatementLimit === null),
+            fn () => $this->pair?->close($this->originalPreparedStatementLimit === null),
+            fn () => parent::tearDown(),
+        );
+    }
+
+    /** @return array<string, mixed> Physical settings and stamp that the startup cases can modify */
+    private function sessionState(): array
+    {
+        return Database::sql('SELECT @@SESSION.sql_mode AS mode, @@SESSION.character_set_client AS charset,'
+            . ' @@SESSION.lock_wait_timeout AS lock_timeout, @hilos_receipt AS receipt',
+            tryReconnect: false, index: DatabaseConnectionDefaults::PRIMARY_INDEX)->row();
+    }
+
+    /** Restores and checks the incoming settings in the same physical session. */
+    private function restoreSession(): void
+    {
+        if ($this->originalSession !== null && $this->sessionState() !== $this->originalSession) {
+            Database::sql('SET SESSION sql_mode = ?, character_set_client = ?, lock_wait_timeout = ?, @hilos_receipt = ?',
+                array_values($this->originalSession), tryReconnect: false, index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $this->assertSame($this->originalSession, $this->sessionState());
         }
-        HilosFacade::$db = $this->originalContext;
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sql('DELETE FROM ' . $database . '.`' . $table . '` WHERE `id` > ?', [$this->journalBaseline[$table]]);
+    }
+
+    /** Returns the migration ledger even if the body failed before its local release. */
+    private function restoreHistoryTable(): void
+    {
+        if ($this->historyRenamed) {
+            TriggerFixtureState::cleanUp(
+                static fn () => Database::sql('DROP TABLE IF EXISTS `migration`', index: DatabaseConnectionDefaults::PRIMARY_INDEX),
+                function (): void {
+                    Database::sql('RENAME TABLE `migration_startup_baseline` TO `migration`', index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+                    $this->historyRenamed = false;
+                },
+            );
         }
-        foreach ($this->original as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        foreach (glob($this->path . '/Schema/*') ?: [] as $file) {
-            unlink($file);
-        }
-        if (is_dir($this->path . '/Schema')) {
-            rmdir($this->path . '/Schema');
-        }
-        foreach (glob($this->path . '/*') ?: [] as $file) {
-            unlink($file);
-        }
-        rmdir($this->path);
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        parent::tearDown();
+    }
+
+    /**
+     * @param string $name Acquired probe name
+     * @param string $create SQL to acquire the object
+     * @param string $drop Matching SQL when the probe is no longer needed
+     */
+    private function createProbeObject(string $name, string $create, string $drop): void
+    {
+        Database::sql($create, index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $this->probeDrops[$name] = $drop;
+    }
+
+    /** @param string $name Probe object to release */
+    private function dropProbe(string $name): void
+    {
+        Database::sql($this->probeDrops[$name], index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        unset($this->probeDrops[$name]);
     }
 
     public function testInstallsProjectFilesAndRepeatsWithoutAnyTriggerDdl(): void
@@ -172,6 +298,12 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ]);
 
         JournalTriggerInstaller::apply();
+        $binding = Database::getDatabase(DatabaseNames::PRIMARY);
+        $snapshot = CustomTriggerWriteColumnSource::forWrite($binding);
+        $this->assertInstanceOf(CustomTriggerWriteColumns::class, $snapshot);
+        $this->assertSame(['value' => true], $snapshot->forTable($binding, 'hilos_setting'));
+        $this->assertSame(['name' => true], $snapshot->forTable($binding, 'bot'));
+
         $catalog = self::catalog();
         $rows = array_column($catalog, null, 'TRIGGER_NAME');
         $this->assertCount(count($this->plan) + 1, $rows);
@@ -179,10 +311,257 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertSame('BEFORE', $rows['custom_probe']['ACTION_TIMING']);
         $this->assertSame($body, $rows['custom_probe']['ACTION_STATEMENT']);
 
+        file_put_contents($this->path . '/retired_probe.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `retired_probe`;\n");
         $before = self::ddlCounts();
+        $active = JournalTriggerInstaller::verify();
+        $this->assertSame(['custom_probe'], array_column($active, 'name'));
+        $this->assertSame(['hilos_setting' => ['value'], 'bot' => ['name']], $active[0]->header->writes);
+        $this->assertSame($before, self::ddlCounts());
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
+
+        $snapshot = CustomTriggerWriteColumnSource::forWrite($binding);
+        DatabaseFixtureScope::run(function () use ($snapshot, $binding): void {
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            Database::close(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $this->assertSame($snapshot, CustomTriggerWriteColumnSource::forWrite($binding));
+        }, DatabaseConnectionDefaults::PRIMARY_INDEX);
+    }
+
+    /** Reads the default for the exact composite key before announcing the full inserted row. */
+    public function testOrmInsertAnnouncesTheFullRowForTheCompositeKeyAfterCommit(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupCompositeEntity::class,
+            '`id` INT, `part` INT, `value` INT NOT NULL DEFAULT 37, PRIMARY KEY (`id`, `part`)',
+        );
+        Database::sql('INSERT INTO `' . self::PROBE_TABLE . '` (`id`, `part`, `value`) VALUES (7, 1, 19)');
+        $entity = JournalStartupCompositeEntity::getEmpty();
+        $entity->id = 7;
+        $entity->part = 2;
+        $object = JournalStartupObject::fromEntity($entity);
+        $this->assertFalse(isset($entity->value));
+
+        Database::transactionStart();
+        try {
+            $object->sync();
+            $this->assertTrue($object->isRelated());
+            $this->assertFalse($object->hasChanges());
+            $this->assertSame([], self::drainProbeFrames());
+            Database::transactionCommit();
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            throw $failure;
+        }
+
+        $rows = array_column(self::storedProbeRows(), null, 'part');
+        $this->assertCount(2, $rows);
+        $this->assertSame(['id' => 7, 'part' => 1, 'value' => 19], $rows[1]);
+        $this->assertSame(['id' => 7, 'part' => 2, 'value' => 37], $rows[2]);
+        $this->assertSame($rows[2], $object->toArray());
+        $this->assertProbeCreated('7:2', $rows[2]);
+    }
+
+    /** Rolls back a generated key and read-back, then saves the same object with the ordinary auto-increment path. */
+    public function testOrmInsertReadsTriggerOwnedDefaultAndRestoresNewObjectOnRollback(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupAutoIncrementEntity::class,
+            '`id` INT AUTO_INCREMENT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $entity = JournalStartupAutoIncrementEntity::getEmpty();
+        $entity->note = null;
+        $object = JournalStartupObject::fromEntity($entity);
+        $this->assertSame(['id' => null, 'note' => null], get_object_vars($entity));
+
+        Database::transactionStart();
+        try {
+            $object->sync();
+            $this->assertTrue($object->isRelated());
+            $this->assertSame(['id' => 1, 'value' => 37, 'note' => null], $object->toArray());
+            $this->assertFalse($object->hasChanges());
+            $this->assertSame([['id' => 1, 'value' => 37, 'note' => null]], self::storedProbeRows());
+            $this->assertSame([], self::drainProbeFrames());
+        } finally {
+            Database::transactionRollback();
+        }
+
+        $this->assertFalse($object->isRelated());
+        $this->assertSame(['id' => null, 'note' => null], get_object_vars($entity));
+        $this->assertSame([], self::storedProbeRows());
+        $this->assertSame([], self::drainProbeFrames());
+
+        $object->sync();
+        $this->assertTrue($object->isRelated());
+        $this->assertFalse($object->hasChanges());
+        $rows = self::storedProbeRows();
+        $this->assertCount(1, $rows);
+        $this->assertGreaterThan(0, $rows[0]['id']);
+        $this->assertSame(37, $rows[0]['value']);
+        $this->assertNull($rows[0]['note']);
+        $this->assertSame($rows[0], $object->toArray());
+        $this->assertProbeCreated((string)$rows[0]['id'], $rows[0]);
+    }
+
+    /** A caller's rollback puts a directly saved Entity back into its original draft state. */
+    public function testDirectOrmInsertRestoresTheDraftOnCallerRollback(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupAutoIncrementEntity::class,
+            '`id` INT AUTO_INCREMENT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $entity = JournalStartupAutoIncrementEntity::getEmpty();
+        $entity->note = null;
+        $draft = $entity->snapshotInitializedColumns();
+        $index = $entity::getDatabase()->connectionIndex;
+
+        Database::transactionStart($index);
+        try {
+            $entity->save();
+            $this->assertTrue($entity->isRelated());
+            $this->assertSame([['id' => 1, 'value' => 37, 'note' => null]], self::storedProbeRows());
+        } finally {
+            Database::transactionRollback($index);
+        }
+
+        $this->assertSame([], self::storedProbeRows());
+        $this->assertFalse($entity->isRelated());
+        $this->assertSame($draft, $entity->snapshotInitializedColumns());
+
+        $entity->save();
+        $this->assertTrue($entity->isRelated());
+        $this->assertSame([['id' => 2, 'value' => 37, 'note' => null]], self::storedProbeRows());
+        $this->assertSame(['id' => 2, 'value' => 37, 'note' => null], $entity->toArray());
+    }
+
+    /** An absent draft field and an assigned null are different when deciding what to save. */
+    public function testOrmDiffSavesAPartiallyInitializedDraftWithAnExplicitNull(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupAutoIncrementEntity::class,
+            '`id` INT AUTO_INCREMENT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $original = JournalStartupAutoIncrementEntity::getEmpty();
+        $draft = clone $original;
+        $draft->saveDiff($original);
+        $this->assertFalse($draft->isRelated());
+        $this->assertSame([], self::storedProbeRows());
+
+        $draft->note = null;
+        $draft->saveDiff($original);
+        $this->assertTrue($draft->isRelated());
+        $this->assertSame([['id' => 1, 'value' => 37, 'note' => null]], self::storedProbeRows());
+        $this->assertSame(['id' => 1, 'value' => 37, 'note' => null], $draft->toArray());
+    }
+
+    /** Keeps the stored trigger value through an implicit save and a normal Object diff. */
+    public function testOrmUpdatesKeepTheStoredTriggerValueAndAnnounceOnlyTheEdit(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupEditableEntity::class,
+            '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $entity = JournalStartupEditableEntity::getEmpty();
+        $entity->id = 7;
+        $entity->note = 10;
+        $entity->save();
+        Database::sql('INSERT INTO `' . self::WRITE_TARGET . '` (`id`) VALUES (7)');
+        $this->assertSame(37, $entity->value);
+        $this->assertSame([['id' => 7, 'value' => 42, 'note' => 10]], self::storedProbeRows());
+
+        $before = self::dmlCounts();
+        $entity->note = 11;
+        $entity->save([]);
+        $this->assertGreaterThan($before['Com_update'], self::dmlCounts()['Com_update']);
+        $this->assertSame(['id' => 7, 'value' => 37, 'note' => 11], $entity->toArray());
+        $this->assertSame([['id' => 7, 'value' => 42, 'note' => 11]], self::storedProbeRows());
+        $this->assertSame([], self::drainProbeFrames());
+
+        $object = JournalStartupObject::fromEntity($entity);
+        $entity->note = 12;
+        $object->sync();
+        $this->assertFalse($object->hasChanges());
+        $this->assertSame(['id' => 7, 'value' => 37, 'note' => 12], $object->toArray());
+        $this->assertSame([['id' => 7, 'value' => 42, 'note' => 12]], self::storedProbeRows());
+
+        $frames = self::drainProbeFrames();
+        $this->assertCount(1, $frames);
+        $this->assertSame(SignalConstants::DB_SYNC_UPDATED, $frames[0]->signalName->getName());
+        $data = $frames[0]->data;
+        $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $data);
+        $this->assertSame('7', $data->idString);
+        $this->assertSame(['note' => 12], $data->row);
+        $this->assertSame(['note' => 11], $data->previous);
+    }
+
+    /** Leaves an existing row alone when the trigger owns its only non-key column. */
+    public function testOrmImplicitUpdateWithNoWritableColumnsExecutesNoDml(): void
+    {
+        $this->prepareOrmProbe(JournalStartupEntity::class, '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37');
+        $entity = JournalStartupEntity::getEmpty();
+        $entity->id = 7;
+        $entity->save();
+        Database::sql('INSERT INTO `' . self::WRITE_TARGET . '` (`id`) VALUES (7)');
+
+        $before = self::dmlCounts();
+        $entity->save([]);
+        $this->assertSame($before, self::dmlCounts());
+        $this->assertSame(['id' => 7, 'value' => 37], $entity->toArray());
+        $this->assertSame([['id' => 7, 'value' => 42]], self::storedProbeRows());
+        $this->assertSame([], self::drainProbeFrames());
+    }
+
+    /** Refuses a mixed explicit column list before an INSERT or UPDATE can reach MariaDB. */
+    public function testOrmExplicitMixedColumnListRefusesInsertAndUpdate(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupEditableEntity::class,
+            '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $entity = JournalStartupEditableEntity::getEmpty();
+        $entity->id = 7;
+        $entity->value = 20;
+        $entity->note = 10;
+
+        $this->assertTriggerOwnedColumnRefuses(static fn () => $entity->save(['note', 'value']));
+        $this->assertFalse($entity->isRelated());
+        $this->assertSame(['id' => 7, 'value' => 20, 'note' => 10], $entity->toArray());
+        $this->assertSame([], self::storedProbeRows());
+
+        $before = self::dmlCounts();
+        $entity->save();
+        $this->assertGreaterThan($before['Com_insert'], self::dmlCounts()['Com_insert']);
+        $entity->value = 21;
+        $entity->note = 11;
+        $this->assertTriggerOwnedColumnRefuses(static fn () => $entity->save(['note', 'value']));
+        $this->assertTrue($entity->isRelated());
+        $this->assertSame(['id' => 7, 'value' => 21, 'note' => 11], $entity->toArray());
+        $this->assertSame([['id' => 7, 'value' => 37, 'note' => 10]], self::storedProbeRows());
+    }
+
+    /** Reverts the Object's entire edit when its diff includes a trigger-owned column. */
+    public function testOrmObjectDiffRefusesAnEditToTheTriggerColumnAndReverts(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupEditableEntity::class,
+            '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+        );
+        $entity = JournalStartupEditableEntity::getEmpty();
+        $entity->id = 7;
+        $entity->note = 10;
+        $entity->save();
+        $object = JournalStartupObject::fromEntity($entity);
+        Database::sql('INSERT INTO `' . self::WRITE_TARGET . '` (`id`) VALUES (7)');
+
+        $entity->value = 21;
+        $entity->note = 11;
+        $this->assertTriggerOwnedColumnRefuses($object->sync(...));
+        $this->assertTrue($object->isRelated());
+        $this->assertFalse($object->hasChanges());
+        $this->assertSame(['id' => 7, 'value' => 37, 'note' => 10], $object->toArray());
+        $this->assertSame([['id' => 7, 'value' => 42, 'note' => 10]], self::storedProbeRows());
     }
 
     /** Recreates an unchanged body once for each change to its stored installation context. */
@@ -193,40 +572,43 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $body = "BEGIN\n    DO 1;\nEND";
         $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
 
-        try {
-            Database::sql("SET SESSION sql_mode = '', character_set_client = 'utf8mb4'");
-            JournalTriggerInstaller::apply();
-            $catalog = array_column(self::catalog(), null, 'TRIGGER_NAME');
-            $this->assertSame('', $catalog['custom_probe']['SQL_MODE']);
-            $this->assertSame('utf8mb4', $catalog['custom_probe']['CHARACTER_SET_CLIENT']);
-            $before = self::ddlCounts();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                Database::sql("SET SESSION sql_mode = '', character_set_client = 'utf8mb4'");
+                JournalTriggerInstaller::apply();
+                $catalog = array_column(self::catalog(), null, 'TRIGGER_NAME');
+                $this->assertSame('', $catalog['custom_probe']['SQL_MODE']);
+                $this->assertSame('utf8mb4', $catalog['custom_probe']['CHARACTER_SET_CLIENT']);
+                $before = self::ddlCounts();
 
-            Database::sql("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
-            JournalTriggerInstaller::apply();
-            $catalog['custom_probe']['SQL_MODE'] = 'NO_BACKSLASH_ESCAPES';
-            $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
-            $afterMode = self::ddlCounts();
-            $this->assertSame([
-                'Com_create_trigger' => $before['Com_create_trigger'] + 1,
-                'Com_drop_trigger' => $before['Com_drop_trigger'] + 1,
-            ], $afterMode);
-            JournalTriggerInstaller::apply();
-            $this->assertSame($afterMode, self::ddlCounts());
+                Database::sql("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
+                $this->assertVerificationRefused('Custom trigger custom_probe: installed state differs from its file');
+                JournalTriggerInstaller::apply();
+                $catalog['custom_probe']['SQL_MODE'] = 'NO_BACKSLASH_ESCAPES';
+                $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
+                $afterMode = self::ddlCounts();
+                $this->assertSame([
+                    'Com_create_trigger' => $before['Com_create_trigger'] + 1,
+                    'Com_drop_trigger' => $before['Com_drop_trigger'] + 1,
+                ], $afterMode);
+                JournalTriggerInstaller::apply();
+                $this->assertSame($afterMode, self::ddlCounts());
 
-            Database::sql("SET SESSION character_set_client = 'latin1'");
-            JournalTriggerInstaller::apply();
-            $catalog['custom_probe']['CHARACTER_SET_CLIENT'] = 'latin1';
-            $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
-            $afterCharset = self::ddlCounts();
-            $this->assertSame([
-                'Com_create_trigger' => $afterMode['Com_create_trigger'] + 1,
-                'Com_drop_trigger' => $afterMode['Com_drop_trigger'] + 1,
-            ], $afterCharset);
-            JournalTriggerInstaller::apply();
-            $this->assertSame($afterCharset, self::ddlCounts());
-        } finally {
-            Database::sql('SET SESSION sql_mode = ?, character_set_client = ?', [$mode, $charset]);
-        }
+                Database::sql("SET SESSION character_set_client = 'latin1'");
+                JournalTriggerInstaller::apply();
+                $catalog['custom_probe']['CHARACTER_SET_CLIENT'] = 'latin1';
+                $this->assertSame($catalog, array_column(self::catalog(), null, 'TRIGGER_NAME'));
+                $afterCharset = self::ddlCounts();
+                $this->assertSame([
+                    'Com_create_trigger' => $afterMode['Com_create_trigger'] + 1,
+                    'Com_drop_trigger' => $afterMode['Com_drop_trigger'] + 1,
+                ], $afterCharset);
+                JournalTriggerInstaller::apply();
+                $this->assertSame($afterCharset, self::ddlCounts());
+            },
+            static fn () => Database::sql('SET SESSION character_set_client = ?', [$charset], tryReconnect: false),
+            static fn () => Database::sql('SET SESSION sql_mode = ?', [$mode], tryReconnect: false),
+        );
     }
 
     public function testCustomWritesKeepTheEntireServicePlanByteIdentical(): void
@@ -271,28 +653,29 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $mode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
         $table = self::PROBE_TABLE;
         $name = 'custom_mode_probe';
-        Database::sql("CREATE TABLE `{$table}` (`mod` INT, `marker; END; tail` INT, `marker\\` INT)");
+        $this->createProbeObject($table, "CREATE TABLE `{$table}` (`mod` INT, `marker; END; tail` INT, `marker\\` INT)", "DROP TABLE `{$table}`");
         $statement = "CREATE TRIGGER `{$name}` AFTER INSERT ON `{$table}`\nFOR EACH ROW {$body};";
         file_put_contents(
             $this->path . '/' . $name . '.sql',
             "-- valid from migration #0\n{$statement}\n",
         );
 
-        try {
-            Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
-            [$file] = CustomTriggerFiles::readAll(Migration::getCurrentIndex());
-            $this->assertSame($statement, $file->statement);
-            $this->assertSame($table, $file->table);
-            JournalTriggerInstaller::apply();
-            $before = self::ddlCounts();
-            JournalTriggerInstaller::apply();
+        TriggerFixtureState::cleanUp(
+            function () use ($sqlMode, $statement, $table, $name, $body): void {
+                Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
+                [$file] = CustomTriggerFiles::readAll(Migration::getCurrentIndex());
+                $this->assertSame($statement, $file->statement);
+                $this->assertSame($table, $file->table);
+                JournalTriggerInstaller::apply();
+                $before = self::ddlCounts();
+                JournalTriggerInstaller::apply();
 
-            $rows = array_column(self::catalog(), null, 'TRIGGER_NAME');
-            $this->assertSame($body, $rows[$name]['ACTION_STATEMENT']);
-            $this->assertSame($before, self::ddlCounts());
-        } finally {
-            Database::sql('SET SESSION sql_mode = ?', [$mode]);
-        }
+                $rows = array_column(self::catalog(), null, 'TRIGGER_NAME');
+                $this->assertSame($body, $rows[$name]['ACTION_STATEMENT']);
+                $this->assertSame($before, self::ddlCounts());
+            },
+            static fn () => Database::sql('SET SESSION sql_mode = ?', [$mode], tryReconnect: false),
+        );
     }
 
     /** @return iterable<string, array{string, string}> Session mode and valid compound body */
@@ -378,6 +761,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $before = self::ddlCounts();
 
         file_put_contents($this->path . '/custom_probe.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `custom_probe`;\n");
+        $this->assertVerificationRefused('Custom trigger custom_probe: installed state differs from its file');
         JournalTriggerInstaller::apply();
         $after = self::ddlCounts();
         $this->assertSame([
@@ -386,6 +770,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ], $after);
 
         JournalTriggerInstaller::apply();
+        $this->assertSame([], JournalTriggerInstaller::verify());
         $this->assertSame($after, self::ddlCounts());
         $this->assertCanonical();
     }
@@ -396,6 +781,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND");
         JournalTriggerInstaller::apply();
         unlink($this->path . '/custom_probe.sql');
+        $this->assertVerificationRefused('Triggers without files: custom_probe');
         $catalog = self::catalog();
         $before = self::ddlCounts();
 
@@ -504,30 +890,37 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $originalCharset = Database::sql('SELECT @@SESSION.character_set_client AS charset')->field('charset');
         $originalMode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
 
-        try {
-            if ($clientCharset !== null) {
-                Database::sql('SET SESSION character_set_client = ?', [$clientCharset]);
-            }
-            if ($sqlMode !== null) {
-                Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
-            }
-            JournalTriggerInstaller::apply();
-            $this->fail('An invalid custom file must refuse before the first DROP or CREATE');
-        } catch (DatabaseException $e) {
-            $this->assertStringStartsWith('Trigger preflight failed: ', $e->getMessage());
-            $this->assertStringContainsString($filename . ': ', $e->getMessage());
-            $this->assertStringContainsString($reason, $e->getMessage());
-            if ($checkPlan) {
-                $this->assertSame("Trigger preflight failed: Custom trigger writes refused: {$filename}: {$reason}", $e->getMessage());
-            }
-        } finally {
-            if ($clientCharset !== null) {
-                Database::sql('SET SESSION character_set_client = ?', [$originalCharset]);
-            }
-            if ($sqlMode !== null) {
-                Database::sql('SET SESSION sql_mode = ?', [$originalMode]);
-            }
-        }
+        TriggerFixtureState::cleanUp(
+            function () use ($clientCharset, $sqlMode, $filename, $reason, $checkPlan): void {
+                try {
+                    if ($clientCharset !== null) {
+                        Database::sql('SET SESSION character_set_client = ?', [$clientCharset]);
+                    }
+                    if ($sqlMode !== null) {
+                        Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
+                    }
+                    JournalTriggerInstaller::apply();
+                    $this->fail('An invalid custom file must refuse before the first DROP or CREATE');
+                } catch (DatabaseException $e) {
+                    $this->assertStringStartsWith('Trigger preflight failed: ', $e->getMessage());
+                    $this->assertStringContainsString($filename . ': ', $e->getMessage());
+                    $this->assertStringContainsString($reason, $e->getMessage());
+                    if ($checkPlan) {
+                        $this->assertSame("Trigger preflight failed: Custom trigger writes refused: {$filename}: {$reason}", $e->getMessage());
+                    }
+                }
+            },
+            static function () use ($clientCharset, $originalCharset): void {
+                if ($clientCharset !== null) {
+                    Database::sql('SET SESSION character_set_client = ?', [$originalCharset], tryReconnect: false);
+                }
+            },
+            static function () use ($sqlMode, $originalMode): void {
+                if ($sqlMode !== null) {
+                    Database::sql('SET SESSION sql_mode = ?', [$originalMode], tryReconnect: false);
+                }
+            },
+        );
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
 
@@ -741,9 +1134,115 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         symlink($this->path . '/unavailable/Triggers', $directory);
         JournalTriggerFiles::setPath($directory);
 
+        $this->assertVerificationRefused('Journal trigger directory ' . $directory);
         $this->expectException(DatabaseException::class);
         $this->expectExceptionMessage('Journal trigger directory ' . $directory);
         JournalTriggerGenerator::plan();
+    }
+
+    public function testVerificationStillRequiresExpectedServiceFilesWhenTheDirectoryIsAbsent(): void
+    {
+        JournalTriggerInstaller::apply();
+        JournalTriggerFiles::setPath($this->path . '/missing/Triggers');
+
+        $this->assertVerificationRefused($this->plan[0]->name . '.sql: missing journal trigger file');
+    }
+
+    public function testVerificationChecksTheCatalogWithAnEmptyPlanAndNoMigrationHistory(): void
+    {
+        HilosFacade::$db = new JournalStartupDbContext();
+        JournalTriggerFiles::setPath($this->path . '/missing/Triggers');
+        Database::sql('RENAME TABLE `migration` TO `migration_startup_baseline`');
+        $this->historyRenamed = true;
+        TriggerFixtureState::cleanUp(function (): void {
+            $before = self::ddlCounts();
+            $this->assertSame([], JournalTriggerInstaller::verify());
+            $this->assertSame($before, self::ddlCounts());
+            $this->assertNull(Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX));
+
+            $body = "BEGIN\n    DO 1;\nEND";
+            Database::sql('CREATE TRIGGER `custom_probe` AFTER INSERT ON `hilos_setting` FOR EACH ROW ' . $body);
+            $this->assertVerificationRefused('Triggers without files: custom_probe');
+            $this->assertVerificationRefused('Triggers without files: custom_probe', beforeOfflineWrite: true);
+
+            foreach ($this->plan as $file) {
+                unlink($this->path . '/' . $file->name . '.sql');
+            }
+            JournalTriggerFiles::setPath($this->path);
+            $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
+            $before = self::ddlCounts();
+            $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+            $this->assertSame($before, self::ddlCounts());
+
+            $this->writeCustomTrigger('custom_probe', 'AFTER', $body, validFrom: 1);
+            $this->assertVerificationRefused('custom_probe.sql: valid-from migration 1 exceeds applied level 0');
+            $this->assertNull(Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX));
+        }, $this->restoreHistoryTable(...));
+    }
+
+    public function testTheFirstOfflineOrmWritePublishesAnEmptySnapshotBeforeServiceInstallation(): void
+    {
+        $this->createCustomWriteTables();
+        $this->assertSame([], self::catalog());
+        $before = self::ddlCounts();
+        CustomTriggerWriteColumnSource::allowOfflinePreparation();
+
+        $probe = new JournalStartupEntity();
+        $probe->id = 1;
+        $probe->value = 7;
+        $probe->save();
+
+        $binding = Database::getDatabase(DatabaseNames::PRIMARY);
+        $snapshot = CustomTriggerWriteColumnSource::forWrite($binding);
+        $this->assertInstanceOf(CustomTriggerWriteColumns::class, $snapshot);
+        $this->assertSame([], $snapshot->forTable($binding, self::PROBE_TABLE));
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame('7', (string)Database::sql('SELECT value FROM `' . self::PROBE_TABLE . '`')->field('value'));
+    }
+
+    public function testMigrationCommandAppliesTheLevelNeededByTheNextTriggerFile(): void
+    {
+        JournalTriggerInstaller::apply();
+        $level = max(Migration::appliedIndices());
+        $this->fixtureMigration = $level + 1;
+        $this->writeProbeMigration("SELECT 1;\n");
+        $this->writeCustomTrigger('custom_probe', 'AFTER', "BEGIN\n    DO 1;\nEND", validFrom: $this->fixtureMigration);
+        $this->assertVerificationRefused("valid-from migration {$this->fixtureMigration} exceeds applied level {$level}");
+
+        CustomTriggerWriteColumnSource::invalidate();
+        CustomTriggerWriteColumnSource::allowOfflinePreparation();
+        ob_start();
+        try {
+            $exitCode = new MigrationUpCommand()->execute([], []);
+        } finally {
+            ob_end_clean();
+        }
+
+        $this->assertSame(ExitCode::SUCCESS, $exitCode);
+        $this->assertSame($this->fixtureMigration, max(Migration::appliedIndices()));
+        JournalTriggerInstaller::apply();
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+    }
+
+    public function testVerificationUsesTheHighestSuccessfulMigrationWithPendingAndFailedMigrations(): void
+    {
+        $level = max(Migration::appliedIndices());
+        $body = "BEGIN\n    DO 1;\nEND";
+        $this->writeCustomTrigger('custom_probe', 'AFTER', $body, validFrom: $level);
+        JournalTriggerInstaller::apply();
+
+        $this->fixtureMigration = $level + 1;
+        $this->writeProbeMigration("SELECT 1;\n");
+        $before = self::ddlCounts();
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame($before, self::ddlCounts());
+
+        Database::sql('INSERT INTO `migration` (`index`, `failed`) VALUES (?, 1)', [$this->fixtureMigration]);
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame($before, self::ddlCounts());
+
+        $this->writeCustomTrigger('custom_probe', 'AFTER', $body, validFrom: $this->fixtureMigration);
+        $this->assertVerificationRefused("custom_probe.sql: valid-from migration {$this->fixtureMigration} exceeds applied level {$level}");
     }
 
     public function testCollectsServerAndFileDiagnosticsBeforeChangingTheCatalog(): void
@@ -780,7 +1279,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     public function testAViewCannotBeTheSubjectOfACustomTrigger(): void
     {
         $view = 'custom_trigger_subject_view';
-        Database::sql("CREATE VIEW `{$view}` AS SELECT 1 AS id");
+        $this->createProbeObject($view, "CREATE VIEW `{$view}` AS SELECT 1 AS id", "DROP VIEW `{$view}`");
         $catalog = self::catalog();
         $before = self::ddlCounts();
         file_put_contents(
@@ -788,14 +1287,19 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             "-- valid from migration #0\nCREATE TRIGGER `custom_probe` AFTER INSERT ON `{$view}`\nFOR EACH ROW BEGIN\n    DO 1;\nEND;\n",
         );
 
-        try {
-            JournalTriggerInstaller::apply();
-            $this->fail('The view must be rejected before the service triggers are created');
-        } catch (DatabaseException $e) {
-            $this->assertStringContainsString("custom_probe.sql: the ON table {$view} is not a primary-schema base table", $e->getMessage());
-        } finally {
-            Database::sql("DROP VIEW `{$view}`");
-        }
+        TriggerFixtureState::cleanUp(
+            function () use ($view): void {
+                try {
+                    JournalTriggerInstaller::apply();
+                    $this->fail('The view must be rejected before the service triggers are created');
+                } catch (DatabaseException $e) {
+                    $this->assertStringContainsString(
+                        "custom_probe.sql: the ON table {$view} is not a primary-schema base table", $e->getMessage(),
+                    );
+                }
+            },
+            fn () => $this->dropProbe($view),
+        );
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
     }
@@ -806,26 +1310,93 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $catalog = self::catalog();
         $before = self::ddlCounts();
         $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $control = new mysqli($config->host, 'root', $this->rootPassword(), 'information_schema', $config->port, $config->socket);
-        $limit = (int)$control->query('SELECT @@GLOBAL.max_prepared_stmt_count')->fetch_row()[0];
-
-        try {
-            $control->query('SET GLOBAL max_prepared_stmt_count = 0');
-            JournalTriggerInstaller::apply();
-            $this->fail('A disabled PREPARE must stop the installation');
-        } catch (DatabaseException $e) {
-            $this->assertStringContainsString(
-                'custom_probe.sql: MariaDB did not accept the statement',
-                $e->getMessage(),
-            );
-            $this->assertStringContainsString('max_prepared_stmt_count', $e->getMessage());
-            $this->assertStringContainsString('(error 1461)', $e->getMessage());
-        } finally {
-            $control->query('SET GLOBAL max_prepared_stmt_count = ' . $limit);
-            $control->close();
-        }
+        $control = self::openPreparedStatementControl($config);
+        TriggerFixtureState::cleanUp(
+            function () use ($config, $control): void {
+                $this->changePreparedStatementLimit($config, $control, 0);
+                try {
+                    JournalTriggerInstaller::apply();
+                    $this->fail('A disabled PREPARE must stop the installation');
+                } catch (DatabaseException $e) {
+                    $this->assertStringContainsString('custom_probe.sql: MariaDB did not accept the statement', $e->getMessage());
+                    $this->assertStringContainsString('max_prepared_stmt_count', $e->getMessage());
+                    $this->assertStringContainsString('(error 1461)', $e->getMessage());
+                }
+            },
+            fn () => $this->restorePreparedStatementLimit($control),
+            $control->close(...),
+            $this->restorePreparedStatementLimit(...),
+        );
         $this->assertSame($before, self::ddlCounts());
         $this->assertSame($catalog, self::catalog());
+    }
+
+    /** A later cleanup verifies the saved limit on a new session after losing the first one. */
+    public function testPreparedStatementLimitCleanupRetriesOnTheSameServer(): void
+    {
+        $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $control = self::openPreparedStatementControl($config);
+        FixtureCleanup::run(
+            fn () => $this->changePreparedStatementLimit($config, $control, 1),
+            $control->close(...),
+        );
+        $original = $this->originalPreparedStatementLimit;
+        try {
+            $this->restorePreparedStatementLimit($control);
+            $this->fail('The unavailable control connection must be reported');
+        } catch (Error $failure) {
+            $this->assertStringContainsString('mysqli object is already closed', $failure->getMessage());
+        }
+        $this->assertNotNull($original);
+        $this->assertSame($original, $this->originalPreparedStatementLimit);
+        $this->restorePreparedStatementLimit();
+        $this->assertNull($this->originalPreparedStatementLimit);
+        $observer = self::openPreparedStatementControl($config);
+        FixtureCleanup::run(
+            fn () => $this->assertSame($original, (int)$observer->query('SELECT @@GLOBAL.max_prepared_stmt_count')->fetch_row()[0]),
+            $observer->close(...),
+        );
+    }
+
+    /**
+     * @param DatabaseConnectionConfig $config Root connection settings on the disposable pair's server
+     * @return mysqli Unregistered control connection on the same server
+     */
+    private static function openPreparedStatementControl(DatabaseConnectionConfig $config): mysqli
+    {
+        return new mysqli($config->host, $config->user, $config->password, 'information_schema', $config->port, $config->socket);
+    }
+
+    /**
+     * @param DatabaseConnectionConfig $config Endpoint for later cleanup
+     * @param mysqli $control Current control connection
+     * @param int $limit Fixture limit
+     */
+    private function changePreparedStatementLimit(DatabaseConnectionConfig $config, mysqli $control, int $limit): void
+    {
+        $this->preparedStatementEndpoint = $config;
+        $this->originalPreparedStatementLimit = (int)$control->query('SELECT @@GLOBAL.max_prepared_stmt_count')->fetch_row()[0];
+        $control->query('SET GLOBAL max_prepared_stmt_count = ' . $limit);
+    }
+
+    /** @param ?mysqli $control Original control connection, or null to retry on the saved endpoint */
+    private function restorePreparedStatementLimit(?mysqli $control = null): void
+    {
+        if ($this->originalPreparedStatementLimit === null) {
+            return;
+        }
+        $replacement = $control === null ? self::openPreparedStatementControl($this->preparedStatementEndpoint) : null;
+        $control ??= $replacement;
+        FixtureCleanup::run(
+            function () use ($control): void {
+                $limit = $this->originalPreparedStatementLimit;
+                $control->query('SET GLOBAL max_prepared_stmt_count = ' . $limit);
+                $this->assertSame($limit, (int)$control->query('SELECT @@GLOBAL.max_prepared_stmt_count')->fetch_row()[0]);
+                $this->originalPreparedStatementLimit = null;
+                $this->preparedStatementEndpoint = null;
+            },
+            static fn () => $replacement?->close(),
+        );
     }
 
     public function testStartupCompletionKeepsOneClaimThroughPartitionsAndTriggerInstallation(): void
@@ -921,18 +1492,19 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     public function testTheInventoryDoesNotAdoptTriggersFromTheJournalDatabase(): void
     {
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql('CREATE TRIGGER ' . $database . '.`journal_database_probe` AFTER INSERT ON '
-            . $database . '.`hilos_change_log_receipt` FOR EACH ROW SET @journal_database_probe = 1');
-        try {
+        $this->createProbeObject('journal_database_probe',
+            'CREATE TRIGGER ' . $database . '.`journal_database_probe` AFTER INSERT ON '
+                . $database . '.`hilos_change_log_receipt` FOR EACH ROW SET @journal_database_probe = 1',
+            'DROP TRIGGER ' . $database . '.`journal_database_probe`',
+        );
+        TriggerFixtureState::cleanUp(function (): void {
             JournalTriggerInstaller::apply();
             $this->assertCanonical();
             Database::sql('SELECT COUNT(*) AS `count` FROM INFORMATION_SCHEMA.TRIGGERS'
                 . ' WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?',
                 [ChangeLogDatabase::configuredName(), 'journal_database_probe']);
             $this->assertSame(1, (int)Database::field('count'));
-        } finally {
-            Database::sql('DROP TRIGGER ' . $database . '.`journal_database_probe`');
-        }
+        }, fn () => $this->dropProbe('journal_database_probe'));
     }
 
     public function testTombstonesRemoveObsoleteTriggersAndThenRepeatWithoutDdl(): void
@@ -952,49 +1524,71 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $body = "BEGIN\n    DO 1;\nEND";
         $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
-        $observer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
-        $connectionId = (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
-        $blockerId = $blocker->thread_id;
-        $catalog = self::catalog();
-
-        try {
-            $blocker->query('LOCK TABLES `bot` READ');
-            $observer->query('SET SESSION max_statement_time = 5');
-            // Wait for MariaDB to report the CREATE at the lock, then cut its connection before releasing the lock.
-            // KILL only flags the waiting session: the lock is released once that session is gone,
-            // or a busy server may grant it to the CREATE before the session notices the kill.
-            $observer->query(<<<SQL
-                BEGIN NOT ATOMIC
-                    DECLARE waiting BOOLEAN DEFAULT TRUE;
-                    WHILE waiting DO
-                        SELECT NOT EXISTS (
-                            SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST
-                            WHERE ID = {$connectionId} AND STATE = 'Waiting for table metadata lock' AND INFO LIKE 'CREATE TRIGGER %'
-                        ) INTO waiting;
-                    END WHILE;
-                    KILL CONNECTION {$connectionId};
-                    WHILE EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = {$connectionId}) DO
-                        DO SLEEP(0.001);
-                    END WHILE;
-                    KILL CONNECTION {$blockerId};
-                END
-                SQL, MYSQLI_ASYNC);
-            try {
-                JournalTriggerInstaller::apply();
-                $this->fail('A service CREATE must not be replayed after the preflight connection is cut');
-            } catch (DatabaseException $e) {
-                $this->assertStringStartsWith('Journal trigger hilos_cl_bot_after_delete: ', $e->getMessage());
-                $this->assertInstanceOf(DatabaseException::class, $e->getPrevious());
-            } finally {
-                $observer->reap_async_query();
-            }
-        } finally {
-            $observer->close();
-            $blocker->close();
-        }
-        $this->assertSame($catalog, self::catalog());
-        $this->assertNotSame($connectionId, (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
+        $scope = new DatabaseFixtureScope(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $blocker = null;
+        $observer = null;
+        $asyncStarted = false;
+        $catalogVerified = false;
+        $connectionId = null;
+        $catalog = null;
+        TriggerFixtureState::cleanUp(
+            function () use ($primary, &$blocker, &$observer, &$asyncStarted, &$connectionId, &$catalog): void {
+                Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                $connectionId = (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+                $catalog = self::catalog();
+                $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
+                $observer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
+                $blockerId = $blocker->thread_id;
+                $blocker->query('LOCK TABLES `bot` READ');
+                $observer->query('SET SESSION max_statement_time = 5');
+                // Release the metadata lock only after MariaDB has cut the waiting test connection.
+                $observer->query(<<<SQL
+                    BEGIN NOT ATOMIC
+                        DECLARE waiting BOOLEAN DEFAULT TRUE;
+                        WHILE waiting DO
+                            SELECT NOT EXISTS (
+                                SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST
+                                WHERE ID = {$connectionId} AND STATE = 'Waiting for table metadata lock' AND INFO LIKE 'CREATE TRIGGER %'
+                            ) INTO waiting;
+                        END WHILE;
+                        KILL CONNECTION {$connectionId};
+                        WHILE EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = {$connectionId}) DO
+                            DO SLEEP(0.001);
+                        END WHILE;
+                        KILL CONNECTION {$blockerId};
+                    END
+                    SQL, MYSQLI_ASYNC);
+                $asyncStarted = true;
+                try {
+                    JournalTriggerInstaller::apply();
+                    $this->fail('A service CREATE must not be replayed after the preflight connection is cut');
+                } catch (DatabaseException $e) {
+                    $this->assertStringStartsWith('Journal trigger hilos_cl_bot_after_delete: ', $e->getMessage());
+                    $this->assertInstanceOf(DatabaseException::class, $e->getPrevious());
+                }
+            },
+            static function () use (&$observer, &$asyncStarted): void {
+                if ($asyncStarted) {
+                    $observer->reap_async_query();
+                }
+            },
+            static function () use (&$observer): void {
+                $observer?->close();
+            },
+            static function () use (&$blocker): void {
+                $blocker?->close();
+            },
+            function () use (&$catalog, &$catalogVerified, &$connectionId): void {
+                if ($catalog !== null) {
+                    $this->assertSame($catalog, self::catalog());
+                    $this->assertNotSame($connectionId, (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
+                    $catalogVerified = true;
+                }
+            },
+            function () use ($scope, &$catalogVerified): void {
+                $scope->restore($catalogVerified);
+            },
+        );
 
         JournalTriggerInstaller::apply();
         $this->assertCanonical(['custom_probe' => ['timing' => 'AFTER', 'body' => $body]]);
@@ -1002,34 +1596,62 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 
     public function testSqlFailureAfterSomeCreatesLeavesASetThatTheNextStartCompletes(): void
     {
+        JournalTriggerInstaller::apply();
+        $binding = Database::getDatabase(DatabaseNames::PRIMARY);
+        $snapshot = CustomTriggerWriteColumnSource::forWrite($binding);
+        $this->assertInstanceOf(CustomTriggerWriteColumns::class, $snapshot);
+        self::dropTriggers();
+        CustomTriggerWriteColumnSource::allowOfflinePreparation();
+
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
-        Database::sql('SELECT @@SESSION.lock_wait_timeout AS `timeout`');
-        $timeout = (int)Database::field('timeout');
-        Database::sql('SET SESSION lock_wait_timeout = 1');
-        try {
-            // Preflight reads metadata, but CREATE TRIGGER needs an exclusive metadata lock
-            // on this later table. Earlier tables finish their DDL before that lock times out.
-            $blocker->query('LOCK TABLES `hilos_setting` READ');
-            try {
-                JournalTriggerInstaller::apply();
-                $this->fail('The held table must refuse its trigger DDL');
-            } catch (DatabaseException $e) {
-                $this->assertStringContainsString('hilos_cl_hilos_setting_after_delete', $e->getMessage());
-            }
-        } finally {
-            $blocker->query('UNLOCK TABLES');
-            $blocker->close();
-            Database::sql('SET SESSION lock_wait_timeout = ' . $timeout);
-        }
+        $timeout = (int)Database::sql('SELECT @@SESSION.lock_wait_timeout AS timeout')->field('timeout');
+        $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
+        TriggerFixtureState::cleanUp(
+            function () use ($blocker): void {
+                // Earlier tables finish their DDL before the later table's metadata lock times out.
+                Database::sql('SET SESSION lock_wait_timeout = 1');
+                $blocker->query('LOCK TABLES `hilos_setting` READ');
+                try {
+                    JournalTriggerInstaller::apply();
+                    $this->fail('The held table must refuse its trigger DDL');
+                } catch (DatabaseException $e) {
+                    $this->assertStringContainsString('hilos_cl_hilos_setting_after_delete', $e->getMessage());
+                }
+            },
+            static fn () => $blocker->query('UNLOCK TABLES'),
+            $blocker->close(...),
+            static fn () => Database::sql('SET SESSION lock_wait_timeout = ' . $timeout),
+        );
         $this->assertCount(12, self::catalog(), 'The four earlier tables must already have all three triggers');
         $this->assertSame(['bot' => 3, 'hilos_identity' => 3, 'hilos_moderation_rule' => 3, 'hilos_second_factor' => 3],
             array_count_values(array_column(self::catalog(), 'EVENT_OBJECT_TABLE')));
+        $this->assertVerificationRefused('Journal trigger hilos_cl_hilos_setting_after_delete: installed state differs from its file');
+        CustomTriggerWriteColumnSource::prepareOfflineForWrite($binding);
+        try {
+            CustomTriggerWriteColumnSource::forWrite($binding);
+            $this->fail('A failed installation must discard the previous confirmation');
+        } catch (WriteNotAllowedException $failure) {
+            $this->assertStringContainsString('installed triggers have not been verified', $failure->getMessage());
+        }
+
+        $tombstone = $this->path . '/retired_probe.sql';
+        file_put_contents($tombstone, "-- valid from migration #1\nDROP TRIGGER IF EXISTS `retired_probe`;\n");
+        $this->assertVerificationRefused(
+            'Journal trigger hilos_cl_hilos_setting_after_delete: installed state differs from its file',
+            beforeOfflineWrite: true,
+        );
+        unlink($tombstone);
+
         $before = self::ddlCounts();
         JournalTriggerInstaller::apply();
+        $replacement = CustomTriggerWriteColumnSource::forWrite($binding);
+        $this->assertInstanceOf(CustomTriggerWriteColumns::class, $replacement);
+        $this->assertNotSame($snapshot, $replacement);
         $after = self::ddlCounts();
         $this->assertSame($before['Com_drop_trigger'], $after['Com_drop_trigger']);
         $this->assertSame($before['Com_create_trigger'] + 6, $after['Com_create_trigger']);
+        $this->assertSame([], JournalTriggerInstaller::verify());
+        $this->assertSame($after, self::ddlCounts());
         $this->assertCanonical();
     }
 
@@ -1120,11 +1742,89 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertSame(10, (int)Database::field('value'));
     }
 
+    /**
+     * Installs a trigger on a separate writer so only fixture writes to that table can refresh the probe value.
+     *
+     * @param class-string<Entity> $entityClass Probe Entity matching the fixture schema
+     * @param string $columns Probe column and key declarations
+     */
+    private function prepareOrmProbe(string $entityClass, string $columns): void
+    {
+        $table = self::PROBE_TABLE;
+        $this->createProbeObject($table, "CREATE TABLE `{$table}` ({$columns}) ENGINE=InnoDB", "DROP TABLE `{$table}`");
+        $this->createProbeObject(self::WRITE_TARGET, 'CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY) ENGINE=InnoDB',
+            'DROP TABLE `' . self::WRITE_TARGET . '`');
+        $this->mountProbe($entityClass);
+        JournalTriggerFiles::write(JournalTriggerGenerator::plan());
+        $this->writeCustomTrigger(
+            'custom_probe',
+            'BEFORE',
+            "BEGIN\n    UPDATE `{$table}` SET value = 42 WHERE id = NEW.id;\nEND",
+            self::WRITE_TARGET,
+            ["-- writes {$table}: value"],
+        );
+        JournalTriggerInstaller::apply();
+        TruthSourceRegistry::register(JournalStartupObjects::COLLECTION_KEY, TruthSourceKeys::all(), self::PROBE_OWNER);
+        HilosFacade::$sr = new SignalRouter();
+    }
+
+    /**
+     * @param string $id Expected key, including every primary key part
+     * @param array<string, int|null> $row Full independently read row
+     */
+    private function assertProbeCreated(string $id, array $row): void
+    {
+        $frames = self::drainProbeFrames();
+        $this->assertCount(1, $frames);
+        $this->assertSame(SignalConstants::DB_SYNC_CREATED, $frames[0]->signalName->getName());
+        $data = $frames[0]->data;
+        $this->assertInstanceOf(DbSyncCreatedSignalData::class, $data);
+        $this->assertSame($id, $data->idString);
+        $this->assertSame($row, $data->row);
+    }
+
+    /** @param Closure $write Ordinary save or sync with an explicit trigger-owned column */
+    private function assertTriggerOwnedColumnRefuses(Closure $write): void
+    {
+        $before = self::dmlCounts();
+        try {
+            $write();
+            $this->fail('The ORM must refuse an explicit write to the trigger-owned value');
+        } catch (TriggerOwnedColumnException $failure) {
+            $this->assertStringContainsString(self::PROBE_TABLE . '.value', $failure->getMessage());
+        }
+        $this->assertSame($before, self::dmlCounts());
+        $this->assertSame([], self::drainProbeFrames());
+    }
+
+    /** @return list<SignalDTO> Queued DB sync frames for the probe collection */
+    private static function drainProbeFrames(): array
+    {
+        $frames = [];
+        while (($frame = HilosFacade::$sr?->getNextQueuedSignal()) !== null) {
+            if ($frame->data instanceof DbSyncSignalDataInterface
+                && $frame->data->collectionKey === JournalStartupObjects::COLLECTION_KEY) {
+                $frames[] = $frame;
+            }
+        }
+        return $frames;
+    }
+
+    /** @return list<array<string, int|null>> Physical probe rows independently of the Entity and Object */
+    private static function storedProbeRows(): array
+    {
+        Database::sql('SELECT * FROM `' . self::PROBE_TABLE . '`');
+        return array_map(
+            static fn (array $row): array => array_map(static fn ($value): ?int => $value === null ? null : (int)$value, $row),
+            Database::rows(),
+        );
+    }
+
     private function prepareProbe(): void
     {
         $this->fixtureMigration = Migration::getCurrentIndex() + 1;
-        Database::sql('CREATE TABLE `' . self::PROBE_TABLE . '` '
-            . '(`id` INT NOT NULL PRIMARY KEY, `value` INT NOT NULL, `obsolete` INT NULL) ENGINE=InnoDB');
+        $this->createProbeObject(self::PROBE_TABLE, 'CREATE TABLE `' . self::PROBE_TABLE . '` '
+            . '(`id` INT NOT NULL PRIMARY KEY, `value` INT NOT NULL, `obsolete` INT NULL) ENGINE=InnoDB', 'DROP TABLE `' . self::PROBE_TABLE . '`');
         $this->mountProbe(JournalStartupOldEntity::class);
         JournalTriggerFiles::write(JournalTriggerGenerator::plan());
         JournalTriggerInstaller::apply();
@@ -1136,7 +1836,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     {
         $context = new JournalStartupDbContext();
         $context->entities = $this->originalContext->getMountedEntities();
-        $context->entities['startupProbe'] = $entityClass;
+        $context->entities[JournalStartupObjects::COLLECTION_KEY] = $entityClass;
         HilosFacade::$db = $context;
     }
 
@@ -1151,8 +1851,10 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     /** Creates an isolated subject and target for direct row writes. */
     private function createCustomWriteTables(): void
     {
-        Database::sql('CREATE TABLE `' . self::PROBE_TABLE . '` (`id` INT PRIMARY KEY, `value` INT, `note` INT)');
-        Database::sql('CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY, `value` INT)');
+        $this->createProbeObject(self::PROBE_TABLE, 'CREATE TABLE `' . self::PROBE_TABLE . '` (`id` INT PRIMARY KEY, `value` INT, `note` INT)',
+            'DROP TABLE `' . self::PROBE_TABLE . '`');
+        $this->createProbeObject(self::WRITE_TARGET, 'CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY, `value` INT)',
+            'DROP TABLE `' . self::WRITE_TARGET . '`');
     }
 
     /**
@@ -1161,6 +1863,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
      * @param string $body Compound SQL body without the statement terminator
      * @param string $table Subject table
      * @param list<string> $declarations Direct-write header lines
+     * @param int $validFrom First migration level for the trigger file
      */
     private function writeCustomTrigger(
         string $name,
@@ -1168,11 +1871,12 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         string $body,
         string $table = 'hilos_setting',
         array $declarations = [],
+        int $validFrom = 0,
     ): void {
         file_put_contents(
             $this->path . '/' . $name . '.sql',
             implode("\n", [
-                '-- valid from migration #0',
+                "-- valid from migration #{$validFrom}",
                 ...$declarations,
                 "CREATE TRIGGER `{$name}` {$timing} INSERT ON `{$table}`",
                 "FOR EACH ROW {$body};\n",
@@ -1197,6 +1901,24 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         }
     }
 
+    /**
+     * @param string $message Expected verification problem
+     * @param bool $beforeOfflineWrite Whether to exercise the offline preparation path
+     */
+    private function assertVerificationRefused(string $message, bool $beforeOfflineWrite = false): void
+    {
+        $catalog = self::catalog();
+        $before = self::ddlCounts();
+        try {
+            JournalTriggerInstaller::verify(beforeOfflineWrite: $beforeOfflineWrite);
+            $this->fail('Verification must refuse the inconsistent trigger set');
+        } catch (DatabaseException $e) {
+            $this->assertStringContainsString($message, $e->getMessage());
+        }
+        $this->assertSame($before, self::ddlCounts());
+        $this->assertSame($catalog, self::catalog());
+    }
+
     /** @return list<array<string, mixed>> Primary database trigger metadata */
     private static function catalog(): array
     {
@@ -1218,6 +1940,17 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     {
         Database::sql("SHOW SESSION STATUS WHERE Variable_name IN ('Com_create_trigger', 'Com_drop_trigger')");
         return array_map(intval(...), array_column(Database::rows(), 'Value', 'Variable_name'));
+    }
+
+    /** @return array<string, int> DML statement counts of the primary session used for the ORM save */
+    private static function dmlCounts(): array
+    {
+        $rows = Database::sql(
+            "SHOW SESSION STATUS WHERE Variable_name IN ('Com_insert', 'Com_update')",
+            tryReconnect: false,
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->rows();
+        return array_map(intval(...), array_column($rows, 'Value', 'Variable_name'));
     }
 }
 
@@ -1248,6 +1981,45 @@ class JournalStartupEntity extends Entity
     public int $value;
 }
 
+final class JournalStartupEditableEntity extends JournalStartupEntity
+{
+    public const array _columns = ['id', 'value', 'note'];
+    public const array _types = [...parent::_types, 'note' => PhpType::INTEGER->value];
+    public const array _piiNotPersonal = ['id', 'value', 'note'];
+
+    public ?int $note;
+}
+
+final class JournalStartupAutoIncrementEntity extends Entity
+{
+    public const string _table = JournalStartupEditableEntity::_table;
+    public const bool _journaled = true;
+    public const string _primary = 'id';
+    public const array _columns = JournalStartupEditableEntity::_columns;
+    public const array _types = JournalStartupEditableEntity::_types;
+    public const array _pii = [];
+    public const array _piiNotPersonal = JournalStartupEditableEntity::_piiNotPersonal;
+
+    public ?int $id = null;
+    public int $value;
+    public ?int $note;
+}
+
+final class JournalStartupCompositeEntity extends Entity
+{
+    public const string _table = JournalStartupEntity::_table;
+    public const bool _journaled = true;
+    public const array _primary = ['id', 'part'];
+    public const array _columns = ['id', 'part', 'value'];
+    public const array _types = ['id' => PhpType::INTEGER->value, 'part' => PhpType::INTEGER->value, 'value' => PhpType::INTEGER->value];
+    public const array _pii = [];
+    public const array _piiNotPersonal = ['id', 'part', 'value'];
+
+    public int $id;
+    public int $part;
+    public int $value;
+}
+
 final class JournalStartupOldEntity extends JournalStartupEntity
 {
     public const array _columns = ['id', 'value', 'obsolete'];
@@ -1264,4 +2036,18 @@ final class JournalStartupRenamedEntity extends JournalStartupEntity
     public const array _piiNotPersonal = ['id', 'value', 'replacement'];
 
     public ?int $replacement = null;
+}
+
+/** @extends Object_<Entity> */
+final class JournalStartupObject extends Object_
+{
+    public const string ENTITY_CLASS = JournalStartupEntity::class;
+    public const string OBJECT_COLLECTION_CLASS = JournalStartupObjects::class;
+}
+
+/** @extends Objects<JournalStartupObject> */
+final class JournalStartupObjects extends Objects
+{
+    public const string OBJECT_CLASS = JournalStartupObject::class;
+    public const string COLLECTION_KEY = 'startupProbe';
 }

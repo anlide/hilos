@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\SessionsLibraryAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
@@ -74,6 +75,10 @@ final class JournalReceiptCommandIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Trigger definitions present before the case */
     private array $originalTriggers = [];
 
@@ -92,6 +97,7 @@ final class JournalReceiptCommandIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
@@ -100,53 +106,50 @@ final class JournalReceiptCommandIntegrationTest extends IntegrationTestCase
         $this->previousRouter = Hilos::$sr;
         Hilos::$sr = new JournalReceiptSyncRouter();
         $this->previousAgentId = ExecutionContext::currentAgentId();
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int) Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
     }
 
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        ExecutionContext::setCurrentAgentId($this->previousAgentId);
-        if ($this->userIds !== []) {
-            foreach ($this->userIds as $id) {
-                if (isset(Hilos::$db->users[$id])) {
-                    Hilos::$db->users[$id]->actions->delete();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    ExecutionContext::setCurrentAgentId($this->previousAgentId);
+                    Hilos::$browser = $this->previousBrowser;
+                    Hilos::$sr = $this->previousRouter;
                 }
-            }
-        }
-        if ($this->previousBrowser === null) {
-            Hilos::resetBrowser();
-        } else {
-            Hilos::initBrowser($this->previousBrowser);
-        }
-        Hilos::$sr = $this->previousRouter;
-        if ($this->touchedSettingKeys !== []) {
-            foreach ($this->touchedSettingKeys as $key) {
-                Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
-            }
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        Hilos::$db->reHydrateCollection(HilosDbContext::settings);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        parent::tearDown();
+            },
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                $rows = [];
+                foreach ($this->userIds as $id) {
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->users[$id])) {
+                            Hilos::$db->users[$id]->actions->delete();
+                        }
+                    };
+                }
+                foreach ($this->touchedSettingKeys as $key) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
+                }
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
+                $rows[] = static fn () => Hilos::$db->reHydrateCollection(HilosDbContext::settings);
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+        );
     }
 
     public function testCommandWithDatabaseWriteCreatesSingleCliReceipt(): void
@@ -650,15 +653,6 @@ final class JournalReceiptCommandIntegrationTest extends IntegrationTestCase
         Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log` WHERE `receipt_id` = ?", [$receiptId]);
 
         return (int) Database::field('count');
-    }
-
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-
-        return Database::rows();
     }
 
     private function nextAgentFrameNamed(string $name): SignalDTO

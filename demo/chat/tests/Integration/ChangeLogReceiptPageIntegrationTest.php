@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
-use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
@@ -24,8 +25,6 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
-use Hilos\Core\Source\Interest\SourceConsumer;
-use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceOperations;
@@ -42,9 +41,7 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\ModerationKindKey;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
-use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -64,6 +61,10 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal high water marks before the fixture */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Original trigger definitions */
     private array $originalTriggers = [];
 
@@ -80,26 +81,26 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
     private int $adminSessionId;
     private int $requestNumber = 0;
 
+    private ?ChatPageRuntime $runtime = null;
+
     protected function setUp(): void
     {
+        $this->runtime = new ChatPageRuntime();
         parent::setUp();
-        Hilos::initBrowser();
-        Hilos::$sr = new SignalRouter();
+        $this->runtime->open(self::TEST_AGENT, new SignalRouter(), self::INTEGRATION_WRITER);
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int)Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
-        RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::TEST_AGENT);
-        Hilos::$rt->connections->actions->clear();
-        RtTruthSourceRegistry::registerDaemon(AdminViewModeRuntime::RT_ITEM);
-        Hilos::$rt->hilosAdminViewModeRuntime->actions->set(false);
         $this->adminId = $this->registerBrowser(self::ADMIN, true);
         $this->adminSessionId = $this->sessionIds[0];
         $this->registerBrowser(self::VIEWER, false);
@@ -107,36 +108,31 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        Hilos::$rt->connections->actions->clear();
-        RtTruthSourceRegistry::unregisterAgent(self::TEST_AGENT);
-        Hilos::$rt->hilosAdminViewModeRuntime->actions->set(false);
-        RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        foreach ($this->sessionIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
-        }
-        foreach ($this->userIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$id]);
-        }
-        foreach ($this->ruleIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_moderation_rule` WHERE `id` = ?', [$id]);
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        Hilos::$sr = null;
-        parent::tearDown();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                $rows = [];
+                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
+                foreach ($this->sessionIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
+                }
+                foreach ($this->userIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$id]);
+                }
+                foreach ($this->ruleIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_moderation_rule` WHERE `id` = ?', [$id]);
+                }
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+            fn () => $this->runtime?->close(),
+        );
     }
 
     public function testFullReceiptHasFreshAttributionLongBodiesAndNoPersonalValues(): void
@@ -196,7 +192,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
         self::assertTrue($personal['name']['newPresent']);
         self::assertNull($admin['nextAfterEntryId']);
 
-        Hilos::$rt->hilosAdminViewModeRuntime->actions->set(true);
+        $this->runtime->setAdminView(true);
         $viewer = $this->receipt(self::VIEWER, $receiptId);
         self::assertSame($admin['entries'], $viewer['entries']);
         self::assertSame(array_replace($admin['receipt'], [
@@ -313,7 +309,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ, new HilosChangeLogReceiptReadActionDTO($receiptId));
         self::assertSame(ChangeLogDatabase::CONNECTION_INDEX, Database::getCurrentIndex());
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Hilos::$rt->hilosAdminViewModeRuntime->actions->set(true);
+        $this->runtime->setAdminView(true);
         $first = $this->receipt(self::VIEWER, $receiptId);
         self::assertSame($direct->toArray()['entries'], $first['entries']);
         self::assertCount(50, $first['entries']);
@@ -347,16 +343,16 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
     public function testBareEntryActionIncludesFullLongValuesAndFactsForAdminAndViewer(): void
     {
         $library = new ModerationRulesLibraryAgent();
-        $this->startAgent($library);
-        try {
-            $ruleId = $this->underAgent($library, static fn (): int =>
-                (int)Hilos::$db->moderationRules->actions->create(ModerationKindKey::PROFILE_NAME, str_repeat('bare before', 400))->id);
-            $this->ruleIds[] = $ruleId;
-        } finally {
-            $library->onStop();
-            TruthSourceRegistry::unregisterAgent($library->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($library->getId()));
-        }
+        $ruleId = null;
+        TriggerFixtureState::cleanUp(
+            function () use ($library, &$ruleId): void {
+                $this->startAgent($library);
+                $ruleId = $this->underAgent($library, static fn (): int =>
+                    (int)Hilos::$db->moderationRules->actions->create(ModerationKindKey::PROFILE_NAME, str_repeat('bare before', 400))->id);
+                $this->ruleIds[] = $ruleId;
+            },
+            fn () => $this->stopFixtureAgent($library),
+        );
         Database::sqlRun('UPDATE `hilos_moderation_rule` SET `rule` = ? WHERE `id` = ?', [str_repeat('bare after', 500), $ruleId]);
         $entryId = $this->lastBareEntry();
         $counts = $this->journalCounts();
@@ -369,7 +365,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
         self::assertSame(str_repeat('bare before', 400), $admin['entry']['changes'][0]['oldValue']);
         self::assertSame(str_repeat('bare after', 500), $admin['entry']['changes'][0]['newValue']);
         self::assertFalse($admin['entry']['changes'][0]['bodyOmitted']);
-        Hilos::$rt->hilosAdminViewModeRuntime->actions->set(true);
+        $this->runtime->setAdminView(true);
         self::assertSame($admin, $this->success(self::VIEWER, HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ, ['entryId' => $entryId]));
         Database::sqlRun('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Bare personal value never on the wire', $this->adminId]);
         $personalId = $this->lastBareEntry();
@@ -418,12 +414,13 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
     #[DataProvider('detailRequests')]
     public function testMissingBrowserContextRefusesBothReads(ActionPayloadDTO $request): void
     {
+        $browser = Hilos::$browser;
         Hilos::$browser = null;
         try {
             $this->expectException(LogicException::class);
             new ChangeLogFeedPage(new DemoHilosChangeLogAgent())->onAction(self::ADMIN, $request->getAction(), $request);
         } finally {
-            Hilos::initBrowser();
+            Hilos::$browser = $browser;
         }
     }
 
@@ -548,7 +545,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
         $session = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', $acceptKey), 0, 32));
         $this->sessionIds[] = (int)$session->id;
         $session->actions->bindUser($userId);
-        Hilos::$rt->connections->actions->register($acceptKey, $userId, $session->token, (int)$session->id);
+        $this->runtime->registerConnection($acceptKey, $userId, $session->token, (int)$session->id);
         return $userId;
     }
 
@@ -563,11 +560,4 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
         return $id;
     }
 
-    /** @return list<array<string, mixed>> Primary trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
-    }
 }

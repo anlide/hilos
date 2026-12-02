@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\BaseDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
@@ -133,7 +134,6 @@ use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\Sync\DTO\SyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Database\ReHydrateBarrierSink;
-use Hilos\Database\ReHydrateRound;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Files\Upload\UploadMemoryMaster;
@@ -380,6 +380,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var ?ReHydrateBarrierSink Where node answers to a database re-hydrate announcement are credited */
     private ?ReHydrateBarrierSink $reHydrateBarrier = null;
+
+    /** @var ?WeakMap<DbReHydrateSignalData, PeerNodeSession> Return sessions of local re-hydrate envelopes */
+    private ?WeakMap $reHydrateReplySessions = null;
 
     /**
      * @var SourceReaderMap What RT collections each other node reads, as that node reported it.
@@ -2075,6 +2078,7 @@ final class PeerServer extends AbstractTlsServer implements
         if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
             unset($this->sessions[$ended->nodeId]);
         }
+        $this->reHydrateBarrier?->endReHydratePeerSession($ended, $reason);
         if ($this->peerCleanup->terminal) {
             // A writer's final offer can return after retiring its master. Only physical disposal survives.
             $leftover->discard();
@@ -2843,21 +2847,29 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onDbReHydrateReceived(PeerLink $link, PeerDbReHydrateDTO $frame): void
     {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from === null) {
+        $peer = $link->nodeSession();
+        if ($peer === null) {
             return;
         }
 
+        $announcement = new DbReHydrateSignalData(agentId: null, replyToNodeId: $peer->nodeId, replyToRound: $frame->round);
+        $this->reHydrateReplySessions ??= new WeakMap();
+        $this->reHydrateReplySessions[$announcement] = $peer;
         Hilos::$sr->queueSignal(
             signalSource: new SignalSource(SignalSource::DB),
             signalType: new SignalType(SignalTypeConstants::DB_REHYDRATE),
             signalName: new SignalName(SignalConstants::DB_REHYDRATE),
-            signalData: new DbReHydrateSignalData(
-                agentId: null,
-                replyToNodeId: $from,
-                replyToRound: $frame->round,
-            ),
+            signalData: $announcement,
         );
+    }
+
+    /**
+     * @param DbReHydrateSignalData $announcement Original local envelope queued by this server
+     * @return ?PeerNodeSession Session that asked for this answer, surviving link cuts
+     */
+    public function reHydrateReplySession(DbReHydrateSignalData $announcement): ?PeerNodeSession
+    {
+        return $this->reHydrateReplySessions[$announcement] ?? null;
     }
 
     /**
@@ -2878,14 +2890,14 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onDbReHydratedReceived(PeerLink $link, PeerDbReHydratedDTO $frame): void
     {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from === null || $from !== $frame->nodeId) {
+        $peer = $link->nodeSession();
+        if ($peer === null || $peer->nodeId !== $frame->nodeId) {
             return;
         }
 
-        $this->reHydrateBarrier?->ackReHydrateParticipant(
+        $this->reHydrateBarrier?->ackReHydratePeer(
             $frame->round,
-            ReHydrateRound::nodeParticipant($from),
+            $peer,
             $frame->ok,
             $frame->problems === [] ? null : implode('; ', $frame->problems),
         );
@@ -3034,6 +3046,16 @@ final class PeerServer extends AbstractTlsServer implements
     public function activeLinkSnapshot(): array
     {
         return $this->activeLinks;
+    }
+
+    /**
+     * @param PeerNodeSession $peer Selected participant of a database replacement round
+     * @return ?PeerLink Current route of the same session, including after a redial
+     */
+    public function activeReHydrateLink(PeerNodeSession $peer): ?PeerLink
+    {
+        $link = $this->activeLinkToNode($peer->nodeId);
+        return $link !== null && $peer->link() === $link && !$link->isDraining() ? $link : null;
     }
 
     /** @return list<string> Working authenticated slaves only */
@@ -3257,13 +3279,35 @@ final class PeerServer extends AbstractTlsServer implements
      * @param int $round Number that node is waiting under, as its announcement carried it
      * @param bool $ok Whether every process on this node re-read successfully
      * @param list<string> $problems This node's own problem lines, empty when it came back whole
+     * @param ?PeerNodeSession $peer Original requester generation when answering a received announcement
      */
-    public function sendDbReHydrated(string $announcerNodeId, int $round, bool $ok, array $problems): void
+    public function sendDbReHydrated(string $announcerNodeId, int $round, bool $ok, array $problems, ?PeerNodeSession $peer = null): void
     {
-        $this->sendToNode(
-            $announcerNodeId,
-            new PeerDbReHydratedDTO($this->localIdentity->nodeId, $round, $ok, $problems),
-        );
+        $frame = new PeerDbReHydratedDTO($this->localIdentity->nodeId, $round, $ok, $problems);
+        if ($peer === null) {
+            $this->sendToNode($announcerNodeId, $frame);
+            return;
+        }
+        if (($this->sessions[$peer->nodeId] ?? null) !== $peer || $peer->session->endReason() !== null) {
+            return;
+        }
+        $link = $this->activeReHydrateLink($peer);
+        if ($link !== null) {
+            $link->sendFrame($frame);
+            return;
+        }
+
+        // This numbered control reply keeps its place in the requester's session during a cut.
+        $json = $frame->toJson();
+        if ($json === BaseDTO::JSON_ENCODING_FAILURE) {
+            Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
+            return;
+        }
+        try {
+            $peer->session->send($json, $this->frameSlot($frame));
+        } catch (InvalidArgumentException | SessionLogicException $failure) {
+            Logger::warning("Peer session write refused: {$failure->getMessage()}");
+        }
     }
 
     /**

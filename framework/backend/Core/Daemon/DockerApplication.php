@@ -13,7 +13,6 @@ use Hilos\Core\Exception\Process\FailedToGetStatusException;
 use Hilos\Core\Exception\Process\FailedToSetNonBlockingException;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
@@ -67,7 +66,6 @@ final class DockerApplication
     ): void {
         try {
             EntrypointPrelude::run($hilosClass, $projectRoot, static function () use (
-                $bootstrapDir,
                 $hilosClass,
                 $databaseInit,
                 $postMigration,
@@ -77,7 +75,6 @@ final class DockerApplication
                 $databaseInit();
 
                 $journalActive = in_array(ChangeLogDatabase::CONNECTION_INDEX, Database::getConfiguredIndices(), true);
-                JournalTriggerFiles::setPath($bootstrapDir . '/../Database/Migration/Triggers');
                 if (!$journalActive) {
                     CustomTriggerFiles::refuseWithoutJournal();
                 }

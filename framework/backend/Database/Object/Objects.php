@@ -24,6 +24,7 @@ use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableSortWhitelist;
 use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseException;
@@ -1279,19 +1280,25 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
      *
      * @throws DatabaseException If delete fails
      * @throws InvalidArgumentException When the cleared DB-sync signal cannot be named
-     * @throws WriteNotAllowedException When no truth source in this process may remove rows across the whole collection
+     * @throws WriteNotAllowedException When the truth source or the primary trigger catalog does not admit the deletion
      */
     public function deleteAll(): void
     {
         DbWriteGuard::guardCollectionWrite(static::COLLECTION_KEY, TruthSourceOperation::Remove);
 
         $database = $this->getDatabase();
+        $index = $database?->connectionIndex ?? Database::getCurrentIndex();
         if ($database !== null) {
-            Database::assertCanWrite($database->connectionIndex);
+            Database::assertCanWrite($index);
+        }
+        if ($database !== null || in_array($index, Database::getConfiguredIndices(), true)) {
+            CustomTriggerWriteColumnSource::admitWrite(
+                $database ?? new DatabaseBinding(Database::getConnectionConfig($index)->database, $index, $index),
+            );
         }
         Database::sql(
             'DELETE FROM ' . ($database?->getSqlTableName($this->getTableName()) ?? '`' . $this->getTableName() . '`') . ' WHERE true;',
-            index: $database?->connectionIndex,
+            index: $index,
         );
         $this->clearInMemory();
 

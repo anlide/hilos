@@ -281,30 +281,39 @@ because the same id in another installation's archive is another person.
 run does not end where its SQL ends: `finishRestore()` announces the swap, enters
 `RestorePhase::REHYDRATING`, and stops. Every process told to re-read answers —
 the daemon and each worker over the worker link, and in a cluster each node over
-the mesh, aggregating its own processes into one answer — and only when the whole
-barrier closes does `completeRestore()` carry the sessions over and ask for
-`requestProtectedModeVerify()`. The reason is the verification window itself: a
-verifier let in to read caches of a database that no longer exists would confirm a
-fiction, so an unclosed barrier keeps the node in the full freeze, names the
-processes that did not come back on the restore runtime row, and leaves the
-decision to a human with `protected-mode:open`.
+the mesh, aggregating its own processes into one answer. A worker confirms only
+after it re-reads its collections and verifies the replacement's installed
+trigger catalog against the source files. It discards the old trigger snapshot
+as soon as the round reaches it and publishes a new one before acknowledging.
+The master discards its snapshot in memory and leaves catalog verification to
+the workers.
+
+An unclosed barrier keeps the node in the full freeze. A worker reports the
+catalog failure through the same negative acknowledgement as a collection
+failure, and the restore result names the process and its reason. A manual
+`protected-mode:open` leaves the worker's catalog unconfirmed. When every
+participant confirms, `completeRestore()` carries sessions over after a
+successful child and asks for `requestProtectedModeVerify()` even if the child
+failed elsewhere.
 
 Four properties generalize to whatever destructive operation comes next:
 
 - **Read nothing from the new database before announcing the swap.**
-  `AbstractAgent::requestDbReHydrate()` re-hydrates the calling process on the
-  spot and tells the daemon and the other workers to do the same. Without it a
-  reader is answered from collections loaded out of a database that no longer
-  exists.
+  Backup calls `AbstractAgent::announceDbReHydrate()` and lets the round
+  re-hydrate all participants, including the calling agent's worker.
+  `requestDbReHydrate()` additionally re-hydrates the calling process
+  synchronously for callers that need to read in the same handler.
 - **Announce the swap on the failure branch too.** A failed import may have left
   the database half-rewritten, and re-reading one that was never touched is
   harmless — so re-hydration is unconditional, while work that *writes* (the
   session carry-over) stays on the success branch.
 - **Wait for the announcement, do not shout it.** `ReHydrateRound` is the barrier:
   it closes when every participant confirms, writes off whoever is silent at its
-  deadline (`HILOS_DB_REHYDRATE_TIMEOUT`), and takes a participant that
-  disappeared off the count rather than waiting for it. A negative answer settles
-  the round without completing it — fail-closed, like entry.
+  deadline (`HILOS_DB_REHYDRATE_TIMEOUT`), and takes a departed worker or a
+  replaced peer process off the count. A worker launched before the round may
+  register after its socket snapshot was taken. It receives the saved round
+  and can accept agent starts after its own positive answer. A negative answer
+  leaves its channel available for diagnostics and the next round.
 - **One barrier, one number, one clock.** Every round carries a number the
   participants echo back, because the roster is spelled with labels — `daemon`,
   `worker #2`, a node id — that name the same processes in every round, so a
@@ -313,15 +322,14 @@ Four properties generalize to whatever destructive operation comes next:
   always answers — on a verdict, on its deadline, or on being superseded by a
   newer announcement — and every step of the delivery that used to return in
   silence now names the agent it could not reach.
-- **The announcing node waits across roles.** `DaemonManager::openReHydrateRound()`
+- **The announcing node waits across roles.** `DaemonManager::reHydrateDelivery()`
   includes its local daemon and registered workers, then adds each linked,
-  authenticated peer from `PeerServer::followerNodeIds()` when the announcement
-  starts here. That peer set includes masters and slaves, not just consensus
-  members. `broadcastDbReHydrate()` sends the existing round to those peers;
-  each peer aggregates its own daemon and workers and addresses its correlated
-  acknowledgement to the announcer with `sendToNode()`. A received announcement
-  is answered, not rebroadcast. The existing signal and ack DTOs carry the round;
-  this path adds no new frame.
+  authenticated peer when the announcement starts here. The peer set includes
+  masters and slaves. Each peer aggregates its own daemon and workers and
+  returns the verdict on the requester's session. A link cut preserves the
+  wait. The application answer must belong to the selected session and round.
+  A send refusal remains visible if the wait expires. A session ending without
+  a confirmed process replacement prevents the barrier from closing successfully.
 - **Repair work never holds the freeze.** A snapshot that could not be taken or a
   session that could not be written is logged and the run proceeds. The people
   affected see a login screen; the alternative is a node left frozen over a

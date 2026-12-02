@@ -13,7 +13,7 @@ use Hilos\HilosException;
 /**
  * Validates file and file variant creation moments migration between legacy TIMESTAMP and signed BIGINT ms (HIL-1926).
  */
-final class FileMomentsMigrationTest extends IntegrationTestCase
+final class FileMomentsMigrationTest extends ChatMigrationTestCase
 {
     private const int MIGRATION_BEFORE = 129;
     private const int MIGRATION_FILE = 130;
@@ -27,7 +27,7 @@ final class FileMomentsMigrationTest extends IntegrationTestCase
     private const string UNREPRESENTABLE_FILE_STORED_NAME = 'hil1926-unrep-file.bin';
     private const string UNREPRESENTABLE_VARIANT_STORED_NAME = 'hil1926-unrep-variant.bin';
 
-    /** Migration level this shared test database had before this case rewound it. */
+    /** Migration level of the disposable schema before the case rewinds it. */
     private ?int $latestMigrationIndex = null;
 
     /**
@@ -136,51 +136,11 @@ final class FileMomentsMigrationTest extends IntegrationTestCase
     }
 
     /**
-     * Restores the migration level for cases that follow this one in the shared suite.
-     *
-     * @throws HilosException When replaying a migration or rebuilding schema fails
-     */
-    protected function tearDown(): void
-    {
-        try {
-            Database::sqlRun('DELETE FROM `hilos_file_variant` WHERE `stored_name` IN (?, ?)', [
-                self::VARIANT_STORED_NAME,
-                self::UNREPRESENTABLE_VARIANT_STORED_NAME,
-            ]);
-            Database::sqlRun('DELETE FROM `hilos_file` WHERE `stored_name` IN (?, ?)', [
-                self::FILE_STORED_NAME,
-                self::UNREPRESENTABLE_FILE_STORED_NAME,
-            ]);
-            Database::sqlRun(
-                'UPDATE `migration` SET `failed` = 0 WHERE `index` IN (?, ?)',
-                [self::MIGRATION_FILE, self::MIGRATION_FILE_VARIANT],
-            );
-            if ($this->latestMigrationIndex !== null) {
-                Migration::migrateUp($this->latestMigrationIndex);
-                Schema::reset();
-                Schema::initialize();
-            }
-        } finally {
-            parent::tearDown();
-        }
-    }
-
-    /**
      * @throws HilosException When setting up the migration path or migrating up fails
      */
     private function ensureMigrationPath(): void
     {
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        Database::sqlRun(
-            'UPDATE `migration` SET `failed` = 0 WHERE `index` IN (?, ?)',
-            [self::MIGRATION_FILE, self::MIGRATION_FILE_VARIANT],
-        );
         $this->latestMigrationIndex = Migration::getCurrentIndex();
-        if ($this->latestMigrationIndex < self::MIGRATION_FILE_VARIANT) {
-            Migration::migrateUp(self::MIGRATION_FILE_VARIANT);
-            $this->latestMigrationIndex = Migration::getCurrentIndex();
-        }
         self::assertGreaterThanOrEqual(self::MIGRATION_FILE_VARIANT, $this->latestMigrationIndex);
     }
 

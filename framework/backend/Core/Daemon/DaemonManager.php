@@ -171,6 +171,7 @@ use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\SyncSignalDataInterface;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\DbSyncAdmission;
 use Hilos\Database\DTO\ReHydrateVerdict;
@@ -11080,6 +11081,7 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function applyReHydrateContained(): void
     {
+        CustomTriggerWriteColumnSource::invalidate();
         Hilos::$ac?->forgetReplacedDatabase();
 
         $round = $this->agentManagerDaemon->currentReHydrateRound();
@@ -11104,8 +11106,8 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Captures original transport and registration cohorts before the first yield. The open
-     * round cannot be polled until every announcement and the master's own apply have ended.
+     * Captures original transport and registration cohorts. The walk publishes the registration
+     * announcement before returning control to the loop or exposing the cohort to new arrivals.
      *
      * @param WorkerServer $workers Exact worker server
      * @param ?PeerServer $peers Exact peer server, absent off-cluster or during local protected-mode catch-up
@@ -11117,7 +11119,14 @@ abstract class DaemonManager extends BaseManager implements
     private function reHydrateDelivery(WorkerServer $workers, ?PeerServer $peers, DbReHydrateSignalData $announcement,
         Closure $apply, ?Closure $onComplete = null): Generator
     {
-        return $this->walkReHydrateDelivery($workers, $workers->getClients(), $workers->registrationSnapshot(),
+        $replySession = $peers?->reHydrateReplySession($announcement);
+        $replyRound = $announcement->replyToRound;
+        if ($replySession !== null && $replyRound !== null) {
+            $onComplete = static function (ReHydrateVerdict $verdict) use ($peers, $replySession, $replyRound): void {
+                $peers->sendDbReHydrated($replySession->nodeId, $replyRound, $verdict->complete, $verdict->problems, $replySession);
+            };
+        }
+        return $this->walkReHydrateDelivery($workers, $workers->getClients(), $workers->registrationSnapshot(), $workers->workerLaunchSnapshot(),
             $peers, $peers?->activeLinkSnapshot() ?? [], $announcement, $apply, $onComplete);
     }
 
@@ -11125,17 +11134,17 @@ abstract class DaemonManager extends BaseManager implements
      * @param WorkerServer $workers Original worker owner
      * @param array<int, ClientInterface> $clients Original worker connection slots
      * @param array<int, int> $registered Original registered indexes by connection identity
+     * @param ?int $lastLaunch Last child launched when the cohorts were captured
      * @param ?PeerServer $peers Original peer owner
-     * @param array<string, PeerLink> $links Original authenticated routes, without later replacements
+     * @param array<string, PeerLink> $links Original authenticated routes identifying the selected sessions
      * @param DbReHydrateSignalData $announcement Existing return address
      * @param Closure(): void $apply Existing local apply, once after announcements
-     * @param ?Closure(ReHydrateVerdict): void $onComplete Existing local completion
+     * @param ?Closure(ReHydrateVerdict): void $onComplete Local catch-up or a reply bound to the peer session
      * @return Generator<int, void> One captured participant or physical target per step
      */
-    private function walkReHydrateDelivery(WorkerServer $workers, array $clients, array $registered,
+    private function walkReHydrateDelivery(WorkerServer $workers, array $clients, array $registered, ?int $lastLaunch,
         ?PeerServer $peers, array $links, DbReHydrateSignalData $announcement, Closure $apply, ?Closure $onComplete): Generator
     {
-        yield;
         $abandonedRound = $this->agentManagerDaemon->currentReHydrateRound();
         $superseded = $this->agentManagerDaemon->supersedeReHydrateRound();
         $supersededContinuation = $this->reHydrateContinuationRound === $abandonedRound ? $this->reHydrateContinuation : null;
@@ -11148,7 +11157,10 @@ abstract class DaemonManager extends BaseManager implements
         $this->reHydrateContinuationRound = $onComplete === null ? null : $round;
         try {
             $workerFrame = (new WorkerDbReHydrateMessageDTO($announcement->agentId, $round))->toJson();
-            $workers->rememberDbReHydrate($round, $workerFrame, array_key_last($clients), localCatchUp: $onComplete !== null);
+            $workers->rememberDbReHydrate(
+                $round, $workerFrame, array_key_last($clients), $lastLaunch,
+                localCatchUp: $onComplete !== null && $announcement->replyToNodeId === null,
+            );
             if ($superseded !== null) {
                 Logger::warning('DB re-hydrate round superseded by a newer announcement', [
                     'superseded' => $abandonedRound,
@@ -11177,23 +11189,36 @@ abstract class DaemonManager extends BaseManager implements
                     if ($this->agentManagerDaemon->currentReHydrateRound() !== $round) {
                         return;
                     }
-                    if (($peers->activeLinkSnapshot()[$nodeId] ?? null) === $link && $peers->hasActiveLinkToNode($nodeId)) {
-                        $this->agentManagerDaemon->includeReHydrateParticipant($round, ReHydrateRound::nodeParticipant($nodeId));
+                    $peer = $link->nodeSession();
+                    if ($peer !== null) {
+                        $this->agentManagerDaemon->includeReHydrateParticipant($round, ReHydrateRound::nodeParticipant($nodeId), $peer);
+                        $reason = $peer->session->endReason();
+                        if ($reason !== null) {
+                            $this->agentManagerDaemon->endReHydratePeerSession($peer, $reason);
+                        }
                     }
                     yield;
                 }
                 $peerFrameDto = null;
                 $peerFrame = null;
-                foreach ($links as $nodeId => $link) {
+                foreach ($links as $link) {
                     if ($this->agentManagerDaemon->currentReHydrateRound() !== $round) {
                         return;
                     }
-                    if (($peers->activeLinkSnapshot()[$nodeId] ?? null) === $link && $peers->hasActiveLinkToNode($nodeId)) {
-                        $peerFrameDto ??= new PeerDbReHydrateDTO($round);
-                        $peerFrame ??= $peerFrameDto->toJson();
-                        $link->sendPackedFrame($peerFrameDto, $peerFrame);
-                    } else {
-                        $this->agentManagerDaemon->dropReHydrateParticipant(ReHydrateRound::nodeParticipant($nodeId));
+                    $peer = $link->nodeSession();
+                    if ($peer !== null && $this->agentManagerDaemon->expectsReHydratePeer($peer)) {
+                        $route = $peers->activeReHydrateLink($peer);
+                        $refused = true;
+                        if ($route !== null) {
+                            $peerFrameDto ??= new PeerDbReHydrateDTO($round);
+                            $peerFrame ??= $peerFrameDto->toJson();
+                            $route->sendPackedFrame($peerFrameDto, $peerFrame, $refused);
+                        }
+                        if ($this->agentManagerDaemon->currentReHydrateRound() === $round) {
+                            $this->agentManagerDaemon->noteReHydratePeerDelivery(
+                                $peer, $refused ? 'database replacement announcement could not be sent' : null,
+                            );
+                        }
                     }
                     yield;
                 }
@@ -11205,7 +11230,7 @@ abstract class DaemonManager extends BaseManager implements
                 $originalIndex = $registered[spl_object_id($client)] ?? null;
                 if ($client instanceof WorkerClient && $workers->isCurrentClient($slot, $client)
                     && ($originalIndex === null || ($client->canReceiveDbReHydrate() && $client->getWorkerIndex() === $originalIndex))) {
-                    $client->sendDbReHydrate($round, $workerFrame);
+                    $client->sendDbReHydrate($round, $workerFrame, registration: $originalIndex === null);
                 } elseif ($client instanceof WorkerClient && $originalIndex !== null) {
                     $this->agentManagerDaemon->dropReHydrateParticipant(ReHydrateRound::workerParticipant($originalIndex), $client);
                 }
@@ -11302,7 +11327,7 @@ abstract class DaemonManager extends BaseManager implements
      * has nothing else left to end its wait.
      *
      * @param ReHydrateVerdict $verdict Settled verdict and the one address waiting for it
-     * @param ?Closure(ReHydrateVerdict): void $onComplete Local catch-up continuation, or null for ordinary delivery
+     * @param ?Closure(ReHydrateVerdict): void $onComplete Local catch-up or a reply bound to the peer session
      */
     private function deliverReHydrateVerdict(ReHydrateVerdict $verdict, ?Closure $onComplete = null): void
     {
@@ -14544,10 +14569,6 @@ abstract class DaemonManager extends BaseManager implements
             $node->nodeId,
             hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND,
         );
-        // A node that left mid-round is taken off the re-hydrate barrier for the same reason a
-        // dead worker is: it cannot answer, and whatever rejoins reads the database already in
-        // place. Waiting would spend the whole deadline on a node that is gone (HIL-436).
-        $this->agentManagerDaemon->dropReHydrateParticipant(ReHydrateRound::nodeParticipant($node->nodeId));
         // The browser connections that node held go with it (HIL-668). Driven by membership
         // rather than by the link dropping, because a dropped link is re-dialed and forgetting
         // its clients meanwhile would blind this node to every browser attached there.

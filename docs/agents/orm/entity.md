@@ -312,10 +312,12 @@ either engine, because on the tolerant one it silently depends on the engine's m
 rows written around the ORM, not a second owner: `updated_at` is set by PHP on every path
 that writes the row, exactly like `created_at`.
 
-Do not answer this by teaching `saveInsert()` to skip db-defaulted columns. The only way
-it could know which columns those are is a marker on the Entity — that is, the DDL
-duplicated in PHP, which drifts from the migrations the moment one of them changes. The
-rule is held by the audit instead.
+Ordinary mapped columns still go into the insert, even if they have a database default.
+The schema audit holds the mapping rule. The exception is a mapped column listed in an
+active custom trigger's `writes` declaration. The ORM omits that property before reading
+it, so it may start uninitialized. The insert and one read by the full primary key run
+in the same transaction on the row connection. The ORM casts just the omitted values
+and fills them before taking the first snapshot or announcing the row.
 
 One member of the same family the audit cannot see, because the property is non-nullable:
 a **stub default impersonating DDL**, such as
@@ -381,8 +383,10 @@ For a personal column a custom trigger writes, use the special journal mode and
 record only the fact that it changed, as described in
 [The Journal Sees What It Writes](../architecture/change-log.md#the-journal-sees-what-it-writes).
 
-For a column a project's own trigger writes — its journal mode and who may
-write it — see [Custom Project Triggers](../architecture/change-log.md#custom-project-triggers).
+An explicit insert or update that names a trigger-owned column is refused before the row write.
+`saveDiff()` refuses a changed value for such a column and skips an unchanged one.
+See [One Writer Per Column](../architecture/change-log.md#one-writer-per-column) for the
+trigger declaration and write rules.
 
 The rule and its reasons: [../architecture/change-log.md](../architecture/change-log.md).
 

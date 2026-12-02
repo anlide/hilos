@@ -3396,12 +3396,10 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->childProcess = null;
 
         try {
-            $this->requestDbReHydrate();
-        } catch (DatabaseException | LogicException $e) {
-            // This process could not re-read the database it just replaced, so there is nobody to
-            // wait for and nothing to open: settled here as unclosed, on the spot.
-            $this->logAgentError("Restore {$id} could not re-read the database: {$e->getMessage()}");
-            $this->completeRestore(false, ['backup agent: read failed: ' . $e->getMessage()]);
+            $this->announceDbReHydrate();
+        } catch (InvalidArgumentException $e) {
+            $this->logAgentError("Restore {$id} could not announce the database replacement: {$e->getMessage()}");
+            $this->completeRestore(false, ['backup agent: announcement failed: ' . $e->getMessage()]);
         }
     }
 
@@ -3455,7 +3453,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             }
         } else {
             $this->logAgentError(
-                "Restore {$id} left the node closed - not every process re-read the database: "
+                "Restore {$id} left the node closed because the re-hydration barrier failed: "
                 . implode('; ', $problems),
             );
         }
@@ -3607,7 +3605,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     {
         $barrier = $complete
             ? null
-            : 'the database was replaced, but these did not re-read it: ' . implode('; ', $problems);
+            : 'database re-hydration was not confirmed: ' . implode('; ', $problems);
 
         return implode('; ', array_filter([$this->rehydrateFailureDetail, $barrier]));
     }

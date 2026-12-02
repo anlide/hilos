@@ -854,7 +854,7 @@ abstract class Object_
     private function save(Closure $guard, ?AccountMergeFenceSnapshot $fence = null, bool $transfer = false): void
     {
         $isCreate = !$this->entity->isRelated();
-        $before = $isCreate ? $this->entity->toArray() : $this->entitySync->toArray();
+        $before = $isCreate ? $this->entity->snapshotInitializedColumns() : $this->entitySync->toArray();
 
         try {
             Database::assertCanWrite($this->entity::getDatabase()->connectionIndex);

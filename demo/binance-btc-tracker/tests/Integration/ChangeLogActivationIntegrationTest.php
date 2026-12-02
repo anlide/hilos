@@ -24,6 +24,11 @@ use Hilos\Database\MigrationClaimHolder;
 use Hilos\Database\Schema\JournalCoverageGuard;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerSourceState;
+use Hilos\Tests\Fixtures\TriggerCatalog;
+use ReflectionProperty;
 
 /**
  * Exercises this demo's actual schema and committed generated triggers on its test stand.
@@ -49,86 +54,111 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal row high water marks before the case */
     private array $baseline = [];
 
-    /** @var list<array<string, mixed>> Live trigger catalog saved for restoration */
-    private array $originalTriggers = [];
+    /** @var list<array<string, mixed>>|null Original catalog once this fixture starts changing triggers */
+    private ?array $originalTriggers = null;
 
     /** @var int Caller connection restored at the end of the case */
-    private int $originalIndex;
+    private ?int $originalIndex = null;
+
+    private ?TriggerSourceState $source = null;
+
+    /** @var list<array{ReflectionProperty, mixed}> Previous migration track */
+    private array $track = [];
 
     /** @throws HilosException When the real databases or generated triggers cannot be prepared */
     protected function setUp(): void
     {
         parent::setUp();
         $this->originalIndex = Database::getCurrentIndex();
+        $this->source = new TriggerSourceState();
+        foreach ([
+            new ReflectionProperty(Migration::class, 'migrationListPath'),
+            new ReflectionProperty(Migration::class, 'migrationName'),
+        ] as $property) {
+            $this->track[] = [$property, $property->getValue()];
+        }
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int)Database::field('id');
         }
+        $this->originalTriggers = TriggerCatalog::read();
         self::installTriggers();
     }
 
     /** @throws HilosException When fixture cleanup or restoring the original triggers fails */
     protected function tearDown(): void
     {
-        try {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Database::transactionRollback();
-            Database::setJournalReceiptId(null);
-            self::dropTriggers();
-            Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-            $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-            foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-                Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-            }
-            foreach ($this->originalTriggers as $row) {
-                Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                    . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                    . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-            }
-        } finally {
-            Database::useConnection($this->originalIndex);
-            parent::tearDown();
-        }
+        $baselineRestored = $this->originalTriggers === null;
+        $indexRestored = $this->originalIndex === null;
+        FixtureCleanup::run(
+            function (): void {
+                if ($this->originalTriggers !== null) {
+                    $this->removeFixtureRows();
+                }
+            },
+            function () use (&$baselineRestored): void {
+                if ($this->originalTriggers !== null) {
+                    TriggerCatalog::replace($this->originalTriggers);
+                    $baselineRestored = true;
+                }
+            },
+            function () use (&$indexRestored): void {
+                if ($this->originalIndex !== null) {
+                    Database::useConnection($this->originalIndex);
+                    $indexRestored = true;
+                }
+            },
+            function (): void {
+                foreach ($this->track as [$property, $value]) {
+                    $property->setValue(null, $value);
+                }
+            },
+            function () use (&$baselineRestored, &$indexRestored): void {
+                $this->source?->restore($baselineRestored && $indexRestored);
+            },
+            fn () => parent::tearDown(),
+        );
     }
 
     /** @throws HilosException When the configured schema, partitions or coverage cannot be read */
     public function testDerivedDatabaseSchemaPartitionsAndCoverage(): void
     {
-        Database::initialize(initHilos: false);
-        self::assertSame([0, 1], Database::getConfiguredIndices());
-        self::assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
-        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $journal = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
-        self::assertSame(ChangeLogDatabase::name($primary->database), $journal->database);
-        foreach (['host', 'port', 'user', 'password', 'charset', 'socket'] as $field) {
-            self::assertSame($primary->$field, $journal->$field, $field);
-        }
-        Database::sql('SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
-            [$journal->database]);
-        self::assertSame(self::JOURNAL_SCHEMA_TABLES, array_column(Database::rows(), 'TABLE_NAME'));
+        DatabaseFixtureScope::run(function (): void {
+            Database::initialize(initHilos: false);
+            self::assertSame([0, 1], Database::getConfiguredIndices());
+            self::assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
+            $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $journal = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
+            self::assertSame(ChangeLogDatabase::name($primary->database), $journal->database);
+            foreach (['host', 'port', 'user', 'password', 'charset', 'socket'] as $field) {
+                self::assertSame($primary->$field, $journal->$field, $field);
+            }
+            Database::sql('SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME',
+                [$journal->database]);
+            self::assertSame(self::JOURNAL_SCHEMA_TABLES, array_column(Database::rows(), 'TABLE_NAME'));
 
-        $month = new DateTimeImmutable('first day of this month 00:00:00', new DateTimeZone('UTC'));
-        foreach (ChangeLogPartitions::TABLES as $table) {
-            Database::sql('SELECT PARTITION_NAME FROM INFORMATION_SCHEMA.PARTITIONS'
-                . ' WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY PARTITION_ORDINAL_POSITION',
-                [$journal->database, $table]);
-            $partitions = array_column(Database::rows(), 'PARTITION_NAME');
-            self::assertSame('p_future', $partitions[array_key_last($partitions)]);
-            self::assertContains('p' . $month->format('Ym'), $partitions);
-            self::assertContains('p' . $month->modify('+24 months')->format('Ym'), $partitions);
-            self::assertCount(26, $partitions);
-        }
-        JournalCoverageGuard::assertMountedTablesPlaced();
-        $overview = Hilos::$db->changeLogTables->sectionOverview();
-        self::assertSame(self::JOURNALED_TABLES, $overview->journaledTables);
-        self::assertGreaterThan(0, $overview->liveTables);
-        self::assertGreaterThan(0, $overview->journalBytes);
+            $month = new DateTimeImmutable('first day of this month 00:00:00', new DateTimeZone('UTC'));
+            foreach (ChangeLogPartitions::TABLES as $table) {
+                Database::sql('SELECT PARTITION_NAME FROM INFORMATION_SCHEMA.PARTITIONS'
+                    . ' WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY PARTITION_ORDINAL_POSITION',
+                    [$journal->database, $table]);
+                $partitions = array_column(Database::rows(), 'PARTITION_NAME');
+                self::assertSame('p_future', $partitions[array_key_last($partitions)]);
+                self::assertContains('p' . $month->format('Ym'), $partitions);
+                self::assertContains('p' . $month->modify('+24 months')->format('Ym'), $partitions);
+                self::assertCount(26, $partitions);
+            }
+            JournalCoverageGuard::assertMountedTablesPlaced();
+            $overview = Hilos::$db->changeLogTables->sectionOverview();
+            self::assertSame(self::JOURNALED_TABLES, $overview->journaledTables);
+            self::assertGreaterThan(0, $overview->liveTables);
+            self::assertGreaterThan(0, $overview->journalBytes);
+        });
     }
 
     /** @throws HilosException When the committed trigger set cannot be installed or read */
@@ -213,6 +243,24 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
     private static function insertSetting(string $key): void
     {
         Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)', [$key, 'string', 'first']);
+    }
+
+    /** Removes fixture rows with the same primary and journal cleanup order as installation. */
+    private function removeFixtureRows(): void
+    {
+        $steps = [
+            static fn () => Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX),
+            static fn () => Database::transactionRollback(),
+            static fn () => Database::setJournalReceiptId(null),
+            static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']),
+        ];
+        foreach ($this->baseline as $table => $id) {
+            $steps[] = static function () use ($table, $id): void {
+                $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+                Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$id]);
+            };
+        }
+        FixtureCleanup::run(...$steps);
     }
 
     /** @throws DatabaseException When the live primary trigger catalog cannot be read */

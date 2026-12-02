@@ -1232,9 +1232,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      *
      * The announcement names this agent, because it is also a question (HIL-436): the daemon
      * collects one answer per process it fanned the frame out to and reports back through
-     * {@see onDbReHydrateComplete()}. This process re-hydrates synchronously all the same - the
-     * caller is normally about to read the new database in the same method - so the wait is only
-     * ever about the *others*.
+     * {@see onDbReHydrateComplete()}. This entry also re-hydrates synchronously for callers
+     * that are about to read the new database in the same method.
      *
      * @throws LogicException When a represented collection entity class is not configured (eager reload)
      * @throws DatabaseException If reloading an eager collection from the fresh database fails
@@ -1244,7 +1243,16 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     protected function requestDbReHydrate(): void
     {
         DbSyncApplicator::applyReHydrate();
+        $this->announceDbReHydrate();
+    }
 
+    /**
+     * Announces the replacement so every worker, including this agent's worker, can answer the round.
+     *
+     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     */
+    protected function announceDbReHydrate(): void
+    {
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
             signalType: new SignalType(SignalTypeConstants::DB_REHYDRATE),

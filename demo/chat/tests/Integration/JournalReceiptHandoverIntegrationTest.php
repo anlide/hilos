@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
 use Demo\Chat\Agents\Hilos\UsersLibraryAgent;
@@ -12,6 +13,7 @@ use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\Users\UserPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -83,6 +85,10 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Trigger definitions present before the case */
     private array $originalTriggers = [];
 
@@ -104,6 +110,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
@@ -112,64 +119,76 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
         $this->previousRouter = Hilos::$sr;
         Hilos::$sr = new JournalReceiptSyncRouter();
         $this->previousAgentId = ExecutionContext::currentAgentId();
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int) Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
     }
 
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        ExecutionContext::setCurrentAgentId($this->previousAgentId);
-        if ($this->sessionIds !== []) {
-            Hilos::$rt->connections->actions->clear();
-            foreach ($this->sessionIds as $id) {
-                if (isset(Hilos::$db->sessions[$id])) {
-                    Hilos::$db->sessions[$id]->actions->delete();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    Hilos::$browser = $this->previousBrowser;
+                    Hilos::$sr = $this->previousRouter;
+                    ExecutionContext::setCurrentAgentId($this->previousAgentId);
                 }
-            }
-            foreach ($this->userIds as $id) {
-                if (isset(Hilos::$db->users[$id])) {
-                    Hilos::$db->users[$id]->actions->delete();
+            },
+            function (): void {
+                if ($this->sessionIds !== []) {
+                    Hilos::$rt->connections->actions->clear();
                 }
-            }
-        }
-        if ($this->previousBrowser === null) {
-            Hilos::resetBrowser();
-        } else {
-            Hilos::initBrowser($this->previousBrowser);
-        }
-        Hilos::$sr = $this->previousRouter;
-        if (isset(Hilos::$db->settings[self::KEY_PREFIX . 'receiver'])) {
-            Hilos::$db->settings[self::KEY_PREFIX . 'receiver']->actions->delete();
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        foreach ($this->renameUserIds as $id) {
-            Database::sqlRun('DELETE FROM `event` WHERE `id` IN '
-                . '(SELECT `event_id` FROM `hilos_user_rename` WHERE `user_id` = ? AND `event_id` IS NOT NULL)', [$id]);
-            Database::sqlRun('DELETE FROM `hilos_user_rename` WHERE `user_id` = ?', [$id]);
-            if (isset(Hilos::$db->users[$id])) {
-                Hilos::$db->users[$id]->actions->delete();
-            }
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        parent::tearDown();
+            },
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                $rows = [];
+                foreach ($this->sessionIds as $id) {
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->sessions[$id])) {
+                            Hilos::$db->sessions[$id]->actions->delete();
+                        }
+                    };
+                }
+                foreach ($this->userIds as $id) {
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->users[$id])) {
+                            Hilos::$db->users[$id]->actions->delete();
+                        }
+                    };
+                }
+                $rows[] = static function (): void {
+                    if (isset(Hilos::$db->settings[self::KEY_PREFIX . 'receiver'])) {
+                        Hilos::$db->settings[self::KEY_PREFIX . 'receiver']->actions->delete();
+                    }
+                };
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
+                if ($this->renameUserIds !== []) {
+                    $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                }
+                foreach ($this->renameUserIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `event` WHERE `id` IN '
+                        . '(SELECT `event_id` FROM `hilos_user_rename` WHERE `user_id` = ? AND `event_id` IS NOT NULL)', [$id]);
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_user_rename` WHERE `user_id` = ?', [$id]);
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->users[$id])) {
+                            Hilos::$db->users[$id]->actions->delete();
+                        }
+                    };
+                }
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+        );
     }
 
     public function testPageHandoverKeepsReceiptUntilWorkerWrites(): void
@@ -498,19 +517,22 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
 
     public function testMigrationCanRemoveAndRestoreTheHandoverColumn(): void
     {
-        $latest = Migration::getCurrentIndex();
-        $this->assertGreaterThanOrEqual(93, $latest);
-        try {
-            $this->assertSame($latest - 92, Migration::migrateDown(92));
-            $this->assertSame($latest - 92, Migration::migrateUp($latest));
-        } finally {
-            if (Migration::getCurrentIndex() < $latest) {
-                Migration::migrateUp($latest);
-            }
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("SHOW COLUMNS FROM {$database}.`hilos_change_log_receipt` LIKE 'open_handovers'");
-        $this->assertNotNull(Database::row());
+        $pair = new ChatDatabasePair();
+        TriggerFixtureState::cleanUp(
+            function () use ($pair): void {
+                $pair->open($this->rootPassword());
+                $pair->migrateProject();
+                $latest = Migration::getCurrentIndex();
+                $this->assertGreaterThanOrEqual(93, $latest);
+                $this->assertSame($latest - 92, Migration::migrateDown(92));
+                $this->assertSame($latest - 92, Migration::migrateUp($latest));
+                $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+                Database::sql("SHOW COLUMNS FROM {$database}.`hilos_change_log_receipt` LIKE 'open_handovers'");
+                $this->assertNotNull(Database::row());
+            },
+            $pair->close(...),
+            $pair->close(...),
+        );
     }
 
     private function dispatchPageAction(string $action): SignalDTO
@@ -628,16 +650,8 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
         return (int) Database::field('count');
     }
 
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
-    }
-}
 
-/** @extends AbstractPageFactory<JournalReceiptHandoverTestPageAgent> */
+}/** @extends AbstractPageFactory<JournalReceiptHandoverTestPageAgent> */
 final class JournalReceiptHandoverTestPageFactory extends AbstractPageFactory
 {
     protected function createPage(string $pageName): AbstractPage

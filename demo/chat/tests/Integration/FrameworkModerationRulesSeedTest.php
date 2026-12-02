@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;
+use ReflectionProperty;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -14,10 +17,8 @@ use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
-use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Seed;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
@@ -55,12 +56,6 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
     /** A rule of a third kind the seed must leave alone. */
     private const string PICTURE_RULE = 'Seed fixture: a picture rule of the administrator.';
 
-    /** Journal tables in the order their rows are removed, children before parents. */
-    private const array JOURNAL_CLEANUP_ORDER = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
-
     private const array TRIGGERS = [
         'hilos_cl_hilos_moderation_rule_after_delete',
         'hilos_cl_hilos_moderation_rule_after_insert',
@@ -75,13 +70,11 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
 
     private ?string $previousSeedPath = null;
 
+    private bool $seedPathCaptured = false;
+
     private ModerationRulesLibraryAgent $library;
 
-    /** @var list<array<string, mixed>> Triggers present before the case */
-    private array $originalTriggers = [];
-
-    /** @var array<string, int> Journal high water marks before the case */
-    private array $journalBaseline = [];
+    private ?ChatDatabasePair $pair = null;
 
     private ?int $ruleId = null;
     private ?int $pictureRuleId = null;
@@ -124,6 +117,7 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
     /** Replacing the six seeded rows preserves the third kind and refreshes warmed ORM selections. */
     public function testRepeatedSeedNeitherDuplicatesNorErasesAThirdKind(): void
     {
+        JournalTriggerInstaller::apply();
         $this->assertRulesMatchDatabase();
         $this->applySeed();
         $this->assertRulesMatchDatabase();
@@ -193,91 +187,47 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
         $this->assertSame(['kind' => ChatModerationKindKey::MESSAGE, 'rule' => self::SECOND_TEXT], $snapshot);
     }
 
-    /**
-     * Points the seed and the journal at this project's files, remembers what the schema and the journal held,
-     * and starts the library that owns the table the way a node does.
-     */
+    /** Mounts a disposable project pair and starts the library that owns its rules. */
     protected function setUp(): void
     {
         parent::setUp();
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Hilos::$db->forgetLoadedDataForTest();
+        $this->pair = new ChatDatabasePair();
+        $this->pair->open($this->rootPassword());
+        $this->pair->migrateProject(seed: true);
         $this->previousSeedPath = Seed::getSeedPath();
+        $this->seedPathCaptured = true;
         Seed::setSeedPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Seed');
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        Database::sql('SELECT * FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()');
-        $this->originalTriggers = Database::rows();
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$journal}.`{$table}`");
-            $this->journalBaseline[$table] = (int)Database::field('id');
-        }
         $this->library = new ModerationRulesLibraryAgent();
         $this->startAgent($this->library);
     }
 
-    /**
-     * Gives the triggers and the journal back as the case found them, leaves the table in its seeded
-     * state, and releases the library.
-     */
+    /** Stops the library before discarding every rule and journal write with the pair. */
     protected function tearDown(): void
     {
-        try {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Database::setJournalReceiptId(null);
-            try {
-                Database::sql('SELECT `TRIGGER_NAME` FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()');
-                foreach (Database::rows() as $trigger) {
-                    Database::sql('DROP TRIGGER `' . $trigger['TRIGGER_NAME'] . '`');
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (isset($this->library)) {
+                    $this->stopFixtureAgent($this->library);
                 }
-                try {
-                    foreach ([$this->ruleId, $this->pictureRuleId] as $id) {
-                        if (isset(Hilos::$db->moderationRules[$id])) {
-                            $this->underAgent($this->library, fn () => Hilos::$db->moderationRules[$id]->actions->delete());
-                        }
-                    }
-                } finally {
-                    $this->applySeed();
+            },
+            function (): void {
+                if ($this->seedPathCaptured) {
+                    new ReflectionProperty(Seed::class, 'seedPath')->setValue(null, $this->previousSeedPath);
                 }
-            } finally {
-                try {
-                    $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-                    foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-                        Database::sqlRun("DELETE FROM {$journal}.`{$table}` WHERE `id` > ?", [$this->journalBaseline[$table]]);
-                    }
-                } finally {
-                    foreach ($this->originalTriggers as $trigger) {
-                        Database::sql('DROP TRIGGER IF EXISTS `' . $trigger['TRIGGER_NAME'] . '`');
-                        Database::sql('CREATE TRIGGER `' . $trigger['TRIGGER_NAME'] . '` ' . $trigger['ACTION_TIMING']
-                            . ' ' . $trigger['EVENT_MANIPULATION'] . ' ON `' . $trigger['EVENT_OBJECT_TABLE']
-                            . '` FOR EACH ROW ' . $trigger['ACTION_STATEMENT']);
-                    }
-                }
-            }
-        } finally {
-            if ($this->previousSeedPath !== null) {
-                Seed::setSeedPath($this->previousSeedPath);
-            }
-            try {
-                $this->library->onStop();
-            } finally {
-                TruthSourceRegistry::unregisterAgent($this->library->getId());
-                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->library->getId()));
-                parent::tearDown();
-            }
-        }
+            },
+            fn () => $this->pair?->close(),
+            fn () => $this->pair?->close(),
+            fn () => parent::tearDown(),
+        );
     }
 
     /** The raw seed replaces row ids; discard loaded rows locally, outside any transaction, even on failure. */
     private function applySeed(): void
     {
-        try {
-            Seed::applyOne(self::SEED);
-        } finally {
-            Hilos::$db->forgetLoadedDataForTest();
-        }
+        TriggerFixtureState::cleanUp(
+            static fn () => Seed::applyOne(self::SEED),
+            static fn () => Hilos::$db->forgetLoadedDataForTest(),
+        );
     }
 
     /** Warms a fresh ORM selection and checks its identities as well as text against independent SQL. */

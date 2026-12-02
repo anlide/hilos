@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use DateTimeImmutable;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Hilos;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -22,8 +25,8 @@ use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
-use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
@@ -47,7 +50,6 @@ use Hilos\Database\Exception\SqlRuntime\TableNotFoundException;
 use Hilos\Database\Exception\UnboundedCollectionReadException;
 use Hilos\Database\Exception\UnplacedJournalColumnException;
 use Hilos\Database\Exception\View\Collection\ItemNotFoundException;
-use Hilos\Database\Migration;
 use Hilos\Database\Object\Collection\ChangeLogEntries as ObjectChangeLogEntries;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
 use Hilos\Database\Object\Collection\ChangeLogTables as ObjectChangeLogTables;
@@ -68,27 +70,20 @@ use ReflectionProperty;
 /** Schema and trigger DDL belong outside the managed rollback root; case rows never escape it. */
 abstract class ChangeLogCollectionsEnvironment extends RollbackIntegrationTestCase
 {
-    private ?HilosDbContext $previousDb = null;
     private ?int $executionToken = null;
     private bool $previousDeliveryMode = false;
-    /** @var array<string, array<string, mixed>> Original trigger definitions */
-    private array $originalTriggers = [];
-    private bool $triggersCaptured = false;
+    private ?ChatDatabaseReader $databaseReader = null;
+    private ?ChatDatabasePair $pair = null;
 
     /** Mounts real chat collections and grants the primary writer only, with explicit journal reader readiness. */
     protected function prepareIntegrationEnvironment(): void
     {
-        $this->previousDb = Hilos::$db;
         $this->previousDeliveryMode = new ReflectionProperty(SourceInterestRegistry::class, 'readsWhatIsDelivered')->getValue();
-        Database::initialize(initHilos: Hilos::$db === null);
-        Hilos::$db = new ChatDbContext();
-        Hilos::$db->configure();
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggers();
-        $this->triggersCaptured = true;
-        ChangeLogPartitions::ensure();
+        $this->databaseReader = new ChatDatabaseReader();
+        $this->databaseReader->open(initHilos: false);
+        $this->pair = new ChatDatabasePair();
+        $this->pair->open();
+        $this->pair->migrateProject();
         JournalTriggerInstaller::apply();
         SourceInterestRegistry::readsWhatIsDelivered();
         foreach ([
@@ -103,75 +98,70 @@ abstract class ChangeLogCollectionsEnvironment extends RollbackIntegrationTestCa
         $this->executionToken = ExecutionContext::push(new ExecutionFrame(agentId: 'change-log-collections-test'));
     }
 
-    /** Restores triggers, facade, reader mode and ownership after managed rollback and ORM reset. */
+    /** Releases claims and the disposable pair after managed rollback and ORM reset. */
     protected function releaseIntegrationEnvironment(): void
     {
-        try {
-            Database::useConnection(0);
-            if ($this->triggersCaptured) {
-                foreach (self::triggers() as $row) {
-                    Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
+        TriggerFixtureState::cleanUp(
+            static fn () => TruthSourceRegistry::unregisterAgent('change-log-collections-test'),
+            static fn () => SourceInterestRegistry::releaseConsumer('change-log-collections-test'),
+            fn () => $this->previousDeliveryMode ? SourceInterestRegistry::readsWhatIsDelivered() : SourceInterestRegistry::readsWhatItMounts(),
+            function (): void {
+                if ($this->executionToken !== null) {
+                    ExecutionContext::pop($this->executionToken);
                 }
-                foreach ($this->originalTriggers as $row) {
-                    Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                        . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                        . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-                }
-                self::assertSame($this->originalTriggers, self::triggers());
-            }
-        } finally {
-            TruthSourceRegistry::unregisterAgent('change-log-collections-test');
-            SourceInterestRegistry::releaseConsumer('change-log-collections-test');
-            $this->previousDeliveryMode ? SourceInterestRegistry::readsWhatIsDelivered() : SourceInterestRegistry::readsWhatItMounts();
-            if ($this->executionToken !== null) {
-                ExecutionContext::pop($this->executionToken);
-            }
-            Hilos::$db = $this->previousDb;
-        }
-    }
-
-    /** @return array<string, array<string, mixed>> Original primary trigger catalog */
-    private static function triggers(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return array_column(Database::rows(), null, 'TRIGGER_NAME');
+            },
+            fn () => $this->pair?->close(),
+            fn () => $this->pair?->close(),
+            fn () => $this->databaseReader?->restore(),
+        );
     }
 }
 
-/** Keeps metadata fixture DDL outside the managed root, preserving the shared trigger environment. */
+/** Keeps metadata fixture DDL outside the managed root, on the disposable schemas. */
 abstract class ChangeLogCollectionsMetadataEnvironment extends ChangeLogCollectionsEnvironment
 {
+    /** @var array<string, int> Successfully acquired tables and their owning slots */
+    private array $metadataTables = [];
+
     /** Adds finite schema fixtures before the managed rollback transaction starts. */
     protected function prepareIntegrationEnvironment(): void
     {
         parent::prepareIntegrationEnvironment();
-        Database::sql('CREATE TABLE `hilos_collections_metadata_probe`'
-            . ' (`id` INT NOT NULL PRIMARY KEY, `noisy_counter` INT NOT NULL) ENGINE=InnoDB', index: 0);
-        Database::sql('CREATE TABLE `hilos_collections_metadata_dropped`'
-            . ' (`id` INT NOT NULL PRIMARY KEY, `noisy_counter` INT NOT NULL) ENGINE=InnoDB', index: 0);
-        Database::sql('DROP TABLE `hilos_collections_metadata_dropped`', index: 0);
-        Database::sql('CREATE TABLE `hilos_collections_unrelated_bytes` (`body` LONGTEXT) ENGINE=InnoDB',
-            index: ChangeLogDatabase::CONNECTION_INDEX);
-        Database::sql('CREATE TABLE `hilos_collections_history_keys`'
-            . ' (`tiny` TINYINT NOT NULL, `small` SMALLINT NOT NULL, `medium` MEDIUMINT NOT NULL,'
+        $this->createMetadataTable('hilos_collections_metadata_probe',
+            '(`id` INT NOT NULL PRIMARY KEY, `noisy_counter` INT NOT NULL) ENGINE=InnoDB');
+        $this->createMetadataTable('hilos_collections_metadata_dropped', '(`id` INT NOT NULL PRIMARY KEY) ENGINE=InnoDB');
+        Database::sql('DROP TABLE `hilos_collections_metadata_dropped`', index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        unset($this->metadataTables['hilos_collections_metadata_dropped']);
+        $this->createMetadataTable('hilos_collections_unrelated_bytes', '(`body` LONGTEXT) ENGINE=InnoDB', ChangeLogDatabase::CONNECTION_INDEX);
+        $this->createMetadataTable('hilos_collections_history_keys',
+            '(`tiny` TINYINT NOT NULL, `small` SMALLINT NOT NULL, `medium` MEDIUMINT NOT NULL,'
             . ' `integer` INT NOT NULL, `big` BIGINT NOT NULL, `text` VARCHAR(64) NOT NULL,'
-            . ' PRIMARY KEY (`text`, `tiny`, `small`, `medium`, `integer`, `big`)) ENGINE=InnoDB', index: 0);
-        Database::sql('CREATE TABLE `hilos_collections_history_string` (`code` VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE=InnoDB', index: 0);
+            . ' PRIMARY KEY (`text`, `tiny`, `small`, `medium`, `integer`, `big`)) ENGINE=InnoDB');
+        $this->createMetadataTable('hilos_collections_history_string', '(`code` VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE=InnoDB');
     }
 
     /** Removes schema fixtures only after the managed root and ORM reset have finished. */
     protected function releaseIntegrationEnvironment(): void
     {
-        try {
-            Database::sql('DROP TABLE IF EXISTS `hilos_collections_metadata_probe`', index: 0);
-            Database::sql('DROP TABLE IF EXISTS `hilos_collections_metadata_dropped`', index: 0);
-            Database::sql('DROP TABLE IF EXISTS `hilos_collections_unrelated_bytes`', index: ChangeLogDatabase::CONNECTION_INDEX);
-            Database::sql('DROP TABLE IF EXISTS `hilos_collections_history_keys`', index: 0);
-            Database::sql('DROP TABLE IF EXISTS `hilos_collections_history_string`', index: 0);
-        } finally {
-            parent::releaseIntegrationEnvironment();
+        $drops = [];
+        foreach ($this->metadataTables as $name => $index) {
+            $drops[] = static fn () => Database::sql('DROP TABLE `' . $name . '`', index: $index);
         }
+        TriggerFixtureState::cleanUp(
+            static fn () => TriggerFixtureState::cleanUp(...$drops),
+            fn () => parent::releaseIntegrationEnvironment(),
+        );
+    }
+
+    /**
+     * @param string $name Fixture table to acquire
+     * @param string $definition Column definitions and options
+     * @param int $index Connection owning the table
+     */
+    private function createMetadataTable(string $name, string $definition, int $index = DatabaseConnectionDefaults::PRIMARY_INDEX): void
+    {
+        Database::sql('CREATE TABLE `' . $name . '` ' . $definition, index: $index);
+        $this->metadataTables[$name] = $index;
     }
 
     /** Uses the real collection bindings while adding only the current case's schema declarations. */

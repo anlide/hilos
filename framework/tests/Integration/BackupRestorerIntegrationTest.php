@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Closure;
+use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\AdminViewMode\AdminViewModeLatchFile;
 use Hilos\AdminViewMode\AdminViewModeLatchTable;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
@@ -32,6 +33,7 @@ use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseMarker;
@@ -52,11 +54,17 @@ use Hilos\Notification\Delivery\DeliveryStatus;
 use Hilos\Notification\Delivery\RestoredDeliveries;
 use Hilos\Notification\NotificationDraft;
 use Hilos\Notification\NotificationSeverity;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Users\AdminAudience;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
+use mysqli;
+use mysqli_sql_exception;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
+use Throwable;
 
 /**
  * Integration coverage for the restore engine against the live test database.
@@ -142,16 +150,32 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     /** @var list<string> Framework notification tables the announcement cases raise and drop. */
     private const array NOTIFICATION_TABLES = ['hilos_user', 'hilos_notification', 'hilos_setting'];
 
+    private const int NOTIFICATION_TABLE_ALREADY_ABSENT = 1051;
+
     private string $storeRoot = '';
 
     private ?EnvAccessor $previousEnv = null;
 
+    private string|false $previousBackupDir = false;
+
+    /** @var list<array{ReflectionProperty, mixed}> Incoming project migration track */
+    private array $previousTrack = [];
+
+    private bool $disposablePair = false;
+
     private bool $fixtureMigrationListed = false;
 
-    /** @var ?DbContext Database context to put back after an announcement case swapped it. */
     private ?DbContext $previousDb = null;
 
-    private bool $notificationTablesRaised = false;
+    private ?BrowserContext $previousBrowser = null;
+
+    /** @var class-string<Hilos> */
+    private string $previousAppClass = Hilos::class;
+
+    /** @var list<string> Notification stubs successfully created by this case */
+    private array $notificationTables = [];
+
+    private ?DatabaseConnectionConfig $notificationEndpoint = null;
 
     /** Whether a restore fixture raised the delivery journal table. */
     private bool $deliveryTableRaised = false;
@@ -175,10 +199,24 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
 
     protected function setUp(): void
     {
+        $this->previousEnv = Hilos::$env;
+        $this->previousDb = Hilos::$db;
+        $this->previousBrowser = Hilos::$browser;
+        $this->previousAppClass = Hilos::appClass();
+        $this->previousBackupDir = getenv('BACKUP_DIR');
+        $this->previousLogFile = getenv('DAEMON_LOG_FILE');
+        foreach ([
+            new ReflectionProperty(Migration::class, 'migrationListPath'),
+            new ReflectionProperty(Migration::class, 'migrationName'),
+        ] as $property) {
+            $this->previousTrack[] = [$property, $property->getValue()];
+        }
         parent::setUp();
+        Hilos::resetBrowser();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, Hilos::class);
 
         $this->storeRoot = sys_get_temp_dir() . '/hilos-restore-it-' . getmypid();
-        $this->removeTree($this->storeRoot);
+        FixtureCleanup::removeTree($this->storeRoot);
         // Every scope gets its directory: the store is laid out by scope, and the schema cases
         // publish beside the full ones rather than into a store of their own.
         foreach (BackupScope::cases() as $scope) {
@@ -187,10 +225,8 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
 
         // The engine reads BACKUP_DIR off the env facade; a stub-backed accessor lets the
         // test point it at the fixture store (the BackupCreatorTest precedent).
-        $this->previousEnv = Hilos::$env;
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
         putenv('BACKUP_DIR=' . $this->storeRoot);
-        $this->previousLogFile = getenv('DAEMON_LOG_FILE');
         putenv('DAEMON_LOG_FILE=' . $this->storeRoot . '/daemon.log');
 
         // Point the migration list at an empty fixture tree: the gate then reads no code
@@ -206,38 +242,47 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
      */
     protected function tearDown(): void
     {
-        Hilos::$env = $this->previousEnv;
-        putenv('BACKUP_DIR');
-        putenv($this->previousLogFile === false ? 'DAEMON_LOG_FILE' : 'DAEMON_LOG_FILE=' . $this->previousLogFile);
-        $this->removeTree($this->storeRoot);
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::sql('DROP TABLE IF EXISTS `' . self::CHILD_TABLE . '`');
-        Database::sql('DROP TABLE IF EXISTS `' . self::LATE_TABLE . '`');
-        Database::sql('DROP TABLE IF EXISTS `' . self::INDEPENDENT_TABLE . '`');
-        Database::sql('DROP TABLE IF EXISTS `' . self::PROBE_TABLE . '`');
-        Database::sql('DROP TABLE IF EXISTS `' . self::TOKEN_TABLE . '`');
+        $steps = [static function (): void {
+            $owed = Database::handlerEnd();
+            if ($owed !== []) {
+                throw $owed[0];
+            }
+        }];
+        if (!$this->disposablePair && Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX)) {
+            foreach ([self::CHILD_TABLE, self::LATE_TABLE, self::INDEPENDENT_TABLE, self::PROBE_TABLE, self::TOKEN_TABLE] as $table) {
+                $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . $table . '`',
+                    index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+            }
+            if ($this->fixtureMigrationListed) {
+                // Remove only this fixture's rows from the shared migration table.
+                $steps[] = static function (): void {
+                    Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                    Migration::initialize();
+                    Database::sqlRun('DELETE FROM `migration` WHERE `index` IN (?, ?)',
+                        [self::ARCHIVE_MIGRATION_INDEX, self::CODE_MIGRATION_INDEX]);
+                };
+            }
+        }
         if ($this->deliveryTableRaised) {
-            Database::sql('DROP TABLE IF EXISTS `' . EntityNotificationDelivery::_table . '`');
+            $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . EntityNotificationDelivery::_table . '`',
+                index: DatabaseConnectionDefaults::PRIMARY_INDEX);
         }
-        if ($this->notificationTablesRaised) {
-            Hilos::$db = $this->previousDb;
-            self::runNotificationStubs(down: true);
-            Schema::reset();
-            $this->notificationTablesRaised = false;
-        }
-        // The anonymization cases capture a project facade; later cases must find the base.
-        Hilos::initBrowser();
-        Hilos::resetBrowser();
-        if ($this->fixtureMigrationListed) {
-            // The migration table is shared with every other suite against this database, so
-            // the fixture's row leaves with the fixture.
-            Migration::initialize();
-            Database::sqlRun(
-                'DELETE FROM `migration` WHERE `index` IN (?, ?)',
-                [self::ARCHIVE_MIGRATION_INDEX, self::CODE_MIGRATION_INDEX],
-            );
-        }
-        parent::tearDown();
+        $steps[] = $this->dropNotificationTables(...);
+        $steps[] = $this->dropNotificationTables(...);
+        $steps[] = fn () => Hilos::$db = $this->previousDb;
+        $steps[] = fn () => Hilos::$browser = $this->previousBrowser;
+        $steps[] = fn () => new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousAppClass);
+        $steps[] = fn () => Hilos::$env = $this->previousEnv;
+        $steps[] = fn () => putenv($this->previousBackupDir === false ? 'BACKUP_DIR' : 'BACKUP_DIR=' . $this->previousBackupDir);
+        $steps[] = fn () => putenv($this->previousLogFile === false ? 'DAEMON_LOG_FILE' : 'DAEMON_LOG_FILE=' . $this->previousLogFile);
+        $steps[] = function (): void {
+            foreach ($this->previousTrack as [$property, $value]) {
+                $property->setValue(null, $value);
+            }
+        };
+        $steps[] = fn () => FixtureCleanup::removeTree($this->storeRoot);
+        $steps[] = fn () => parent::tearDown();
+        FixtureCleanup::run(...$steps);
     }
 
     public function testRestoreReplaysTheProbeTableFromTheArchive(): void
@@ -497,77 +542,110 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     /** A real creator archive rolls back both schemas, with only the primary track recreating late objects. */
     public function testFullRestoresTheJournalThroughThePrimaryTrack(): void
     {
-        $this->prepareLateTables();
-        $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::configure(index: ChangeLogDatabase::CONNECTION_INDEX, host: $config->host, user: $config->user,
-            password: $config->password, database: ChangeLogDatabase::configuredName(), port: $config->port, charset: $config->charset);
-        Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
-        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        $journalTables = ['hilos_change_log_batch', 'hilos_change_log_field', 'hilos_change_log_value', 'hilos_change_log_change',
-            'hilos_change_log', 'hilos_change_log_receipt', 'hilos_change_log_table'];
+        $this->disposablePair = true;
+        $primary = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $journal = ChangeLogDatabase::CONNECTION_INDEX;
+        $config = Database::getConnectionConfig($primary);
+        $password = Hilos::$env[EnvConstants::DB_ROOT_PASSWORD]->string();
+        $name = 'hilos-fixture-restore-' . bin2hex(random_bytes(6));
+        $control = new mysqli($config->host, 'root', $password, '', $config->port, $config->socket);
+        $acquired = [];
+        $originalTriggers = null;
         $previousDb = Hilos::$db;
-        $triggerPath = new ReflectionProperty(JournalTriggerFiles::class, 'path')->getValue();
+        $scope = new DatabaseFixtureScope($primary, $journal);
+        FixtureCleanup::run(
+            function () use ($primary, $journal, $config, $password, $name, $control, &$acquired, &$originalTriggers): void {
+                foreach ([$primary => $name, $journal => ChangeLogDatabase::name($name)] as $index => $database) {
+                    $control->query('CREATE DATABASE ' . ChangeLogDatabase::identifier($database)
+                        . ' ' . DatabaseConnectionDefaults::createDatabaseCharsetClause());
+                    $acquired[] = $database;
+                    Database::configure($index, $config->host, 'root', $password, $database,
+                        $config->port, $config->charset, $config->socket);
+                    Database::connect($index);
+                }
+                Database::useConnection($primary);
+                $originalTriggers = TriggerCatalog::read();
+                $this->prepareLateTables();
+                $this->assertJournalRestoreThroughPrimaryTrack();
+            },
+            static function (): void {
+                $owed = Database::handlerEnd();
+                if ($owed !== []) {
+                    throw $owed[0];
+                }
+            },
+            static function () use (&$originalTriggers): void {
+                if ($originalTriggers !== null) {
+                    TriggerCatalog::replace($originalTriggers);
+                }
+            },
+            static function () use ($control, &$acquired): void {
+                $drops = [];
+                foreach (array_reverse($acquired) as $database) {
+                    $drops[] = static fn () => $control->query('DROP DATABASE ' . ChangeLogDatabase::identifier($database));
+                }
+                FixtureCleanup::run(...$drops);
+            },
+            $control->close(...),
+            static fn () => Hilos::$db = $previousDb,
+            $scope->restore(...),
+        );
+    }
+
+    /** Exercises capture and restore while both temporary schemas are configured. */
+    private function assertJournalRestoreThroughPrimaryTrack(): void
+    {
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         mkdir($this->storeRoot . '/triggers');
         JournalTriggerFiles::setPath($this->storeRoot . '/triggers');
         Hilos::$db = null;
-        try {
-            $stub = (string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql');
-            foreach (MigrationSqlReader::statements($stub) as $statement) {
-                Database::sql($statement);
-            }
-            Database::sql('INSERT INTO ' . $journal . ".hilos_change_log_table (id, name) VALUES (1, 'archive')");
-            Database::sql('DROP TABLE `' . self::CHILD_TABLE . '`');
-            Database::sql('DROP TABLE `' . self::LATE_TABLE . '`');
-            Database::sql('DELETE FROM migration WHERE `index` = ?', [self::CODE_MIGRATION_INDEX]);
-            Database::sql('UPDATE `' . self::PROBE_TABLE . "` SET label='archive'");
-            DatabaseMarker::put(new DatabaseMarkerRow(self::ARCHIVED_MARKER, 'archive-node', 1786190399456));
-            $metadata = new BackupCreator()->create('journal-old-full', BackupScope::FULL);
-            $this->assertNotNull($metadata->sha256);
-            $this->assertSame([0, 1], array_column($metadata->connections, 'index'));
-
-            file_put_contents($this->storeRoot . '/migrations/' . self::MIGRATION_TRACK . '/' . self::CODE_MIGRATION_INDEX . '_up.sql',
-                'CREATE TABLE {{change_log_database}}.`journal_late` (id INT PRIMARY KEY);' . "\n", FILE_APPEND);
-            Migration::migrateUp();
-            Database::sql('INSERT INTO ' . $journal . '.journal_late VALUES (15)');
-            Database::sql('INSERT INTO `' . self::LATE_TABLE . '` VALUES (11)');
-            Database::sql('INSERT INTO `' . self::CHILD_TABLE . '` VALUES (12,11)');
-            Database::sql('UPDATE ' . $journal . ".hilos_change_log_table SET name='target'");
-            $marker = new DatabaseMarkerRow(self::TARGET_MARKER, 'target-node', 1788256800123);
-            DatabaseMarker::put($marker);
-            $phases = [];
-            new BackupRestorer()->restore('journal-old-full', BackupScope::FULL, RestoreEnvDecision::ALLOW, null,
-                static function (RestorePhase $phase) use (&$phases): void {
-                    $phases[] = $phase;
-                });
-
-            $this->assertSame(RestorePhase::INSTALLING_TRIGGERS, $phases[array_key_last($phases)]);
-            $this->assertSame([['7', 'archive']], $this->probeRows());
-            $this->assertSame([], Database::sql('SELECT * FROM `' . self::LATE_TABLE . '`')->rows());
-            $this->assertSame([], Database::sql('SELECT * FROM `' . self::CHILD_TABLE . '`')->rows());
-            $this->assertSame([], Database::sql('SELECT * FROM ' . $journal . '.journal_late')->rows());
-            $this->assertSame('archive', Database::sql('SELECT name FROM ' . $journal . '.hilos_change_log_table WHERE id=1')->field('name'));
-            $this->assertSame([self::ARCHIVE_MIGRATION_INDEX, self::CODE_MIGRATION_INDEX], Migration::appliedIndices());
-            $this->assertEquals($marker, DatabaseMarker::current());
-            $this->assertSame([], Database::sql('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?'
-                . ' AND TABLE_NAME IN (?, ?, ?, ?)', [ChangeLogDatabase::configuredName(), 'migration', MigrationClaim::TABLE,
-                    AdminViewModeLatchTable::TABLE, DatabaseMarker::TABLE])->rows());
-            $log = (string)file_get_contents($this->storeRoot . '/daemon.log');
-            $this->assertStringContainsString('"connections":[1],"starting":"drop journal_late"', $log);
-            $this->assertStringContainsString('"connections":[0,1],"starting":"install journal triggers"', $log);
-            $this->assertSame(1, substr_count($log, '"starting":"migrate"'));
-            $this->assertSame(1, substr_count($log, '"starting":"prepare migrations"'));
-            $this->assertSame(1, substr_count($log, '"starting":"recheck UP session before"'));
-            $this->assertSame(1, substr_count($log, '"starting":"recheck UP session after"'));
-        } finally {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Database::sql('DROP TABLE IF EXISTS ' . $journal . '.journal_late');
-            foreach ($journalTables as $table) {
-                Database::sql('DROP TABLE IF EXISTS ' . $journal . '.`' . $table . '`');
-            }
-            DatabaseMarker::clear();
-            Hilos::$db = $previousDb;
-            new ReflectionProperty(JournalTriggerFiles::class, 'path')->setValue(null, $triggerPath);
+        $stub = (string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql');
+        foreach (MigrationSqlReader::statements($stub) as $statement) {
+            Database::sql($statement);
         }
+        Database::sql('INSERT INTO ' . $journal . ".hilos_change_log_table (id, name) VALUES (1, 'archive')");
+        Database::sql('DROP TABLE `' . self::CHILD_TABLE . '`');
+        Database::sql('DROP TABLE `' . self::LATE_TABLE . '`');
+        Database::sql('DELETE FROM migration WHERE `index` = ?', [self::CODE_MIGRATION_INDEX]);
+        Database::sql('UPDATE `' . self::PROBE_TABLE . "` SET label='archive'");
+        DatabaseMarker::put(new DatabaseMarkerRow(self::ARCHIVED_MARKER, 'archive-node', 1786190399456));
+        $metadata = new BackupCreator()->create('journal-old-full', BackupScope::FULL);
+        $this->assertNotNull($metadata->sha256);
+        $this->assertSame([0, 1], array_column($metadata->connections, 'index'));
+
+        file_put_contents($this->storeRoot . '/migrations/' . self::MIGRATION_TRACK . '/' . self::CODE_MIGRATION_INDEX . '_up.sql',
+            'CREATE TABLE {{change_log_database}}.`journal_late` (id INT PRIMARY KEY);' . "\n", FILE_APPEND);
+        Migration::migrateUp();
+        Database::sql('INSERT INTO ' . $journal . '.journal_late VALUES (15)');
+        Database::sql('INSERT INTO `' . self::LATE_TABLE . '` VALUES (11)');
+        Database::sql('INSERT INTO `' . self::CHILD_TABLE . '` VALUES (12,11)');
+        Database::sql('UPDATE ' . $journal . ".hilos_change_log_table SET name='target'");
+        $marker = new DatabaseMarkerRow(self::TARGET_MARKER, 'target-node', 1788256800123);
+        DatabaseMarker::put($marker);
+        $phases = [];
+        new BackupRestorer()->restore('journal-old-full', BackupScope::FULL, RestoreEnvDecision::ALLOW, null,
+            static function (RestorePhase $phase) use (&$phases): void {
+                $phases[] = $phase;
+            });
+
+        $this->assertSame(RestorePhase::INSTALLING_TRIGGERS, $phases[array_key_last($phases)]);
+        $this->assertSame([['7', 'archive']], $this->probeRows());
+        $this->assertSame([], Database::sql('SELECT * FROM `' . self::LATE_TABLE . '`')->rows());
+        $this->assertSame([], Database::sql('SELECT * FROM `' . self::CHILD_TABLE . '`')->rows());
+        $this->assertSame([], Database::sql('SELECT * FROM ' . $journal . '.journal_late')->rows());
+        $this->assertSame('archive', Database::sql('SELECT name FROM ' . $journal . '.hilos_change_log_table WHERE id=1')->field('name'));
+        $this->assertSame([self::ARCHIVE_MIGRATION_INDEX, self::CODE_MIGRATION_INDEX], Migration::appliedIndices());
+        $this->assertEquals($marker, DatabaseMarker::current());
+        $this->assertSame([], Database::sql('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?'
+            . ' AND TABLE_NAME IN (?, ?, ?, ?)', [ChangeLogDatabase::configuredName(), 'migration', MigrationClaim::TABLE,
+                AdminViewModeLatchTable::TABLE, DatabaseMarker::TABLE])->rows());
+        $log = (string)file_get_contents($this->storeRoot . '/daemon.log');
+        $this->assertStringContainsString('"connections":[1],"starting":"drop journal_late"', $log);
+        $this->assertStringContainsString('"connections":[0,1],"starting":"install journal triggers"', $log);
+        $this->assertSame(1, substr_count($log, '"starting":"migrate"'));
+        $this->assertSame(1, substr_count($log, '"starting":"prepare migrations"'));
+        $this->assertSame(1, substr_count($log, '"starting":"recheck UP session before"'));
+        $this->assertSame(1, substr_count($log, '"starting":"recheck UP session after"'));
     }
 
     /** Cleanup cannot remove a successful live INSERT's source before that source is recreated. */
@@ -2044,6 +2122,80 @@ SQL);
         );
     }
 
+    /** An existing second table rejects its CREATE after this fixture has acquired the first. */
+    public function testNotificationSetupReleasesOnlyTheStubsItCreated(): void
+    {
+        Database::sql('CREATE TABLE `hilos_notification` AS SELECT 7 AS `id`');
+        FixtureCleanup::run(
+            function (): void {
+                try {
+                    $this->raiseNotificationTables();
+                    $this->fail('The second stub should encounter an existing table');
+                } catch (DatabaseException $failure) {
+                    $this->assertStringContainsString('hilos_notification', $failure->getMessage());
+                }
+                $this->assertSame(['hilos_user'], $this->notificationTables);
+                $this->dropNotificationTables();
+                $this->assertSame([], Database::sql(
+                    'SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+                    ['hilos_user'],
+                )->rows());
+                $this->assertSame('7', Database::sql('SELECT id FROM `hilos_notification`')->field('id'));
+            },
+            static fn () => Database::sql('DROP TABLE `hilos_notification`'),
+        );
+    }
+
+    /** An already removed first table still leaves the other stubs due for release. */
+    public function testNotificationCleanupContinuesAfterTheFirstDropFails(): void
+    {
+        $this->raiseNotificationTables();
+        Database::sql('DROP TABLE `hilos_setting`');
+        try {
+            $this->dropNotificationTables();
+            $this->fail('The first DROP should report the missing fixture table');
+        } catch (mysqli_sql_exception $failure) {
+            $this->assertStringContainsString('hilos_setting', $failure->getMessage());
+        }
+        foreach (self::NOTIFICATION_TABLES as $table) {
+            $this->assertSame([], Database::sql(
+                'SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+                [$table],
+            )->rows());
+        }
+    }
+
+    /** A real FK dependency leaves exactly one stub for the next cleanup call. */
+    public function testNotificationCleanupRetriesTheRemainingStub(): void
+    {
+        $this->raiseNotificationTables();
+        Database::sql('CREATE TABLE notification_fixture_reference (setting_id INT UNSIGNED,'
+            . ' FOREIGN KEY (setting_id) REFERENCES hilos_setting (id)) ENGINE=InnoDB');
+        FixtureCleanup::run(
+            function (): void {
+                try {
+                    $this->dropNotificationTables();
+                    $this->fail('The referenced fixture table must remain until its dependency is removed');
+                } catch (mysqli_sql_exception $failure) {
+                    $this->assertStringContainsString('foreign key constraint', strtolower($failure->getMessage()));
+                }
+                $this->assertSame(['hilos_setting'], array_values($this->notificationTables));
+                $this->assertSame(['hilos_setting'], array_column(Database::sql(
+                    'SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?)',
+                    self::NOTIFICATION_TABLES,
+                )->rows(), 'TABLE_NAME'));
+            },
+            static fn () => Database::sql('DROP TABLE notification_fixture_reference'),
+            $this->dropNotificationTables(...),
+            function (): void {
+                $this->assertSame([], $this->notificationTables);
+                $this->assertSame([], Database::sql(
+                    "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hilos_setting'",
+                )->rows());
+            },
+        );
+    }
+
     /**
      * Raises the notification tables of the restored database and mounts a context over them.
      *
@@ -2057,15 +2209,17 @@ SQL);
      */
     private function raiseNotificationTables(): void
     {
-        self::runNotificationStubs(down: true);
-        self::runNotificationStubs(down: false);
-        $this->notificationTablesRaised = true;
+        $this->notificationEndpoint = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        foreach (self::NOTIFICATION_TABLES as $table) {
+            $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}.sql";
+            Database::sqlRun((string)file_get_contents($stub), index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $this->notificationTables[] = $table;
+        }
         // The activation gate reads the cached schema map, and these tables were raised after it
         // was built; without the re-read the collection would refuse a table that is right there.
         Schema::reset();
         Schema::initialize();
 
-        $this->previousDb = Hilos::$db;
         $db = new RestoreAnnouncementTestDbContext();
         $db->configure();
         Hilos::$db = $db;
@@ -2112,20 +2266,39 @@ SQL);
         return $batch->drafts;
     }
 
-    /**
-     * Runs one direction of the stub file of every notification table these cases need.
-     *
-     * @param bool $down Run the down (drop) stubs when true, the create stubs when false
-     * @throws DatabaseException When a stub statement fails
-     */
-    private static function runNotificationStubs(bool $down): void
+    /** Releases only acquired stubs, retaining any that still need a later DROP. */
+    private function dropNotificationTables(): void
     {
-        // external-boundary: the neutral element of the name being built - the up file carries no suffix
-        $suffix = $down ? '_down' : '';
-        foreach ($down ? array_reverse(self::NOTIFICATION_TABLES) : self::NOTIFICATION_TABLES as $table) {
-            $stub = dirname(__DIR__, 2) . "/backend/Database/Migration/Stub/create_{$table}{$suffix}.sql";
-            Database::sqlRun((string)file_get_contents($stub));
+        if ($this->notificationTables === []) {
+            return;
         }
+        $control = null;
+        $config = $this->notificationEndpoint;
+        $steps = [static function () use ($config, &$control): void {
+            $control = new mysqli($config->host, $config->user, $config->password, $config->database, $config->port, $config->socket);
+            $control->set_charset($config->charset);
+        }];
+        foreach (array_reverse($this->notificationTables, true) as $key => $table) {
+            $steps[] = function () use ($key, $table, &$control): void {
+                if ($control === null) {
+                    return;
+                }
+                try {
+                    $control->query('DROP TABLE `' . $table . '`');
+                } catch (mysqli_sql_exception $failure) {
+                    if ($failure->getCode() === self::NOTIFICATION_TABLE_ALREADY_ABSENT) {
+                        unset($this->notificationTables[$key]);
+                    }
+                    throw $failure;
+                }
+                unset($this->notificationTables[$key]);
+            };
+        }
+        $steps[] = static function () use (&$control): void {
+            $control?->close();
+        };
+        $steps[] = static fn () => Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        FixtureCleanup::run(...$steps);
     }
 
     /**
@@ -2320,7 +2493,7 @@ SQL);
             $scopeDir . '/' . $base . BackupCreator::SIDECAR_EXTENSION,
             json_encode($metadata->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES),
         );
-        $this->removeTree($workDir);
+        FixtureCleanup::removeTree($workDir);
 
         return $archivePath;
     }
@@ -2597,25 +2770,7 @@ SQL);
         file_put_contents($path, $contents);
     }
 
-    /**
-     * Recursively removes a fixture tree (best effort).
-     *
-     * @param string $path Directory path
-     */
-    private function removeTree(string $path): void
-    {
-        if (!is_dir($path)) {
-            return;
-        }
-        foreach (scandir($path) ?: [] as $entry) {
-            if ($entry === '.' || $entry === '..') {
-                continue;
-            }
-            $child = $path . '/' . $entry;
-            is_dir($child) ? $this->removeTree($child) : unlink($child);
-        }
-        rmdir($path);
-    }
+
 }
 
 /**

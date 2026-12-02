@@ -4,16 +4,20 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Closure;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Database\Settings\SettingsCatalog;
 use Demo\Chat\Hilos;
-use Demo\Chat\Runtime\View\Context\ChatRtContext;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
+use Error;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
-use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
@@ -32,7 +36,11 @@ use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
@@ -59,6 +67,9 @@ use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 use mysqli;
+use mysqli_result;
+use mysqli_sql_exception;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use RuntimeException;
 use Throwable;
@@ -73,17 +84,6 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
 
     private const string EARLY_PROBE_TABLE = 'early_receipt_probe';
 
-    /** @var list<string> Parent connection state with no public snapshot */
-    private const array DATABASE_SNAPSHOT_FIELDS = [
-        'configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql',
-        'closedByHand', 'transactions', 'transactionIndex', 'currentIndex', 'journalReceiptId', 'unreachable',
-    ];
-
-    /** @var list<string> Track state keyed by connection index, not by schema name */
-    private const array MIGRATION_SNAPSHOT_FIELDS = [
-        'migrationListPath', 'migrationName', 'initialized',
-    ];
-
     private const string WRITER_AGENT_ID = 'receipt-orm-writer';
 
     private const string INITIATOR_AGENT_ID = 'receipt-orm-initiator';
@@ -96,14 +96,14 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Trigger definitions present before this case */
     private array $originalTriggers = [];
 
     private ?string $migrationRoot = null;
-
-    private ?string $isolatedPrimary = null;
-
-    private ?string $isolatedJournal = null;
 
     /** @var list<int> Test people, removed after their sessions */
     private array $userIds = [];
@@ -111,72 +111,63 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
     /** @var list<int> Test sessions */
     private array $sessionIds = [];
 
-    private ?BrowserContext $previousBrowser = null;
-
-    private ?SignalRouter $previousRouter = null;
+    private ?ChatPageRuntime $runtime = null;
 
     protected function setUp(): void
     {
+        $this->runtime = new ChatPageRuntime();
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int) Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
     }
 
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        if ($this->sessionIds !== []) {
-            Hilos::$rt->connections->actions->clear();
-            if ($this->previousBrowser === null) {
-                Hilos::resetBrowser();
-            } else {
-                Hilos::initBrowser($this->previousBrowser);
-            }
-            Hilos::$sr = $this->previousRouter;
-            foreach ($this->sessionIds as $id) {
-                if (isset(Hilos::$db->sessions[$id])) {
-                    Hilos::$db->sessions[$id]->actions->delete();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
                 }
-            }
-            foreach ($this->userIds as $id) {
-                if (isset(Hilos::$db->users[$id])) {
-                    Hilos::$db->users[$id]->actions->delete();
+                $rows = [];
+                foreach ($this->sessionIds as $id) {
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->sessions[$id])) {
+                            Hilos::$db->sessions[$id]->actions->delete();
+                        }
+                    };
                 }
-            }
-        }
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        if ($this->migrationRoot !== null) {
-            foreach (glob($this->migrationRoot . '/Schema/*') ?: [] as $file) {
-                unlink($file);
-            }
-            rmdir($this->migrationRoot . '/Schema');
-            rmdir($this->migrationRoot);
-            Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-            Migration::setMigrationName('Schema');
-        }
-        parent::tearDown();
+                foreach ($this->userIds as $id) {
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->users[$id])) {
+                            Hilos::$db->users[$id]->actions->delete();
+                        }
+                    };
+                }
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            function (): void {
+                if ($this->migrationRoot !== null) {
+                    FixtureCleanup::removeTree($this->migrationRoot);
+                }
+            },
+            fn () => parent::tearDown(),
+            fn () => $this->runtime?->close(),
+        );
     }
 
     public function testWebReceiptCarriesBothPeopleAndDoesNotLeakToTheNextAction(): void
@@ -214,16 +205,12 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
 
     public function testRouterAttributesImpersonationAndLeavesRefusalsAndNoOpsEmpty(): void
     {
-        RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), 'test-agent');
-        $this->previousBrowser = Hilos::$browser;
-        $this->previousRouter = Hilos::$sr;
+        $this->runtime->open(self::INTEGRATION_WRITER, new JournalReceiptSyncRouter(), self::INTEGRATION_WRITER, adminView: false);
         $administratorId = $this->newUser();
         $subjectId = $this->newUser();
         $otherId = $this->newUser();
         $firstSession = $this->newSession('receipt-ak-one', $subjectId, $administratorId);
         $secondSession = $this->newSession('receipt-ak-two', $otherId);
-        Hilos::initBrowser();
-        Hilos::initSignalRouter(new JournalReceiptSyncRouter());
 
         $router = new PageSignalRouter(
             new JournalReceiptTestPageFactory(new JournalReceiptTestAgent()),
@@ -269,6 +256,181 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         ], $this->receiptFields((int) $rows[1]['id']));
         $this->assertSame(1, $this->logCount((int) $rows[0]['id']));
         $this->assertSame(1, $this->logCount((int) $rows[1]['id']));
+    }
+
+    /**
+     * @param bool $partial Whether the fixture stops before its first RT registration
+     */
+    #[DataProvider('receiptRuntimeExits')]
+    public function testReceiptCleanupReturnsTheIncomingWriterAndQueue(bool $partial): void
+    {
+        $outer = new ChatPageRuntime();
+        $leaf = new self(__FUNCTION__);
+        $incoming = new SignalRouter();
+        $outerAnnouncement = new RuntimeException('An outer announcement is awaiting handler cleanup');
+        $nextAnnouncement = new RuntimeException('The outer ORM commit released its announcement');
+        FixtureCleanup::run(
+            function () use ($outer, $leaf, $incoming, $partial, $outerAnnouncement, $nextAnnouncement): void {
+                $outer->open('receipt-surrounding-connections', new SignalRouter(), self::INTEGRATION_WRITER);
+                $outer->registerConnection('receipt-surrounding-browser', null);
+                $outer->setAdminView(true);
+                Hilos::initSignalRouter($incoming);
+                $incoming->queueDbSyncSignal(SignalConstants::DB_SYNC_DELETED, new DbSyncDeletedSignalData(HilosDbContext::users, '101'));
+                $incoming->queueDbSyncSignal(SignalConstants::DB_SYNC_DELETED, new DbSyncDeletedSignalData(HilosDbContext::users, '102'));
+                self::assertSame(2, $incoming->getQueuedSignalCount());
+                $contexts = [Hilos::$rt, Hilos::$browser, Hilos::$sr];
+                $claims = [
+                    new ReflectionProperty(TruthSourceRegistry::class, 'sources'),
+                    new ReflectionProperty(RtTruthSourceRegistry::class, 'sources'),
+                ];
+                $originalClaims = array_map(static fn (ReflectionProperty $property) => $property->getValue(), $claims);
+                Database::transaction(DatabaseNames::PRIMARY, static function () use ($outerAnnouncement): void {
+                    Database::afterCommit(static fn () => throw $outerAnnouncement);
+                });
+
+                Database::transaction(DatabaseNames::PRIMARY, function () use (
+                    $leaf, $partial, $nextAnnouncement, $contexts, $claims, $originalClaims, $incoming,
+                ): void {
+                    // This transaction stays lazy until the outer case writes through its own handler again.
+                    Database::afterCommit(static fn () => throw $nextAnnouncement);
+                    $this->assertNestedReceiptCase($leaf, $partial);
+                    self::assertTrue(Database::hasOpenTransactions());
+                    self::assertSame(self::INTEGRATION_WRITER, ExecutionContext::currentAgentId());
+                    self::assertSame($contexts, [Hilos::$rt, Hilos::$browser, Hilos::$sr]);
+                    self::assertSame($originalClaims, array_map(static fn (ReflectionProperty $property) => $property->getValue(), $claims));
+                    self::assertTrue(isset(Hilos::$rt->connections['receipt-surrounding-browser']));
+                    self::assertTrue(Hilos::$rt->hilosAdminViewModeRuntime->enabled);
+                    self::assertSame('101', $incoming->getNextQueuedSignal()?->data->idString);
+                    self::assertSame('102', $incoming->getNextQueuedSignal()?->data->idString);
+                    self::assertNull($incoming->getNextQueuedSignal());
+                    $nextUser = $this->newUser();
+                    self::assertTrue(isset(Hilos::$db->users[$nextUser]));
+                    Hilos::$db->users[$nextUser]->actions->delete();
+                });
+            },
+            static function () use ($outerAnnouncement, $nextAnnouncement): void {
+                $owed = Database::handlerEnd();
+                Database::handlerStart();
+                self::assertSame([$outerAnnouncement, $nextAnnouncement],
+                    array_map(static fn (Throwable $failure) => $failure->getPrevious(), $owed));
+            },
+            $outer->close(...),
+        );
+    }
+
+    /**
+     * @param self $leaf Receipt case using its own database slots and handler
+     * @param bool $partial Whether the leaf stops before registering its connection
+     */
+    private function assertNestedReceiptCase(self $leaf, bool $partial): void
+    {
+        $pair = new ChatDatabasePair();
+        $incoming = Hilos::$sr;
+        $pairRouter = new SignalRouter();
+        FixtureCleanup::run(
+            static function () use ($pair, $leaf, $partial, $incoming, $pairRouter): void {
+                Hilos::$sr = $pairRouter;
+                $pair->open();
+                $pair->migrateProject();
+                Hilos::$sr = $incoming;
+                $interrupted = new RuntimeException('Receipt fixture stopped before registering its connection');
+                $userId = null;
+                $sessionId = null;
+                try {
+                    FixtureCleanup::run(
+                        static function () use ($leaf, $partial, $interrupted, &$userId, &$sessionId): void {
+                            $leaf->setUp();
+                            $leaf->runtime->open(
+                                self::INTEGRATION_WRITER, new JournalReceiptSyncRouter(), self::INTEGRATION_WRITER, adminView: false,
+                            );
+                            $userId = $leaf->newUser();
+                            if ($partial) {
+                                throw $interrupted;
+                            }
+                            $sessionId = $leaf->newSession('receipt-nested-browser', $userId);
+                            self::assertTrue(isset(Hilos::$rt->connections['receipt-nested-browser']));
+                        },
+                        $leaf->tearDown(...),
+                    );
+                    self::assertFalse($partial, 'The fixture interruption must survive cleanup');
+                } catch (RuntimeException $caught) {
+                    self::assertSame($interrupted, $caught);
+                }
+                self::assertSame($incoming, Hilos::$sr);
+                self::assertNotNull($userId);
+                self::assertFalse(isset(Hilos::$db->users[$userId]));
+                if (!$partial) {
+                    self::assertNotNull($sessionId);
+                    self::assertFalse(isset(Hilos::$db->sessions[$sessionId]));
+                }
+            },
+            static fn () => Hilos::$sr = $pairRouter,
+            $pair->close(...),
+            $pair->close(...),
+            static fn () => Hilos::$sr = $incoming,
+        );
+    }
+
+    /** @return iterable<string, array{bool}> Completed and interrupted browser cases */
+    public static function receiptRuntimeExits(): iterable
+    {
+        yield 'normal' => [false];
+        yield 'partial' => [true];
+    }
+
+    /** A delete blocked by a dependent row leaves the first failure and allows the other delete to run. */
+    public function testSettingsWriterReturnsTheIncomingGrantAndKeepsTheBodyFailure(): void
+    {
+        $this->withIsolatedJournal(function (): void {
+            $blocked = self::KEY_PREFIX . 'blocked-cleanup';
+            $removable = self::KEY_PREFIX . 'independent-cleanup';
+            $other = self::KEY_PREFIX . 'incoming-claim';
+            $previousWriter = ExecutionContext::currentAgentId();
+            $previousRouter = Hilos::$sr;
+            $sources = new ReflectionProperty(TruthSourceRegistry::class, 'sources');
+            $previousClaims = $sources->getValue();
+            $router = new SignalRouter();
+            $interrupted = new RuntimeException('Settings fixture stopped after creating both keys');
+            FixtureCleanup::run(
+                function () use ($blocked, $removable, $other, $router, $sources, $interrupted): void {
+                    Database::sql('CREATE TABLE receipt_setting_reference (setting_id INT UNSIGNED NOT NULL, '
+                        . 'FOREIGN KEY (setting_id) REFERENCES hilos_setting (id))');
+                    TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::listed($other), self::WRITER_AGENT_ID,
+                        TruthSourceOperations::of(TruthSourceOperation::Update));
+                    TruthSourceRegistry::register(HilosDbContext::users, TruthSourceKeys::listed('101'), self::WRITER_AGENT_ID,
+                        TruthSourceOperations::of(TruthSourceOperation::Remove));
+                    $incomingClaims = $sources->getValue();
+                    ExecutionContext::setCurrentAgentId(self::WRITER_AGENT_ID);
+                    Hilos::initSignalRouter($router);
+                    $router->queueDbSyncSignal(SignalConstants::DB_SYNC_DELETED, new DbSyncDeletedSignalData(HilosDbContext::users, '101'));
+
+                    $caught = null;
+                    try {
+                        $this->withSettingsWriter(function () use ($blocked, $removable, $router, $interrupted): void {
+                            self::assertNotSame($router, Hilos::$sr);
+                            Database::sqlRun('INSERT INTO receipt_setting_reference (setting_id) VALUES (?)', [$this->createSetting($blocked)]);
+                            $this->createSetting($removable);
+                            throw $interrupted;
+                        }, [$blocked, $removable]);
+                    } catch (Throwable $failure) {
+                        $caught = $failure;
+                    }
+
+                    self::assertSame($interrupted, $caught);
+                    self::assertSame($incomingClaims, $sources->getValue());
+                    self::assertSame(self::WRITER_AGENT_ID, ExecutionContext::currentAgentId());
+                    self::assertSame($router, Hilos::$sr);
+                    self::assertSame('101', $router->getNextQueuedSignal()?->data->idString);
+                    self::assertNull($router->getNextQueuedSignal());
+                    self::assertSame([['key' => $blocked]], Database::sql(
+                        'SELECT `key` FROM hilos_setting WHERE `key` IN (?, ?)', [$blocked, $removable],
+                    )->rows());
+                },
+                static fn () => $sources->setValue(null, $previousClaims),
+                static fn () => ExecutionContext::setCurrentAgentId($previousWriter),
+                static fn () => Hilos::$sr = $previousRouter,
+            );
+        }, migrated: true);
     }
 
     /** Real ORM frames keep their attribution on every transport and clear it after the scope. */
@@ -708,176 +870,389 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
 
     public function testLostPrimaryLinkRestoresReceiptBeforeTheNextWrite(): void
     {
-        $receiptId = JournalReceiptScope::run(
-            JournalReceiptData::web(51, null, 52, 'setting.reconnected', null),
-            function (): ?int {
-                $id = JournalReceiptScope::currentId();
-                $this->killPrimaryConnection();
+        DatabaseFixtureScope::run(function (): void {
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $receiptId = JournalReceiptScope::run(
+                JournalReceiptData::web(51, null, 52, 'setting.reconnected', null),
+                function (): ?int {
+                    $id = JournalReceiptScope::currentId();
+                    $this->killPrimaryConnection();
 
-                Database::sql('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
-                    [self::KEY_PREFIX . 'reconnected', 'string', 'written']);
-                return $id;
-            },
-        );
-        $this->assertNotNull($receiptId);
-        $this->assertSame(1, $this->logCount($receiptId));
+                    Database::sql('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                        [self::KEY_PREFIX . 'reconnected', 'string', 'written']);
+                    return $id;
+                },
+            );
+            $this->assertNotNull($receiptId);
+            $this->assertSame(1, $this->logCount($receiptId));
+        }, DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 
     /** A dead link before receipt creation can be replaced before any write is sent. */
     public function testReceiptOpensOnANewLinkAfterTheOldOneDied(): void
     {
-        Database::sql('SELECT CONNECTION_ID() AS `id`');
-        $previousConnectionId = (int) Database::field('id');
-        $this->killPrimaryConnection();
-        $handlerRan = false;
+        DatabaseFixtureScope::run(function (): void {
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            Database::sql('SELECT CONNECTION_ID() AS `id`');
+            $previousConnectionId = (int) Database::field('id');
+            $this->killPrimaryConnection();
+            $handlerRan = false;
 
-        $id = JournalReceiptScope::run(
-            JournalReceiptData::web(57, null, 58, 'setting.after-lost-link', null),
-            static function () use (&$handlerRan): ?int {
-                $handlerRan = true;
-                Database::sql('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
-                    [self::KEY_PREFIX . 'after-lost-link', 'string', 'written']);
-                return JournalReceiptScope::currentId();
-            },
-        );
+            $id = JournalReceiptScope::run(
+                JournalReceiptData::web(57, null, 58, 'setting.after-lost-link', null),
+                static function () use (&$handlerRan): ?int {
+                    $handlerRan = true;
+                    Database::sql('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                        [self::KEY_PREFIX . 'after-lost-link', 'string', 'written']);
+                    return JournalReceiptScope::currentId();
+                },
+            );
 
-        $this->assertTrue($handlerRan);
-        $this->assertNotNull($id);
-        $this->assertSame(1, $this->logCount($id));
-        Database::sql('SELECT CONNECTION_ID() AS `id`');
-        $this->assertNotSame($previousConnectionId, (int) Database::field('id'));
+            $this->assertTrue($handlerRan);
+            $this->assertNotNull($id);
+            $this->assertSame(1, $this->logCount($id));
+            Database::sql('SELECT CONNECTION_ID() AS `id`');
+            $this->assertNotSame($previousConnectionId, (int) Database::field('id'));
+        }, DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 
     /** A link lost after the safe probe must not cause the receipt INSERT to be replayed. */
     public function testLostReceiptInsertIsNotReplayed(): void
     {
-        $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
-        $original = $mounted->getObjectCollection();
-        $losing = JournalReceiptLinkLostAfterProbe::initDB(Objects::LAZY_STRATEGY_KEY);
-        $losing->afterProbe = $this->killPrimaryConnection(...);
-        $mounted->setObjectCollection($losing);
-        try {
-            JournalReceiptScope::run(
-                JournalReceiptData::web(53, null, 54, 'setting.lost-insert', null),
-                static function (): void {
-                    self::fail('The handler must not run after a lost receipt insert');
-                },
+        DatabaseFixtureScope::run(function (): void {
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
+            $original = $mounted->getObjectCollection();
+            $losing = JournalReceiptLinkLostAfterProbe::initDB(Objects::LAZY_STRATEGY_KEY);
+            $losing->afterProbe = $this->killPrimaryConnection(...);
+            $mounted->setObjectCollection($losing);
+            try {
+                JournalReceiptScope::run(
+                    JournalReceiptData::web(53, null, 54, 'setting.lost-insert', null),
+                    static function (): void {
+                        self::fail('The handler must not run after a lost receipt insert');
+                    },
+                );
+                self::fail('The lost receipt insert must fail');
+            } catch (DatabaseException) {
+                // The outcome of the INSERT is ambiguous; no automatic replay is allowed.
+            } finally {
+                $mounted->setObjectCollection($original);
+            }
+
+            $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+            Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = ?",
+                ['setting.lost-insert']);
+            $this->assertSame(0, (int) Database::field('count'));
+
+            $nextId = JournalReceiptScope::run(
+                JournalReceiptData::web(55, null, 56, 'setting.next', null),
+                static fn (): ?int => JournalReceiptScope::currentId(),
             );
-            self::fail('The lost receipt insert must fail');
-        } catch (DatabaseException) {
-            // The outcome of the INSERT is ambiguous; no automatic replay is allowed.
-        } finally {
-            $mounted->setObjectCollection($original);
-        }
-
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = ?",
-            ['setting.lost-insert']);
-        $this->assertSame(0, (int) Database::field('count'));
-
-        $nextId = JournalReceiptScope::run(
-            JournalReceiptData::web(55, null, 56, 'setting.next', null),
-            static fn (): ?int => JournalReceiptScope::currentId(),
-        );
-        $this->assertNotNull($nextId);
-        $this->assertNull($this->receiptFields($nextId));
-        Database::sql('SELECT @hilos_receipt AS `id`');
-        $this->assertNull(Database::field('id'));
+            $this->assertNotNull($nextId);
+            $this->assertNull($this->receiptFields($nextId));
+            Database::sql('SELECT @hilos_receipt AS `id`');
+            $this->assertNull(Database::field('id'));
+        }, DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 
     public function testMigrationUpDownAndRetryUseTheFileNameAndSeparateReceipts(): void
     {
-        $current = Migration::getCurrentIndex();
-        $index = $current + 1;
-        $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-migration-' . bin2hex(random_bytes(6));
-        mkdir($this->migrationRoot . '/Schema', recursive: true);
-        $upName = "{$index}_receipt_probe.sql";
-        $downName = "{$index}_receipt_probe_down.sql";
-        $upFile = $this->migrationRoot . '/Schema/' . $upName;
-        $downFile = $this->migrationRoot . '/Schema/' . $downName;
-        file_put_contents($upFile, "INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES ('"
-            . self::KEY_PREFIX . "migration', 'string', 'first');\n");
-        file_put_contents($downFile, "DELETE FROM `hilos_setting` WHERE `key` = '"
-            . self::KEY_PREFIX . "migration';\n");
-        Migration::setMigrationListPath($this->migrationRoot);
-        Migration::setMigrationName('Schema');
+        $this->withIsolatedJournal(function (): void {
+            $current = Migration::getCurrentIndex();
+            $index = $current + 1;
+            $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-migration-' . bin2hex(random_bytes(6));
+            mkdir($this->migrationRoot . '/Schema', recursive: true);
+            $upName = "{$index}_receipt_probe.sql";
+            $downName = "{$index}_receipt_probe_down.sql";
+            $upFile = $this->migrationRoot . '/Schema/' . $upName;
+            $downFile = $this->migrationRoot . '/Schema/' . $downName;
+            file_put_contents($upFile, "INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES ('"
+                . self::KEY_PREFIX . "migration', 'string', 'first');\n");
+            file_put_contents($downFile, "DELETE FROM `hilos_setting` WHERE `key` = '"
+                . self::KEY_PREFIX . "migration';\n");
+            Migration::setMigrationListPath($this->migrationRoot);
+            Migration::setMigrationName('Schema');
 
-        $this->assertSame(1, Migration::migrateUp($index));
-        $upReceipt = $this->newestReceiptId();
-        $this->assertSame([null, null, null, 'migration', "migration.up.{$index}", null, $upName],
-            $this->receiptFields($upReceipt));
-        $this->assertSame(1, Migration::migrateDown($current));
-        $downReceipt = $this->newestReceiptId();
-        $this->assertNotSame($upReceipt, $downReceipt);
-        $this->assertSame([null, null, null, 'migration', "migration.down.{$index}", null, $downName],
-            $this->receiptFields($downReceipt));
+            $this->assertSame(1, Migration::migrateUp($index));
+            $upReceipt = $this->newestReceiptId();
+            $this->assertSame([null, null, null, 'migration', "migration.up.{$index}", null, $upName],
+                $this->receiptFields($upReceipt));
+            $this->assertSame(1, Migration::migrateDown($current));
+            $downReceipt = $this->newestReceiptId();
+            $this->assertNotSame($upReceipt, $downReceipt);
+            $this->assertSame([null, null, null, 'migration', "migration.down.{$index}", null, $downName],
+                $this->receiptFields($downReceipt));
 
-        file_put_contents($upFile, 'SELECT * FROM `hil1449_missing`;');
-        try {
-            Migration::migrateUp($index);
-            self::fail('The missing table must fail before any journaled write');
-        } catch (DatabaseException) {
-            $this->assertSame($downReceipt, $this->newestReceiptId());
-        }
+            file_put_contents($upFile, 'SELECT * FROM `hil1449_missing`;');
+            try {
+                Migration::migrateUp($index);
+                self::fail('The missing table must fail before any journaled write');
+            } catch (DatabaseException) {
+                $this->assertSame($downReceipt, $this->newestReceiptId());
+            }
 
-        file_put_contents($upFile, "INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES ('"
-            . self::KEY_PREFIX . "migration', 'string', 'partial');\nSELECT * FROM `hil1449_missing`;\n");
-        try {
+            file_put_contents($upFile, "INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES ('"
+                . self::KEY_PREFIX . "migration', 'string', 'partial');\nSELECT * FROM `hil1449_missing`;\n");
+            try {
+                Migration::retryFailed($index);
+                self::fail('The second statement must fail');
+            } catch (DatabaseException) {
+                $partialReceipt = $this->newestReceiptId();
+                $this->assertSame(1, $this->logCount($partialReceipt));
+            }
+            file_put_contents($upFile, "UPDATE `hilos_setting` SET `value` = 'retried' WHERE `key` = '"
+                . self::KEY_PREFIX . "migration';\n");
             Migration::retryFailed($index);
-            self::fail('The second statement must fail');
-        } catch (DatabaseException) {
-            $partialReceipt = $this->newestReceiptId();
-            $this->assertSame(1, $this->logCount($partialReceipt));
-        }
-        file_put_contents($upFile, "UPDATE `hilos_setting` SET `value` = 'retried' WHERE `key` = '"
-            . self::KEY_PREFIX . "migration';\n");
-        Migration::retryFailed($index);
-        $retryReceipt = $this->newestReceiptId();
-        $this->assertNotSame($partialReceipt, $retryReceipt);
-        $this->assertSame(1, $this->logCount($retryReceipt));
-        $this->assertSame(1, Migration::migrateDown($current));
+            $retryReceipt = $this->newestReceiptId();
+            $this->assertNotSame($partialReceipt, $retryReceipt);
+            $this->assertSame(1, $this->logCount($retryReceipt));
+            $this->assertSame(1, Migration::migrateDown($current));
+        }, migrated: true);
     }
 
     public function testMigrationBeforeReceiptTableExistsRunsWithoutOne(): void
     {
-        $current = Migration::getCurrentIndex();
-        $index = $current + 1;
-        $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-early-' . bin2hex(random_bytes(6));
-        mkdir($this->migrationRoot . '/Schema', recursive: true);
-        file_put_contents($this->migrationRoot . "/Schema/{$index}_early.sql", 'SELECT 1;');
-        file_put_contents($this->migrationRoot . "/Schema/{$index}_early_down.sql", 'SELECT 1;');
-        Migration::setMigrationListPath($this->migrationRoot);
-        Migration::setMigrationName('Schema');
+        $this->withIsolatedJournal(function (): void {
+            $baseline = $this->newestReceiptId();
+            $current = Migration::getCurrentIndex();
+            $index = $current + 1;
+            $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-early-' . bin2hex(random_bytes(6));
+            mkdir($this->migrationRoot . '/Schema', recursive: true);
+            file_put_contents($this->migrationRoot . "/Schema/{$index}_early.sql", 'SELECT 1;');
+            file_put_contents($this->migrationRoot . "/Schema/{$index}_early_down.sql", 'SELECT 1;');
+            Migration::setMigrationListPath($this->migrationRoot);
+            Migration::setMigrationName('Schema');
 
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("RENAME TABLE {$database}.`hilos_change_log_receipt` "
-            . "TO {$database}.`hilos_change_log_receipt_hil1449_hold`");
-        try {
-            $this->assertSame(1, Migration::migrateUp($index));
-            $this->assertSame(1, Migration::migrateDown($current));
-        } finally {
-            Database::sql("RENAME TABLE {$database}.`hilos_change_log_receipt_hil1449_hold` "
-                . "TO {$database}.`hilos_change_log_receipt`");
-        }
+            $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+            Database::sql("RENAME TABLE {$database}.`hilos_change_log_receipt` "
+                . "TO {$database}.`hilos_change_log_receipt_hil1449_hold`");
+            TriggerFixtureState::cleanUp(
+                function () use ($index, $current): void {
+                    $this->assertSame(1, Migration::migrateUp($index));
+                    $this->assertSame(1, Migration::migrateDown($current));
+                },
+                static fn () => Database::sql("RENAME TABLE {$database}.`hilos_change_log_receipt_hil1449_hold` "
+                    . "TO {$database}.`hilos_change_log_receipt`"),
+            );
 
-        $this->assertSame($this->baseline['hilos_change_log_receipt'], $this->newestReceiptId());
+            $this->assertSame($baseline, $this->newestReceiptId());
+        }, migrated: true);
     }
 
     public function testMigrationCreatingReceiptTableDoesNotOpenItsOwnReceipt(): void
     {
-        $current = Migration::getCurrentIndex();
-        $index = $current + 1;
-        $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-boundary-' . bin2hex(random_bytes(6));
-        mkdir($this->migrationRoot . '/Schema', recursive: true);
-        file_put_contents($this->migrationRoot . "/Schema/{$index}_boundary.sql",
-            'CREATE TABLE IF NOT EXISTS {{change_log_database}}.`hilos_change_log_receipt` (`id` INT);');
-        file_put_contents($this->migrationRoot . "/Schema/{$index}_boundary_down.sql", 'SELECT 1;');
-        Migration::setMigrationListPath($this->migrationRoot);
-        Migration::setMigrationName('Schema');
+        $this->withIsolatedJournal(function (): void {
+            $baseline = $this->newestReceiptId();
+            $current = Migration::getCurrentIndex();
+            $index = $current + 1;
+            $this->migrationRoot = sys_get_temp_dir() . '/hil-1449-boundary-' . bin2hex(random_bytes(6));
+            mkdir($this->migrationRoot . '/Schema', recursive: true);
+            file_put_contents($this->migrationRoot . "/Schema/{$index}_boundary.sql",
+                'CREATE TABLE IF NOT EXISTS {{change_log_database}}.`hilos_change_log_receipt` (`id` INT);');
+            file_put_contents($this->migrationRoot . "/Schema/{$index}_boundary_down.sql", 'SELECT 1;');
+            Migration::setMigrationListPath($this->migrationRoot);
+            Migration::setMigrationName('Schema');
 
-        $this->assertSame(1, Migration::migrateUp($index));
-        $this->assertSame($this->baseline['hilos_change_log_receipt'], $this->newestReceiptId());
-        $this->assertSame(1, Migration::migrateDown($current));
+            $this->assertSame(1, Migration::migrateUp($index));
+            $this->assertSame($baseline, $this->newestReceiptId());
+            $this->assertSame(1, Migration::migrateDown($current));
+        }, migrated: true);
+    }
+
+    /** @param bool $partial Whether the second pair loses its control session between schema creates */
+    #[DataProvider('secondPairExits')]
+    public function testDisposablePairReturnsTheStandAfterAnIndependentSchemaFailure(bool $partial): void
+    {
+        $markers = $this->captureStandMarkers();
+        $binding = Database::getDatabase(DatabaseNames::PRIMARY);
+        $source = CustomTriggerWriteColumnSource::forWrite($binding);
+        self::assertNotNull($source);
+        $connectionId = Database::sql('SELECT CONNECTION_ID() AS id', index: DatabaseConnectionDefaults::PRIMARY_INDEX)->field('id');
+        $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $control = new mysqli($config->host, 'root', $this->rootPassword(), '', $config->port, $config->socket);
+        $primary = 'hilos-journal-fixture-' . bin2hex(random_bytes(6));
+        $journal = ChangeLogDatabase::name($primary);
+        $journalIdentifier = ChangeLogDatabase::identifier($journal);
+        $journalCreated = false;
+        $first = new ChatDatabasePair($primary);
+        $second = new ChatDatabasePair($primary);
+        $result = Database::sql('SELECT 1 AS marker UNION ALL SELECT 2', index: DatabaseConnectionDefaults::PRIMARY_INDEX)->first();
+        $this->assertEquals(['marker' => 1], $result->row());
+        $findSchemas = static fn () => $control->execute_query(
+            'SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN (?, ?) ORDER BY SCHEMA_NAME',
+            [$primary, $journal],
+        )->fetch_all();
+        TriggerFixtureState::cleanUp(
+            function () use (
+                $first, $second, $control, $config, $journal, $journalIdentifier, $result, $partial, $findSchemas, &$journalCreated,
+            ): void {
+                $control->query('CREATE DATABASE ' . $journalIdentifier);
+                $journalCreated = true;
+                try {
+                    FixtureCleanup::run(
+                        fn () => $first->open($this->rootPassword(), applicationUser: true),
+                        $first->close(...),
+                        $first->close(...),
+                    );
+                    self::fail('Opening the already provisioned journal must fail');
+                } catch (mysqli_sql_exception $failure) {
+                    self::assertStringContainsString('exists', $failure->getMessage());
+                }
+                self::assertSame($result, Database::getCachedResultSet(DatabaseConnectionDefaults::PRIMARY_INDEX));
+                self::assertEquals(['marker' => 2], $result->row());
+                self::assertSame([[$journal]], $findSchemas());
+
+                $control->query('DROP DATABASE ' . $journalIdentifier);
+                $journalCreated = false;
+                $interrupted = new RuntimeException('Control session lost before creating the second schema');
+                if ($partial) {
+                    $lostControl = new JournalReceiptInterruptedControl($config, $this->rootPassword(), $journalIdentifier, $interrupted);
+                    new ReflectionProperty(ChatDatabasePair::class, 'control')->setValue($second, $lostControl);
+                }
+                try {
+                    FixtureCleanup::run(
+                        function () use ($second, $control, $journalIdentifier): void {
+                            $second->open($this->rootPassword());
+                            $control->query('DROP DATABASE ' . $journalIdentifier);
+                            try {
+                                $second->close();
+                                self::fail('The already removed journal must be reported');
+                            } catch (mysqli_sql_exception $failure) {
+                                self::assertStringContainsString('exist', $failure->getMessage());
+                            }
+                        },
+                        $second->close(...),
+                        $second->close(...),
+                    );
+                    self::assertFalse($partial, 'The fixture interruption must survive cleanup');
+                } catch (RuntimeException $failure) {
+                    self::assertTrue($partial);
+                    self::assertSame($interrupted, $failure);
+                }
+                self::assertSame($result, Database::getCachedResultSet(DatabaseConnectionDefaults::PRIMARY_INDEX));
+                self::assertSame([], $findSchemas());
+            },
+            static function () use ($control, $journalIdentifier, &$journalCreated): void {
+                if ($journalCreated) {
+                    $control->query('DROP DATABASE ' . $journalIdentifier);
+                }
+            },
+            $control->close(...),
+            fn () => $this->assertStandRestored($markers),
+            static function () use ($config, $connectionId, $source, $binding): void {
+                self::assertSame($source, CustomTriggerWriteColumnSource::forWrite($binding));
+                self::assertSame($config, Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX));
+                self::assertSame($connectionId,
+                    Database::sql('SELECT CONNECTION_ID() AS id', index: DatabaseConnectionDefaults::PRIMARY_INDEX)->field('id'));
+            },
+        );
+    }
+
+    /** @return iterable<string, array{bool}> Physical exits from the second pair */
+    public static function secondPairExits(): iterable
+    {
+        yield 'journal already removed' => [false];
+        yield 'control lost during open' => [true];
+    }
+
+    /** A failed physical release leaves its address while the stand already has its original state. */
+    public function testDisposableApplicationPairRetriesWithTheStandAlreadyRestored(): void
+    {
+        $primary = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $journal = ChangeLogDatabase::CONNECTION_INDEX;
+        $config = Database::getConnectionConfig($primary);
+        $journalConfig = Database::getConnectionConfig($journal);
+        $control = new mysqli($config->host, 'root', $this->rootPassword(), '', $config->port, $config->socket);
+        $database = 'hilos-journal-fixture-' . bin2hex(random_bytes(6));
+        $schemas = [$database, ChangeLogDatabase::name($database)];
+        $pair = new ChatDatabasePair($database);
+        $selector = Database::getCurrentIndex();
+        $bindings = new ReflectionProperty(FrameworkDatabase::class, 'databaseBindings');
+        $previousBindings = $bindings->getValue();
+        $source = CustomTriggerWriteColumnSource::forWrite(Database::getDatabase(DatabaseNames::PRIMARY));
+        $journalId = Database::sql('SELECT CONNECTION_ID() AS id', index: $journal)->field('id');
+        $result = Database::sql('SELECT CONNECTION_ID() AS id UNION ALL SELECT CONNECTION_ID()', index: $primary)->first();
+        $primaryId = $result->row()['id'];
+        $findSchemas = static fn () => $control->execute_query(
+            'SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN (?, ?) ORDER BY SCHEMA_NAME',
+            $schemas,
+        )->fetch_all();
+        $findGrants = static fn () => $control->execute_query('SELECT Db FROM mysql.db WHERE Db IN (?, ?) ORDER BY Db', $schemas)->fetch_all();
+        FixtureCleanup::run(
+            function () use ($pair, $findSchemas, $findGrants, $schemas, $primary, $source): void {
+                $alias = 'receipt_fixture_primary';
+                Database::registerDatabase($alias, $primary);
+                $binding = Database::getDatabase($alias);
+                $pair->open(applicationUser: true);
+                new ReflectionProperty(ChatDatabasePair::class, 'control')->getValue($pair)->close();
+                try {
+                    $pair->close();
+                    self::fail('The unavailable control connection must be reported');
+                } catch (Error $failure) {
+                    self::assertStringContainsString('mysqli object is already closed', $failure->getMessage());
+                }
+                self::assertSame([[$schemas[0]], [$schemas[1]]], $findSchemas());
+                self::assertSame([[$schemas[0]], [$schemas[1]]], $findGrants());
+                self::assertSame($binding, Database::getDatabase($alias));
+                self::assertSame($source, CustomTriggerWriteColumnSource::forWrite($binding));
+            },
+            static function () use ($primary, $journal, $config, $journalConfig, $selector, $result, $primaryId): void {
+                self::assertSame($selector, Database::getCurrentIndex());
+                self::assertSame($config, Database::getConnectionConfig($primary));
+                self::assertSame($journalConfig, Database::getConnectionConfig($journal));
+                self::assertSame($result, Database::getCachedResultSet($primary));
+                self::assertSame(['id' => $primaryId], $result->row());
+            },
+            $pair->close(...),
+            $pair->close(...),
+            static function () use ($findSchemas, $findGrants, $primary, $journal, $primaryId, $journalId): void {
+                self::assertSame([], $findSchemas());
+                self::assertSame([], $findGrants());
+                self::assertSame($primaryId, Database::sql('SELECT CONNECTION_ID() AS id', index: $primary)->field('id'));
+                self::assertSame($journalId, Database::sql('SELECT CONNECTION_ID() AS id', index: $journal)->field('id'));
+            },
+            static fn () => $bindings->setValue(null, $previousBindings),
+            $control->close(...),
+        );
+    }
+
+    /**
+     * @param bool $partial Whether the disposable journal stops before queueing anything
+     */
+    #[DataProvider('receiptRuntimeExits')]
+    public function testIsolatedJournalDrainsOnlyItsOwnQueue(bool $partial): void
+    {
+        $previousRouter = Hilos::$sr;
+        $incoming = new SignalRouter();
+        Hilos::initSignalRouter($incoming);
+        FixtureCleanup::run(
+            function () use ($incoming, $partial): void {
+                $incoming->queueDbSyncSignal(SignalConstants::DB_SYNC_DELETED, new DbSyncDeletedSignalData(HilosDbContext::users, '101'));
+                $interrupted = new RuntimeException('Disposable journal stopped before queueing');
+                $local = null;
+                try {
+                    $this->withIsolatedJournal(static function () use ($incoming, $partial, $interrupted, &$local): void {
+                        $local = Hilos::$sr;
+                        self::assertNotSame($incoming, $local);
+                        if ($partial) {
+                            throw $interrupted;
+                        }
+                        $local->queueDbSyncSignal(SignalConstants::DB_SYNC_DELETED, new DbSyncDeletedSignalData(HilosDbContext::users, '102'));
+                        self::assertSame(1, $local->getQueuedSignalCount());
+                    });
+                    self::assertFalse($partial, 'The fixture interruption must survive cleanup');
+                } catch (RuntimeException $caught) {
+                    self::assertSame($interrupted, $caught);
+                }
+                self::assertSame($incoming, Hilos::$sr);
+                self::assertNotNull($local);
+                self::assertNull($local->getNextQueuedSignal());
+                self::assertSame('101', $incoming->getNextQueuedSignal()?->data->idString);
+                self::assertNull($incoming->getNextQueuedSignal());
+            },
+            static fn () => Hilos::$sr = $previousRouter,
+        );
     }
 
     /**
@@ -1094,25 +1469,40 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
     {
         $previousRouter = Hilos::$sr;
         $previousAgent = ExecutionContext::currentAgentId();
-        TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), self::WRITER_AGENT_ID);
-        try {
-            Hilos::$sr = new JournalReceiptSyncRouter();
-            ExecutionContext::setCurrentAgentId(self::WRITER_AGENT_ID);
-            $body();
-        } finally {
-            ExecutionContext::setCurrentAgentId(self::WRITER_AGENT_ID);
-            try {
-                foreach ($keysToCleanup as $key) {
-                    if (isset(Hilos::$db->settings[$key])) {
-                        Hilos::$db->settings[$key]->actions->delete();
-                    }
+        $sources = new ReflectionProperty(TruthSourceRegistry::class, 'sources');
+        $previousGrant = $sources->getValue()[HilosDbContext::settings][self::WRITER_AGENT_ID] ?? null;
+        $router = new JournalReceiptSyncRouter();
+        $steps = [
+            static function () use ($body, $router): void {
+                Hilos::$sr = $router;
+                ExecutionContext::setCurrentAgentId(self::WRITER_AGENT_ID);
+                $body();
+            },
+            static function () use ($router): void {
+                Hilos::$sr = $router;
+                ExecutionContext::setCurrentAgentId(self::WRITER_AGENT_ID);
+            },
+        ];
+        foreach ($keysToCleanup as $key) {
+            $steps[] = static function () use ($key): void {
+                if (isset(Hilos::$db->settings[$key])) {
+                    Hilos::$db->settings[$key]->actions->delete();
                 }
-            } finally {
-                TruthSourceRegistry::unregisterAgent(self::WRITER_AGENT_ID);
-                ExecutionContext::setCurrentAgentId($previousAgent);
-                Hilos::$sr = $previousRouter;
-            }
+            };
         }
+        $steps[] = static function () use ($sources, $previousGrant): void {
+            if ($previousGrant === null) {
+                TruthSourceRegistry::unregister(HilosDbContext::settings, self::WRITER_AGENT_ID);
+                return;
+            }
+            $claims = $sources->getValue();
+            $claims[HilosDbContext::settings][self::WRITER_AGENT_ID] = $previousGrant;
+            $sources->setValue(null, $claims);
+        };
+        $steps[] = static fn () => ExecutionContext::setCurrentAgentId($previousAgent);
+        $steps[] = static fn () => Hilos::$sr = $previousRouter;
+        TruthSourceRegistry::register(HilosDbContext::settings, TruthSourceKeys::all(), self::WRITER_AGENT_ID);
+        FixtureCleanup::run(...$steps);
     }
 
     /**
@@ -1334,7 +1724,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         if ($administratorId !== null) {
             $session->actions->setImpersonator($administratorId);
         }
-        Hilos::$rt->connections->actions->register($acceptKey, $userId, $token, $id);
+        $this->runtime->registerConnection($acceptKey, $userId, $token, $id);
         return $id;
     }
 
@@ -1349,8 +1739,10 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             Hilos::$env[EnvConstants::DB_DATABASE]->string(),
             Hilos::$env[EnvConstants::DB_PORT]->int(),
         );
-        $killer->query("KILL {$connectionId}");
-        $killer->close();
+        TriggerFixtureState::cleanUp(
+            static fn () => $killer->query("KILL {$connectionId}"),
+            $killer->close(...),
+        );
     }
 
     /**
@@ -1360,104 +1752,34 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
      * receipt binding accepts. The stand schema is not altered. Connections, bindings and the
      * mounted context are put back afterwards, including when the case fails.
      *
-     * @param callable(): void $case Early-migration case
+     * @param callable(): void $case Journal case
+     * @param bool $migrated Whether to install the project's current schema and triggers first
      */
-    private function withIsolatedJournal(callable $case): void
+    private function withIsolatedJournal(callable $case, bool $migrated = false): void
     {
         $markers = $this->captureStandMarkers();
-        $database = $this->captureStaticState(FrameworkDatabase::class, self::DATABASE_SNAPSHOT_FIELDS);
-        $migration = $this->captureStaticState(Migration::class, self::MIGRATION_SNAPSHOT_FIELDS);
-        $primaryName = 'hil1616-early-' . bin2hex(random_bytes(4));
-        $journalName = ChangeLogDatabase::name($primaryName);
-        try {
-            $this->openIsolatedPair($primaryName, $journalName);
-            Hilos::$db = null;
-            $case();
-        } finally {
-            try {
-                if ($this->isolatedPrimary !== null && $this->isolatedJournal !== null) {
-                    $this->dropIsolatedPair($this->isolatedPrimary, $this->isolatedJournal);
+        $pair = new ChatDatabasePair();
+        $previousRouter = Hilos::$sr;
+        $router = new SignalRouter();
+        Hilos::$sr = $router;
+        TriggerFixtureState::cleanUp(
+            function () use ($pair, $case, $migrated): void {
+                $pair->open($this->rootPassword());
+                if ($migrated) {
+                    $pair->migrateProject();
+                    JournalTriggerInstaller::apply();
                 }
-            } finally {
-                $this->restoreStaticState(FrameworkDatabase::class, $database);
-                $this->restoreStaticState(Migration::class, $migration);
-                Hilos::$db = $markers->db;
-                $this->isolatedPrimary = null;
-                $this->isolatedJournal = null;
-                $this->drainQueuedSignals();
-            }
-        }
-        $this->assertStandRestored($markers);
-    }
-
-    /**
-     * @param string $primaryName Disposable primary schema
-     * @param string $journalName Derived journal schema
-     */
-    private function openIsolatedPair(string $primaryName, string $journalName): void
-    {
-        $live = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        if ($primaryName === $live->database || $journalName === ChangeLogDatabase::configuredName()) {
-            $this->fail('The disposable schema collided with the stand');
-        }
-        $password = $this->rootPassword();
-        $this->configureIsolated($live, DatabaseConnectionDefaults::PRIMARY_INDEX, $live->database, 'root', $password);
-        Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $charset = DatabaseConnectionDefaults::createDatabaseCharsetClause();
-        Database::sql('CREATE DATABASE ' . ChangeLogDatabase::identifier($primaryName) . ' ' . $charset);
-        Database::sql('CREATE DATABASE ' . ChangeLogDatabase::identifier($journalName) . ' ' . $charset);
-        $this->isolatedPrimary = $primaryName;
-        $this->isolatedJournal = $journalName;
-        $this->configureIsolated($live, DatabaseConnectionDefaults::PRIMARY_INDEX, $primaryName, 'root', $password);
-        $this->configureIsolated($live, ChangeLogDatabase::CONNECTION_INDEX, $journalName, 'root', $password);
-        Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::connect(ChangeLogDatabase::CONNECTION_INDEX);
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $initialized = (new ReflectionProperty(Migration::class, 'initialized'))->getValue();
-        unset($initialized[DatabaseConnectionDefaults::PRIMARY_INDEX]);
-        (new ReflectionProperty(Migration::class, 'initialized'))->setValue(null, $initialized);
-    }
-
-    /**
-     * @param DatabaseConnectionConfig $source Connection settings to copy, apart from the account and schema
-     * @param int $index Connection index to point at the disposable schema
-     * @param string $database Disposable schema name
-     * @param string $user Account that may create and drop schemas
-     * @param string $password Password of that account
-     */
-    private function configureIsolated(
-        DatabaseConnectionConfig $source,
-        int $index,
-        string $database,
-        string $user,
-        string $password,
-    ): void {
-        Database::configure(
-            index: $index,
-            host: $source->host,
-            user: $user,
-            password: $password,
-            database: $database,
-            port: $source->port,
-            charset: $source->charset,
-            socket: $source->socket,
-            reconnectAttempts: $source->reconnectAttempts,
-            reconnectDelay: $source->reconnectDelay,
+                $case();
+            },
+            $pair->close(...),
+            $pair->close(...),
+            fn () => $this->assertStandRestored($markers),
+            static function () use ($router): void {
+                while ($router->getNextQueuedSignal() !== null) {
+                }
+            },
+            static fn () => Hilos::$sr = $previousRouter,
         );
-    }
-
-    /**
-     * @param string $primaryName Disposable primary schema
-     * @param string $journalName Derived journal schema
-     */
-    private function dropIsolatedPair(string $primaryName, string $journalName): void
-    {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::sql('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($journalName));
-        Database::sql('DROP DATABASE IF EXISTS ' . ChangeLogDatabase::identifier($primaryName));
-        Database::close(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::close(ChangeLogDatabase::CONNECTION_INDEX);
     }
 
     /**
@@ -1530,8 +1852,8 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $markers->journal,
             Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX)->database,
         );
-        Database::sql('SELECT @hilos_receipt AS `id`');
-        $this->assertSame($markers->stamp, Database::field('id'));
+        $this->assertSame($markers->stamp,
+            Database::sql('SELECT @hilos_receipt AS id', index: DatabaseConnectionDefaults::PRIMARY_INDEX)->field('id'));
         $this->assertTrue($this->columnExists(
             $markers->journal,
             EntityChangeLogReceipt::_table,
@@ -1542,44 +1864,15 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
     /** @return JournalReceiptStandMarkers Stand context, stamp and journal name */
     private function captureStandMarkers(): JournalReceiptStandMarkers
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::sql('SELECT @hilos_receipt AS `id`');
-
         return new JournalReceiptStandMarkers(
             Hilos::$db,
             Database::getCurrentIndex(),
             ExecutionContext::currentAgentId(),
             ExecutionContext::currentAcceptKey(),
             ExecutionContext::currentRequestId(),
-            Database::field('id'),
+            Database::sql('SELECT @hilos_receipt AS id', index: DatabaseConnectionDefaults::PRIMARY_INDEX)->field('id'),
             ChangeLogDatabase::configuredName(),
         );
-    }
-
-    /**
-     * @param class-string $class Class whose private static fields are snapshotted
-     * @param list<string> $fields Field names
-     * @return array<string, mixed> Values keyed by field name
-     */
-    private function captureStaticState(string $class, array $fields): array
-    {
-        $state = [];
-        foreach ($fields as $field) {
-            $state[$field] = (new ReflectionProperty($class, $field))->getValue();
-        }
-
-        return $state;
-    }
-
-    /**
-     * @param class-string $class Class whose private static fields are restored
-     * @param array<string, mixed> $state Values keyed by field name
-     */
-    private function restoreStaticState(string $class, array $state): void
-    {
-        foreach ($state as $field => $value) {
-            (new ReflectionProperty($class, $field))->setValue(null, $value);
-        }
     }
 
     /** @return int Rows in the journal receipt table the binding currently names */
@@ -1622,18 +1915,38 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         return Database::row() !== null;
     }
 
-    private function drainQueuedSignals(): void
-    {
-        while (Hilos::$sr?->getNextQueuedSignal() !== null) {
-        }
+}
+
+/** Drops a live fixture control session immediately before the journal CREATE. */
+final class JournalReceiptInterruptedControl extends mysqli
+{
+    /**
+     * @param DatabaseConnectionConfig $config Stand endpoint
+     * @param string $password Stand control password
+     * @param string $journalIdentifier Quoted journal schema name
+     * @param RuntimeException $interruption Failure observed by the acquiring owner
+     */
+    public function __construct(
+        DatabaseConnectionConfig $config,
+        string $password,
+        private readonly string $journalIdentifier,
+        private readonly RuntimeException $interruption,
+    ) {
+        parent::__construct($config->host, 'root', $password, '', $config->port, $config->socket);
     }
 
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
+    /**
+     * @param string $query Stand control query
+     * @param int $result_mode Result buffering mode from mysqli
+     * @return mysqli_result|bool Native result for queries before the interruption
+     */
+    public function query(string $query, int $result_mode = MYSQLI_STORE_RESULT): mysqli_result|bool
     {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
+        if (str_starts_with($query, 'CREATE DATABASE ' . $this->journalIdentifier . ' ')) {
+            $this->close();
+            throw $this->interruption;
+        }
+        return parent::query($query, $result_mode);
     }
 }
 

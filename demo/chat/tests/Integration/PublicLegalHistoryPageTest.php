@@ -7,7 +7,8 @@ namespace Demo\Chat\Tests\Integration;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Browser\ChatBrowserContext;
 use Demo\Chat\Database\ChatDbContext;
-use Demo\Chat\Database\Database;
+use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\TermsHistoryPage;
 use Demo\Chat\Pages\Hilos\PrivacyHistoryPage;
@@ -62,18 +63,22 @@ abstract class PublicLegalHistoryEnvironment extends RollbackIntegrationTestCase
     private ?TableContext $previousTable = null;
     private ?SignalRouter $previousSr = null;
     private string $previousAppClass = Hilos::class;
+    private bool $pageContextCaptured = false;
     private ?int $executionToken = null;
+    private ?ChatDatabaseReader $databaseReader = null;
 
     /** Initializes shared schema access and mounts isolated contexts before the test scope. */
     protected function prepareIntegrationEnvironment(): void
     {
-        Database::initialize(initHilos: true);
+        $this->databaseReader = new ChatDatabaseReader();
+        $this->databaseReader->open();
         $this->previousDb = Hilos::$db;
         $this->previousRt = Hilos::$rt;
         $this->previousBrowser = Hilos::$browser;
         $this->previousTable = Hilos::$table;
         $this->previousSr = Hilos::$sr;
         $this->previousAppClass = Hilos::appClass();
+        $this->pageContextCaptured = true;
         Hilos::$db = new ChatDbContext();
         Hilos::$db->configure();
         Hilos::$rt = new ChatRtContext();
@@ -94,18 +99,29 @@ abstract class PublicLegalHistoryEnvironment extends RollbackIntegrationTestCase
     /** Restores the surrounding contexts after the harness rolls back persisted and runtime fixtures. */
     protected function releaseIntegrationEnvironment(): void
     {
-        Hilos::$db = $this->previousDb;
-        Hilos::$rt = $this->previousRt;
-        Hilos::$browser = $this->previousBrowser;
-        Hilos::$table = $this->previousTable;
-        Hilos::$sr = $this->previousSr;
-        new ReflectionProperty(HilosFacade::class, 'appClass')->setValue(null, $this->previousAppClass);
-        TruthSourceRegistry::unregisterAgent(self::TEST_AGENT);
-        RtTruthSourceRegistry::unregisterAgent(self::TEST_AGENT);
-        if ($this->executionToken !== null) {
-            ExecutionContext::pop($this->executionToken);
-            $this->executionToken = null;
+        if (!$this->pageContextCaptured) {
+            $this->databaseReader?->restore();
+            return;
         }
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                Hilos::$db = $this->previousDb;
+                Hilos::$rt = $this->previousRt;
+                Hilos::$browser = $this->previousBrowser;
+                Hilos::$table = $this->previousTable;
+                Hilos::$sr = $this->previousSr;
+                new ReflectionProperty(HilosFacade::class, 'appClass')->setValue(null, $this->previousAppClass);
+            },
+            static fn () => TruthSourceRegistry::unregisterAgent(self::TEST_AGENT),
+            static fn () => RtTruthSourceRegistry::unregisterAgent(self::TEST_AGENT),
+            function (): void {
+                if ($this->executionToken !== null) {
+                    ExecutionContext::pop($this->executionToken);
+                    $this->executionToken = null;
+                }
+            },
+            fn () => $this->databaseReader?->restore(),
+        );
     }
 }
 

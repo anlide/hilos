@@ -6,7 +6,6 @@ namespace Hilos\Database\ChangeLog;
 
 use Closure;
 use Hilos\Database\DatabaseException;
-use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
 
@@ -28,7 +27,7 @@ final class CustomTriggerFiles
      */
     public static function readAll(int $migrationIndex, bool $forGeneration = false): array
     {
-        return self::read($migrationIndex, forGeneration: $forGeneration);
+        return self::read($migrationIndex, forGeneration: $forGeneration, allowAbsent: $forGeneration);
     }
 
     /**
@@ -36,12 +35,13 @@ final class CustomTriggerFiles
      *
      * @param int $migrationIndex Highest applied migration
      * @param Closure(CustomTriggerFile, string): ?string $checkCreate File problem from checking the parsed CREATE on the installation session
+     * @param bool $allowAbsent Whether verification may treat a missing directory as empty
      * @return list<CustomTriggerFile> Validated custom files in filename order
      * @throws DatabaseException When the directory, a file or the session fails preflight
      */
-    public static function readForInstallation(int $migrationIndex, Closure $checkCreate): array
+    public static function readForInstallation(int $migrationIndex, Closure $checkCreate, bool $allowAbsent = false): array
     {
-        return self::read($migrationIndex, $checkCreate);
+        return self::read($migrationIndex, $checkCreate, allowAbsent: $allowAbsent);
     }
 
     /**
@@ -51,31 +51,48 @@ final class CustomTriggerFiles
      */
     public static function refuseWithoutJournal(): void
     {
-        $custom = [];
-        foreach (self::entries(JournalTriggerFiles::path(), allowAbsent: true) as $entry) {
-            if (str_ends_with(strtolower($entry), self::FILE_SUFFIX) && preg_match(JournalTriggerFiles::SERVICE_FILE_PATTERN, $entry) !== 1) {
-                $custom[] = $entry;
-            }
-        }
+        $custom = self::sourceEntries();
         if ($custom !== []) {
             throw new DatabaseException('Custom trigger files need the change log: ' . implode(', ', $custom));
         }
     }
 
     /**
+     * @internal
+     * @return list<string> SQL entries outside the service filename convention, including tombstones and misnamed files
+     * @throws DatabaseException When the configured directory cannot be listed
+     */
+    public static function sourceEntries(): array
+    {
+        $custom = [];
+        foreach (JournalTriggerFiles::entries(JournalTriggerFiles::path(), allowAbsent: true) as $entry) {
+            if (str_ends_with(strtolower($entry), self::FILE_SUFFIX) && preg_match(JournalTriggerFiles::SERVICE_FILE_PATTERN, $entry) !== 1) {
+                $custom[] = $entry;
+            }
+        }
+
+        return $custom;
+    }
+
+    /**
      * @param int $migrationIndex Highest applied migration
      * @param (Closure(CustomTriggerFile, string): ?string)|null $checkCreate Optional installation-session check for a CREATE
-     * @param bool $forGeneration Whether to allow an absent directory and check for misnamed custom files
+     * @param bool $forGeneration Whether to check for misnamed custom files during generation
+     * @param bool $allowAbsent Whether a missing directory may be treated as empty
      * @return list<CustomTriggerFile> Validated custom files in filename order
      * @throws DatabaseException When the directory, a file or the session fails preflight
      */
-    private static function read(int $migrationIndex, ?Closure $checkCreate = null, bool $forGeneration = false): array
-    {
+    private static function read(
+        int $migrationIndex,
+        ?Closure $checkCreate = null,
+        bool $forGeneration = false,
+        bool $allowAbsent = false,
+    ): array {
         $path = JournalTriggerFiles::path();
         $problems = [];
         $parsed = [];
         $checkReservedNames = $forGeneration || $checkCreate !== null;
-        foreach (self::entries($path, allowAbsent: $forGeneration) as $entry) {
+        foreach (JournalTriggerFiles::entries($path, allowAbsent: $allowAbsent) as $entry) {
             if (!str_ends_with(strtolower($entry), self::FILE_SUFFIX)) {
                 continue;
             }
@@ -115,31 +132,6 @@ final class CustomTriggerFiles
         }
 
         return $files;
-    }
-
-    /**
-     * @param string $path Configured trigger directory
-     * @param bool $allowAbsent Whether an absent directory may be treated as empty
-     * @return list<string> Entries in filename order
-     * @throws DatabaseException When the directory cannot be listed
-     */
-    private static function entries(string $path, bool $allowAbsent = false): array
-    {
-        try {
-            return FsPath::entries($path);
-        } catch (FsException $e) {
-            if ($allowAbsent && $e instanceof DirectoryNotFoundException) {
-                $parent = dirname($path);
-                $entry = basename($path);
-                // Listing the parent distinguishes absence from a visible but inaccessible entry.
-                if ($parent !== $path && $entry !== '.' && $entry !== '..'
-                    && !in_array($entry, self::entries($parent, allowAbsent: true), true)
-                ) {
-                    return [];
-                }
-            }
-            throw new DatabaseException("Journal trigger directory {$path}: " . $e->getMessage(), previous: $e);
-        }
     }
 
     /**

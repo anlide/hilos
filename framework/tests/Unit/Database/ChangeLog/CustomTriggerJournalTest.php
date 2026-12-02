@@ -8,6 +8,7 @@ use Hilos\Database\ChangeLog\CustomTriggerFile;
 use Hilos\Database\ChangeLog\CustomTriggerHeader;
 use Hilos\Database\ChangeLog\CustomTriggerJournal;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -33,7 +34,12 @@ final class CustomTriggerJournalTest extends TestCase
             'item_history' => ['title' => new JournalColumnPlacement(JournalColumnMode::VALUE)],
         ];
 
-        $placed = CustomTriggerJournal::place([$file], $placements, ['source_rows' => true, 'item' => true, 'item_history' => true]);
+        $placed = CustomTriggerJournal::place(
+            [$file],
+            $placements,
+            ['source_rows' => true, 'item' => true, 'item_history' => true],
+            ['item' => JournalPlacementItem::class],
+        );
 
         $this->assertSame(JournalColumnMode::TRIG, $placed['item']['title']->mode);
         $this->assertSame(JournalColumnMode::VALUE, $placed['item']['title']->storedAs);
@@ -55,6 +61,7 @@ final class CustomTriggerJournalTest extends TestCase
             $files,
             ['item' => ['title' => new JournalColumnPlacement(JournalColumnMode::VALUE)]],
             ['item' => true],
+            ['item' => JournalPlacementItem::class],
         );
 
         $this->assertSame(JournalColumnMode::TRIG, $placed['item']['title']->mode);
@@ -77,7 +84,12 @@ final class CustomTriggerJournalTest extends TestCase
         $empty = $this->trigger('source_stamp', new CustomTriggerHeader([], [], []));
         $placements = ['item' => ['title' => new JournalColumnPlacement(JournalColumnMode::VALUE)]];
 
-        $this->assertSame($placements, CustomTriggerJournal::place([$tombstone, $empty], $placements, ['item' => true]));
+        $this->assertSame($placements, CustomTriggerJournal::place(
+            [$tombstone, $empty],
+            $placements,
+            ['item' => true],
+            ['item' => JournalPlacementItem::class],
+        ));
     }
 
     /** Every verb checks both primary-schema membership and journal coverage. */
@@ -101,7 +113,7 @@ final class CustomTriggerJournalTest extends TestCase
             . 'a table a custom trigger writes needs an Entity with _journaled',
         );
 
-        CustomTriggerJournal::place([$file], [], ['legacy_item' => true, 'legacy_history' => true, 'legacy_queue' => true]);
+        CustomTriggerJournal::place([$file], [], ['legacy_item' => true, 'legacy_history' => true, 'legacy_queue' => true], []);
     }
 
     /**
@@ -117,11 +129,13 @@ final class CustomTriggerJournalTest extends TestCase
             'hits' => new JournalColumnPlacement(JournalColumnMode::NOISE, 'Cached count'),
             'token' => new JournalColumnPlacement(JournalColumnMode::SECRET),
             'id' => new JournalColumnPlacement(JournalColumnMode::RECORD_KEY),
+            'folder_id' => new JournalColumnPlacement(JournalColumnMode::VALUE),
+            'workspace_id' => new JournalColumnPlacement(JournalColumnMode::VALUE),
         ]];
 
         $this->expectRefusal("item_summary.sql: writes item.{$column}, {$problem}");
 
-        CustomTriggerJournal::place([$file], $placements, ['item' => true]);
+        CustomTriggerJournal::place([$file], $placements, ['item' => true], ['item' => JournalPlacementItem::class]);
     }
 
     /** @return array<string, array{string, string}> Declared columns and expected refusal reasons */
@@ -133,6 +147,8 @@ final class CustomTriggerJournalTest extends TestCase
             'noise' => ['hits', 'which _journalNoise excludes from the change log; a column a custom trigger writes cannot be excluded'],
             'secret' => ['token', 'which _journalSecrets excludes from the change log; a column a custom trigger writes cannot be excluded'],
             'record key' => ['id', 'the record key of item; a custom trigger cannot write a record key'],
+            'set column' => ['folder_id', 'which _setVia uses for row ownership; a custom trigger cannot write a row ownership column'],
+            'short path' => ['workspace_id', 'which _setShortPath uses for row ownership; a custom trigger cannot write a row ownership column'],
         ];
     }
 
@@ -163,6 +179,7 @@ final class CustomTriggerJournalTest extends TestCase
             $files,
             ['item' => ['id' => new JournalColumnPlacement(JournalColumnMode::RECORD_KEY)]],
             ['item' => true],
+            ['item' => JournalPlacementItem::class],
         );
     }
 
@@ -192,4 +209,10 @@ final class CustomTriggerJournalTest extends TestCase
         $this->expectException(DatabaseException::class);
         $this->expectExceptionMessageMatches('/\A' . preg_quote('Custom trigger writes refused: ' . $problems, '/') . '\z/');
     }
+}
+
+final class JournalPlacementItem extends Entity
+{
+    public const string _setVia = 'folder_id';
+    public const string _setShortPath = 'workspace_id';
 }

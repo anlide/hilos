@@ -11,7 +11,15 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
+use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerFrameIndex;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
@@ -48,8 +56,10 @@ use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Unit\Cluster\Peer\ProtectedModePeerFixture;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -482,14 +492,14 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $clients[130]->silenceWatch()->lastOrder());
             $currentClients = $daemon->workerServer->getClients();
             self::assertSame([], $currentClients[131]->announcedRounds(), 'A replacement with the same index is outside the original cohort');
-            self::assertSame([], $this->protectedModePeerFrames($later), 'A late neighbor or replacement receives no old fanout');
-            $peerFrames = $this->protectedModePeerFrames($original);
-            self::assertCount($replacePeer ? 0 : 1, $peerFrames);
-            if (!$replacePeer) {
-                self::assertInstanceOf(PeerDbReHydrateDTO::class, $peerFrames[0]);
-                self::assertSame($round, $peerFrames[0]->round);
-                $server->onDbReHydratedReceived($original[0], new PeerDbReHydratedDTO('original', $round, true, []));
-            }
+            $recipient = $replacePeer ? $later : $original;
+            $other = $replacePeer ? $original : $later;
+            self::assertSame([], $this->protectedModePeerFrames($other), 'Only the captured session receives the announcement');
+            $peerFrames = $this->protectedModePeerFrames($recipient);
+            self::assertCount(1, $peerFrames);
+            self::assertInstanceOf(PeerDbReHydrateDTO::class, $peerFrames[0]);
+            self::assertSame($round, $peerFrames[0]->round);
+            $server->onDbReHydratedReceived($recipient[0], new PeerDbReHydratedDTO('original', $round, true, []));
             for ($index = 1; $index < 130; $index++) {
                 if (!$renumberWorker || $index !== 1) {
                     $daemon->workerAnswers($index, true);
@@ -874,6 +884,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
     public function testRegistrationQueuesOnlyTheAnnouncementCurrentAtAcceptance(bool $beforeOpen): void
     {
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        $this->trackWorkerLaunches($daemon->workerServer, 1, 2);
         [$late, $peer] = $this->connectWorker($daemon);
         try {
             $daemon->announce('first');
@@ -882,21 +893,21 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
                 $daemon, $daemon->workerServer, null, new DbReHydrateSignalData('second'),
                 new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
             );
-            $delivery->rewind();
+            $this->trackWorkerLaunches($daemon->workerServer, 1, 2, 3);
             [$outside, $outsidePeer] = $this->connectWorker($daemon);
             try {
                 if ($beforeOpen) {
-                    $this->registerWorker($late, $peer, 2);
+                    $this->registerWorker($late, $peer, 2, launch: 2);
                 }
-                $delivery->next();
+                $delivery->rewind();
                 $second = $daemon->currentRound();
                 self::assertGreaterThan($first, $second);
                 self::assertSame(["round #{$first}: superseded by a newer re-hydrate announcement"], $daemon->singleVerdict()->problems);
                 if (!$beforeOpen) {
-                    $this->registerWorker($late, $peer, 2);
+                    $this->registerWorker($late, $peer, 2, launch: 2);
                 }
                 self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $late->silenceWatch()->lastOrder());
-                $this->registerWorker($outside, $outsidePeer, 3);
+                $this->registerWorker($outside, $outsidePeer, 3, launch: 3);
                 while ($delivery->valid()) {
                     $delivery->next();
                 }
@@ -940,21 +951,15 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         foreach (range(4, 68) as $index) {
             $daemon->addUnregisteredWorker($index);
         }
-        $workers = [];
-        foreach ([1, 2, 3] as $index) {
-            $workers[WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . $index] = [WorkerConstants::FIELD_WORKER_LAUNCH => $index];
-        }
-        new ReflectionProperty(WorkerServer::class, 'workers')->setValue($daemon->workerServer, $workers);
-        new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($daemon->workerServer, 3);
-
         $links = [];
         try {
+            $this->trackWorkerLaunches($daemon->workerServer, 1);
             $links[1] = $this->connectWorker($daemon);
             $ordinary = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
                 $daemon, $daemon->workerServer, null, new DbReHydrateSignalData(self::INITIATOR),
                 new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
             );
-            $ordinary->rewind();
+            $this->trackWorkerLaunches($daemon->workerServer, 1, 2);
             $links[2] = $this->connectWorker($daemon);
             $outcomes = [];
             $daemon->catchUpProtectedModeDatabase(static function (ReHydrateVerdict $verdict) use (&$outcomes): void {
@@ -971,10 +976,11 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
                 self::assertSame([true], $outcomes);
             }
 
-            $ordinary->next();
+            $ordinary->rewind();
             $ordinaryRound = $daemon->currentRound();
             self::assertGreaterThan($catchUpRound, $ordinaryRound);
             self::assertSame([$finishCatchUp], $outcomes);
+            $this->trackWorkerLaunches($daemon->workerServer, 1, 2, 3);
             $links[3] = $this->connectWorker($daemon);
             foreach ($links as $index => [$client, $peer]) {
                 $this->registerWorker($client, $peer, $index, launch: $index);
@@ -1137,8 +1143,9 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
      * @param WorkerClient $client Registered end on the master
      * @param Socket $peer Worker end carrying the actual announcement and its answer
      * @param bool $ok Whether the worker can re-read its collections
+     * @return WorkerDbReHydratedDTO Answer the worker sent
      */
-    private function answerDeliveredAnnouncement(WorkerClient $client, Socket $peer, bool $ok): void
+    private function answerDeliveredAnnouncement(WorkerClient $client, Socket $peer, bool $ok): WorkerDbReHydratedDTO
     {
         $client->write();
         $lines = explode("\n", socket_read($peer, 4096));
@@ -1160,6 +1167,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             Hilos::$sr = $router;
         }
         $client->read();
+        return $answer;
     }
 
     public function testRegistrationAfterTwoCompletedRoundsReceivesOnlyTheLatestDatabaseReplacement(): void
@@ -1185,19 +1193,126 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         }
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testAnEarlierLaunchRegistersAfterTheRoundAndConfirmsBeforeAgentStarts(bool $ok): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        $server = $daemon->workerServer;
+        $this->trackWorkerLaunches($server, 1);
+        $daemon->announce(self::INITIATOR);
+        $round = $daemon->currentRound();
+        $daemon->tickBarrier();
+        self::assertTrue($daemon->singleVerdict()->complete);
+
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($late, $peer, 1);
+            self::assertSame(WorkerConstants::MESSAGE_DB_REHYDRATE, $late->silenceWatch()->lastOrder());
+            self::assertTrue($late->unavailableForStart());
+
+            $answer = $this->answerDeliveredAnnouncement($late, $peer, $ok);
+            self::assertSame($round, $answer->round);
+            self::assertSame($ok ? null : 'read refused', $answer->error);
+            self::assertSame(!$ok, $late->unavailableForStart());
+            self::assertTrue($late->canReceiveDbReHydrate());
+
+            $daemon->announce(self::INITIATOR);
+            $next = $daemon->currentRound();
+            $late->write();
+            self::assertSame((new WorkerDbReHydrateMessageDTO(self::INITIATOR, $next))->toJson() . "\n", socket_read($peer, 4096));
+            socket_write($peer, $answer->toJson() . "\n");
+            $late->read();
+            $daemon->tickBarrier();
+            self::assertCount(1, $server->verdicts);
+            self::assertSame(!$ok, $late->unavailableForStart());
+            socket_write($peer, (new WorkerDbReHydratedDTO($next, true))->toJson() . "\n");
+            $late->read();
+            $daemon->tickBarrier();
+            self::assertTrue($server->verdicts[1]->complete);
+            self::assertFalse($late->unavailableForStart());
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param bool $catchUp Whether the second publication is from local catch-up or a swap announcement */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testRegistrationWaitsForThePublishedRoundBeforeTheWorkerVisit(bool $catchUp): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        $server = $daemon->workerServer;
+        $this->trackWorkerLaunches($server, 1);
+        $daemon->announce('first');
+        $first = $daemon->currentRound();
+        $daemon->tickBarrier();
+        self::assertTrue($daemon->singleVerdict()->complete);
+
+        [$late, $peer] = $this->connectWorker($daemon);
+        try {
+            $this->registerWorker($late, $peer, 1);
+            $late->write();
+            self::assertSame((new WorkerRegisteredDTO(1, false))->toJson() . "\n"
+                . (new WorkerDbReHydrateMessageDTO('first', $first))->toJson() . "\n", socket_read($peer, 4096));
+            self::assertTrue($late->unavailableForStart());
+
+            $agentId = $catchUp ? null : 'second';
+            $catchUpResult = null;
+            $delivery = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+                $daemon, $server, null, new DbReHydrateSignalData($agentId),
+                new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+                $catchUp ? static function (ReHydrateVerdict $verdict) use (&$catchUpResult): void { $catchUpResult = $verdict; } : null,
+            );
+            $delivery->rewind();
+            $second = $daemon->currentRound();
+            self::assertGreaterThan($first, $second);
+            self::assertFalse($late->hasPendingWrite());
+            socket_write($peer, (new WorkerDbReHydratedDTO($first, true))->toJson() . "\n");
+            $late->read();
+            self::assertTrue($late->unavailableForStart(), 'The current replacement has been published');
+
+            while ($delivery->valid()) {
+                $delivery->next();
+            }
+            $late->write();
+            self::assertSame((new WorkerDbReHydrateMessageDTO($agentId, $second))->toJson() . "\n", socket_read($peer, 4096));
+            socket_write($peer, (new WorkerDbReHydratedDTO($second, false, 'catalog changed'))->toJson() . "\n");
+            $late->read();
+            $daemon->tickBarrier();
+            $verdict = $catchUp ? $catchUpResult : $server->verdicts[1];
+            self::assertFalse($verdict->complete);
+            self::assertSame(['worker #1: read failed: catalog changed'], $verdict->problems);
+            self::assertTrue($late->unavailableForStart());
+
+            $daemon->announce('third');
+            $third = $daemon->currentRound();
+            $late->write();
+            self::assertSame((new WorkerDbReHydrateMessageDTO('third', $third))->toJson() . "\n", socket_read($peer, 4096));
+            socket_write($peer, (new WorkerDbReHydratedDTO($third, true))->toJson() . "\n");
+            $late->read();
+            $daemon->tickBarrier();
+            self::assertSame(0, $daemon->currentRound());
+            self::assertTrue(end($server->verdicts)->complete);
+            self::assertFalse($late->unavailableForStart());
+        } finally {
+            $late->close();
+            socket_close($peer);
+        }
+    }
+
     /** @param bool $refused Whether the original connection presents a stale launch before it leaves */
     #[DataProvider('unacceptedConnections')]
     public function testAnUnacceptedConnectionCannotPassItsPendingAnnouncementToAReplacement(bool $refused): void
     {
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        $this->trackWorkerLaunches($daemon->workerServer, 1);
         [$original, $peer] = $this->connectWorker($daemon);
         try {
             $daemon->announce(self::INITIATOR);
             if ($refused) {
-                new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($daemon->workerServer, 2);
-                new ReflectionProperty(WorkerServer::class, 'workers')->setValue($daemon->workerServer, [
-                    WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . '2' => [WorkerConstants::FIELD_WORKER_LAUNCH => 2],
-                ]);
+                $this->trackWorkerLaunches($daemon->workerServer, 1, 2);
                 $this->registerWorker($original, $peer, 2, launch: 1);
             } else {
                 socket_shutdown($peer, 1);
@@ -1213,6 +1328,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             socket_close($peer);
         }
 
+        $this->trackWorkerLaunches($daemon->workerServer, 1, 2);
         [$replacement, $peer] = $this->connectWorker($daemon);
         try {
             $this->registerWorker($replacement, $peer, 2, launch: 2);
@@ -1251,15 +1367,257 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         $this->assertSame([], $verdict->problems);
     }
 
-    public function testANodeThatLeftMidRoundIsTakenOffTheCountToo(): void
+    public function testARefusedPeerAnnouncementKeepsTheOriginalDeadlineAndDiagnostic(): void
     {
         $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
-        $daemon->openRoundAcrossNodes(self::INITIATOR, 'node-b');
-
+        $server = $this->protectedModePeerServer();
+        $link = $this->protectedModePeerLink($server, 'node-b', NodeRole::Master);
+        $delivery = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+            $daemon, $daemon->workerServer, $server, new DbReHydrateSignalData(self::INITIATOR),
+            new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+        );
+        $delivery->rewind();
+        $delivery->next();
+        $peer = $link[0]->nodeSession();
+        self::assertTrue($daemon->barrierOwner()->expectsReHydratePeer($peer));
+        $deadline = $daemon->barrierOwner()->reHydrateDeadline();
+        $server->removeClient($link[0]);
         $daemon->nodeLeaves('node-b');
+        while ($delivery->valid()) {
+            $delivery->next();
+        }
         $daemon->tickBarrier();
+        self::assertSame([], $daemon->workerServer->verdicts);
+        self::assertSame($deadline, $daemon->barrierOwner()->reHydrateDeadline());
+        $daemon->tickBarrier($deadline);
+        self::assertFalse($daemon->singleVerdict()->complete);
+        self::assertSame(
+            ['node-b: timeout: database replacement announcement could not be sent'],
+            $daemon->singleVerdict()->problems,
+        );
+    }
 
-        $this->assertTrue($daemon->singleVerdict()->complete);
+    /** @param bool $included Whether the peer's session ends after its roster visit */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testASelectedPeerSessionEndingBeforeSendPreventsCompletion(bool $included): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: Hilos::$sr);
+            $network->addNode('b');
+            $server = $network->server('a');
+            $server->registerReHydrateBarrier($daemon->barrierOwner());
+            $first = $network->link('a', 'b');
+            $network->run();
+            self::assertTrue($server->hasActiveLinkToNode('b'));
+            $link = $server->activeLinkSnapshot()['b'];
+            $peer = $link->nodeSession();
+            $delivery = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+                $daemon, $daemon->workerServer, $server, new DbReHydrateSignalData(self::INITIATOR),
+                new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+            );
+            $delivery->rewind();
+            $round = $daemon->currentRound();
+            $deadline = $daemon->barrierOwner()->reHydrateDeadline();
+            if ($included) {
+                $delivery->next();
+            }
+            self::assertSame($included, $daemon->barrierOwner()->expectsReHydratePeer($peer));
+            $network->within('a', Closure::bind(function (): void {
+                $this->lastHeardAt -= $this->linkTimeoutSec;
+                $this->onTick();
+            }, $link, PeerLink::class));
+            $network->run();
+            self::assertTrue($first->isCut());
+            self::assertSame(PeerSessionEndReason::Silence, $peer->session->endReason());
+            $redial = $network->link('a', 'b');
+            $network->run();
+            $replacement = $server->activeLinkSnapshot()['b']->nodeSession();
+            self::assertNotSame($peer, $replacement);
+            self::assertSame($peer->remoteStart, $replacement->remoteStart);
+
+            while ($delivery->valid()) {
+                $delivery->next();
+            }
+            self::assertSame($round, $daemon->currentRound());
+            self::assertSame($deadline, $daemon->barrierOwner()->reHydrateDeadline());
+            $network->run();
+            foreach ($redial->deliveredFrames('a') as $wire) {
+                self::assertNotInstanceOf(PeerDbReHydrateDTO::class, PeerDTO::fromWire($wire));
+            }
+            $daemon->tickBarrier();
+            self::assertFalse($daemon->singleVerdict()->complete);
+            self::assertSame(['b: read failed: peer session ended: silence'], $daemon->singleVerdict()->problems);
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param list<string> $problems Remote worker diagnostics, empty when its checks passed
+     * @param bool $restart Whether the old peer process exits during the cut
+     */
+    #[TestWith([[]])]
+    #[TestWith([['worker #1: catalog changed']])]
+    #[TestWith([['worker #1: catalog changed'], true])]
+    public function testPeerAnswerFollowsItsSessionAcrossAChangeOfLink(array $problems, bool $restart = false): void
+    {
+        $daemon = new DaemonManagerDbReHydrateBarrierTestManager();
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: Hilos::$sr);
+            $network->addNode('b', router: new SignalRouter());
+            $network->server('a')->registerReHydrateBarrier($daemon->barrierOwner());
+            $initial = $network->link('a', 'b');
+            $network->run();
+            self::assertTrue($network->server('a')->hasActiveLinkToNode('b'));
+            $session = $network->server('a')->sessionClaimFor('b');
+
+            $network->within('a', static function () use ($daemon, $network): void {
+                $delivery = new ReflectionMethod(DaemonManager::class, 'reHydrateDelivery')->invoke(
+                    $daemon, $daemon->workerServer, $network->server('a'), new DbReHydrateSignalData(self::INITIATOR),
+                    new ReflectionMethod(DaemonManager::class, 'applyReHydrateContained')->getClosure($daemon),
+                );
+                foreach ($delivery as $_) {
+                }
+            });
+            $round = $daemon->currentRound();
+            $network->run();
+            self::assertContains(PeerDbReHydrateDTO::MESSAGE_TYPE,
+                array_map(static fn (string $wire): string => PeerDTO::fromWire($wire)->getType(), $initial->deliveredFrames('a')));
+            $daemon->tickBarrier();
+            self::assertSame([], $daemon->workerServer->verdicts, 'The transport receipt does not answer the restore');
+
+            $initial->hold('b');
+            $network->within('b', static fn () => $network->server('b')->sendDbReHydrated('a', $round, $problems === [], $problems));
+            $network->run();
+            $initial->cut();
+            $network->run();
+            self::assertSame(['b'], $network->membership('a')->left);
+            $network->within('a', static fn () => $daemon->nodeLeaves('b'));
+            $daemon->tickBarrier();
+            self::assertSame([], $daemon->workerServer->verdicts);
+
+            if ($restart) {
+                $network->restart('b');
+            }
+            $network->link('a', 'b');
+            $network->run();
+            $daemon->tickBarrier();
+            if ($restart) {
+                self::assertNotSame($session->id, $network->server('a')->sessionClaimFor('b')->id);
+                self::assertTrue($daemon->singleVerdict()->complete);
+                self::assertSame([], $daemon->singleVerdict()->problems);
+                return;
+            }
+            self::assertSame($session->id, $network->server('a')->sessionClaimFor('b')->id);
+            self::assertSame($problems === [], $daemon->singleVerdict()->complete);
+            self::assertSame($problems === [] ? [] : ['b: read failed: worker #1: catalog changed'], $daemon->singleVerdict()->problems);
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param ?string $problem Local worker's read failure, absent when it confirmed the replacement
+     * @param bool $full Whether the detached session already holds both control windows
+     */
+    #[TestWith([null, false])]
+    #[TestWith(['catalog changed', false])]
+    #[TestWith([null, true])]
+    public function testPeerVerdictCompletedDuringACutUsesTheRequestSession(?string $problem, bool $full): void
+    {
+        $announcer = new DaemonManagerDbReHydrateBarrierTestManager();
+        $announcerRouter = Hilos::$sr;
+        $respondent = new DaemonManagerDbReHydrateBarrierTestManager(1);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', router: $announcerRouter);
+            $network->addNode('b', router: Hilos::$sr);
+            // Leave socket turns to the scripted network.
+            $servers = new ReflectionProperty(DaemonManager::class, 'servers');
+            foreach (['a' => $announcer, 'b' => $respondent] as $node => $daemon) {
+                $peers = $network->server($node);
+                $peers->registerReHydrateBarrier($daemon->barrierOwner());
+                $servers->setValue($daemon, [$daemon->workerServer, $peers]);
+            }
+            $first = $network->link('a', 'b');
+            $network->run();
+            self::assertTrue($network->server('b')->hasActiveLinkToNode('a'));
+            $requester = $network->server('b')->activeLinkSnapshot()['a']->nodeSession();
+            $network->within('a', static fn () => $announcer->announce(self::INITIATOR));
+            $round = $announcer->currentRound();
+            $deadline = $announcer->barrierOwner()->reHydrateDeadline();
+            $network->run();
+            $network->within('b', $respondent->drainAnnouncements(...));
+            self::assertCount(1, $respondent->workerServer->announcedRounds());
+            $respondent->tickBarrier();
+            self::assertGreaterThan(0, $respondent->currentRound());
+
+            $first->hold('b');
+            if (!$full) {
+                self::assertTrue($network->within('b', static fn () => $network->server('b')->sendToNode('a', new PeerProtectedModeReadyDTO())));
+            }
+            $network->run();
+            $first->cut();
+            $network->run();
+            self::assertNull($requester->link());
+            if ($full) {
+                $this->fillDetachedControlWindows($requester->session);
+            }
+            $network->within('b', static function () use ($respondent, $problem): void {
+                $respondent->workerAnswers(1, $problem === null, $problem);
+                $respondent->tickBarrier();
+            });
+            self::assertSame(0, $respondent->currentRound());
+            self::assertSame($deadline, $announcer->barrierOwner()->reHydrateDeadline());
+            if ($full) {
+                self::assertSame(PeerSessionEndReason::ResendBufferFull, $requester->session->endReason());
+                $announcer->tickBarrier($deadline);
+                self::assertSame(['b: timeout'], $announcer->singleVerdict()->problems);
+                return;
+            }
+
+            $redial = $network->link('a', 'b');
+            $network->run();
+            self::assertSame($requester, $network->server('b')->activeLinkSnapshot()['a']->nodeSession());
+            $control = [];
+            foreach ($redial->deliveredFrames('b') as $wire) {
+                $frame = PeerDTO::fromWire($wire);
+                if ($frame instanceof PeerProtectedModeReadyDTO || $frame instanceof PeerDbReHydratedDTO) {
+                    $control[] = $frame->toJson();
+                }
+            }
+            $problems = $problem === null ? [] : ['worker #1: read failed: ' . $problem];
+            self::assertSame([
+                (new PeerProtectedModeReadyDTO())->toJson(),
+                (new PeerDbReHydratedDTO('b', $round, $problem === null, $problems))->toJson(),
+            ], $control);
+            $announcer->tickBarrier();
+            self::assertSame($problem === null, $announcer->singleVerdict()->complete);
+            self::assertSame($problem === null ? [] : ['b: read failed: ' . $problems[0]], $announcer->singleVerdict()->problems);
+        } finally {
+            $network->close();
+        }
+    }
+
+    /** @param PeerSession $session Detached control queue whose two windows the test fills exactly */
+    private function fillDetachedControlWindows(PeerSession $session): void
+    {
+        $blockSize = PeerPayloadSpan::BLOCK_FRAMES;
+        $frameSize = intdiv(PeerSession::RESEND_LIMIT_BYTES, $blockSize);
+        $empty = (new PeerProtectedModeRefusedDTO(''))->toJson();
+        $frame = new PeerProtectedModeRefusedDTO(str_repeat('x', $frameSize - strlen($empty)));
+        $window = PeerPayloadSpan::block(
+            array_fill(0, $blockSize, $frame->toJson()),
+            PeerSession::RESEND_LIMIT_BYTES,
+            PeerFrameIndex::uniform($blockSize, $frame->getType()),
+        );
+        $session->sendSpan($window);
+        $session->sendSpan($window);
+        self::assertNull($session->endReason());
     }
 
     public function testASwapAnnouncedByAnotherNodeIsAnsweredToThatNodeAndNotToAnAgent(): void
@@ -1446,6 +1804,22 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         socket_write($peer, (new WorkerRegisterDTO($index, false, $launch))->toJson() . "\n");
         $client->read();
     }
+
+    /**
+     * @param WorkerServer $server Server whose process starts the test advances
+     * @param int ...$launches Launches issued so far, each using its own index
+     */
+    private function trackWorkerLaunches(WorkerServer $server, int ...$launches): void
+    {
+        $workers = [];
+        foreach ($launches as $index) {
+            $workers[WorkerConstants::TYPE_REGULAR . WorkerConstants::KEY_SEPARATOR . $index] = [
+                WorkerConstants::FIELD_WORKER_LAUNCH => $index,
+            ];
+        }
+        new ReflectionProperty(WorkerServer::class, 'workers')->setValue($server, $workers);
+        new ReflectionProperty(WorkerServer::class, 'launchesIssued')->setValue($server, max($launches));
+    }
 }
 
 /**
@@ -1454,9 +1828,6 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
  */
 final class DaemonManagerDbReHydrateBarrierTestManager extends DaemonManager
 {
-    /** Deadline of a barrier a test opens itself: far enough away that only the test ends it. */
-    private const float BARRIER_TEST_DEADLINE_SECONDS = 3600.0;
-
     /** The stand-in worker server the announcement and the verdict travel through */
     public readonly DaemonManagerDbReHydrateBarrierTestWorkerServer $workerServer;
 
@@ -1535,27 +1906,6 @@ final class DaemonManagerDbReHydrateBarrierTestManager extends DaemonManager
     public function announce(string $agentId): void
     {
         $this->queueAnnouncement($agentId, null);
-    }
-
-    /**
-     * Opens a barrier whose roster reaches another master, as a clustered announcement does.
-     *
-     * Stands in for the peer server's own roster, which needs a live mesh to report itself: what
-     * is under test here is the daemon's reaction to that node going away, not how it was counted.
-     *
-     * @param string $agentId Agent that replaced the database and awaits the verdict
-     * @param string $nodeId Other master counted in the round
-     */
-    public function openRoundAcrossNodes(string $agentId, string $nodeId): void
-    {
-        $round = $this->agentManagerDaemon->openReHydrateRound(
-            $agentId,
-            null,
-            null,
-            [ReHydrateRound::daemonParticipant(), ReHydrateRound::nodeParticipant($nodeId)],
-            hrtime(true) / 1e9 + self::BARRIER_TEST_DEADLINE_SECONDS,
-        );
-        $this->agentManagerDaemon->ackReHydrateParticipant($round, ReHydrateRound::daemonParticipant(), true, null);
     }
 
     /**

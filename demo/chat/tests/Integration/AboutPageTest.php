@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Agents\ChatAgent;
-use Demo\Chat\Database\Database;
+use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\AboutPage;
 use Hilos\Constants\SignalTypeConstants;
@@ -21,9 +21,17 @@ use Hilos\Testing\RollbackIntegrationTestCase;
 
 abstract class AboutPageIntegrationEnvironment extends RollbackIntegrationTestCase
 {
+    private ?ChatDatabaseReader $databaseReader = null;
+
     protected function prepareIntegrationEnvironment(): void
     {
-        Database::initialize(initHilos: true);
+        $this->databaseReader = new ChatDatabaseReader();
+        $this->databaseReader->open();
+    }
+
+    protected function releaseIntegrationEnvironment(): void
+    {
+        $this->databaseReader?->restore();
     }
 }
 

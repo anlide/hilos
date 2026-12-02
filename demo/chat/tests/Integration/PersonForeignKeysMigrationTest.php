@@ -6,16 +6,14 @@ namespace Demo\Chat\Tests\Integration;
 
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\Schema;
-use Hilos\HilosException;
 
 /**
  * An archive from before the person keys can contain references to people no longer there.
  * The migration cleans those rows itself before adding the keys (HIL-1202).
  */
-final class PersonForeignKeysMigrationTest extends IntegrationTestCase
+final class PersonForeignKeysMigrationTest extends ChatMigrationTestCase
 {
     private const int MIGRATION_INDEX = 78;
     private const int BEFORE_KEYS = 77;
@@ -27,9 +25,6 @@ final class PersonForeignKeysMigrationTest extends IntegrationTestCase
     private const string PENDING_TOKEN = 'person-key-missing-pending';
     private const string BLOCKED_TOKEN = 'person-key-missing-blocked';
     private const string FILE_NAME = 'person-key-orphan-file';
-
-    /** Migration level this shared test database had before this case rewound it. */
-    private ?int $latestMigrationIndex = null;
 
     /** Tables whose whole row belongs to the missing person. */
     private const array PERSON_TABLES = [
@@ -46,17 +41,10 @@ final class PersonForeignKeysMigrationTest extends IntegrationTestCase
      */
     public function testOldOrphansAreCleanedBeforeThePersonKeysAreAdded(): void
     {
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        $this->latestMigrationIndex = Migration::getCurrentIndex();
-        self::assertGreaterThanOrEqual(self::MIGRATION_INDEX, $this->latestMigrationIndex);
-        // Earlier integration actions may deliberately leave an undelivered handover receipt.
-        // This migration test rewinds past the journal database, so remove only empty receipts.
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sqlRun("DELETE r FROM {$database}.`hilos_change_log_receipt` r "
-            . "WHERE NOT EXISTS (SELECT 1 FROM {$database}.`hilos_change_log` l WHERE l.`receipt_id` = r.`id`)");
+        $latestMigrationIndex = Migration::getCurrentIndex();
+        self::assertGreaterThanOrEqual(self::MIGRATION_INDEX, $latestMigrationIndex);
         self::assertSame(
-            $this->latestMigrationIndex - self::BEFORE_KEYS,
+            $latestMigrationIndex - self::BEFORE_KEYS,
             Migration::migrateDown(self::BEFORE_KEYS),
         );
         Schema::reset();
@@ -114,28 +102,6 @@ final class PersonForeignKeysMigrationTest extends IntegrationTestCase
         );
         self::assertSame(4, (int)(Database::row()['total'] ?? 0), 'The migration installed its keys');
 
-        Database::sqlRun('DELETE FROM `hilos_session` WHERE `token` IN (?, ?)', [self::PENDING_TOKEN, self::BLOCKED_TOKEN]);
-        Database::sqlRun('DELETE FROM `hilos_file` WHERE `stored_name` = ?', [self::FILE_NAME]);
-        Database::sqlRun('DELETE FROM `hilos_account_deletion` WHERE `user_id` = ?', [self::MISSING_USER_ID]);
-        Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [self::LIVE_USER_ID]);
-    }
-
-    /**
-     * Restores the migration level for cases that follow this one in the shared suite.
-     *
-     * @throws HilosException When replaying a migration or rebuilding schema fails
-     */
-    protected function tearDown(): void
-    {
-        try {
-            if ($this->latestMigrationIndex !== null) {
-                Migration::migrateUp($this->latestMigrationIndex);
-                Schema::reset();
-                Schema::initialize();
-            }
-        } finally {
-            parent::tearDown();
-        }
     }
 
     /**

@@ -471,6 +471,12 @@ final class PeerLink extends AbstractClient
         return $this->sessionPlan;
     }
 
+    /** @return ?PeerNodeSession Session generation this link joined */
+    public function nodeSession(): ?PeerNodeSession
+    {
+        return $this->nodeSession;
+    }
+
     /**
      * @param ?PeerNodeSession $session Session whose inbound frames this link can deliver
      */

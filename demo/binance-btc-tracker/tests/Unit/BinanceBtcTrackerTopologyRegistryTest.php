@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\BinanceBtcTracker\Tests\Unit;
 
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\BinanceBtcTracker\Pages\Hilos\LicenseDependenciesPage;
@@ -2271,22 +2272,17 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
         // every key passes as the framework's own; the day one is, this names the refusal in
         // seconds instead of a stand that did not come up.
         $previous = Hilos::$db;
-        $databaseMetadata = [];
-        foreach (['configurations', 'databaseBindings'] as $property) {
-            $databaseMetadata[$property] = new ReflectionProperty(Database::class, $property)->getValue();
-        }
         try {
-            // The mounted journal chains need physical schema identities; configuration alone opens no connection.
-            Database::configure(database: 'topology_unit');
-            Database::configure(index: 1, database: ChangeLogDatabase::configuredName());
-            Hilos::$db = new BinanceBtcTrackerDbContext();
-            Hilos::$db->configure();
-            FrameworkExtensionGuard::assertMountedExtensionsWhole();
+            DatabaseFixtureScope::run(static function (): void {
+                // The mounted journal chains need physical schema identities; configuration alone opens no connection.
+                Database::configure(database: 'topology_unit');
+                Database::configure(index: 1, database: ChangeLogDatabase::configuredName());
+                Hilos::$db = new BinanceBtcTrackerDbContext();
+                Hilos::$db->configure();
+                FrameworkExtensionGuard::assertMountedExtensionsWhole();
+            });
         } finally {
             Hilos::$db = $previous;
-            foreach ($databaseMetadata as $property => $value) {
-                new ReflectionProperty(Database::class, $property)->setValue(null, $value);
-            }
         }
 
         $this->addToAssertionCount(1);

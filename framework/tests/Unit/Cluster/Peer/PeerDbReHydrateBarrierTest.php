@@ -16,6 +16,8 @@ use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
@@ -298,25 +300,22 @@ final class PeerDbReHydrateBarrierTestSink implements ReHydrateBarrierSink
     /** @var list<array{0: int, 1: string, 2: bool, 3: ?string}> Round, participant, outcome and text of each ack */
     public array $acks = [];
 
-    /** @var list<string> Participants taken off the count */
-    public array $drops = [];
-
     /**
      * @param int $round Round the answering participant named
-     * @param string $participant Participant label
+     * @param PeerNodeSession $peer Session delivering the acknowledgement
      * @param bool $ok Whether that participant re-read its collections successfully
      * @param ?string $error Failure text when it did not
      */
-    public function ackReHydrateParticipant(int $round, string $participant, bool $ok, ?string $error): void
+    public function ackReHydratePeer(int $round, PeerNodeSession $peer, bool $ok, ?string $error): void
     {
-        $this->acks[] = [$round, $participant, $ok, $error];
+        $this->acks[] = [$round, $peer->nodeId, $ok, $error];
     }
 
     /**
-     * @param string $participant Participant label
+     * @param PeerNodeSession $peer Ended peer session
+     * @param PeerSessionEndReason $reason Why that session ended
      */
-    public function dropReHydrateParticipant(string $participant): void
+    public function endReHydratePeerSession(PeerNodeSession $peer, PeerSessionEndReason $reason): void
     {
-        $this->drops[] = $participant;
     }
 }

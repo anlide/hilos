@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\MysqlClientErrorCode;
+use Hilos\Hilos;
 use Hilos\HilosException;
 
 /** Reconciles service and custom triggers under the caller's schema rollout claim. */
@@ -24,46 +27,13 @@ final class JournalTriggerInstaller
      */
     public static function apply(): void
     {
+        CustomTriggerWriteColumnSource::invalidate();
         $originalIndex = Database::getCurrentIndex();
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            try {
-                $session = null;
-                [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
-                    static function (int $migrationIndex, array $liveTables) use (&$session): array {
-                        $tableNames = array_keys($liveTables);
-                        $baseTables = array_combine($tableNames, $tableNames);
-                        return CustomTriggerFiles::readForInstallation(
-                            $migrationIndex,
-                            static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
-                                if ($session === null) {
-                                    // The schema has been read. Pin the session before the first body check.
-                                    $session = self::customTriggerSession(tryReconnect: true);
-                                    if ($session[self::SESSION_FOLDS_TABLE_NAMES]) {
-                                        $baseTables = array_change_key_case($baseTables);
-                                    }
-                                }
-                                [, $sqlMode, $clientCharset] = $session;
-                                return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
-                                    ?? self::checkCustomCreate($file, $body, $baseTables, $session);
-                            },
-                        );
-                    },
-                );
-                $files = array_column([
-                    ...JournalTriggerFiles::readAll($plan, $migrationIndex),
-                    ...$customFiles,
-                ], null, 'name');
-                $database = ChangeLogDatabase::configuredName();
-            } catch (HilosException $e) {
-                throw new DatabaseException('Trigger preflight failed: ' . $e->getMessage(), previous: $e);
-            }
+            [$files, $database, $session] = self::preflight(readOnly: false);
             $tryReconnect = $session === null;
-            $live = self::catalog($tryReconnect);
-            self::refuseUnfiledTriggers($files, $live);
-            if ($session !== null && $session !== self::customTriggerSession(tryReconnect: false)) {
-                throw new DatabaseException('The primary session changed after custom trigger preflight');
-            }
+            $live = self::checkedCatalog($files, $session);
 
             foreach ($files as $name => $file) {
                 $row = $live[$name] ?? null;
@@ -83,16 +53,147 @@ final class JournalTriggerInstaller
                 }
             }
 
-            $live = self::catalog($tryReconnect);
-            self::refuseUnfiledTriggers($files, $live);
-            foreach ($files as $name => $file) {
-                $row = $live[$name] ?? null;
-                if ($file->tombstone ? $row !== null : ($row === null || !self::matches($file, $row, $database, $session))) {
-                    throw new DatabaseException(self::failurePrefix($file) . 'installed state differs from its file');
-                }
-            }
+            self::verifyCatalog($files, $database, $session);
         } finally {
             Database::useConnection($originalIndex);
+        }
+        CustomTriggerWriteColumnSource::publish($files);
+    }
+
+    /**
+     * Checks the source files against the installed primary catalog without applying DDL.
+     *
+     * @param bool $beforeOfflineWrite Allow an uninstalled service set when no custom source or installed custom trigger exists
+     * @return list<CustomTriggerFile> Confirmed active custom files in filename order
+     * @throws DatabaseException When preflight, catalog reading or verification fails
+     */
+    public static function verify(bool $beforeOfflineWrite = false): array
+    {
+        $indices = Database::getConfiguredIndices();
+        $primaryConfigured = in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, $indices, true);
+        $journalConfigured = $primaryConfigured
+            && in_array(ChangeLogDatabase::CONNECTION_INDEX, $indices, true)
+            && ChangeLogDatabase::isJournalConnection(
+                ChangeLogDatabase::CONNECTION_INDEX,
+                Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX)->database,
+            );
+        if (!$journalConfigured && !Hilos::hasFeature(HilosFeature::CHANGE_LOG)) {
+            CustomTriggerFiles::refuseWithoutJournal();
+            if ($beforeOfflineWrite && $primaryConfigured && self::hasInstalledCustomTrigger()) {
+                throw new DatabaseException('Installed custom triggers need the change log.');
+            }
+            return [];
+        }
+        Database::getDatabase(DatabaseNames::CHANGE_LOG);
+
+        $originalIndex = Database::getCurrentIndex();
+        try {
+            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            if ($beforeOfflineWrite && CustomTriggerFiles::sourceEntries() === [] && !self::hasInstalledCustomTrigger()) {
+                return [];
+            }
+
+            [$files, $database, $session] = self::preflight(readOnly: true);
+            self::verifyCatalog($files, $database, $session);
+
+            return array_values(array_filter(
+                $files,
+                static fn(JournalTriggerFile|CustomTriggerFile $file): bool => $file instanceof CustomTriggerFile && !$file->tombstone,
+            ));
+        } finally {
+            Database::useConnection($originalIndex);
+        }
+    }
+
+    /**
+     * @return bool Whether the primary catalog contains a trigger outside the service naming convention
+     * @throws DatabaseException When the primary catalog cannot be read
+     */
+    private static function hasInstalledCustomTrigger(): bool
+    {
+        foreach (array_keys(self::catalog(tryReconnect: true)) as $name) {
+            if (preg_match(JournalTriggerFiles::SERVICE_FILE_PATTERN, $name . '.sql') !== 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param bool $readOnly Whether verification can use the current applied level and an absent directory
+     * @return array{array<string, JournalTriggerFile|CustomTriggerFile>, string, array{int, string, string, bool, string}|null}
+     *     Expected files keyed by name, journal schema name and pinned custom session
+     * @throws DatabaseException When schema or file preflight fails
+     */
+    private static function preflight(bool $readOnly): array
+    {
+        try {
+            $session = null;
+            [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
+                static function (int $migrationIndex, array $liveTables) use (&$session, $readOnly): array {
+                    $tableNames = array_keys($liveTables);
+                    $baseTables = array_combine($tableNames, $tableNames);
+                    return CustomTriggerFiles::readForInstallation(
+                        $migrationIndex,
+                        static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
+                            if ($session === null) {
+                                // The schema has been read. Pin the session before the first body check.
+                                $session = self::customTriggerSession(tryReconnect: true);
+                                if ($session[self::SESSION_FOLDS_TABLE_NAMES]) {
+                                    $baseTables = array_change_key_case($baseTables);
+                                }
+                            }
+                            [, $sqlMode, $clientCharset] = $session;
+                            return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
+                                ?? self::checkCustomCreate($file, $body, $baseTables, $session);
+                        },
+                        allowAbsent: $readOnly,
+                    );
+                },
+                readOnly: $readOnly,
+            );
+            $files = array_column([
+                ...JournalTriggerFiles::readAll($plan, $migrationIndex, allowAbsent: $readOnly),
+                ...$customFiles,
+            ], null, 'name');
+            return [$files, ChangeLogDatabase::configuredName(), $session];
+        } catch (HilosException $e) {
+            throw new DatabaseException('Trigger preflight failed: ' . $e->getMessage(), previous: $e);
+        }
+    }
+
+    /**
+     * @param array<string, JournalTriggerFile|CustomTriggerFile> $files Expected trigger files keyed by name
+     * @param array{int, string, string, bool, string}|null $session Session used to preflight custom triggers
+     * @return array<string, array<string, mixed>> Primary catalog on the preflight session when pinned
+     * @throws DatabaseException When the catalog cannot be read, contains unfiled triggers or lost its preflight session
+     */
+    private static function checkedCatalog(array $files, ?array $session): array
+    {
+        $live = self::catalog(tryReconnect: $session === null);
+        self::refuseUnfiledTriggers($files, $live);
+        if ($session !== null && $session !== self::customTriggerSession(tryReconnect: false)) {
+            throw new DatabaseException('The primary session changed after custom trigger preflight');
+        }
+
+        return $live;
+    }
+
+    /**
+     * @param array<string, JournalTriggerFile|CustomTriggerFile> $files Expected trigger files keyed by name
+     * @param string $database Journal database name
+     * @param array{int, string, string, bool, string}|null $session Session used to preflight custom triggers
+     * @throws DatabaseException When the primary catalog cannot be confirmed against the files
+     */
+    private static function verifyCatalog(array $files, string $database, ?array $session): void
+    {
+        $live = self::checkedCatalog($files, $session);
+        foreach ($files as $name => $file) {
+            $row = $live[$name] ?? null;
+            if ($file->tombstone ? $row !== null : ($row === null || !self::matches($file, $row, $database, $session))) {
+                throw new DatabaseException(self::failurePrefix($file) . 'installed state differs from its file');
+            }
         }
     }
 
@@ -228,12 +329,12 @@ final class JournalTriggerInstaller
     private static function catalog(bool $tryReconnect): array
     {
         try {
-            Database::sql(
+            return array_column(Database::sql(
                 'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, CHARACTER_SET_CLIENT'
                 . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME',
                 tryReconnect: $tryReconnect,
-            );
-            return array_column(Database::rows(), null, 'TRIGGER_NAME');
+                index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+            )->rows(), null, 'TRIGGER_NAME');
         } catch (DatabaseException $e) {
             throw new DatabaseException('Journal trigger catalog: ' . $e->getMessage(), previous: $e);
         }

@@ -33,7 +33,19 @@ final class JournalTriggerFiles
      */
     public static function setPath(string $path): void
     {
-        self::$path = rtrim($path, '/\\');
+        $path = rtrim($path, '/\\');
+        if (self::$path !== $path) {
+            self::$path = $path;
+            CustomTriggerWriteColumnSource::invalidate();
+        }
+    }
+
+    /**
+     * @return bool Whether the process has a project trigger directory
+     */
+    public static function hasPath(): bool
+    {
+        return self::$path !== null && self::$path !== '';
     }
 
     /**
@@ -46,6 +58,32 @@ final class JournalTriggerFiles
             throw new DatabaseException('Journal trigger file path is not configured');
         }
         return self::$path;
+    }
+
+    /**
+     * @internal
+     * @param string $path Configured trigger directory
+     * @param bool $allowAbsent Whether an absent directory may be treated as empty
+     * @return list<string> Entries in filename order
+     * @throws DatabaseException When the directory cannot be listed
+     */
+    public static function entries(string $path, bool $allowAbsent = false): array
+    {
+        try {
+            return FsPath::entries($path);
+        } catch (FsException $e) {
+            if ($allowAbsent && $e instanceof DirectoryNotFoundException) {
+                $parent = dirname($path);
+                $entry = basename($path);
+                // Listing the parent distinguishes absence from a visible but inaccessible entry.
+                if ($parent !== $path && $entry !== '.' && $entry !== '..'
+                    && !in_array($entry, self::entries($parent, allowAbsent: true), true)
+                ) {
+                    return [];
+                }
+            }
+            throw new DatabaseException("Journal trigger directory {$path}: " . $e->getMessage(), previous: $e);
+        }
     }
 
     /**
@@ -107,10 +145,11 @@ final class JournalTriggerFiles
      *
      * @param list<JournalTriggerFile> $plan Complete canonical generator output
      * @param int $migrationIndex Highest applied migration
+     * @param bool $allowAbsent Whether to validate a missing directory as an empty file set
      * @return list<JournalTriggerFile> Validated files in generator order
      * @throws DatabaseException When a file is missing, extra, unreadable or differs from the generator
      */
-    public static function readAll(array $plan, int $migrationIndex): array
+    public static function readAll(array $plan, int $migrationIndex, bool $allowAbsent = false): array
     {
         $path = self::path();
         $expected = [];
@@ -118,11 +157,7 @@ final class JournalTriggerFiles
             $expected[$file->name . self::FILE_SUFFIX] = $file;
         }
 
-        try {
-            $entries = FsPath::entries($path);
-        } catch (FsException $e) {
-            throw new DatabaseException("Journal trigger directory {$path}: " . $e->getMessage(), previous: $e);
-        }
+        $entries = self::entries($path, allowAbsent: $allowAbsent);
         $problems = [];
         $files = [];
         foreach ($entries as $entry) {

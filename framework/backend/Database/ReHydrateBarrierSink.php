@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Database;
 
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 
 /**
@@ -25,16 +27,15 @@ interface ReHydrateBarrierSink
      * cannot tell this round's answer from the previous one's (HIL-694).
      *
      * @param int $round Number the answering participant echoed back, 0 when the frame carried none
-     * @param string $participant Participant label, from {@see ReHydrateRound}'s factories
+     * @param PeerNodeSession $peer Exact session that delivered the node's answer
      * @param bool $ok Whether that participant re-read its collections successfully
      * @param ?string $error Failure text when it did not
      */
-    public function ackReHydrateParticipant(int $round, string $participant, bool $ok, ?string $error): void;
+    public function ackReHydratePeer(int $round, PeerNodeSession $peer, bool $ok, ?string $error): void;
 
     /**
-     * Takes a participant that disappeared off the open re-hydrate barrier.
-     *
-     * @param string $participant Participant label, from {@see ReHydrateRound}'s factories
+     * @param PeerNodeSession $peer Session that can no longer deliver its application answer
+     * @param PeerSessionEndReason $reason Why that session ended
      */
-    public function dropReHydrateParticipant(string $participant): void;
+    public function endReHydratePeerSession(PeerNodeSession $peer, PeerSessionEndReason $reason): void;
 }

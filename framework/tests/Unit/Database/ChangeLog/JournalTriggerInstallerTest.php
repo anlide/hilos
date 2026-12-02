@@ -12,12 +12,14 @@ use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /** Pure file preflight: none of these cases has a database connection on which DDL could run. */
 final class JournalTriggerInstallerTest extends TestCase
 {
+    private TriggerSourceState $triggerSource;
     private string $path;
 
     /** @var list<JournalTriggerFile> */
@@ -26,6 +28,7 @@ final class JournalTriggerInstallerTest extends TestCase
     /** Prepares a complete generated fixture in a temporary directory. */
     protected function setUp(): void
     {
+        $this->triggerSource = new TriggerSourceState();
         $this->path = sys_get_temp_dir() . '/hilos-trigger-installer-' . getmypid();
         mkdir($this->path);
         JournalTriggerFiles::setPath($this->path);
@@ -41,10 +44,14 @@ final class JournalTriggerInstallerTest extends TestCase
     /** Removes only this case's temporary SQL files. */
     protected function tearDown(): void
     {
-        foreach (glob($this->path . '/*') ?: [] as $file) {
-            unlink($file);
+        try {
+            foreach (glob($this->path . '/*') ?: [] as $file) {
+                unlink($file);
+            }
+            rmdir($this->path);
+        } finally {
+            $this->triggerSource->restore();
         }
-        rmdir($this->path);
     }
 
     public function testAnOlderHeaderIsPreservedWhenItsBodyIsStillCanonical(): void

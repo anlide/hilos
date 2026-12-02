@@ -14,6 +14,7 @@ use Demo\Chat\Pages\Hilos\Analytics\PersonPage;
 use Demo\Chat\Pages\Hilos\Users\UserPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tables\ChatTableContext;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosPageRouteParams;
@@ -327,16 +328,16 @@ final class AnalyticsPersonPageIntegrationTest extends IntegrationTestCase
         $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $failure = null;
         try {
-            $this->pointPrimaryAt('information_schema', $config);
-            ExecutionContext::run(new ExecutionFrame(acceptKey: self::ADMIN), static function () use ($goneId): void {
-                new PersonPage(new DemoHilosAnalyticsAgent())->onSubscribe(
-                    self::ADMIN, new PageRouteParams([HilosPageRouteParams::HILOS_ANALYTICS_PERSON_USER_ID => (string)$goneId]),
-                );
-            });
+            DatabaseFixtureScope::run(function () use ($config, $goneId): void {
+                $this->pointPrimaryAt('information_schema', $config);
+                ExecutionContext::run(new ExecutionFrame(acceptKey: self::ADMIN), static function () use ($goneId): void {
+                    new PersonPage(new DemoHilosAnalyticsAgent())->onSubscribe(
+                        self::ADMIN, new PageRouteParams([HilosPageRouteParams::HILOS_ANALYTICS_PERSON_USER_ID => (string)$goneId]),
+                    );
+                });
+            }, DatabaseConnectionDefaults::PRIMARY_INDEX);
         } catch (DatabaseException $e) {
             $failure = $e;
-        } finally {
-            $this->pointPrimaryAt($config->database, $config);
         }
         self::assertInstanceOf(DatabaseException::class, $failure);
         self::assertMatchesRegularExpression("/Unknown table '(hilos_user|hilos_analytics_browser_session)'/", $failure->getMessage());
@@ -351,16 +352,16 @@ final class AnalyticsPersonPageIntegrationTest extends IntegrationTestCase
         $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $failure = null;
         try {
-            $this->pointPrimaryAt('information_schema', $config);
-            ExecutionContext::run(new ExecutionFrame(acceptKey: self::ADMIN), static function () use ($personId): void {
-                new PersonPage(new DemoHilosAnalyticsAgent())->onSubscribe(
-                    self::ADMIN, new PageRouteParams([HilosPageRouteParams::HILOS_ANALYTICS_PERSON_USER_ID => (string)$personId]),
-                );
-            });
+            DatabaseFixtureScope::run(function () use ($config, $personId): void {
+                $this->pointPrimaryAt('information_schema', $config);
+                ExecutionContext::run(new ExecutionFrame(acceptKey: self::ADMIN), static function () use ($personId): void {
+                    new PersonPage(new DemoHilosAnalyticsAgent())->onSubscribe(
+                        self::ADMIN, new PageRouteParams([HilosPageRouteParams::HILOS_ANALYTICS_PERSON_USER_ID => (string)$personId]),
+                    );
+                });
+            }, DatabaseConnectionDefaults::PRIMARY_INDEX);
         } catch (DatabaseException $e) {
             $failure = $e;
-        } finally {
-            $this->pointPrimaryAt($config->database, $config);
         }
         self::assertInstanceOf(DatabaseException::class, $failure);
         self::assertStringContainsString("Unknown table 'hilos_user_photo'", $failure->getMessage());

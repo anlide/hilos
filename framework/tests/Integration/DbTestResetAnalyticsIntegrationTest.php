@@ -19,10 +19,8 @@ use Hilos\Core\Topology\Exception\InvalidTopologyException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
-use Hilos\Database\DatabaseException;
 use Hilos\Database\Migration;
 use Hilos\Database\MigrationSqlReader;
-use Hilos\Database\Schema\Schema;
 use Hilos\Database\Seed;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Fs\ClusterDirectoryMarker;
@@ -30,19 +28,19 @@ use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Hilos;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use LogicException;
 use mysqli;
-use PHPUnit\Framework\Attributes\BackupStaticProperties;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionProperty;
 
 /**
  * Destructive DDL stays outside rollback scopes and uses its own database and registered FS.
- * Static backup also restores initially unconfigured migration/seed paths without private access.
  */
-#[BackupStaticProperties(true)]
 final class DbTestResetAnalyticsIntegrationTest extends TestCase
 {
     public function testResetDoesNotReplayAnOldAccountsJournalOntoAReusedUserId(): void
@@ -272,78 +270,56 @@ final class DbTestResetAnalyticsIntegrationTest extends TestCase
     private function inIsolatedInstallation(callable $case): void
     {
         $environment = Hilos::$env;
+        $previousDb = Hilos::$db;
         $facade = Hilos::appClass();
         $filesystem = Hilos::$fs;
         $cluster = Hilos::$cluster;
-        $primary = in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getConfiguredIndices(), true)
-            ? Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX) : null;
-        $connected = Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        $currentIndex = Database::getCurrentIndex();
-        try {
-            $track = Migration::trackPath();
-        } catch (DatabaseException) {
-            $track = null;
-        }
         $seeds = Seed::getSeedPath();
         $database = 'hilos-reset-analytics-' . bin2hex(random_bytes(6));
         $root = sys_get_temp_dir() . '/' . $database;
         $server = new mysqli($environment[EnvConstants::DB_HOST]->string(), 'root',
             $environment[EnvConstants::DB_ROOT_PASSWORD]->string(), '', $environment[EnvConstants::DB_PORT]->int());
-        try {
-            mkdir($root . '/Schema', 0777, true);
-            mkdir($root . '/seeds');
-            file_put_contents($root . '/Schema/001_account.sql',
-                'CREATE TABLE `reset_account` (`id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY, `name` VARCHAR(100) NOT NULL);');
-            copy(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_analytics.sql', $root . '/Schema/002_analytics.sql');
-            Database::close(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Hilos::$env = new ResetAnalyticsEnv($environment, $database);
-            Hilos::$cluster = null;
-            ResetAnalyticsHilos::initEnv($root);
-            Hilos::$fs = null;
-            ResetAnalyticsHilos::$filesystem = new ResetAnalyticsFsContext($root, DirectoryScope::NODE);
-            Migration::setMigrationListPath($root);
-            Migration::setMigrationName('Schema');
-            if ($seeds !== null) {
+        $databaseScope = new DatabaseFixtureScope(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        FixtureCleanup::run(
+            static function () use ($root, $case, $server, $database, $environment): void {
+                mkdir($root . '/Schema', 0777, true);
+                mkdir($root . '/seeds');
+                file_put_contents($root . '/Schema/001_account.sql',
+                    'CREATE TABLE `reset_account` (`id` INT NOT NULL AUTO_INCREMENT PRIMARY KEY, `name` VARCHAR(100) NOT NULL);');
+                copy(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_analytics.sql', $root . '/Schema/002_analytics.sql');
+                Hilos::$env = new ResetAnalyticsEnv($environment, $database);
+                Hilos::$db = null;
+                Hilos::$cluster = null;
+                ResetAnalyticsHilos::initEnv($root);
+                Hilos::$fs = null;
+                ResetAnalyticsHilos::$filesystem = new ResetAnalyticsFsContext($root, DirectoryScope::NODE);
+                Migration::setMigrationListPath($root);
+                Migration::setMigrationName('Schema');
                 Seed::setSeedPath($root . '/seeds');
-            }
-            $case($root, $server, $database);
-        } finally {
-            Database::close(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Migration::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            $server->query('DROP DATABASE IF EXISTS `' . $database . '`');
-            $server->close();
-            if ($primary !== null) {
-                Database::configure(DatabaseConnectionDefaults::PRIMARY_INDEX, $primary->host, $primary->user, $primary->password,
-                    $primary->database, $primary->port, $primary->charset, $primary->socket,
-                    $primary->reconnectAttempts, $primary->reconnectDelay);
-                if ($connected) {
-                    Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                $case($root, $server, $database);
+            },
+            static fn () => $server->query('DROP DATABASE IF EXISTS `' . $database . '`'),
+            static fn () => $server->close(),
+            static function () use ($facade, $environment, $previousDb, $filesystem, $cluster, $seeds): void {
+                new ReflectionProperty(Seed::class, 'seedPath')->setValue(null, $seeds);
+                new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $facade);
+                Hilos::$env = $environment;
+                Hilos::$db = $previousDb;
+                Hilos::$fs = $filesystem;
+                Hilos::$cluster = $cluster;
+                ResetAnalyticsHilos::$filesystem = null;
+            },
+            $databaseScope->restore(...),
+            static function () use ($root): void {
+                if (is_dir($root)) {
+                    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+                        RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
+                        $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+                    }
+                    rmdir($root);
                 }
-            }
-            Database::useConnection($currentIndex);
-            if ($track !== null) {
-                Migration::setMigrationListPath(dirname($track));
-                Migration::setMigrationName(basename($track));
-            }
-            if ($seeds !== null) {
-                Seed::setSeedPath($seeds);
-            }
-            Hilos::$env = new EnvAccessor();
-            $facade::initEnv();
-            Hilos::$env = $environment;
-            Hilos::$fs = $filesystem;
-            Hilos::$cluster = $cluster;
-            ResetAnalyticsHilos::$filesystem = null;
-            if (is_dir($root)) {
-                foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
-                    RecursiveIteratorIterator::CHILD_FIRST) as $entry) {
-                    $entry->isDir() && !$entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
-                }
-                rmdir($root);
-            }
-        }
+            },
+        );
     }
 
     /**

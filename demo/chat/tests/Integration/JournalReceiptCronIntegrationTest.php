@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Closure;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Agents\Hilos\UserAgent;
@@ -88,6 +89,10 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal high water marks before this case */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Trigger definitions present before this case */
     private array $originalTriggers = [];
 
@@ -106,6 +111,7 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->triggerFixture = new TriggerFixtureState();
         $this->previousRouter = Hilos::$sr;
         Hilos::$sr = new JournalReceiptSyncRouter();
         $this->previousBrowser = Hilos::$browser;
@@ -116,53 +122,53 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int) Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
     }
 
     /** Removes only this case's fixtures and restores the original trigger catalog. */
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        new ReflectionProperty(SourceChangeBus::class, 'reactions')->setValue(null, $this->previousReactions);
-        Hilos::$setting = $this->previousSettings;
-        ExecutionContext::setCurrentAgentId($this->previousAgentId);
-        Hilos::$sr = $this->previousRouter;
-        if ($this->previousBrowser === null) {
-            Hilos::resetBrowser();
-        } else {
-            Hilos::initBrowser($this->previousBrowser);
-        }
-        foreach ($this->userIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_session` WHERE `user_id` = ?', [$id]);
-            Database::sqlRun('DELETE FROM `hilos_access_log` WHERE `user_id` = ?', [$id]);
-            Database::sqlRun('DELETE FROM `hilos_second_factor` WHERE `user_id` = ?', [$id]);
-            Database::sqlRun('DELETE FROM `hilos_second_factor_reset` WHERE `user_id` = ?', [$id]);
-            if (isset(Hilos::$db->users[$id])) {
-                Hilos::$db->users[$id]->actions->delete();
-            }
-        }
-        Database::sqlRun('DELETE FROM `hilos_user_verification` WHERE `identifier` = ?', [self::KEY_PREFIX]);
-        Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        parent::tearDown();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if ($this->triggerFixture !== null) {
+                    new ReflectionProperty(SourceChangeBus::class, 'reactions')->setValue(null, $this->previousReactions);
+                    Hilos::$setting = $this->previousSettings;
+                    ExecutionContext::setCurrentAgentId($this->previousAgentId);
+                    Hilos::$sr = $this->previousRouter;
+                    Hilos::$browser = $this->previousBrowser;
+                }
+            },
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                $rows = [];
+                foreach ($this->userIds as $id) {
+                    foreach (['hilos_session', 'hilos_access_log', 'hilos_second_factor', 'hilos_second_factor_reset'] as $table) {
+                        $rows[] = static fn () => Database::sqlRun('DELETE FROM `' . $table . '` WHERE `user_id` = ?', [$id]);
+                    }
+                    $rows[] = static function () use ($id): void {
+                        if (isset(Hilos::$db->users[$id])) {
+                            Hilos::$db->users[$id]->actions->delete();
+                        }
+                    };
+                }
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_user_verification` WHERE `identifier` = ?', [self::KEY_PREFIX]);
+                $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+        );
     }
 
     /** The worker hook, agent and real page dispatch share one receipt, including legacy frames. */
@@ -1188,16 +1194,8 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
         $killer->close();
     }
 
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
-    }
+
 }
-
-
 /** Drives production worker dispatch and production local rules without an external daemon. */
 final class JournalReceiptCronTestWorker extends WorkerManager
 {

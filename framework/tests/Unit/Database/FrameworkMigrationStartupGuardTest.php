@@ -20,6 +20,7 @@ use Hilos\Database\Migration\FrameworkSchemaUnit;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
@@ -36,12 +37,14 @@ final class FrameworkMigrationStartupGuardTest extends TestCase
     private string $track;
     private ?EnvAccessor $oldEnv;
     private ?SettingsAccessor $oldSetting;
+    private TriggerSourceState $triggerSource;
 
     protected function setUp(): void
     {
         FrameworkMigrationStartupGuard::resetForTests();
         $this->oldEnv = Hilos::$env;
         $this->oldSetting = Hilos::$setting;
+        $this->triggerSource = new TriggerSourceState();
         $this->root = sys_get_temp_dir() . '/hilos-startup-' . bin2hex(random_bytes(8));
         $this->track = $this->root . '/backend/Database/Migration/Schema';
         mkdir($this->track, 0775, true);
@@ -84,17 +87,21 @@ final class FrameworkMigrationStartupGuardTest extends TestCase
         StartupTestGuard::$onCatalog = null;
         Hilos::$env = $this->oldEnv;
         Hilos::$setting = $this->oldSetting;
-        foreach (new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($this->root, FilesystemIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST,
-        ) as $entry) {
-            if ($entry->isDir() && !$entry->isLink()) {
-                rmdir($entry->getPathname());
-            } else {
-                unlink($entry->getPathname());
+        try {
+            foreach (new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($this->root, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            ) as $entry) {
+                if ($entry->isDir() && !$entry->isLink()) {
+                    rmdir($entry->getPathname());
+                } else {
+                    unlink($entry->getPathname());
+                }
             }
+            rmdir($this->root);
+        } finally {
+            $this->triggerSource->restore();
         }
-        rmdir($this->root);
     }
 
     public function testSourceStageReadsActualFilesUnderSharedLockWithoutReadingAppliedIndices(): void

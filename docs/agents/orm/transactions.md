@@ -256,10 +256,13 @@ than any error; the SQL's failure is raised if there is one, otherwise the first
 failed step's (`MemoryRollbackFailedException` around anything outside the Hilos
 tree), and the rest are logged with the connection and the level.
 
-**Write through the doors.** A write past them — raw SQL, `Entity::save()` with
-no object, an RT state field changed without `sync()` — changed no memory
-through a door, and the rollback does not see it. A row read after such a write
-inside the transaction is forgotten all the same.
+**Write through the doors.** Raw SQL, ordinary direct Entity saves and RT field
+edits without `sync()` leave no undo step. The rollback still forgets rows read
+after such a write inside the transaction.
+
+An Entity INSERT that reads back trigger-owned columns registers its own undo.
+It restores the draft's mapped fields and generated key on rollback even for
+a direct save.
 
 ## A connection lost outside a transaction
 

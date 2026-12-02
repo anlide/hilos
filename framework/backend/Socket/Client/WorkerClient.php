@@ -131,8 +131,14 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var bool Whether worker is registered */
     private bool $isRegistered = false;
 
+    /** Framework-first: the accepted launch identifies this socket's process only on its own master. */
+    private int $registrationLaunch;
+
     /** Last announcement actually queued on this connection, whether by registration or the physical delivery visit. */
     private ?int $lastReHydrateRoundSent = null;
+
+    /** A late registration's admission waits for this channel's positive answer to the latest announcement it received. */
+    private ?int $registrationDbReHydrateRound = null;
 
     /**
      * Number of the last interest report the worker sent on this link, zero before its first: a snapshot this
@@ -622,6 +628,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->setWorkerIndex($dto->workerIndex);
         $this->setIsMonopolistic($dto->monopolistic);
+        $this->registrationLaunch = $dto->launch;
         $this->isRegistered = true;
         $this->registrationTimer?->close();
         $this->registrationTimer = null;
@@ -641,7 +648,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->send($responseDto->toJson());
         $now = $this->pulseNow();
         $this->silenceWatch()->frameReceived($now);
-        $this->workerServer->sendRegistrationDbReHydrate($this);
+        $this->workerServer->sendRegistrationDbReHydrate($this, $dto->launch);
         $this->workerServer->noteWorkerRegistered($this);
         $this->armPulse($now);
     }
@@ -957,9 +964,33 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerDbReHydratedMessage(WorkerDbReHydratedDTO $dto): void
     {
-        if ($this->isRegistered) {
-            $this->agentManager->handleWorkerDbReHydrated($this, $dto);
+        if (!$this->isRegistered) {
+            return;
         }
+        $this->agentManager->handleWorkerDbReHydrated($this, $dto);
+        if ($dto->round !== $this->registrationDbReHydrateRound) {
+            return;
+        }
+        if (!$dto->ok) {
+            Logger::warning('Worker could not confirm the database replacement after registration', [
+                'worker' => $this->workerIndex,
+                'round' => $dto->round,
+                'error' => $dto->error,
+            ]);
+            return;
+        }
+        $latest = $this->workerServer->registrationDbReHydrateFor($this, $this->registrationLaunch);
+        if ($latest !== null && $latest->round > $dto->round) {
+            return;
+        }
+        $this->registrationDbReHydrateRound = null;
+        $this->workerServer->noteWorkerReadyForWork();
+    }
+
+    /** @return bool Whether agent starts must wait for this registration's catalog confirmation */
+    public function awaitingRegistrationDbReHydrate(): bool
+    {
+        return $this->registrationDbReHydrateRound !== null;
     }
 
     /** @return bool Whether this connection finished registration and can still take a database replacement */
@@ -973,13 +1004,18 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      *
      * @param int $round Round carried by the frame
      * @param string $frame Encoded WorkerDbReHydrateMessageDTO shared by the announcement's delivery cohort
+     * @param bool $registration Whether this link registered outside the round's original participant cohort
      */
-    public function sendDbReHydrate(int $round, string $frame): void
+    public function sendDbReHydrate(int $round, string $frame, bool $registration = false): void
     {
-        if (!$this->canReceiveDbReHydrate() || $this->lastReHydrateRoundSent === $round) {
+        if (!$this->canReceiveDbReHydrate()
+            || ($this->lastReHydrateRoundSent !== null && $this->lastReHydrateRoundSent >= $round)) {
             return;
         }
 
+        if ($registration || $this->awaitingRegistrationDbReHydrate()) {
+            $this->registrationDbReHydrateRound = $round;
+        }
         $this->send($frame);
         $this->lastReHydrateRoundSent = $round;
         $this->noteOrderSent(WorkerDbReHydrateMessageDTO::MESSAGE_TYPE);
@@ -1767,10 +1803,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         return $this->readEnded || $this->shouldClose() || $this->linkClosed || $this->silenceWatch()->isStopping();
     }
 
-    /** @return bool Whether this link is departing or serving a declaration */
+    /** @return bool Whether this link is departing, busy or awaiting registration confirmation */
     public function unavailableForStart(): bool
     {
-        return $this->isDeparting() || $this->busy() !== null;
+        return $this->isDeparting() || $this->busy() !== null || $this->awaitingRegistrationDbReHydrate();
     }
 
     /** @return list<string> Starts sent on this link for which no report has arrived */

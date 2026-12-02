@@ -8,6 +8,7 @@ use Demo\BinanceBtcTracker\Database\Database;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Schema\Schema;
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 
 /**
  * What a node's start does before it takes the schema rollout claim (HIL-2086).
@@ -27,19 +28,14 @@ final class NodeStartConnectStepTest extends IntegrationTestCase
      */
     public function testTheConnectStepOfANodeStartLeavesTheSchemaUnread(): void
     {
-        Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
-
-        try {
+        DatabaseFixtureScope::run(static function (): void {
             Database::openConnections();
 
             self::assertFalse(Schema::isInitialized(DatabaseConnectionDefaults::PRIMARY_INDEX));
             self::assertTrue(Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX));
             self::assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX));
             self::assertSame(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getCurrentIndex());
-        } finally {
-            // The schema cache is shared by the whole suite process.
-            Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        }
+        });
     }
 
     /**

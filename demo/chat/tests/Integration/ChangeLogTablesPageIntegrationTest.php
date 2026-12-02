@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogNoisyPage;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
-use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tables\ChatTableContext;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
@@ -23,17 +24,14 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
-use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\JournaledTables;
-use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTableRow;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Admin and viewer subscriptions carry each page's metadata and first window together. */
 final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
@@ -48,6 +46,10 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
     /** @var array<string, int> Journal row-number high water marks */
     private array $baseline = [];
 
+    private ?TriggerFixtureState $triggerFixture = null;
+
+    private bool $triggerInstallationStarted = false;
+
     /** @var list<array<string, mixed>> Triggers present before the test */
     private array $originalTriggers = [];
 
@@ -57,64 +59,60 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
     /** @var list<int> Fixture person ids */
     private array $userIds = [];
 
+    private ?ChatPageRuntime $runtime = null;
+
     /** Initializes the real browser context and temporary connection ownership. */
     protected function setUp(): void
     {
+        $this->runtime = new ChatPageRuntime();
         parent::setUp();
-        Hilos::initBrowser();
-        Hilos::$sr = new SignalRouter();
+        $this->runtime->open(self::TEST_AGENT, new SignalRouter(), self::INTEGRATION_WRITER);
+        $this->triggerFixture = new TriggerFixtureState();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = self::triggerCatalog();
+        $this->originalTriggers = TriggerFixtureState::catalog();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
             $this->baseline[$table] = (int)Database::field('id');
         }
+        $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
-        RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::TEST_AGENT);
-        Hilos::$rt->connections->actions->clear();
     }
 
     /** Removes fixture people, sessions, and journal rows, restoring the original triggers. */
     protected function tearDown(): void
     {
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Database::setJournalReceiptId(null);
-        Hilos::$rt->connections->actions->clear();
-        RtTruthSourceRegistry::unregisterAgent(self::TEST_AGENT);
-        Hilos::$rt->hilosAdminViewModeRuntime?->actions->set(false);
-        RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
-        foreach (self::triggerCatalog() as $row) {
-            Database::sql('DROP TRIGGER `' . $row['TRIGGER_NAME'] . '`');
-        }
-        foreach ($this->sessionIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
-        }
-        foreach ($this->userIds as $id) {
-            Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$id]);
-        }
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$this->baseline[$table]]);
-        }
-        foreach ($this->originalTriggers as $row) {
-            Database::sql('CREATE TRIGGER `' . $row['TRIGGER_NAME'] . '` ' . $row['ACTION_TIMING']
-                . ' ' . $row['EVENT_MANIPULATION'] . ' ON `' . $row['EVENT_OBJECT_TABLE']
-                . '` FOR EACH ROW ' . $row['ACTION_STATEMENT']);
-        }
-        Hilos::$sr = null;
-        parent::tearDown();
+        TriggerFixtureState::cleanUp(
+            function (): void {
+                if (!$this->triggerInstallationStarted) {
+                    return;
+                }
+                $rows = [];
+                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                foreach ($this->sessionIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
+                }
+                foreach ($this->userIds as $id) {
+                    $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$id]);
+                }
+                TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
+            },
+            fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
+                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                : null),
+            fn () => parent::tearDown(),
+            fn () => $this->runtime?->close(),
+        );
     }
 
     public function testSchemaMetadataAndTablesArriveOnTheirOwnPagesForAdminAndViewer(): void
     {
         $this->connect('change-log-tables-admin', 'Change log tables admin', true);
         $this->connect('change-log-tables-viewer', 'Change log tables viewer', false);
-        RtTruthSourceRegistry::registerDaemon(AdminViewModeRuntime::RT_ITEM);
-        Hilos::$rt->hilosAdminViewModeRuntime?->actions->set(true);
+        $this->runtime->setAdminView(true);
 
         $schemas = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $expected = [];
@@ -210,7 +208,7 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
         $session = Hilos::$db->sessions->actions->createAnonymous(substr(hash('sha256', $acceptKey), 0, 32));
         $this->sessionIds[] = (int)$session->id;
         $session->actions->bindUser((int)$user->id);
-        Hilos::$rt->connections->actions->register($acceptKey, (int)$user->id, $session->token, (int)$session->id);
+        $this->runtime->registerConnection($acceptKey, (int)$user->id, $session->token, (int)$session->id);
     }
 
     /**
@@ -242,11 +240,4 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
         return $responses[0]->payload;
     }
 
-    /** @return list<array<string, mixed>> Primary schema trigger definitions */
-    private static function triggerCatalog(): array
-    {
-        Database::sql('SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT'
-            . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME');
-        return Database::rows();
-    }
 }

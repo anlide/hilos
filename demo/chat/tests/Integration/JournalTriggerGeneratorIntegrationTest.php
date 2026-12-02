@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
 use Hilos\Database\ChangeLog\JournalTriggerFile;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
@@ -16,6 +19,10 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
+use Hilos\Fs\FsPath;
+use ReflectionProperty;
+use RuntimeException;
+use Throwable;
 
 /** Exercises generated SQL on mixed column modes; startup reconciliation has its own integration suite. */
 final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
@@ -34,16 +41,28 @@ final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
      */
     public function testGeneratedTriggersJournalValuesAndRollBackWithSourceWrites(): void
     {
-        $files = [];
+        $source = new TriggerFixtureState();
+        $changedTriggers = [];
+        $fixtureTableCreated = false;
+        $originalTriggers = null;
+        $fixtureRowsStarted = false;
+        $receiptBefore = null;
+        $testFailure = null;
         $userId = null;
         $projectPath = dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers';
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath($projectPath);
-        self::$journalBaseline = self::snapshotJournalIds();
+        $path = sys_get_temp_dir() . '/hilos-trigger-generator-' . bin2hex(random_bytes(6));
+        self::$journalBaseline = [];
+
         try {
-            Database::sqlRun('DELETE FROM `hilos_identity` WHERE `identifier` = ?', ['journal-fixture@example.test']);
-            Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', ['journal.fixture']);
+            FsPath::ensureDirectory($path);
+            foreach (FsPath::entries($projectPath) as $file) {
+                FsPath::copy($projectPath . '/' . $file, $path . '/' . $file);
+            }
+            Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
+            Migration::setMigrationName('Schema');
+            JournalTriggerFiles::setPath($path);
+            self::$journalBaseline = self::snapshotJournalIds();
+            $originalTriggers = TriggerFixtureState::catalog();
             $files = JournalTriggerGenerator::plan();
             $this->assertCount(18, $files);
             $this->assertSame([], JournalTriggerFiles::write($files));
@@ -51,6 +70,7 @@ final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
             foreach ($files as $index => $file) {
                 $this->assertSame($file->name, $storedFiles[$index]->name);
                 $this->assertSame($file->body, $storedFiles[$index]->body);
+                $changedTriggers[$file->name] = true;
                 self::install($storedFiles[$index]);
             }
 
@@ -59,31 +79,158 @@ final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
                 . '`long_text` TEXT NULL, `json_value` JSON NULL, `personal` VARCHAR(20) NULL,'
                 . '`secret` VARCHAR(20) NULL, `noise` INT NULL, `binary_data` VARBINARY(16) NULL,'
                 . 'PRIMARY KEY (`id`, `part`)) ENGINE=InnoDB');
+            $fixtureTableCreated = true;
             $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX)[self::FIXTURE_TABLE];
             $fixtureFiles = JournalTriggerRenderer::render($schema, self::fixturePlacements(),
                 JournalTriggerColumnTypes::read(DatabaseConnectionDefaults::PRIMARY_INDEX), 85);
             foreach ($fixtureFiles as $file) {
-                $files[] = $file;
                 self::install($file);
             }
 
+            $receiptBefore = Database::sql('SELECT @hilos_receipt AS receipt')->field('receipt');
+            $fixtureRowsStarted = true;
             $this->assertFixtureJournal();
             Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Journal trigger fixture person']);
             $userId = Database::lastInsertId();
             $this->assertFrameworkJournal($userId);
+        } catch (Throwable $failure) {
+            $testFailure = $failure;
+        }
+
+        TriggerFixtureState::cleanUp(
+            static function () use ($testFailure): void {
+                if ($testFailure !== null) {
+                    throw $testFailure;
+                }
+            },
+            static function () use ($fixtureRowsStarted, $userId): void {
+                if ($fixtureRowsStarted) {
+                    TriggerFixtureState::cleanUp(
+                        static fn () => Database::sqlRun('SET @hilos_receipt = NULL'),
+                        static fn () => Database::sqlRun('DELETE FROM `hilos_identity` WHERE `identifier` = ?', ['journal-fixture@example.test']),
+                        static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', ['journal.fixture']),
+                        static function () use ($userId): void {
+                            if ($userId !== null) {
+                                Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$userId]);
+                            }
+                        },
+                    );
+                }
+            },
+            static fn () => TriggerFixtureState::removeJournalRows(self::$journalBaseline),
+            static fn () => $source->restoreAfter(static function () use (
+                $originalTriggers, $changedTriggers, $fixtureTableCreated, $fixtureRowsStarted, $receiptBefore,
+            ): void {
+                TriggerFixtureState::cleanUp(
+                    static function () use ($fixtureTableCreated): void {
+                        if ($fixtureTableCreated) {
+                            Database::sqlRun('DROP TABLE `' . self::FIXTURE_TABLE . '`');
+                        }
+                    },
+                    static function () use ($originalTriggers, $changedTriggers): void {
+                        if ($originalTriggers !== null) {
+                            TriggerFixtureState::replaceCatalog($originalTriggers, array_keys($changedTriggers));
+                        }
+                    },
+                    static function () use ($fixtureRowsStarted, $receiptBefore): void {
+                        if ($fixtureRowsStarted) {
+                            Database::sql('SET @hilos_receipt = ?', [$receiptBefore]);
+                        }
+                    },
+                );
+            }),
+            static fn () => FixtureCleanup::removeTree($path),
+        );
+    }
+
+    /** A failed restoration discards fixture confirmation and preserves the earlier cleanup error. */
+    public function testCleanupPreservesTheFirstFailureAndLeavesTheCatalogUnconfirmed(): void
+    {
+        $original = new TriggerFixtureState();
+        $path = new ReflectionProperty(JournalTriggerFiles::class, 'path');
+        $snapshot = new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'snapshot');
+        $offline = new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'offlinePreparationAllowed');
+
+        try {
+            $path->setValue(null, null);
+            CustomTriggerWriteColumnSource::invalidate();
+            $fixture = new TriggerFixtureState();
+            $fixturePath = dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers';
+            JournalTriggerFiles::setPath($fixturePath);
+            CustomTriggerWriteColumnSource::publish([]);
+            CustomTriggerWriteColumnSource::allowOfflinePreparation();
+
+            $removeFailure = new RuntimeException('Fixture row cleanup failed');
+            $restoreFailure = new RuntimeException('Fixture catalog restoration failed');
+            $catalogAttempted = false;
+            $released = false;
+            try {
+                TriggerFixtureState::cleanUp(
+                    static fn () => throw $removeFailure,
+                    static function () use ($fixture, &$catalogAttempted, $restoreFailure): void {
+                        $fixture->restoreAfter(static function () use (&$catalogAttempted, $restoreFailure): void {
+                            $catalogAttempted = true;
+                            throw $restoreFailure;
+                        });
+                    },
+                    static function () use (&$released): void {
+                        $released = true;
+                    },
+                );
+                self::fail('Fixture cleanup must propagate the row cleanup failure');
+            } catch (RuntimeException $failure) {
+                self::assertSame($removeFailure, $failure);
+            }
+
+            self::assertTrue($catalogAttempted);
+            self::assertTrue($released);
+            self::assertSame($fixturePath, $path->getValue());
+            self::assertNull($snapshot->getValue());
+            self::assertFalse($offline->getValue());
         } finally {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            Database::sqlRun('SET @hilos_receipt = NULL');
-            Database::sqlRun('DELETE FROM `hilos_identity` WHERE `identifier` = ?', ['journal-fixture@example.test']);
-            Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', ['journal.fixture']);
-            if ($userId !== null) {
-                Database::sqlRun('DELETE FROM `hilos_user` WHERE `id` = ?', [$userId]);
+            $original->restore();
+        }
+    }
+
+    /** A row cleanup failure still reports its cause once the independently verified catalog is back. */
+    public function testRowCleanupFailurePreservesTheConfirmedSourceAfterCatalogRestoration(): void
+    {
+        $original = new TriggerFixtureState();
+        $path = new ReflectionProperty(JournalTriggerFiles::class, 'path');
+        $snapshot = new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'snapshot');
+        $offline = new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'offlinePreparationAllowed');
+
+        try {
+            $projectPath = dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers';
+            JournalTriggerFiles::setPath($projectPath);
+            CustomTriggerWriteColumnSource::publish([]);
+            CustomTriggerWriteColumnSource::allowOfflinePreparation();
+            $confirmed = $snapshot->getValue();
+            $fixture = new TriggerFixtureState();
+            $catalog = TriggerFixtureState::catalog();
+            JournalTriggerFiles::setPath($projectPath . '/fixture');
+            $first = new RuntimeException('Fixture row cleanup failed');
+            $last = new RuntimeException('Fixture directory removal failed');
+            $released = false;
+            try {
+                TriggerFixtureState::cleanUp(
+                    static fn () => throw $first,
+                    static fn () => $fixture->restoreAfter(static fn () => TriggerFixtureState::replaceCatalog($catalog)),
+                    static function () use ($last, &$released): void {
+                        $released = true;
+                        throw $last;
+                    },
+                );
+                self::fail('The first cleanup error must reach the caller');
+            } catch (RuntimeException $failure) {
+                self::assertSame($first, $failure);
             }
-            foreach ($files as $file) {
-                Database::sqlRun('DROP TRIGGER IF EXISTS `' . $file->name . '`');
-            }
-            Database::sqlRun('DROP TABLE IF EXISTS `' . self::FIXTURE_TABLE . '`');
-            self::removeTestJournalRows();
+            self::assertTrue($released);
+            self::assertSame($projectPath, $path->getValue());
+            self::assertSame($confirmed, $snapshot->getValue());
+            self::assertTrue($offline->getValue());
+        } finally {
+            $original->restore();
         }
     }
 
@@ -295,21 +442,6 @@ final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
                 $ids[$table] = (int)Database::field('last_id');
             }
             return $ids;
-        } finally {
-            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        }
-    }
-
-    private static function removeTestJournalRows(): void
-    {
-        if (self::$journalBaseline === []) {
-            return;
-        }
-        Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
-        try {
-            foreach (self::JOURNAL_TABLES_IN_CLEANUP_ORDER as $table) {
-                Database::sqlRun('DELETE FROM `' . $table . '` WHERE `id` > ?', [self::$journalBaseline[$table]]);
-            }
         } finally {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         }

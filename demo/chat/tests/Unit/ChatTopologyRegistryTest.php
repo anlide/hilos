@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Unit;
 
+use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\Chat\Constants\ChatCommandConstants;
@@ -3473,23 +3474,18 @@ final class ChatTopologyRegistryTest extends TestCase
         // without a database: configure() reads nothing. The chain judged is this demo's rename
         // journal, which carries the event of the feed (HIL-1196).
         $previous = Hilos::$db;
-        $databaseMetadata = [];
-        foreach (['configurations', 'databaseBindings'] as $property) {
-            $databaseMetadata[$property] = new ReflectionProperty(Database::class, $property)->getValue();
-        }
         try {
-            // The mounted journal chains need physical schema identities; configuration alone opens no connection.
-            Database::configure(database: 'topology_unit');
-            Database::configure(index: 1, database: ChangeLogDatabase::configuredName());
-            Hilos::$db = new ChatDbContext();
-            Hilos::$db->configure();
-            FrameworkExtensionGuard::assertMountedExtensionsWhole();
-            MountedCollectionKeyGuard::assertMountedKeysAgree();
+            DatabaseFixtureScope::run(static function (): void {
+                // The mounted journal chains need physical schema identities; configuration alone opens no connection.
+                Database::configure(database: 'topology_unit');
+                Database::configure(index: 1, database: ChangeLogDatabase::configuredName());
+                Hilos::$db = new ChatDbContext();
+                Hilos::$db->configure();
+                FrameworkExtensionGuard::assertMountedExtensionsWhole();
+                MountedCollectionKeyGuard::assertMountedKeysAgree();
+            });
         } finally {
             Hilos::$db = $previous;
-            foreach ($databaseMetadata as $property => $value) {
-                new ReflectionProperty(Database::class, $property)->setValue(null, $value);
-            }
         }
 
         $this->addToAssertionCount(1);

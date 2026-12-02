@@ -7,6 +7,7 @@ namespace Hilos\Core\Bootstrap;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationStartupGuard;
@@ -70,7 +71,7 @@ final class EntrypointPrelude
     }
 
     /**
-     * Sets the process clock to UTC, then points the migration track at the project's schema directory.
+     * Sets the process clock to UTC and configures the project's schema and trigger directories.
      *
      * The CLI spine calls this without {@see run()}, so the clock is set here as well; a second
      * call from run() changes nothing. This method does not judge the project zone or server text mode: a wrong value
@@ -82,7 +83,8 @@ final class EntrypointPrelude
      * page-serving worker, which applies nothing. Where the level was configured only by the
      * docker and CLI spines, that worker read "this installation lists no migrations" and every
      * archive came back unjudgeable. Applying migrations stays where it was - the routines and
-     * seed paths are still set by the entrypoints that use them.
+     * seed paths are still set by the entrypoints that use them. The trigger path is shared so
+     * the installer, startup verifiers and restore participants read the same source.
      *
      * @param class-string<Hilos> $hilosClass Project Hilos facade whose catalogs drive env/cluster init
      * @param string $projectRoot Project root that holds .env (and tests/.env under the test stack)
@@ -104,5 +106,6 @@ final class EntrypointPrelude
 
         Migration::setMigrationListPath($projectRoot . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
+        JournalTriggerFiles::setPath($projectRoot . '/backend/Database/Migration/Triggers');
     }
 }
