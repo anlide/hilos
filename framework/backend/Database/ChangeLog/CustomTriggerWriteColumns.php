@@ -16,10 +16,15 @@ use Hilos\Database\Exception\NamedDatabaseException;
  */
 final readonly class CustomTriggerWriteColumns
 {
+    private const array READ_BACK_EVENTS = ['INSERT', 'UPDATE'];
+
     private string $primaryIdentity;
 
     /** @var array<string, array<string, true>> Column sets keyed by exact physical table name */
     private array $columns;
+
+    /** @var array<string, array<string, array<string, true>>> Column sets keyed by exact subject table and event */
+    private array $beforeColumns;
 
     /**
      * @param array<array-key, CustomTriggerFile|JournalTriggerFile> $files Files confirmed against the current primary catalog
@@ -29,6 +34,7 @@ final readonly class CustomTriggerWriteColumns
     {
         $this->primaryIdentity = Database::getDatabase(DatabaseNames::PRIMARY)->getIdentity();
         $columns = [];
+        $beforeColumns = [];
         foreach ($files as $file) {
             if (!$file instanceof CustomTriggerFile || $file->tombstone) {
                 continue;
@@ -38,8 +44,16 @@ final readonly class CustomTriggerWriteColumns
                     $columns[$table][$column] = true;
                 }
             }
+
+            if ($file->timing !== 'BEFORE' || $file->table === null || !in_array($file->event, self::READ_BACK_EVENTS, true)) {
+                continue;
+            }
+            foreach ($file->header->writes[$file->table] ?? [] as $column) {
+                $beforeColumns[$file->table][$file->event][$column] = true;
+            }
         }
         $this->columns = $columns;
+        $this->beforeColumns = $beforeColumns;
     }
 
     /**
@@ -55,5 +69,21 @@ final readonly class CustomTriggerWriteColumns
         }
 
         return $this->columns[$table] ?? [];
+    }
+
+    /**
+     * @param DatabaseBinding $binding Binding of the row being written
+     * @param string $table Exact physical table name
+     * @param string $event Event of the write. Only INSERT and UPDATE have projections.
+     * @return array<string, true> Columns assigned by a BEFORE trigger on this row
+     * @throws NamedDatabaseException When the binding has no physical identity
+     */
+    public function forBeforeEvent(DatabaseBinding $binding, string $table, string $event): array
+    {
+        if ($binding->getIdentity() !== $this->primaryIdentity) {
+            return [];
+        }
+
+        return $this->beforeColumns[$table][$event] ?? [];
     }
 }

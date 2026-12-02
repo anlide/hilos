@@ -1507,9 +1507,16 @@ END;
 
 ### A Substituted Row Is Read Back
 
-- When a BEFORE trigger substitutes values in the row being written, read the
-  row back after the ORM write and use the database's values in memory and in
-  the sync frame (not in the code yet — HIL-2421).
+After an ORM insert or update, the Entity reads the mapped columns in the
+verified `writes` of active BEFORE triggers for that event on the same physical
+table. An insert adds the mapped columns it omitted to that projection. A
+nonempty projection takes one read by the full primary key of the written row
+on the write connection, within the same transaction. The Entity fills those
+values before taking its saved snapshot. Creation announces the full mapped
+row. An update announces the values that differ from the prior Object snapshot
+and their previous values under the same keys. An empty difference produces no
+update announcement. See [ORM transactions](../orm/transactions.md) for rollback
+and announcement timing.
 
 ### The Owners Of The Rows It Touches
 

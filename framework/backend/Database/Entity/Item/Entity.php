@@ -168,11 +168,11 @@ abstract class Entity
      *
      * @param list<string> $columns Explicit write intent, selecting update columns when nonempty
      * @return bool Always true on success
-     * @throws DatabaseException When the write fails or a foreign application transaction forbids it
+     * @throws DatabaseException When the write or read-back fails, or a foreign application transaction forbids the write
      * @throws ExternalWriterException When the table is written outside the application
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
      * @throws TriggerOwnedColumnException When an explicit column belongs to a custom trigger
-     * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
+     * @throws TransactionNotOpenException When the local read-back transaction cannot commit its level
      * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
     public function save(array $columns = []): bool
@@ -180,17 +180,20 @@ abstract class Entity
         self::assertApplicationWritable();
         $binding = static::getDatabase();
         Database::assertCanWrite($binding->connectionIndex);
-        $triggerColumns = self::triggerWriteColumns($binding);
+        $catalog = CustomTriggerWriteColumnSource::admitWrite($binding);
+        $triggerColumns = $catalog?->forTable($binding, static::_table) ?? [];
         foreach ($columns as $column) {
             if (isset($triggerColumns[$column])) {
                 throw new TriggerOwnedColumnException(static::_table, $column);
             }
         }
 
+        $event = $this->_related ? 'UPDATE' : 'INSERT';
+        $readColumns = $catalog?->forBeforeEvent($binding, static::_table, $event) ?? [];
         if ($this->_related) {
-            $this->saveUpdate($binding, $columns, $triggerColumns);
+            $this->saveUpdate($binding, $columns, $triggerColumns, $readColumns);
         } else {
-            $this->saveInsert($binding, $triggerColumns);
+            $this->saveInsert($binding, $triggerColumns, $readColumns);
         }
         return true;
     }
@@ -200,11 +203,11 @@ abstract class Entity
      *
      * @param Entity $originalEntity Entity state to compare against
      * @return bool True if saved (or no changes)
-     * @throws DatabaseException When the write fails or a foreign application transaction forbids it, even for an unchanged diff
+     * @throws DatabaseException When the write or read-back fails, or a foreign application transaction forbids the diff
      * @throws ExternalWriterException When the table is written outside the application, even for an unchanged diff
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed for a changed diff
      * @throws TriggerOwnedColumnException When a changed column belongs to a custom trigger
-     * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
+     * @throws TransactionNotOpenException When the local read-back transaction cannot commit its level
      * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
     public function saveDiff(Entity $originalEntity): bool
@@ -238,21 +241,20 @@ abstract class Entity
      *
      * @param DatabaseBinding $binding Physical row target
      * @param array<string, true> $triggerColumns Columns owned by custom triggers
+     * @param array<string, true> $readColumns Columns assigned by BEFORE INSERT on this table
      * @throws DatabaseException When the insert or its read-back fails
      * @throws TransactionNotOpenException When the local insert transaction cannot commit its level
      * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
-    private function saveInsert(DatabaseBinding $binding, array $triggerColumns): void
+    private function saveInsert(DatabaseBinding $binding, array $triggerColumns, array $readColumns): void
     {
         $table = $binding->getSqlTableName(static::_table);
         $primaryKeys = (array)static::_primary;
         $insertColumns = [];
-        $omittedColumns = [];
         $params = SqlParamCollection::empty();
 
         foreach (static::_columns as $column) {
             if (isset($triggerColumns[$column])) {
-                $omittedColumns[] = $column;
                 continue;
             }
             $value = $this->$column;
@@ -270,100 +272,113 @@ abstract class Entity
         $sql = "INSERT INTO {$table} (" . implode(', ', $insertColumns) . ") VALUES ({$placeholders})";
 
         $index = $binding->connectionIndex;
+        $projection = array_intersect_key(array_flip(static::_columns), $readColumns + $triggerColumns);
         $insert = function () use ($sql, $params, $index, $primaryKeys): void {
             Database::sql($sql, $params, index: $index);
             $primaryKey = $primaryKeys[0];
             $this->$primaryKey ??= Database::lastInsertId($index);
         };
 
-        if ($omittedColumns === []) {
-            $insert();
-            $row = $this->toArray();
-        } else {
-            try {
-                $row = Database::withoutReconnectRetries(
-                    fn (): array => $this->insertWithReadBack($insert, $table, $index, $primaryKeys, $omittedColumns),
-                    $index,
-                );
-            } catch (DatabaseException | TransactionNotOpenException | AnnouncementFailedException $failure) {
-                throw $failure;
-            } catch (Throwable $failure) {
-                throw new DatabaseException('The insert with trigger read-back failed.', previous: $failure);
-            }
-        }
-
-        $this->_related = true;
-        $this->_originalData = $row;
+        $this->saveRow($insert, $table, $index, $projection);
     }
 
     /**
-     * Joins the caller's row transaction or owns one through insert, read-back and commit.
+     * When a projection is needed, keeps the write and read-back on one transaction and one link.
      *
-     * @param Closure(): void $insert Executes the INSERT and sets the generated key
-     * @param string $table Quoted physical table used by the insert
-     * @param int $index Connection used by the insert
-     * @param list<string> $primaryKeys All declared key columns
-     * @param list<string> $omittedColumns Mapped columns omitted from the insert
-     * @return array<string, mixed> Full row with the omitted mapped values restored from storage
+     * @param Closure(): void $write Executes the DML and sets a generated key on insert
+     * @param string $table Quoted physical table used by the write
+     * @param int $index Connection used by the write
+     * @param array<string, int> $projection Mapped read-back columns in Entity order, keyed by name
+     * @param list<string> $updateColumns Mapped columns explicitly written by an update
      * @throws DatabaseException When starting the local transaction, writing or reading back the row fails
      * @throws TransactionNotOpenException When the local transaction cannot commit its level
      * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
-    private function insertWithReadBack(Closure $insert, string $table, int $index, array $primaryKeys, array $omittedColumns): array
+    private function saveRow(Closure $write, string $table, int $index, array $projection, array $updateColumns = []): void
     {
-        $before = $this->snapshotInitializedColumns();
-        $localTransaction = Database::runtimeTransactionLevel($index) === null;
-        if ($localTransaction) {
+        $persist = function () use ($write, $table, $index, $projection, $updateColumns): void {
+            $write();
+            if ($projection !== []) {
+                $this->readWrittenColumns($table, $index, array_keys($projection));
+            }
+
+            if ($this->_related) {
+                $savedColumns = $projection + array_fill_keys($updateColumns, true);
+                $this->_originalData = array_replace($this->_originalData, array_intersect_key($this->snapshotInitializedColumns(), $savedColumns));
+            } else {
+                $this->_originalData = $this->toArray();
+                $this->_related = true;
+            }
+        };
+        if ($projection === []) {
+            $persist();
+            return;
+        }
+
+        $related = $this->_related;
+        $before = $related ? $this->_originalData : $this->snapshotInitializedColumns();
+        $undo = function () use ($before, $related): void {
+            if ($related) {
+                $this->setRelatedData($before);
+            } else {
+                $this->restoreStored($before, related: false);
+            }
+        };
+        $level = Database::runtimeTransactionLevel($index);
+        if ($level === null) {
             try {
                 Database::transactionStart(index: $index);
             } catch (NestedTransactionRefusedException $failure) {
-                throw new DatabaseException('The insert read-back transaction could not start.', previous: $failure);
+                throw new DatabaseException('The trigger read-back transaction could not start.', previous: $failure);
             }
         }
 
+        // A lost link can run the undo during either statement. Object_ adds its own undo after saving.
+        Database::onRollback($undo, index: $index);
         try {
-            $insert();
-            $this->readInsertedColumns($table, $index, $primaryKeys, $omittedColumns);
-            $row = $this->toArray();
-            if ($localTransaction) {
-                Database::transactionCommit(index: $index);
-            } else {
-                // Object_ registers its synced-copy undo after this, so rollback runs that one first.
-                Database::onRollback(fn () => $this->restoreStored($before, related: false), index: $index);
-            }
-            return $row;
-        } catch (Throwable $failure) {
-            if ($localTransaction) {
-                Database::transactionRollbackSilent(index: $index);
-            }
-            $this->restoreStored($before, related: false);
+            Database::withoutReconnectRetries(function () use ($persist, $index, $level): void {
+                $persist();
+                if ($level === null) {
+                    Database::transactionCommit(index: $index);
+                }
+            }, $index);
+        } catch (AnnouncementFailedException $failure) {
             throw $failure;
+        } catch (Throwable $failure) {
+            if ($level === null) {
+                Database::transactionRollbackSilent(index: $index);
+            } elseif (!$level->isFailed()) {
+                $undo();
+            }
+            if ($failure instanceof DatabaseException || $failure instanceof TransactionNotOpenException) {
+                throw $failure;
+            }
+            throw new DatabaseException('The write with trigger read-back failed.', previous: $failure);
         }
     }
 
     /**
-     * Hydrates only the omitted mapped values before the row can become related.
+     * Uses a current read even when the update matched a row without making a new version.
      *
-     * @param string $table Quoted physical table used by the insert
-     * @param int $index Connection used by the insert
-     * @param list<string> $primaryKeys All declared key columns
-     * @param list<string> $omittedColumns Mapped columns omitted from the insert
-     * @throws DatabaseException When the inserted row cannot be read back
+     * @param string $table Quoted physical table used by the write
+     * @param int $index Connection used by the write
+     * @param list<string> $readColumns Mapped columns to hydrate
+     * @throws DatabaseException When the written row cannot be read back
      */
-    private function readInsertedColumns(string $table, int $index, array $primaryKeys, array $omittedColumns): void
+    private function readWrittenColumns(string $table, int $index, array $readColumns): void
     {
         $key = [];
-        foreach ($primaryKeys as $column) {
+        foreach ((array)static::_primary as $column) {
             $key[$column] = $this->$column;
         }
         [$where, $params] = self::buildWhere($key);
-        $columns = implode(', ', array_map(static fn (string $column): string => "`{$column}`", $omittedColumns));
-        $row = Database::sql("SELECT {$columns} FROM {$table}{$where}", $params, index: $index)->first()?->first();
+        $columns = implode(', ', array_map(static fn (string $column): string => "`{$column}`", $readColumns));
+        $row = Database::sql("SELECT {$columns} FROM {$table}{$where} FOR UPDATE", $params, index: $index)->firstRow();
         if ($row === null) {
-            throw new DatabaseException('The inserted row could not be read back from ' . static::_table . '.');
+            throw new DatabaseException('The written row could not be read back from ' . static::_table . '.');
         }
 
-        foreach ($omittedColumns as $column) {
+        foreach ($readColumns as $column) {
             $this->$column = self::castValue($row[$column], static::_types[$column]);
         }
     }
@@ -374,9 +389,12 @@ abstract class Entity
      * @param DatabaseBinding $binding Physical row target
      * @param list<string> $columns Columns to update (empty = all writable non-primary columns)
      * @param array<string, true> $triggerColumns Columns owned by custom triggers
-     * @throws DatabaseException When SQL execution fails
+     * @param array<string, true> $readColumns Columns assigned by BEFORE UPDATE on this table
+     * @throws DatabaseException When the update or its read-back fails
+     * @throws TransactionNotOpenException When the local update transaction cannot commit its level
+     * @throws AnnouncementFailedException When an announcement released at local commit fails
      */
-    private function saveUpdate(DatabaseBinding $binding, array $columns, array $triggerColumns): void
+    private function saveUpdate(DatabaseBinding $binding, array $columns, array $triggerColumns, array $readColumns): void
     {
         $table = $binding->getSqlTableName(static::_table);
         $types = static::_types;
@@ -407,9 +425,16 @@ abstract class Entity
 
         $sql = "UPDATE {$table} SET " . implode(', ', $updateParts) . " WHERE " . implode(' AND ', $whereParts);
 
-        Database::sql($sql, $params, index: $binding->connectionIndex);
-
-        $this->_originalData = $this->toArray();
+        $index = $binding->connectionIndex;
+        $this->saveRow(
+            static function () use ($sql, $params, $index): void {
+                Database::sql($sql, $params, index: $index);
+            },
+            $table,
+            $index,
+            array_intersect_key(array_flip(static::_columns), $readColumns),
+            array_values($columns),
+        );
     }
 
     /**

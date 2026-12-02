@@ -248,15 +248,14 @@ abstract class Object_
     }
 
     /**
-     * Mark entity as synced with database (without saving).
+     * Record the same saved values for the Entity and Object after an external write.
      *
-     * Useful when entity is modified externally.
+     * Trigger read-back can register an Entity undo before the Object registers its own undo.
+     * Both must restore the same values when the transaction rolls back.
      */
     public function syncRelated(): void
     {
-        if (!$this->entity->isRelated()) {
-            $this->entity->flushRelated();
-        }
+        $this->entity->flushRelated();
         $this->entitySync = clone $this->entity;
     }
 
@@ -865,10 +864,10 @@ abstract class Object_
                 $this->entity->save();
                 $result = $this->entity->toArray();
             } else {
+                $this->entity->saveDiff($this->entitySync);
                 $changedColumns = array_flip($this->getChangedColumns());
                 $result = array_intersect_key($this->entity->toArray(), $changedColumns);
-                $previous = array_intersect_key($this->entitySync->toArray(), $changedColumns);
-                $this->entity->saveDiff($this->entitySync);
+                $previous = array_intersect_key($before, $changedColumns);
             }
         } catch (HilosException $failure) {
             if (!$isCreate) {

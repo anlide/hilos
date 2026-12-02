@@ -315,9 +315,11 @@ that writes the row, exactly like `created_at`.
 Ordinary mapped columns still go into the insert, even if they have a database default.
 The schema audit holds the mapping rule. The exception is a mapped column listed in an
 active custom trigger's `writes` declaration. The ORM omits that property before reading
-it, so it may start uninitialized. The insert and one read by the full primary key run
-in the same transaction on the row connection. The ORM casts just the omitted values
-and fills them before taking the first snapshot or announcing the row.
+it, so it may start uninitialized. After obtaining any generated key, the ORM reads the
+union of the omitted mapped columns and the mapped `writes` of active BEFORE INSERT
+triggers on that physical table. One read by the full primary key on the insert
+connection fills those values before the first snapshot and creation announcement.
+The insert and its read share a [transaction](transactions.md).
 
 One member of the same family the audit cannot see, because the property is non-nullable:
 a **stub default impersonating DDL**, such as
@@ -385,6 +387,12 @@ record only the fact that it changed, as described in
 
 An explicit insert or update that names a trigger-owned column is refused before the row write.
 `saveDiff()` refuses a changed value for such a column and skips an unchanged one.
+After executing an update, the Entity reads only the mapped `writes` of active BEFORE
+UPDATE triggers on that physical table. The read uses the full primary key on the write
+connection and locks the current row even when the update changed zero rows. The
+Entity fills those values before saving its snapshot. An empty projection needs no
+read or local transaction. See [ORM transactions](transactions.md) for rollback and
+announcement timing.
 See [One Writer Per Column](../architecture/change-log.md#one-writer-per-column) for the
 trigger declaration and write rules.
 

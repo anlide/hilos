@@ -14,12 +14,20 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Core\CLI\Commands\MigrationUpCommand;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Source\SourceChangeBus;
+use Hilos\Core\Source\SourceChangeProvenance;
+use Hilos\Core\Source\SourceChangeSubscriberInterface;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\TruthSource\DbWriteGuard;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\AccountMergeFenceSnapshot;
+use Hilos\Database\AccountMergeRowWrite;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
@@ -54,6 +62,7 @@ use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
+use ReflectionProperty;
 use Throwable;
 
 /** Exercises complete preflight and reconciliation against the live MariaDB catalog. */
@@ -494,6 +503,200 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertSame('7', $data->idString);
         $this->assertSame(['note' => 12], $data->row);
         $this->assertSame(['note' => 11], $data->previous);
+    }
+
+    /** A generated key identifies the stored row with the trigger-assigned value. */
+    public function testOrmBeforeInsertReadsTheStoredRowAndAnnouncesItAfterCommit(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupAutoIncrementEntity::class,
+            '`id` INT AUTO_INCREMENT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+            beforeEvent: 'INSERT',
+        );
+        $entity = JournalStartupAutoIncrementEntity::getEmpty();
+        $entity->note = 13;
+        $object = JournalStartupObject::fromEntity($entity);
+
+        Database::transactionStart();
+        try {
+            $object->sync();
+            $this->assertTrue($object->isRelated());
+            $this->assertFalse($object->hasChanges());
+            $rows = self::storedProbeRows();
+            $this->assertSame([['id' => 1, 'value' => 42, 'note' => 13]], $rows);
+            $this->assertSame($rows[0], $entity->toArray());
+            $this->assertSame([], self::drainProbeFrames());
+            Database::transactionCommit();
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            throw $failure;
+        }
+
+        $this->assertSame($rows, self::storedProbeRows());
+        $this->assertProbeCreated('1', $rows[0]);
+    }
+
+    /** Reports both the application's edit and the trigger's edit from the previous stored snapshot. */
+    public function testOrmBeforeUpdateAnnouncesTheActualDiffAfterCommit(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupEditableEntity::class,
+            '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 37, `note` INT NULL',
+            beforeEvent: 'UPDATE',
+        );
+        $entity = JournalStartupEditableEntity::getEmpty();
+        $entity->id = 7;
+        $entity->note = 10;
+        $entity->save();
+        $object = JournalStartupObject::fromEntity($entity);
+        $this->assertSame([['id' => 7, 'value' => 37, 'note' => 10]], self::storedProbeRows());
+
+        $observer = new class implements SourceChangeSubscriberInterface {
+            /** @var list<SourceChange> Committed probe updates */
+            public array $changes = [];
+
+            /**
+             * @param SourceChange $change Announced source mutation
+             * @param SourceChangeProvenance $provenance Origin of the write
+             */
+            public function onSourceChange(SourceChange $change, SourceChangeProvenance $provenance): void
+            {
+                if ($change->isDb() && $change->sourceKey === JournalStartupObjects::COLLECTION_KEY) {
+                    $this->changes[] = $change;
+                }
+            }
+        };
+        $reactions = new ReflectionProperty(SourceChangeBus::class, 'reactions');
+        $originalReactions = $reactions->getValue();
+        SourceChangeBus::subscribe($observer);
+        try {
+            Database::transactionStart();
+            try {
+                $entity->note = 11;
+                $object->sync();
+                $rows = self::storedProbeRows();
+                $this->assertSame([['id' => 7, 'value' => 42, 'note' => 11]], $rows);
+                $this->assertSame($rows[0], $entity->toArray());
+                $this->assertFalse($object->hasChanges());
+                $this->assertSame([], self::drainProbeFrames());
+                $this->assertSame([], $observer->changes);
+                Database::transactionCommit();
+            } catch (Throwable $failure) {
+                Database::transactionRollbackSilent();
+                throw $failure;
+            }
+
+            $this->assertSame($rows, self::storedProbeRows());
+            $frames = self::drainProbeFrames();
+            $this->assertCount(1, $frames);
+            $this->assertSame(SignalConstants::DB_SYNC_UPDATED, $frames[0]->signalName->getName());
+            $data = $frames[0]->data;
+            $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $data);
+            $this->assertSame('7', $data->idString);
+            $this->assertSame(['value' => 42, 'note' => 11], $data->row);
+            $this->assertSame(['value' => 37, 'note' => 10], $data->previous);
+            $this->assertCount(1, $observer->changes);
+            $this->assertSame('7', $observer->changes[0]->sourceId);
+            $this->assertSame($data->row, $observer->changes[0]->row);
+            $this->assertSame($data->previous, $observer->changes[0]->previous);
+
+            $before = self::dmlCounts();
+            $object->sync();
+            $this->assertSame($before, self::dmlCounts());
+            $this->assertSame([], self::drainProbeFrames());
+            $this->assertCount(1, $observer->changes);
+        } finally {
+            $reactions->setValue(null, $originalReactions);
+        }
+    }
+
+    /** Reads the exact composite-key row and restores its database and ORM snapshots on rollback. */
+    public function testOrmBeforeUpdateReadsTheCompositeKeyAndRestoresItOnRollback(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupEditableCompositeEntity::class,
+            '`id` INT, `part` INT, `value` INT NOT NULL DEFAULT 37, `note` INT NULL, PRIMARY KEY (`id`, `part`)',
+            beforeEvent: 'UPDATE',
+        );
+        Database::sql('INSERT INTO `' . self::PROBE_TABLE . '` (`id`, `part`, `value`, `note`) VALUES (7, 1, 19, 9)');
+        $entity = JournalStartupEditableCompositeEntity::getEmpty();
+        $entity->id = 7;
+        $entity->part = 2;
+        $entity->note = 10;
+        $entity->save();
+        $object = JournalStartupObject::fromEntity($entity);
+        $sibling = ['id' => 7, 'part' => 1, 'value' => 19, 'note' => 9];
+        $original = ['id' => 7, 'part' => 2, 'value' => 37, 'note' => 10];
+
+        Database::transactionStart();
+        try {
+            $entity->note = 11;
+            $object->sync();
+            $rows = array_column(self::storedProbeRows(), null, 'part');
+            $this->assertCount(2, $rows);
+            $this->assertSame($sibling, $rows[1]);
+            $this->assertSame(['id' => 7, 'part' => 2, 'value' => 42, 'note' => 11], $rows[2]);
+            $this->assertSame($rows[2], $entity->toArray());
+            $this->assertFalse($object->hasChanges());
+            $this->assertSame([], self::drainProbeFrames());
+        } finally {
+            Database::transactionRollback();
+        }
+
+        $rows = array_column(self::storedProbeRows(), null, 'part');
+        $this->assertCount(2, $rows);
+        $this->assertSame($sibling, $rows[1]);
+        $this->assertSame($original, $rows[2]);
+        $this->assertTrue($object->isRelated());
+        $this->assertSame($original, $entity->toArray());
+        $this->assertFalse($object->hasChanges());
+        $this->assertSame([], self::drainProbeFrames());
+    }
+
+    /** Keeps a committed targeted write in both ORM snapshots when a later read-back is rolled back. */
+    public function testOrmBeforeUpdateRollbackPreservesTheTargetedWrite(): void
+    {
+        $this->prepareOrmProbe(
+            JournalStartupRankedEntity::class,
+            '`id` INT PRIMARY KEY, `value` INT NOT NULL DEFAULT 40, `note` INT NULL, `rank` INT NOT NULL',
+            beforeEvent: 'UPDATE',
+            beforeValue: 'NEW.note + 30',
+        );
+        $entity = JournalStartupRankedEntity::getEmpty();
+        $entity->id = 7;
+        $entity->note = 10;
+        $entity->rank = 10;
+        $entity->save();
+        $object = JournalStartupRankedObject::fromEntity($entity);
+
+        $object->writeRank(11);
+        $saved = ['id' => 7, 'value' => 40, 'note' => 10, 'rank' => 11];
+        $this->assertSame([$saved], self::storedProbeRows());
+        $this->assertFalse($object->hasChanges());
+        $this->assertCount(1, self::drainProbeFrames());
+
+        Database::transactionStart();
+        try {
+            $entity->note = 11;
+            $object->sync();
+            $updated = ['id' => 7, 'value' => 41, 'note' => 11, 'rank' => 11];
+            $this->assertSame([$updated], self::storedProbeRows());
+            $this->assertSame($updated, $entity->toArray());
+            $this->assertSame([], self::drainProbeFrames());
+        } finally {
+            Database::transactionRollback();
+        }
+
+        $this->assertSame([$saved], self::storedProbeRows());
+        $this->assertSame([], self::drainProbeFrames());
+        $this->assertSame($saved, $entity->toArray());
+        $this->assertSame($saved, $object->toArray());
+        $this->assertFalse($object->hasChanges());
+
+        $before = self::dmlCounts();
+        $object->sync();
+        $this->assertSame($before, self::dmlCounts());
+        $this->assertSame([], self::drainProbeFrames());
     }
 
     /** Leaves an existing row alone when the trigger owns its only non-key column. */
@@ -1743,26 +1946,41 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Installs a trigger on a separate writer so only fixture writes to that table can refresh the probe value.
-     *
      * @param class-string<Entity> $entityClass Probe Entity matching the fixture schema
      * @param string $columns Probe column and key declarations
+     * @param ?string $beforeEvent Event for a BEFORE trigger on the probe itself, or null for a separate subject
+     * @param string $beforeValue SQL expression assigned to value by the probe's own BEFORE trigger
      */
-    private function prepareOrmProbe(string $entityClass, string $columns): void
-    {
+    private function prepareOrmProbe(
+        string $entityClass,
+        string $columns,
+        ?string $beforeEvent = null,
+        string $beforeValue = '42',
+    ): void {
         $table = self::PROBE_TABLE;
         $this->createProbeObject($table, "CREATE TABLE `{$table}` ({$columns}) ENGINE=InnoDB", "DROP TABLE `{$table}`");
-        $this->createProbeObject(self::WRITE_TARGET, 'CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY) ENGINE=InnoDB',
-            'DROP TABLE `' . self::WRITE_TARGET . '`');
         $this->mountProbe($entityClass);
         JournalTriggerFiles::write(JournalTriggerGenerator::plan());
-        $this->writeCustomTrigger(
-            'custom_probe',
-            'BEFORE',
-            "BEGIN\n    UPDATE `{$table}` SET value = 42 WHERE id = NEW.id;\nEND",
-            self::WRITE_TARGET,
-            ["-- writes {$table}: value"],
-        );
+        if ($beforeEvent === null) {
+            $this->createProbeObject(self::WRITE_TARGET, 'CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY) ENGINE=InnoDB',
+                'DROP TABLE `' . self::WRITE_TARGET . '`');
+            $this->writeCustomTrigger(
+                'custom_probe',
+                'BEFORE',
+                "BEGIN\n    UPDATE `{$table}` SET value = 42 WHERE id = NEW.id;\nEND",
+                self::WRITE_TARGET,
+                ["-- writes {$table}: value"],
+            );
+        } else {
+            $this->writeCustomTrigger(
+                'custom_probe',
+                'BEFORE',
+                "BEGIN\n    SET NEW.value = {$beforeValue};\nEND",
+                $table,
+                ["-- writes {$table}: value"],
+                event: $beforeEvent,
+            );
+        }
         JournalTriggerInstaller::apply();
         TruthSourceRegistry::register(JournalStartupObjects::COLLECTION_KEY, TruthSourceKeys::all(), self::PROBE_OWNER);
         HilosFacade::$sr = new SignalRouter();
@@ -1864,6 +2082,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
      * @param string $table Subject table
      * @param list<string> $declarations Direct-write header lines
      * @param int $validFrom First migration level for the trigger file
+     * @param string $event Trigger event
      */
     private function writeCustomTrigger(
         string $name,
@@ -1872,13 +2091,14 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         string $table = 'hilos_setting',
         array $declarations = [],
         int $validFrom = 0,
+        string $event = 'INSERT',
     ): void {
         file_put_contents(
             $this->path . '/' . $name . '.sql',
             implode("\n", [
                 "-- valid from migration #{$validFrom}",
                 ...$declarations,
-                "CREATE TRIGGER `{$name}` {$timing} INSERT ON `{$table}`",
+                "CREATE TRIGGER `{$name}` {$timing} {$event} ON `{$table}`",
                 "FOR EACH ROW {$body};\n",
             ]),
         );
@@ -1981,13 +2201,22 @@ class JournalStartupEntity extends Entity
     public int $value;
 }
 
-final class JournalStartupEditableEntity extends JournalStartupEntity
+class JournalStartupEditableEntity extends JournalStartupEntity
 {
     public const array _columns = ['id', 'value', 'note'];
     public const array _types = [...parent::_types, 'note' => PhpType::INTEGER->value];
     public const array _piiNotPersonal = ['id', 'value', 'note'];
 
     public ?int $note;
+}
+
+final class JournalStartupRankedEntity extends JournalStartupEditableEntity
+{
+    public const array _columns = [...parent::_columns, 'rank'];
+    public const array _types = [...parent::_types, 'rank' => PhpType::INTEGER->value];
+    public const array _piiNotPersonal = [...parent::_piiNotPersonal, 'rank'];
+
+    public int $rank;
 }
 
 final class JournalStartupAutoIncrementEntity extends Entity
@@ -2005,7 +2234,7 @@ final class JournalStartupAutoIncrementEntity extends Entity
     public ?int $note;
 }
 
-final class JournalStartupCompositeEntity extends Entity
+class JournalStartupCompositeEntity extends Entity
 {
     public const string _table = JournalStartupEntity::_table;
     public const bool _journaled = true;
@@ -2018,6 +2247,15 @@ final class JournalStartupCompositeEntity extends Entity
     public int $id;
     public int $part;
     public int $value;
+}
+
+final class JournalStartupEditableCompositeEntity extends JournalStartupCompositeEntity
+{
+    public const array _columns = [...parent::_columns, 'note'];
+    public const array _types = [...parent::_types, 'note' => PhpType::INTEGER->value];
+    public const array _piiNotPersonal = [...parent::_piiNotPersonal, 'note'];
+
+    public ?int $note;
 }
 
 final class JournalStartupOldEntity extends JournalStartupEntity
@@ -2043,6 +2281,32 @@ final class JournalStartupObject extends Object_
 {
     public const string ENTITY_CLASS = JournalStartupEntity::class;
     public const string OBJECT_COLLECTION_CLASS = JournalStartupObjects::class;
+}
+
+/** @extends Object_<JournalStartupRankedEntity> */
+final class JournalStartupRankedObject extends Object_
+{
+    public const string ENTITY_CLASS = JournalStartupRankedEntity::class;
+    public const string OBJECT_COLLECTION_CLASS = JournalStartupObjects::class;
+
+    /** @param int $rank Rank to save through the targeted write boundary */
+    public function writeRank(int $rank): void
+    {
+        AccountMergeRowWrite::raw($this, function (?AccountMergeFenceSnapshot $fence) use ($rank): void {
+            $before = $this->entitySync->toArray();
+            DbWriteGuard::guardItemWrite(static::getCollectionKey(), $this->getIdString(), $this->touchedSetKeys(...), TruthSourceOperation::Update);
+
+            $table = $this->entity::getSqlTableName();
+            $index = $this->entity::getDatabase()->connectionIndex;
+            Database::sql("UPDATE {$table} SET `rank` = ? WHERE `id` = ?", [$rank, $this->entity->id], index: $index);
+            if (Database::affectedRows($index) !== 1) {
+                return;
+            }
+
+            $this->entity->rank = $rank;
+            $this->completeRawWrite($before, $fence);
+        });
+    }
 }
 
 /** @extends Objects<JournalStartupObject> */

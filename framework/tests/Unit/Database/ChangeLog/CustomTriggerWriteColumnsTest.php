@@ -93,6 +93,56 @@ final class CustomTriggerWriteColumnsTest extends TestCase
         self::assertSame([], $columns->forTable(Database::getDatabase('remote'), 'invoice'));
     }
 
+    public function testProjectsBeforeWritesBySubjectTableAndEvent(): void
+    {
+        $primary = Database::getDatabase(DatabaseNames::PRIMARY);
+        Database::configure(index: 2, user: 'alias_user', database: $primary->getDatabaseName());
+        Database::registerDatabase('primary_alias', schemaIndex: 2, connectionIndex: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        Database::configure(index: 3, database: 'secondary_fixture');
+        Database::registerDatabase('secondary', schemaIndex: 3, connectionIndex: DatabaseConnectionDefaults::PRIMARY_INDEX);
+
+        $columns = new CustomTriggerWriteColumns([
+            self::customFile(
+                'invoice_insert_totals',
+                new CustomTriggerHeader(['invoice' => ['total'], 'invoice_line' => ['invoice_total']], [], []),
+                table: 'invoice',
+                timing: 'BEFORE',
+            ),
+            self::customFile(
+                'invoice_update_tax',
+                new CustomTriggerHeader(['invoice' => ['tax']], [], []),
+                table: 'invoice',
+                timing: 'BEFORE',
+                event: 'UPDATE',
+            ),
+            self::customFile('invoice_line_status', new CustomTriggerHeader(['invoice' => ['line_status']], [], []), event: 'UPDATE'),
+            self::customFile(
+                'invoice_line_archive',
+                new CustomTriggerHeader(['invoice' => ['archived_lines']], [], []),
+                timing: 'BEFORE',
+                event: 'DELETE',
+            ),
+            new JournalTriggerFile('hilos_cl_invoice_after_insert', 'BEGIN END', 0, false),
+            self::customFile('retired_totals', new CustomTriggerHeader([], [], []), tombstone: true),
+        ]);
+
+        self::assertSame(['total' => true], $columns->forBeforeEvent($primary, 'invoice', 'INSERT'));
+        self::assertSame(['tax' => true], $columns->forBeforeEvent($primary, 'invoice', 'UPDATE'));
+        self::assertSame([], $columns->forBeforeEvent($primary, 'invoice', 'DELETE'));
+        self::assertSame([], $columns->forBeforeEvent($primary, 'invoice_line', 'INSERT'));
+        self::assertSame([], $columns->forBeforeEvent($primary, 'invoice_line', 'UPDATE'));
+        self::assertSame([], $columns->forBeforeEvent($primary, 'invoice_line', 'DELETE'));
+        self::assertSame([], $columns->forBeforeEvent($primary, 'Invoice', 'INSERT'));
+        self::assertSame(['total' => true], $columns->forBeforeEvent(Database::getDatabase('primary_alias'), 'invoice', 'INSERT'));
+        self::assertSame([], $columns->forBeforeEvent(Database::getDatabase('secondary'), 'invoice', 'INSERT'));
+
+        self::assertSame(
+            ['total' => true, 'tax' => true, 'line_status' => true, 'archived_lines' => true],
+            $columns->forTable($primary, 'invoice'),
+        );
+        self::assertSame(['invoice_total' => true], $columns->forTable($primary, 'invoice_line'));
+    }
+
     public function testSnapshotsCaptureTheirOwnFileSetAndPrimarySchema(): void
     {
         $firstFile = self::customFile('invoice_total', new CustomTriggerHeader(['invoice' => ['total']], [], []));
@@ -158,16 +208,22 @@ final class CustomTriggerWriteColumnsTest extends TestCase
         CustomTriggerWriteColumnSource::forWrite(Database::getDatabase(DatabaseNames::PRIMARY));
     }
 
-    private static function customFile(string $name, CustomTriggerHeader $header, bool $tombstone = false): CustomTriggerFile
-    {
+    private static function customFile(
+        string $name,
+        CustomTriggerHeader $header,
+        bool $tombstone = false,
+        string $table = 'invoice_line',
+        string $timing = 'AFTER',
+        string $event = 'INSERT',
+    ): CustomTriggerFile {
         return new CustomTriggerFile(
             $name,
             0,
             $tombstone,
             'fixture statement',
-            $tombstone ? null : 'invoice_line',
-            $tombstone ? null : 'AFTER',
-            $tombstone ? null : 'INSERT',
+            $tombstone ? null : $table,
+            $tombstone ? null : $timing,
+            $tombstone ? null : $event,
             $header,
         );
     }
