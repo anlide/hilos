@@ -8,19 +8,37 @@ use Hilos\Core\Agent\DTO\AgentsGoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\SolarSystemModel\Constants\AgentType;
+use Demo\SolarSystemModel\Database\Pages\PageCatalog;
 use Demo\SolarSystemModel\Hilos;
+use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\SolarSystemModel\Pages\MainPage;
 use Demo\SolarSystemModel\Runtime\View\Context\SolarSystemModelRtContext;
+use Demo\SolarSystemModel\Tables\SolarSystemModelTableContext;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentRegistry;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
+use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\CLI\CliManager;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Page\AbstractPage;
+use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Table\Definition\TableDefinition;
 use Hilos\Database\Migration\FrameworkMigrationStartupGuard;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogResolver;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Notification\Delivery\DTO\NotificationDeliveryRetrySignalData;
 use Hilos\Users\DTO\UserPushReleaseDoneSignalData;
@@ -73,6 +91,64 @@ final class SolarSystemModelTopologyRegistryTest extends TestCase
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
     {
         self::assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
+    }
+
+    public function testIntegrationsPagesUseTheIndexAndOnlyServiceKeysBindsATable(): void
+    {
+        $catalog = PageCatalogResolver::catalogOf(PageCatalog::class);
+        $routes = Hilos::getPageRoutes();
+        foreach ([
+            HilosPageConstants::HILOS_INTEGRATIONS => [
+                IntegrationsPage::class,
+                HilosPageConstants::HILOS_DASHBOARD,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
+            ],
+            HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => [
+                IntegrationsSecretsPage::class,
+                HilosPageConstants::HILOS_INTEGRATIONS,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
+            ],
+        ] as $key => [$page, $parent, $signal]) {
+            self::assertSame($parent, $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT]);
+            self::assertSame($page, Hilos::PAGES[$key]);
+            self::assertSame(AgentType::HILOS_INDEX, $routes[$key]);
+            self::assertSame(PageAccessLevel::ADMIN, $page::ACCESS_LEVEL);
+            self::assertSame([BrowserConfigKey::SIGNAL => $signal], $page::BROWSER);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[SolarSystemModelTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame(
+            [SolarSystemModelTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+    }
+
+    public function testIntegrationsUsesDaemonDataAgentsWithoutDaemonPages(): void
+    {
+        $node = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_NODE];
+        self::assertSame(DaemonNodeAgent::class, AgentRegistry::workerClass($node));
+        self::assertSame(DaemonNodeAgentDaemon::class, AgentRegistry::daemonClass($node));
+        self::assertSame(AgentScope::NODE, AgentRegistry::scope($node));
+        self::assertArrayNotHasKey(AgentRegistryKey::PLACEMENT, $node);
+        self::assertFalse(AgentRegistry::requiresIndex($node));
+
+        $collector = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_COLLECTOR];
+        self::assertSame(DaemonCollectorAgent::class, AgentRegistry::workerClass($collector));
+        self::assertSame(DaemonCollectorAgentDaemon::class, AgentRegistry::daemonClass($collector));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($collector));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($collector));
+        self::assertFalse(AgentRegistry::requiresIndex($collector));
+
+        self::assertFalse(Hilos::hasFeature(HilosFeature::DAEMON));
+        self::assertSame([], array_filter(
+            array_keys(Hilos::PAGES),
+            static fn (string $page): bool => $page === HilosPageConstants::HILOS_DAEMON
+                || str_starts_with($page, HilosPageConstants::HILOS_DAEMON . '_'),
+        ));
     }
 
     /** Every group key names a concrete group with that same declared identity. */

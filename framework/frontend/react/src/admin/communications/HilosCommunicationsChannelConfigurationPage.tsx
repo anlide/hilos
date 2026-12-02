@@ -1,8 +1,9 @@
-// Configuration owns the channel fields, their focused edit session and reset.
+// Configuration shows all channel fields and owns non-secret edit and reset.
 import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
+  hilosRoutedPages,
   computedSignal,
   type Hideable,
 } from '@hilos/core/base'
@@ -25,6 +26,7 @@ import { HilosAdminPage } from '../../HilosAdminPage.js'
 import { HilosEditNotice } from '../../HilosEditNotice.js'
 import { HilosHiddenMark } from '../../HilosHiddenMark.js'
 import { HilosHideable } from '../../HilosHideable.js'
+import { HilosLink } from '../../HilosLink.js'
 import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { HilosRouterContext } from '../../hilosRouterContext.js'
@@ -93,6 +95,12 @@ function ChannelConfiguration({
   context,
 }: HilosCommunicationsChannelConfigurationPageProps) {
   const router = useContext(HilosRouterContext)!
+  const routedPages = useSignal(hilosRoutedPages)
+  const integrationsSecretsPath = routedPages.has(
+    HilosPages.INTEGRATIONS_SECRETS,
+  )
+    ? router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+    : undefined
   const { headProps } = useHilosCommunicationsChannelHead(context)
 
   // The route channel, as a core signal the fields table follows: navigating to
@@ -244,9 +252,14 @@ function ChannelConfiguration({
           ),
           value: (row) =>
             row.secret ? (
-              <span className="text-body-secondary fst-italic">
-                {row.valueSource === 'env' ? 'Set in env' : 'Not set'}
-              </span>
+              <>
+                <span className="text-body-secondary fst-italic">
+                  {row.valueSource === 'env' ? 'Set in env' : 'Not set'}
+                </span>{' '}
+                <span className="small text-body-secondary">
+                  · kept in Integrations
+                </span>
+              </>
             ) : (
               <HilosHideable value={row.value}>
                 {(value) => <span>{hilosChannelDisplayValue(value)}</span>}
@@ -258,7 +271,21 @@ function ChannelConfiguration({
             </span>
           ),
           [HILOS_TABLE_ACTIONS_KEY]: (row) =>
-            row.editable ? (
+            row.secret ? (
+              integrationsSecretsPath ? (
+                <HilosLink
+                  to={integrationsSecretsPath}
+                  className="btn btn-sm btn-outline-secondary text-nowrap"
+                  data-id={`hilos-channel-field-integrations-${row.field}`}
+                >
+                  <i
+                    className="bi bi-box-arrow-up-right me-1"
+                    aria-hidden="true"
+                  />
+                  Integrations
+                </HilosLink>
+              ) : null
+            ) : row.editable ? (
               <>
                 <button
                   type="button"

@@ -77,6 +77,12 @@
       "import": "./dist/admin/i18n.js",
       "default": "./dist/admin/i18n.js"
     },
+    "./admin/integrations": {
+      "development": "./src/admin/integrations/index.ts",
+      "types": "./dist/admin/integrations/index.d.ts",
+      "import": "./dist/admin/integrations.js",
+      "default": "./dist/admin/integrations.js"
+    },
     "./admin/legal": {
       "development": "./src/admin/legal/index.ts",
       "types": "./dist/admin/legal/index.d.ts",

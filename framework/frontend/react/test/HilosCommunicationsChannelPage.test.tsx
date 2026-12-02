@@ -35,7 +35,7 @@ describe('channel Overview', () => {
     expect(h.viewport).not.toHaveBeenCalled()
     expect(channelEl('channel-summary-fields')?.textContent).toContain('6')
     expect(channelEl('channel-summary-fields')?.textContent).toContain(
-      '1 secret, set in env only',
+      '1 secret, kept in Integrations',
     )
     expect(channelEl('channel-summary-overridden')?.textContent).toContain('2')
     act(() =>

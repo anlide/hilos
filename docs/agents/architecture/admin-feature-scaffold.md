@@ -880,9 +880,12 @@ project. To declare project service keys, define a
 catalog provider that extends the framework's entries with
 `array_replace(ServiceKeyCatalogStub::getCatalog(), [...])` and set
 `SERVICE_KEY_CATALOG` on the project's Hilos facade.
-Mount `HilosIntegrationsPage` from `@hilos/vue/admin/integrations` through a
-thin wrapper with `:context="{ scopes }"` under `HilosPages.INTEGRATIONS`,
-outside the context-free default admin view map.
+In Vue, mount `HilosIntegrationsPage` from `@hilos/vue/admin/integrations`
+through a thin wrapper with `:context="{ scopes }"` under
+`HilosPages.INTEGRATIONS`, outside the context-free default admin view map.
+In React, mount the same page from `@hilos/react/admin/integrations` through a
+thin wrapper that passes the project's overview context as `context` under
+`HilosPages.INTEGRATIONS`, also outside the context-free default admin view map.
 
 For the Service keys tab, register a thin
 `IntegrationsSecretsPage extends Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage`
@@ -890,13 +893,23 @@ in `Hilos::PAGES` with the project's index agent as `SUBSCRIPTION_AGENT_TYPE`.
 Declare `hilosIntegrationsServiceKeys` in the project's `TableContext`, map it
 to `Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable::class` in
 `Hilos::TABLES`, and bind it with `[]` under `IntegrationsSecretsPage::PAGE`
-in `Hilos::PAGE_TABLES`. Mount `HilosIntegrationsSecretsPage` from
+in `Hilos::PAGE_TABLES`. In Vue, mount `HilosIntegrationsSecretsPage` from
 `@hilos/vue/admin/integrations` through a thin wrapper with
-`:context="{ scopes, connection, actions }"` under `HilosPages.INTEGRATIONS_SECRETS`.
+`:context="{ scopes, connection, actions }"` under
+`HilosPages.INTEGRATIONS_SECRETS`. In React, mount the same page from
+`@hilos/react/admin/integrations` through a thin wrapper that passes the
+project's Service keys context as `context` under
+`HilosPages.INTEGRATIONS_SECRETS`.
 
 `binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server` register both
-pages in Vue. React mounts the section (not in the code yet — HIL-2448).
+pages in Vue. React mounts the section in `tasks`, `solar-system-model`,
+`ecommerce-shop` and `file-gallery-manager`.
 Angular mounts the section (not in the code yet — HIL-2449).
+Solar System Model keeps the `DaemonNodeAgent`/`DaemonNodeAgentDaemon` and
+`DaemonCollectorAgent`/`DaemonCollectorAgentDaemon` pairs as data sources for
+Integrations' node environment facts. They do not activate the Daemon pages.
+The node agent has `NODE` scope. The collector has `CLUSTER` scope,
+`POLICY` placement and no index.
 For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)

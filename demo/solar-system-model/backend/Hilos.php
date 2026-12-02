@@ -41,6 +41,8 @@ use Demo\SolarSystemModel\Pages\Hilos\Analytics\BrowserSessionsPage;
 use Demo\SolarSystemModel\Pages\Hilos\Analytics\PeoplePage;
 use Demo\SolarSystemModel\Pages\Hilos\Analytics\PersonPage;
 use Demo\SolarSystemModel\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\SolarSystemModel\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\SolarSystemModel\Pages\Hilos\DashboardPage;
 use Demo\SolarSystemModel\Pages\Hilos\LicenseDependenciesPage;
 use Demo\SolarSystemModel\Pages\Hilos\LicensePage;
@@ -65,6 +67,10 @@ use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsWriterAgent;
@@ -100,6 +106,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
@@ -138,6 +145,8 @@ class Hilos extends HilosFacade
         PeoplePage::PAGE => PeoplePage::class,
         PersonPage::PAGE => PersonPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         UsersPage::PAGE => UsersPage::class,
         UserPage::PAGE => UserPage::class,
         ProfilePage::PAGE => ProfilePage::class,
@@ -158,6 +167,16 @@ class Hilos extends HilosFacade
         DemoHilosAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosAgentDaemon::class,
+        ],
+        DaemonNodeAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonNodeAgent::class,
+            AgentRegistryKey::DAEMON => DaemonNodeAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        DaemonCollectorAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
+            AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         DemoHilosAnalyticsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAnalyticsAgent::class,
@@ -257,6 +276,7 @@ class Hilos extends HilosFacade
         SolarSystemModelTableContext::hilosAnalyticsBrowserSessionList => HilosAnalyticsBrowserSessionListTable::class,
         SolarSystemModelTableContext::hilosAnalyticsPeople => HilosAnalyticsPeopleTable::class,
         SolarSystemModelTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        SolarSystemModelTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
     ];
 
     public const array BROWSER_TABLES = [
@@ -307,6 +327,9 @@ class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             SolarSystemModelTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            SolarSystemModelTableContext::hilosIntegrationsServiceKeys => [],
         ],
         UsersPage::PAGE => [
             SolarSystemModelTableContext::hilosUsers => [],

@@ -77,6 +77,14 @@ const pages: Record<string, PageView<ComponentType>> = {
   // the pages it implements itself; the rest render the framework default, never
   // recopied per project (page-module-structure.md).
   ...hilosAdminViews(),
+  [HilosPages.INTEGRATIONS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/Integrations.js').then((m) => m.default),
+  ),
+  [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/IntegrationsSecrets.js').then(
+      (m) => m.default,
+    ),
+  ),
   // The shop's own admin pages, in their own dashboard group (views/AdminWarehouses,
   // views/AdminCategories, views/AdminProducts, views/AdminProduct,
   // views/AdminVouchers).

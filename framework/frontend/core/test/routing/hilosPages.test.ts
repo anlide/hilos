@@ -618,7 +618,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(router.match(path)).toEqual({ page, params: {}, admin: true })
     expect(router.match(`${path}/extra`).page).toBeNull()
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('react').has(page)).toBe(false)
     expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
   })
 
@@ -641,7 +641,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(router.match(path)).toEqual({ page, params: {}, admin: true })
     expect(router.match(`${path}/extra`).page).toBeNull()
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('react').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('react').has(page)).toBe(false)
     expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
   })
 

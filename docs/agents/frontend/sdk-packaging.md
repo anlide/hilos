@@ -83,7 +83,7 @@ entry declarations define the supported owners and preserve shared identities.
 |---|---|
 | `@hilos/core` | `/base`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/moderation`, `/admin/security`, `/admin/settings`, `/admin/status`, `/admin/users` |
 | `@hilos/vue` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
-| `@hilos/react` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
+| `@hilos/react` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
 | `@hilos/angular` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
 
 Core has no `/admin-views` or view-only billing, dashboard, MCP skills, roles or
@@ -116,7 +116,7 @@ for the SDK library build; the consuming application bundles those dependencies.
 CSS imports are injected into the library output automatically.
 
 Core has 19 public exports: 18 runtime entries and the build-only entry above.
-Vue has 24 runtime entries. React has 23 runtime entries. Angular's source wrapper has no
+Vue has 24 runtime entries. React has 24 runtime entries. Angular's source wrapper has no
 `exports` or root `main`/`module`/`types` metadata; its local `base/`,
 `admin-views/`, `status/` and `admin/<section>/package.json` forwarders point
 to the corresponding dist FESM and declaration.

@@ -59,6 +59,14 @@ const pages: Record<string, PageView<ComponentType>> = {
   // the pages it implements itself; the rest render the framework default, never
   // recopied per project (page-module-structure.md).
   ...hilosAdminViews(),
+  [HilosPages.INTEGRATIONS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/Integrations.js').then((m) => m.default),
+  ),
+  [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/IntegrationsSecrets.js').then(
+      (m) => m.default,
+    ),
+  ),
   // The framework Change Log section: the framework owns the feed, the tables
   // viewport, the history and the receipt reader; the project binds its
   // connection, page scope and action lifecycle (views/Hilos/ChangeLog).

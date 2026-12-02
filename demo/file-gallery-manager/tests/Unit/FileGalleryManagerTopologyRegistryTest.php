@@ -7,6 +7,7 @@ namespace Demo\FileGalleryManager\Tests\Unit;
 use Hilos\Users\DTO\UserIdentityAddDoneSignalData;
 use Hilos\Users\DTO\UserIdentityAddSignalData;
 use Demo\FileGalleryManager\Constants\AgentType;
+use Demo\FileGalleryManager\Database\Pages\PageCatalog;
 use Demo\FileGalleryManager\Hilos;
 use Demo\FileGalleryManager\Pages\Hilos\AboutPage;
 use Demo\FileGalleryManager\Pages\Hilos\Analytics\BrowserSessionPage;
@@ -28,6 +29,8 @@ use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelFram
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonAgentsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonCronPage;
 use Demo\FileGalleryManager\Pages\Hilos\Daemon\DaemonEnvMismatchPage;
@@ -74,11 +77,16 @@ use Demo\FileGalleryManager\Runtime\View\Context\FileGalleryManagerRtContext;
 use Demo\FileGalleryManager\Tables\FileGalleryManagerTableContext;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogResolver;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Group\AbstractGroup;
+use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Table\Definition\TableDefinition;
 use Hilos\Database\Context\HilosDbContext;
@@ -132,6 +140,40 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
     {
         self::assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
+    }
+
+    public function testIntegrationsPagesUseTheIndexAndOnlyServiceKeysBindsATable(): void
+    {
+        $catalog = PageCatalogResolver::catalogOf(PageCatalog::class);
+        $routes = Hilos::getPageRoutes();
+        foreach ([
+            HilosPageConstants::HILOS_INTEGRATIONS => [
+                IntegrationsPage::class,
+                HilosPageConstants::HILOS_DASHBOARD,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
+            ],
+            HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => [
+                IntegrationsSecretsPage::class,
+                HilosPageConstants::HILOS_INTEGRATIONS,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
+            ],
+        ] as $key => [$page, $parent, $signal]) {
+            self::assertSame($parent, $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT]);
+            self::assertSame($page, Hilos::PAGES[$key]);
+            self::assertSame(AgentType::HILOS_INDEX, $routes[$key]);
+            self::assertSame(PageAccessLevel::ADMIN, $page::ACCESS_LEVEL);
+            self::assertSame([BrowserConfigKey::SIGNAL => $signal], $page::BROWSER);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[FileGalleryManagerTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame(
+            [FileGalleryManagerTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
     }
 
     /** Every group key names a concrete group with that same declared identity. */
@@ -251,6 +293,8 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
                 CommunicationsChannelConfigurationPage::class,
                 CommunicationsChannelFramePage::class,
                 CommunicationsDeliveriesPage::class,
+                IntegrationsPage::class,
+                IntegrationsSecretsPage::class,
                 AboutPage::class,
                 TermsPage::class,
                 PrivacyPage::class,
@@ -360,6 +404,7 @@ final class FileGalleryManagerTopologyRegistryTest extends TestCase
             CommunicationsPage::PAGE => [FileGalleryManagerTableContext::hilosCommunicationsChannels => []],
             CommunicationsChannelConfigurationPage::PAGE => [FileGalleryManagerTableContext::hilosCommunicationsChannelFields => []],
             CommunicationsDeliveriesPage::PAGE => [FileGalleryManagerTableContext::hilosNotificationDeliveries => []],
+            IntegrationsSecretsPage::PAGE => [FileGalleryManagerTableContext::hilosIntegrationsServiceKeys => []],
             UserPage::PAGE => [HilosUserDetailBrowserTable::TABLE => HilosUserDetailBrowserTable::BINDING],
         ];
         self::assertSame(self::byPage($tables), self::byPage(Hilos::PAGE_TABLES));

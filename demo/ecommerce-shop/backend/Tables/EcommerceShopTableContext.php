@@ -30,6 +30,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
 use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
@@ -82,6 +83,7 @@ use Hilos\Tables\Status\HilosStatusHistoryTable;
  * @property-read HilosCommunicationsChannelsTable $hilosCommunicationsChannels
  * @property-read HilosCommunicationsChannelFieldsTable $hilosCommunicationsChannelFields
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries
+ * @property-read HilosIntegrationsServiceKeysTable $hilosIntegrationsServiceKeys
  * @property-read HilosUsersTable $hilosUsers
  * @property-read WarehousesTable $warehouses
  * @property-read VouchersTable $vouchers
@@ -130,6 +132,7 @@ final class EcommerceShopTableContext extends TableContext
     public const string hilosCommunicationsChannels = HilosCommunicationsChannelsTable::TABLE;
     public const string hilosCommunicationsChannelFields = HilosCommunicationsChannelFieldsTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosIntegrationsServiceKeys = HilosIntegrationsServiceKeysTable::TABLE;
     public const string hilosUsers = 'hilosUsers';
     public const string warehouses = 'warehouses';
     public const string vouchers = 'vouchers';

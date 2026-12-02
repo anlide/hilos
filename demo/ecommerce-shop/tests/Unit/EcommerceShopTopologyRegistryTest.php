@@ -157,6 +157,8 @@ use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelFramePage
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\EcommerceShop\Pages\Hilos\Daemon\DaemonAgentsPage;
 use Demo\EcommerceShop\Pages\Hilos\Daemon\DaemonCronPage;
 use Demo\EcommerceShop\Pages\Hilos\Daemon\DaemonEnvMismatchPage;
@@ -357,6 +359,7 @@ use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Mail\Frame\MailLetterFrameSettings;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
@@ -1043,6 +1046,8 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
             CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
             CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+            IntegrationsPage::PAGE => IntegrationsPage::class,
+            IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
             ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
             ProfilePage::PAGE => ProfilePage::class,
             ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -1204,6 +1209,40 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
     {
         $this->assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
+    }
+
+    public function testIntegrationsPagesUseTheIndexAndOnlyServiceKeysBindsATable(): void
+    {
+        $catalog = PageCatalogResolver::catalogOf(PageCatalog::class);
+        $routes = Hilos::getPageRoutes();
+        foreach ([
+            HilosPageConstants::HILOS_INTEGRATIONS => [
+                IntegrationsPage::class,
+                HilosPageConstants::HILOS_DASHBOARD,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
+            ],
+            HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => [
+                IntegrationsSecretsPage::class,
+                HilosPageConstants::HILOS_INTEGRATIONS,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
+            ],
+        ] as $key => [$page, $parent, $signal]) {
+            self::assertSame($parent, $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT]);
+            self::assertSame($page, Hilos::PAGES[$key]);
+            self::assertSame(AgentType::HILOS_INDEX, $routes[$key]);
+            self::assertSame(PageAccessLevel::ADMIN, $page::ACCESS_LEVEL);
+            self::assertSame([BrowserConfigKey::SIGNAL => $signal], $page::BROWSER);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[EcommerceShopTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame(
+            [EcommerceShopTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
     }
 
     /**

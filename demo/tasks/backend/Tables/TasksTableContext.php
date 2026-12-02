@@ -15,6 +15,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Legal\HilosLegalDocumentsTable;
 use Hilos\Tables\Legal\HilosLegalDocumentSetTable;
 use Hilos\Tables\Legal\HilosLegalDocumentDeviationsTable;
@@ -98,6 +99,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
  * @property-read HilosCommunicationsChannelsTable $hilosCommunicationsChannels
  * @property-read HilosCommunicationsChannelFieldsTable $hilosCommunicationsChannelFields
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries
+ * @property-read HilosIntegrationsServiceKeysTable $hilosIntegrationsServiceKeys
  * @property-read HilosUsersTable $hilosUsers
  * @property-read HilosStatusWorksTable $hilosStatusWorks Scheduled maintenance viewport
  * @property-read HilosStatusHistoryTable $hilosStatusHistory Completed incident and maintenance viewport
@@ -162,6 +164,7 @@ final class TasksTableContext extends TableContext
     public const string hilosCommunicationsChannels = HilosCommunicationsChannelsTable::TABLE;
     public const string hilosCommunicationsChannelFields = HilosCommunicationsChannelFieldsTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosIntegrationsServiceKeys = HilosIntegrationsServiceKeysTable::TABLE;
     public const string hilosUsers = 'hilosUsers';
     public const string settings = HilosSettingsTable::TABLE;
     public const string hilosAppearanceSettings = HilosAppearanceSettingsTable::TABLE;

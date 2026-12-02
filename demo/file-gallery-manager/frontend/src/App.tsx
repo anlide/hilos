@@ -59,6 +59,14 @@ const pages: Record<string, PageView<ComponentType>> = {
   // the pages it implements itself; the rest render the framework default, never
   // recopied per project (page-module-structure.md).
   ...hilosAdminViews(),
+  [HilosPages.INTEGRATIONS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/Integrations.js').then((m) => m.default),
+  ),
+  [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+    import('./views/Hilos/Integrations/IntegrationsSecrets.js').then(
+      (m) => m.default,
+    ),
+  ),
   // The framework settings admin page, activated configure-only: the framework
   // owns the table and the add/update/delete lifecycle; the project binds only its
   // scope stores + action lifecycle (views/Hilos/Settings) and its catalog on the backend.

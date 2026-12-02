@@ -74,6 +74,8 @@ use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelFramePage
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\EcommerceShop\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\EcommerceShop\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogArchivePage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogDashboardPage;
 use Demo\EcommerceShop\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
@@ -205,6 +207,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
 use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
@@ -380,6 +383,8 @@ final class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -642,6 +647,7 @@ final class Hilos extends HilosFacade
         EcommerceShopTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         EcommerceShopTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         EcommerceShopTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        EcommerceShopTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         HilosStatusComponentsTable::TABLE => HilosStatusComponentsTable::class,
         HilosStatusSubscribersTable::TABLE => HilosStatusSubscribersTable::class,
         HilosStatusWorksTable::TABLE => HilosStatusWorksTable::class,
@@ -842,6 +848,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             EcommerceShopTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            EcommerceShopTableContext::hilosIntegrationsServiceKeys => [],
         ],
         StatusComponentsPage::PAGE => [HilosStatusComponentsTable::TABLE => []],
         StatusSubscribersPage::PAGE => [HilosStatusSubscribersTable::TABLE => []],

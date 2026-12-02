@@ -16,10 +16,11 @@
 // elsewhere on one line of room held in advance (HilosEditNotice). The ↺ resets
 // the address to env only through a confirm dialog built like the settings orphan
 // delete, holding the same row in focus. Bootstrap classes only (styling-rules.md).
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
+  hilosRoutedPages,
   resolveHilosPath,
 } from '@hilos/core/base'
 import {
@@ -46,6 +47,7 @@ import { HilosHideable } from '../../HilosHideable.js'
 import { HilosLink } from '../../HilosLink.js'
 import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
+import { HilosRouterContext } from '../../hilosRouterContext.js'
 import { LoadingButton } from '../../LoadingButton.js'
 import { useSignal } from '../../useSignal.js'
 import { useTrackedAction } from '../../useTrackedAction.js'
@@ -79,6 +81,19 @@ function providerPath(row: HilosOAuthProviderRow): string {
 export function HilosSecurityOauthPage({
   context,
 }: HilosSecurityOauthPageProps) {
+  const router = useContext(HilosRouterContext)
+  const routedPages = useSignal(hilosRoutedPages)
+  if (!router) {
+    throw new Error(
+      'HilosSecurityOauthPage requires a HilosRouterContext provider.',
+    )
+  }
+  const integrationsSecretsPath = routedPages.has(
+    HilosPages.INTEGRATIONS_SECRETS,
+  )
+    ? router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+    : undefined
+
   const providers = useMemo(
     () => createHilosOAuthProvidersTable(context),
     [context],
@@ -292,9 +307,22 @@ export function HilosSecurityOauthPage({
             </span>
           ),
           [HilosOAuthProviderRowKey.secretSet]: (row) => (
-            <span className="text-body-secondary fst-italic">
-              {row.secretSet ? 'Set' : 'Not set'}
-            </span>
+            <>
+              <span className="text-body-secondary fst-italic">
+                {row.secretSet ? 'Set' : 'Not set'}
+              </span>
+              {integrationsSecretsPath ? (
+                <div className="small">
+                  <HilosLink
+                    to={integrationsSecretsPath}
+                    className="text-decoration-none"
+                    data-id={`hilos-oauth-provider-integrations-${row.providerKey}`}
+                  >
+                    in Integrations
+                  </HilosLink>
+                </div>
+              ) : null}
+            </>
           ),
           [HILOS_TABLE_ACTIONS_KEY]: (row) => (
             <HilosLink

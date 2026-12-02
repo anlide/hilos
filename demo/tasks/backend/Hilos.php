@@ -80,6 +80,8 @@ use Demo\Tasks\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\Tasks\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Tasks\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Tasks\Pages\Hilos\DashboardPage;
 use Demo\Tasks\Pages\Hilos\AnalyticsPage;
 use Demo\Tasks\Pages\Hilos\Analytics\BrowserSessionPage;
@@ -211,6 +213,7 @@ use Hilos\Tables\Backup\HilosBackupHistoryTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
@@ -381,6 +384,8 @@ final class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         UsersPage::PAGE => UsersPage::class,
         UserPage::PAGE => UserPage::class,
         AboutPage::PAGE => AboutPage::class,
@@ -627,6 +632,7 @@ final class Hilos extends HilosFacade
         TasksTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         TasksTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         TasksTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        TasksTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         TasksTableContext::hilosSecurityOauthProviders => HilosSecurityOAuthProvidersTable::class,
         TasksTableContext::hilosSecurityOauthProviderFields => HilosSecurityOAuthProviderFieldsTable::class,
         TasksTableContext::hilosSecurityOauthRedirect => HilosSecurityOAuthRedirectTable::class,
@@ -817,6 +823,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             TasksTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            TasksTableContext::hilosIntegrationsServiceKeys => [],
         ],
         SecurityOAuthPage::PAGE => [
             TasksTableContext::hilosSecurityOauthRedirect => [],

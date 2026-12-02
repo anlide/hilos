@@ -74,7 +74,7 @@ export function HilosCommunicationsChannelPage({
                 </div>
                 <div className="small text-body-secondary">
                   {summary.secretFieldCount
-                    ? `${summary.secretFieldCount} secret, set in env only`
+                    ? `${summary.secretFieldCount} secret, kept in Integrations`
                     : 'no secrets'}
                 </div>
               </div>

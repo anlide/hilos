@@ -53,6 +53,8 @@ use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelFram
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\FileGalleryManager\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\FileGalleryManager\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\FileGalleryManager\Pages\Hilos\DashboardPage;
 use Demo\FileGalleryManager\Pages\Hilos\AnalyticsPage;
 use Demo\FileGalleryManager\Pages\Hilos\Analytics\BrowserSessionPage;
@@ -160,6 +162,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\I18n\HilosI18nCountriesTable;
 use Hilos\Tables\I18n\HilosI18nCountryNamesTable;
 use Hilos\Tables\I18n\HilosI18nLanguageLocalesTable;
@@ -264,6 +267,8 @@ class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -427,6 +432,7 @@ class Hilos extends HilosFacade
         FileGalleryManagerTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         FileGalleryManagerTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         FileGalleryManagerTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        FileGalleryManagerTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         FileGalleryManagerTableContext::hilosAnalyticsActions => HilosAnalyticsActionsTable::class,
         FileGalleryManagerTableContext::hilosAnalyticsBrowserSessions => HilosAnalyticsBrowserSessionsTable::class,
         FileGalleryManagerTableContext::hilosAnalyticsBrowserSessionList => HilosAnalyticsBrowserSessionListTable::class,
@@ -589,6 +595,9 @@ class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             FileGalleryManagerTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            FileGalleryManagerTableContext::hilosIntegrationsServiceKeys => [],
         ],
     ];
 

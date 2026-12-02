@@ -16,6 +16,7 @@ const entry = {
   'admin/daemon': './src/admin/daemon/index.ts',
   'admin/dashboard': './src/admin/dashboard/index.ts',
   'admin/i18n': './src/admin/i18n/index.ts',
+  'admin/integrations': './src/admin/integrations/index.ts',
   'admin/legal': './src/admin/legal/index.ts',
   'admin/logs': './src/admin/logs/index.ts',
   'admin/maintenance': './src/admin/maintenance/index.ts',

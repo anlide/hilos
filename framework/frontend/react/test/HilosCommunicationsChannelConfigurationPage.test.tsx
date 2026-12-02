@@ -13,7 +13,9 @@ import {
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
+  createAppPageRouter,
   createSignal,
+  resolveHilosPath,
 } from '@hilos/core/base'
 import type { HilosCommunicationsContext } from '@hilos/core/admin/communications'
 import type {
@@ -29,11 +31,17 @@ import {
   communicationsHarness,
   channelSummary,
 } from './hilosCommunicationsHarness.js'
+import { renderServiceKeysNeighbor } from './hilosServiceKeysNeighbor.js'
 
 const TABLE = 'hilosCommunicationsChannelFields'
 const ROW_KEY = 'notifications.channel.sms.from'
+const configurationPath = resolveHilosPath(
+  HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
+  { channelId: 'sms' },
+)
 
 function router(): HilosRouter {
+  const paths = createAppPageRouter({})
   return {
     currentRoute: createSignal<PageRouteMatch>({
       page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
@@ -46,7 +54,7 @@ function router(): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: () => undefined,
+    resolvePath: (page, params) => paths.path(page, params),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
@@ -321,6 +329,57 @@ function openModal(context: HilosCommunicationsContext): void {
     ) as Element,
   )
 }
+
+describe('HilosCommunicationsChannelConfigurationPage secret link', () => {
+  afterEach(cleanup)
+
+  it.each([true, false])(
+    'keeps secret writes closed and links only to a mounted Service keys view (%s)',
+    (serviceKeysMounted) => {
+      const secret: FieldSlot = {
+        ...fromField('never-render-this', 'env'),
+        field: 'api_key',
+        label: 'API key',
+        secret: true,
+        editable: false,
+      }
+      const { context, sent } = seededContext([secret])
+      const { container, router } = renderServiceKeysNeighbor(
+        configurationPath,
+        () => <HilosCommunicationsChannelConfigurationPage context={context} />,
+        serviceKeysMounted,
+      )
+      const links = container.querySelectorAll<HTMLAnchorElement>(
+        '[data-id="hilos-channel-field-integrations-api_key"]',
+      )
+
+      expect(router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+        '/hilos/integrations/secrets',
+      )
+      expect(container.textContent).toContain('Set in env')
+      expect(container.textContent).toContain('· kept in Integrations')
+      expect(container.textContent).not.toContain('never-render-this')
+      expect(links).toHaveLength(serviceKeysMounted ? 2 : 0)
+      expect(
+        container.querySelector('[data-id="hilos-channel-field-edit-api_key"]'),
+      ).toBeNull()
+      expect(
+        container.querySelector(
+          '[data-id="hilos-channel-field-reset-api_key"]',
+        ),
+      ).toBeNull()
+
+      if (serviceKeysMounted) {
+        const link = links[0]!
+        expect(link.getAttribute('href')).toBe('/hilos/integrations/secrets')
+        expect(link.textContent?.trim()).toBe('Integrations')
+        fireEvent.click(link)
+        expect(router.currentPath.get()).toBe('/hilos/integrations/secrets')
+      }
+      expect(sent).toEqual([])
+    },
+  )
+})
 
 describe('HilosCommunicationsChannelConfigurationPage edit modal', () => {
   afterEach(() => {

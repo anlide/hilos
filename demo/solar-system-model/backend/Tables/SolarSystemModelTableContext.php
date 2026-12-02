@@ -12,6 +12,7 @@ use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionListTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsPeopleTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Legal\HilosPrivacyHistoryTable;
 use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
@@ -28,6 +29,7 @@ use Hilos\Tables\Settings\HilosSettingsTable;
  * @property-read HilosAnalyticsBrowserSessionListTable $hilosAnalyticsBrowserSessionList Registered table
  * @property-read HilosAnalyticsPeopleTable $hilosAnalyticsPeople Registered table
  * @property-read HilosNotificationDeliveriesTable $hilosNotificationDeliveries Registered table
+ * @property-read HilosIntegrationsServiceKeysTable $hilosIntegrationsServiceKeys Registered table
  */
 final class SolarSystemModelTableContext extends TableContext
 {
@@ -40,6 +42,7 @@ final class SolarSystemModelTableContext extends TableContext
     public const string hilosAnalyticsBrowserSessionList = HilosAnalyticsBrowserSessionListTable::TABLE;
     public const string hilosAnalyticsPeople = HilosAnalyticsPeopleTable::TABLE;
     public const string hilosNotificationDeliveries = HilosNotificationDeliveriesTable::TABLE;
+    public const string hilosIntegrationsServiceKeys = HilosIntegrationsServiceKeysTable::TABLE;
 
     /** Registers table definitions declared by the Solar System Model facade. */
     public function configure(): void

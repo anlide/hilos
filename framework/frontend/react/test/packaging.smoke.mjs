@@ -80,7 +80,7 @@ assert.ok(
   ),
 )
 
-assert.equal(Object.keys(manifest.exports).length, 23)
+assert.equal(Object.keys(manifest.exports).length, 24)
 for (const name of ['@hilos/react', '@hilos/core']) {
   assert.throws(
     () => import.meta.resolve(name),
@@ -93,6 +93,28 @@ const typeFixture = join(packageDir, 'test/__packaging_types__.ts')
 const typeSource = `
   import { HilosProfileHead, type HilosProfileHeadProps } from '@hilos/react/base'
   import type { HilosProfileHeadStore, HilosProfilePageContext } from '@hilos/core/base'
+  import {
+    HilosIntegrationsPage,
+    HilosIntegrationsSecretsPage,
+    type HilosIntegrationsPageProps,
+    type HilosIntegrationsSecretsPageProps,
+  } from '@hilos/react/admin/integrations'
+  import type {
+    HilosIntegrationsOverviewContext,
+    HilosIntegrationsServiceKeysContext,
+  } from '@hilos/core/admin/integrations'
+  // @ts-expect-error The Integrations Props belong to the section entry.
+  import type { HilosIntegrationsPageProps as BaseIntegrationsProps } from '@hilos/react/base'
+  // @ts-expect-error The Service keys Props belong to the section entry.
+  import type { HilosIntegrationsSecretsPageProps as BaseServiceKeysProps } from '@hilos/react/base'
+  const overviewContext: Same<HilosIntegrationsPageProps['context'], HilosIntegrationsOverviewContext> = true
+  const serviceKeysContext: Same<HilosIntegrationsSecretsPageProps['context'], HilosIntegrationsServiceKeysContext> = true
+  const overviewProps: Same<Parameters<typeof HilosIntegrationsPage>[0], HilosIntegrationsPageProps> = true
+  const serviceKeysProps: Same<Parameters<typeof HilosIntegrationsSecretsPage>[0], HilosIntegrationsSecretsPageProps> = true
+  void overviewContext
+  void serviceKeysContext
+  void overviewProps
+  void serviceKeysProps
   import {
     HilosModerationPage,
     HilosModerationKindPage,
@@ -300,6 +322,24 @@ assert.equal(
 const metadata = closure('admin-views.js')
 assert.deepEqual(modules(metadata), ['src/admin/hilosAdminViews.ts'])
 assert.ok(graph['admin-views.js'].dynamicImports.length > 0)
+// Integrations needs project context, so the default map cannot load it.
+assert.ok(
+  !graph['admin-views.js'].dynamicImports.includes('admin/integrations.js'),
+)
+assert.deepEqual(manifest.exports['./admin/integrations'], {
+  development: './src/admin/integrations/index.ts',
+  types: './dist/admin/integrations/index.d.ts',
+  import: './dist/admin/integrations.js',
+  default: './dist/admin/integrations.js',
+})
+const integrations = modules(closure('admin/integrations.js'))
+for (const file of [
+  'index.ts',
+  'HilosIntegrationsPage.tsx',
+  'HilosIntegrationsSecretsPage.tsx',
+]) {
+  assert.ok(integrations.includes(`src/admin/integrations/${file}`))
+}
 // The admin Status section is its own entry: the default map never loads it.
 assert.ok(!graph['admin-views.js'].dynamicImports.includes('admin/status.js'))
 assert.deepEqual(manifest.exports['./admin/status'], {
@@ -350,6 +390,12 @@ for (const entry of ['@hilos/react/base', '@hilos/react/admin-views']) {
     return reason ? [{ id, reason }] : []
   })
   assert.deepEqual(forbidden, [], `${entry} must have a clean core closure`)
+  assert.ok(
+    !evidence
+      .modules(entry)
+      .some((id) => /\/src\/admin\/integrations\//.test(id)),
+    `${entry} must not contain Integrations`,
+  )
   // Neither initial closure reaches the admin Status views or their core.
   assert.ok(
     !evidence.modules(entry).some((id) => /\/src\/admin\/status\//.test(id)),
@@ -499,6 +545,15 @@ try {
               const section = await import('@hilos/react/admin/dashboard')
               return await hilosAdminViews()[HilosPages.DASHBOARD].load() === section.HilosDashboardPage
             }
+            export async function loadIntegrations() {
+              const section = await import('@hilos/react/admin/integrations')
+              const names = ['HilosIntegrationsPage', 'HilosIntegrationsSecretsPage']
+              const defaults = hilosAdminViews()
+              return Object.keys(section).sort().join(',') === names.join(',')
+                && names.every(key => typeof section[key] === 'function' && !(key in base))
+                && !(HilosPages.INTEGRATIONS in defaults)
+                && !(HilosPages.INTEGRATIONS_SECRETS in defaults)
+            }
             export async function loadStatus() {
               const section = await import('@hilos/react/admin/status')
               return [
@@ -545,6 +600,7 @@ try {
   assert.equal(consumer.sharedRestore, true)
   assert.equal(consumer.descriptors, true)
   assert.equal(await consumer.loadDashboard(), true)
+  assert.equal(await consumer.loadIntegrations(), true)
   assert.equal(await consumer.loadStatus(), true)
   assert.equal(await consumer.loadDefaults(), true)
   console.log(

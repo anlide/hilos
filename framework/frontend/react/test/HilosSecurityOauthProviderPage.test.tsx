@@ -10,6 +10,7 @@ import {
   bindAdminAccess,
   bindSessionScope,
   createSignal,
+  resolveHilosPath,
 } from '@hilos/core/base'
 import type {
   ActionHandle,
@@ -24,11 +25,15 @@ import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 
 import { HilosSecurityOauthProviderPage } from '../src/admin/security/HilosSecurityOauthProviderPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
+import { renderServiceKeysNeighbor } from './hilosServiceKeysNeighbor.js'
 
 const PROVIDER_NAME = 'github'
 const PROVIDER = 'oauth:github'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
 const FIELDS_TABLE = 'hilosSecurityOauthProviderFields'
+const providerPath = resolveHilosPath(HilosPages.SECURITY_OAUTH_PROVIDER, {
+  providerId: PROVIDER_NAME,
+})
 
 function router(): HilosRouter {
   return {
@@ -43,7 +48,10 @@ function router(): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: () => undefined,
+    resolvePath: (page) =>
+      page === HilosPages.INTEGRATIONS_SECRETS
+        ? resolveHilosPath(HilosPages.INTEGRATIONS_SECRETS)
+        : undefined,
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
@@ -249,12 +257,11 @@ function mountPage(
   connection: HilosConnection,
   actions: ActionLifecycle = makeActions().actions,
 ): HTMLElement {
-  return render(
-    <HilosRouterContext.Provider value={router()}>
-      <HilosSecurityOauthProviderPage
-        context={{ connection, scopes: makeScopes(), actions }}
-      />
-    </HilosRouterContext.Provider>,
+  const context = { connection, scopes: makeScopes(), actions }
+  return renderServiceKeysNeighbor(
+    providerPath,
+    () => <HilosSecurityOauthProviderPage context={context} />,
+    true,
   ).container
 }
 
@@ -317,7 +324,7 @@ describe('HilosSecurityOauthProviderPage', () => {
     }
   })
 
-  it('opens the Replace dialog for the secret with an empty input', () => {
+  it('links the secret to Service keys without edit or reset controls', () => {
     const { connection, pushWindow } = makeConnection()
     const container = mountPage(connection)
 
@@ -327,93 +334,25 @@ describe('HilosSecurityOauthProviderPage', () => {
       secretRow({ source: 'db', setState: true }),
     ])
 
-    // Editing is modal, not inline: nothing is mounted until Replace, and the
-    // modal portals to <body>, so the input is queried on the document.
+    const links = container.querySelectorAll<HTMLAnchorElement>(
+      '[data-id="hilos-oauth-field-integrations-client_secret"]',
+    )
+    expect(links).toHaveLength(2)
+    expect(links[0]!.getAttribute('href')).toBe('/hilos/integrations/secrets')
+    expect(links[0]!.textContent?.trim()).toBe('Integrations')
     expect(
-      document.querySelector('[data-id="hilos-oauth-field-input"]'),
-    ).toBeNull()
-    const replace = container.querySelector(
-      '[data-id="hilos-oauth-field-edit-client_secret"]',
-    ) as HTMLElement
-    expect(replace.getAttribute('aria-label')).toBe('Replace Client secret')
-    fireEvent.click(replace)
-
-    expect(
-      document.querySelector('[data-id="modal"]')?.getAttribute('aria-label'),
-    ).toBe('Replace · Client secret')
-    const input = document.querySelector(
-      '[data-id="hilos-oauth-field-input"]',
-    ) as HTMLInputElement
-    expect(input).not.toBeNull()
-    expect(input.value).toBe('')
-    expect(input.type).toBe('password')
-  })
-
-  it('redraws the secret from the table row, not from the submit', async () => {
-    const { connection, pushWindow, pushRowUpdated } = makeConnection()
-    const { actions, dispatched } = makeActions()
-    const container = mountPage(connection, actions)
-
-    pushWindow(PROVIDERS_TABLE, 'provider', [providerRow()])
-    pushWindow(FIELDS_TABLE, 'field', [clientIdRow(), secretRow()])
-    fireEvent.click(
       container.querySelector(
         '[data-id="hilos-oauth-field-edit-client_secret"]',
-      ) as HTMLElement,
-    )
-    fireEvent.change(
-      document.querySelector(
-        '[data-id="hilos-oauth-field-input"]',
-      ) as HTMLInputElement,
-      { target: { value: 's3cret' } },
-    )
-    fireEvent.click(
-      document.querySelector(
-        '[data-id="hilos-oauth-field-save"]',
-      ) as HTMLElement,
-    )
-    await settled()
-
-    expect(dispatched).toMatchObject([
-      {
-        action: 'security_oauth_provider_set',
-        payload: {
-          providerKey: PROVIDER,
-          field: 'client_secret',
-          value: 's3cret',
-        },
-      },
-    ])
-    // Submitted, not answered: the row still says what the table last said.
-    for (const text of secretCellTexts(container)) {
-      expect(text).toBe('Not set')
-    }
-
-    dispatched[0]?.settle({
-      action: 'security_oauth_provider_set',
-    } as ActionResult)
-    await settled()
-
-    // Answered: the dialog closes on the server's word, and the row still waits
-    // for the table — the acknowledgement is not the row.
+      ),
+    ).toBeNull()
+    expect(
+      container.querySelector(
+        '[data-id="hilos-oauth-field-reset-client_secret"]',
+      ),
+    ).toBeNull()
     expect(
       document.querySelector('[data-id="hilos-oauth-field-input"]'),
     ).toBeNull()
-    for (const text of secretCellTexts(container)) {
-      expect(text).toBe('Not set')
-    }
-
-    pushRowUpdated(
-      FIELDS_TABLE,
-      'field',
-      secretRow({ source: 'db', setState: true }),
-    )
-
-    expect(secretCells(container).length).toBeGreaterThan(0)
-    for (const text of secretCellTexts(container)) {
-      expect(text).toBe('Set')
-    }
-    expect(document.body.textContent).not.toContain('s3cret')
   })
 
   it('locks the edit modal until its save settles, keeps a refused draft, and closes on retry', async () => {
@@ -821,7 +760,7 @@ function typeDraft(text: string): void {
  */
 function openModal(
   context: HilosSecurityOauthContext,
-  field: 'client_id' | 'client_secret',
+  field: 'client_id',
 ): void {
   render(
     <HilosRouterContext.Provider value={router()}>
@@ -961,47 +900,66 @@ describe('HilosSecurityOauthProviderPage field modal', () => {
   })
 })
 
-describe('HilosSecurityOauthProviderPage secret modal', () => {
-  it('opens empty with save locked, and a typed secret opens save and sends', () => {
-    const { context, sent, focus } = seededContext('Iv1.a')
-    openModal(context, 'client_secret')
+describe('HilosSecurityOauthProviderPage secret link', () => {
+  afterEach(cleanup)
 
-    expect(focus).toEqual([SECRET_KEY])
-    expect(valueInput().value).toBe('')
-    expect(saveButton().disabled).toBe(true)
-    expect(byId('conflict-badge')).toBeNull()
-
-    typeDraft('s3cret')
-    expect(saveButton().disabled).toBe(false)
-    fireEvent.click(saveButton())
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.payload).toMatchObject({
-      field: 'client_secret',
-      value: 's3cret',
-    })
-  })
-
-  it('sends nothing on Enter while the input is empty', () => {
+  it('links the masked status to Service keys without edit or reset actions', () => {
     const { context, sent } = seededContext('Iv1.a')
-    openModal(context, 'client_secret')
+    const view = renderServiceKeysNeighbor(
+      providerPath,
+      () => <HilosSecurityOauthProviderPage context={context} />,
+      true,
+    )
 
-    fireEvent.submit(valueInput().form as HTMLFormElement)
+    const links = document.querySelectorAll<HTMLAnchorElement>(
+      '[data-id="hilos-oauth-field-integrations-client_secret"]',
+    )
+    const link = links[0]!
+    expect(links).toHaveLength(2)
+    expect(link.getAttribute('href')).toBe('/hilos/integrations/secrets')
+    expect(link.textContent?.trim()).toBe('Integrations')
+    expect(
+      document.querySelector(
+        '[data-id="hilos-oauth-field-value-client_secret"]',
+      )?.textContent,
+    ).toBe('Set')
+    expect(
+      document.querySelector(
+        '[data-id="hilos-oauth-field-edit-client_secret"]',
+      ),
+    ).toBeNull()
+    expect(
+      document.querySelector(
+        '[data-id="hilos-oauth-field-reset-client_secret"]',
+      ),
+    ).toBeNull()
+    expect(
+      document.querySelector('[data-id="hilos-oauth-field-input"]'),
+    ).toBeNull()
 
-    expect(sent).toHaveLength(0)
+    fireEvent.click(link)
+    expect(view.router.currentPath.get()).toBe('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
   })
 
-  it('says only that the row is gone, and locks save as Deleted', () => {
-    const { context, pushRemove } = seededContext('Iv1.a')
-    openModal(context, 'client_secret')
-    typeDraft('s3cret')
-    act(() => {
-      pushRemove(SECRET_KEY)
-    })
+  it('keeps secret status when Service keys has a route but no project view', () => {
+    const { context, sent } = seededContext('Iv1.a')
+    const view = renderServiceKeysNeighbor(
+      providerPath,
+      () => <HilosSecurityOauthProviderPage context={context} />,
+      false,
+    )
 
-    expect(notice()?.textContent).toContain('Deleted elsewhere')
-    expect(saveButton().textContent?.trim()).toBe('Deleted')
-    expect(saveButton().disabled).toBe(true)
-    expect(byId('conflict-badge')).toBeNull()
+    expect(view.router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+      '/hilos/integrations/secrets',
+    )
+    expect(secretCellTexts(view.container)).toEqual(['Set', 'Set'])
+    expect(
+      view.container.querySelector(
+        '[data-id="hilos-oauth-field-integrations-client_secret"]',
+      ),
+    ).toBeNull()
+    expect(sent).toEqual([])
   })
 })
 
@@ -1034,7 +992,7 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
 
   function openReset(
     context: HilosSecurityOauthContext,
-    field: 'client_id' | 'client_secret' | 'scope',
+    field: 'client_id' | 'scope',
   ): void {
     renderPage(context)
     fireEvent.click(resetButton(field))
@@ -1072,7 +1030,7 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     expect(byId('hilos-oauth-field-reset-signin')?.textContent?.trim()).toBe(
       'After this reset, sign-in with GitHub stops being offered.',
     )
-    for (const field of ['client_id', 'client_secret', 'scope']) {
+    for (const field of ['client_id', 'scope']) {
       expect(resetButton(field).title).toBe('Reset to default')
       expect(resetButton(field).getAttribute('aria-label')).toBe(
         'Reset to default',
@@ -1179,28 +1137,6 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
     fireEvent.click(cancelButton())
     fireEvent.click(resetButton('scope'))
     expect(byId('hilos-oauth-field-reset-signin')).toBeNull()
-  })
-
-  it('shows the secret as set, never its value', () => {
-    const { context, pushFieldUpdate } = seededContext('Iv1.a')
-    openReset(context, 'client_secret')
-
-    expect(byId('hilos-oauth-field-reset-now')?.textContent?.trim()).toBe('Set')
-    expect(byId('hilos-oauth-field-reset-default')?.textContent?.trim()).toBe(
-      'Not set Default',
-    )
-    expect(byId('hilos-oauth-field-reset-signin')).not.toBeNull()
-    act(() => {
-      pushFieldUpdate('client_secret', {
-        defaultValue: 'must-never-be-rendered',
-        defaultSetState: true,
-        defaultSource: 'env',
-      })
-    })
-    expect(byId('hilos-oauth-field-reset-default')?.textContent?.trim()).toBe(
-      'Set From env',
-    )
-    expect(document.body.textContent).not.toContain('must-never-be-rendered')
   })
 
   it('says nothing of sign-in when resetting the scope', () => {
@@ -1402,9 +1338,7 @@ describe('HilosSecurityOauthProviderPage in the admin view mode', () => {
     }
   }
 
-  function resetButton(
-    field: 'client_id' | 'client_secret' | 'scope',
-  ): HTMLButtonElement {
+  function resetButton(field: 'client_id' | 'scope'): HTMLButtonElement {
     return document.querySelector(
       `table [data-id="hilos-oauth-field-reset-${field}"]`,
     ) as HTMLButtonElement

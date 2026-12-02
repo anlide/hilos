@@ -1953,14 +1953,28 @@ show "Set here", "From env" or "Not set". Chat's `integrations.spec.ts`
 checks the overview counts. The Security scenario checks the Source filter
 and the absence of an action for an environment-only key. An OAuth provider
 edit in the Security tab reaches the open Service keys table in the other tab.
+The React component tests cover both Security links to Service keys and keep
+Client ID, Scope and callback editing on the Security pages.
 
-The Integrations scenario saves a local GitHub secret over the environment
-value and sees "Set here" in the same document. It replaces that value through
-the same editor, which closes after each successful save and opens with an
-empty draft each time. Both scenarios check that the table's DOM and incoming
-WebSocket frames omit the synthetic secrets. Each restores the exact OAuth
-provider state it borrowed. The spec uses Playwright's `default` mode so the
-two scenarios take turns borrowing `oauth:github` and can retry independently.
+Tasks' `integrations.spec.ts` opens the section from the dashboard card, reads
+the overview counters and table, filters by Source and checks Show/Apply through
+a second live viewport. It sets and replaces GitHub, checking that the password
+draft is empty whenever the editor reopens and that synthetic secrets are
+absent from the DOM and incoming WebSocket frames. It also sets the test-only
+provider while a guest sign-in page is open, then resets it with the warning;
+the sign-in method disappears without navigation. This checks button
+availability through the live page update. The external OAuth journey remains
+in `oauth.spec.ts`.
+
+`admin-reset-default.spec.ts` moves the existing GitHub reset-to-env proof from
+Security to Service keys: it previews without exposing the value, confirms the
+reset, checks the updated row and the reason beside the disabled reset control.
+It remains the one proof of this GitHub reset; the Client ID, Scope, callback
+and SMTP host reset checks stay in place.
+
+The provider state is restored after each borrowed fixture, with cleanup
+registered before mutation. Scenarios that enter a secret disable tracing, and
+scenarios sharing GitHub borrow it sequentially on the serialized test stand.
 
 ### The Moderation section — names and checks
 

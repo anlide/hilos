@@ -143,12 +143,13 @@ does not read its mirror or wait for `page_response`.
 Integrations is a Mode-1 section that the project activates. The framework owns
 the catalog to which the project contributes its service keys.
 It provides the Service keys table.
-It also owns the Vue dialog and the actions to set or replace a key.
-Reset has its own Vue dialog and framework actions for reading details and
-confirming the reset.
+It also owns the Vue and React dialogs and the actions to set or replace a key.
+Reset has its own Vue and React dialog and framework actions for reading details
+and confirming the reset.
 Sections that use a key point to Service keys in Integrations as each frontend
 moves there. For OAuth, that is HIL-2446 in Vue, HIL-2448 in React and HIL-2449
-in Angular. Security accepts the old client secret writes and resets until
+in Angular. Security and Communications point to Service keys in Vue and React;
+Angular's OAuth move remains HIL-2449. Security accepts the old client secret writes and resets until
 the server closes those paths after frontend parity (not in the code yet — HIL-2451).
 See [service-keys.md](service-keys.md).
 
@@ -415,8 +416,9 @@ The frontend is already graduated: headless controllers are agnostic in
 `@hilos/core/admin/*`, the views live in the SDK view packages, and a project
 mounts them with a thin context. Two follow-ups are tracked, not done here:
 
-- the views exist only in `@hilos/vue`; React/Angular need the port before a
-  non-Vue demo can show real pages;
+- Integrations, Security OAuth and Communications views are available in Vue
+  and React; Angular still needs its corresponding port before its demos can
+  show these pages;
 - the project context binding is the frontend twin of the backend collection
   binding above.
 

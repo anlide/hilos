@@ -174,15 +174,15 @@ state. For OAuth, the owner compares the offered sign-in methods before
 and after the write and sends the changed set to all connections.
 
 Administrators set or replace a key only in Integrations after Security
-retires the old write path (not in the code yet — HIL-2451). The shared
-write-only Vue dialog in Integrations offers “Set” for an unset key and
-“Replace” for a configured key. It names the consumer and opens with an
-empty password field. The dialog closes on the write acknowledgement.
+retires the old write path (not in the code yet — HIL-2451). The shared Vue and
+React Integrations dialog is write-only: it offers “Set” for an unset key and
+“Replace” for a configured key. It names the consumer and opens with an empty
+password field. The dialog closes on the write acknowledgement.
 Security's client secret write remains available to frontends that still use
 it during the move to Integrations.
 
-For “Set here”, ↺ opens the shared Integrations reset dialog in Vue. It shows
-“Current” and “After reset”, each with its source. The owner resolves the
+For “Set here”, ↺ opens the shared Integrations reset dialog in Vue and React.
+It shows “Current” and “After reset”, each with its source. The owner resolves the
 preview without the stored override. An OAuth client secret falls back to
 “From env” when its declared environment variable supplies a non-empty
 value. Otherwise it becomes “Not set”, including when no variable is
@@ -211,18 +211,20 @@ them. Close both paths after frontend parity (not in the code yet — HIL-2451).
 
 - In Security, the provider's Client secret row shows “Set / Not set · kept
   in Integrations” with a link to the Service keys tab in Integrations. The
-  provider list's Secret column links to the Service keys tab in Vue.
+  provider list's Secret column links to the Service keys tab in Vue and React.
 - In Communications, a secret channel field shows “Set in env / Not set ·
   kept in Integrations” with a link to the Service keys tab in Integrations.
-  The Fields tile reads “N secret, kept in Integrations” in Vue.
+  The Fields tile reads “N secret, kept in Integrations” in Vue and React.
 
-Apply both changes in React (not in the code yet — HIL-2448).
+React applies both moves in HIL-2448.
 Apply both in Angular (not in the code yet — HIL-2449).
 
 ## The Integrations Section
 
 Integrations is a framework-owned section with an Overview in
 `binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`.
+React mounts both pages in `tasks`, `solar-system-model`, `ecommerce-shop` and
+`file-gallery-manager`.
 `hilos-website` does not register the page. Follow
 [Mode 1](admin-features.md). There is no `Hilos::FEATURES` line. The dashboard
 card comes from the page catalog, and Overview shows the Service keys tile.

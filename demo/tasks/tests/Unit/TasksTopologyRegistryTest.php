@@ -11,6 +11,7 @@ use Demo\Tasks\Pages\Hilos\LicenseDependenciesPage;
 use Demo\Tasks\Database\Pages\PageCatalog;
 use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
@@ -156,6 +157,8 @@ use Demo\Tasks\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
 use Demo\Tasks\Pages\Hilos\Communications\CommunicationsPage;
+use Demo\Tasks\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Tasks\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Tasks\Pages\Hilos\Daemon\DaemonPage;
 use Demo\Tasks\Pages\Hilos\Daemon\DaemonPlacementPage;
 use Demo\Tasks\Pages\Hilos\Daemon\DaemonNodePage;
@@ -270,6 +273,7 @@ use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
@@ -1167,6 +1171,40 @@ final class TasksTopologyRegistryTest extends TestCase
         $this->assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
     }
 
+    public function testIntegrationsPagesUseTheIndexAndOnlyServiceKeysBindsATable(): void
+    {
+        $catalog = PageCatalogResolver::catalogOf(PageCatalog::class);
+        $routes = Hilos::getPageRoutes();
+        foreach ([
+            HilosPageConstants::HILOS_INTEGRATIONS => [
+                IntegrationsPage::class,
+                HilosPageConstants::HILOS_DASHBOARD,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
+            ],
+            HilosPageConstants::HILOS_INTEGRATIONS_SECRETS => [
+                IntegrationsSecretsPage::class,
+                HilosPageConstants::HILOS_INTEGRATIONS,
+                HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
+            ],
+        ] as $key => [$page, $parent, $signal]) {
+            self::assertSame($parent, $catalog[$key][PageCatalogConstants::CATALOG_ENTRY_PARENT]);
+            self::assertSame($page, Hilos::PAGES[$key]);
+            self::assertSame(AgentType::HILOS_INDEX, $routes[$key]);
+            self::assertSame(PageAccessLevel::ADMIN, $page::ACCESS_LEVEL);
+            self::assertSame([BrowserConfigKey::SIGNAL => $signal], $page::BROWSER);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[TasksTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertSame(
+            [TasksTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+    }
+
     /** The Daemon environment page names the node whose replica serves it. */
     public function testOnlyDaemonEnvironmentPageUsesNodeAddressedSubscription(): void
     {
@@ -1815,6 +1853,7 @@ final class TasksTopologyRegistryTest extends TestCase
             TasksTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
             TasksTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
             TasksTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            TasksTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
             TasksTableContext::hilosSecurityOauthProviders => HilosSecurityOAuthProvidersTable::class,
             TasksTableContext::hilosSecurityOauthProviderFields => HilosSecurityOAuthProviderFieldsTable::class,
             TasksTableContext::hilosSecurityOauthRedirect => HilosSecurityOAuthRedirectTable::class,
@@ -1893,6 +1932,7 @@ final class TasksTopologyRegistryTest extends TestCase
                 CommunicationsPage::PAGE,
                 CommunicationsChannelConfigurationPage::PAGE,
                 CommunicationsDeliveriesPage::PAGE,
+                IntegrationsSecretsPage::PAGE,
                 SecurityOAuthPage::PAGE,
                 SecurityOAuthProviderPage::PAGE,
                 SecuritySignInMethodsPage::PAGE,

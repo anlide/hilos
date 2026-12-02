@@ -16,6 +16,7 @@ import {
   bindSessionScope,
   createSignal,
   createAppPageRouter,
+  resolveHilosPath,
 } from '@hilos/core/base'
 import type {
   HilosConnection,
@@ -27,10 +28,12 @@ import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 
 import { HilosSecurityOauthPage } from '../src/admin/security/HilosSecurityOauthPage.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
+import { renderServiceKeysNeighbor } from './hilosServiceKeysNeighbor.js'
 
 const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
 const ROW_KEY = 'oauth_redirect_uri'
+const oauthPath = resolveHilosPath(HilosPages.SECURITY_OAUTH)
 
 function router(): HilosRouter {
   const paths = createAppPageRouter({})
@@ -75,7 +78,10 @@ function redirectSlot(
   }
 }
 
-function seededContext(initial: unknown): {
+function seededContext(
+  initial: unknown,
+  providerSecretStates: Record<string, boolean> = {},
+): {
   context: HilosSecurityOauthContext
   pushUpdate: (
     value: string,
@@ -114,7 +120,7 @@ function seededContext(initial: unknown): {
               builtIn: true,
               configured: true,
               missingFields: 0,
-              secretSet: true,
+              secretSet: providerSecretStates[providerKey] ?? true,
               clientIdSource: 'db',
             },
           },
@@ -702,6 +708,62 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
   })
 })
 
+describe('HilosSecurityOauthPage provider secret links', () => {
+  afterEach(cleanup)
+
+  it('shows both secret states with a normal Service keys link and sends no action', () => {
+    const { context, sent } = seededContext('https://a.example/cb', {
+      'oauth:google': false,
+    })
+    const view = renderServiceKeysNeighbor(
+      oauthPath,
+      () => <HilosSecurityOauthPage context={context} />,
+      true,
+    )
+    const githubLink = view.container.querySelector(
+      '[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+    ) as HTMLAnchorElement
+    const googleLink = view.container.querySelector(
+      '[data-id="hilos-oauth-provider-integrations-oauth:google"]',
+    ) as HTMLAnchorElement
+
+    expect(githubLink.getAttribute('href')).toBe('/hilos/integrations/secrets')
+    expect(githubLink.textContent?.trim()).toBe('in Integrations')
+    expect(googleLink.getAttribute('href')).toBe('/hilos/integrations/secrets')
+    expect(googleLink.textContent?.trim()).toBe('in Integrations')
+    expect(view.container.textContent).toContain('Set')
+    expect(view.container.textContent).toContain('Not set')
+    expect(
+      view.container.querySelectorAll(
+        '[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+      ),
+    ).toHaveLength(2)
+
+    fireEvent.click(githubLink)
+    expect(view.router.currentPath.get()).toBe('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
+  })
+
+  it('keeps secret status when Service keys has a route but no project view', () => {
+    const { context } = seededContext('https://a.example/cb')
+    const view = renderServiceKeysNeighbor(
+      oauthPath,
+      () => <HilosSecurityOauthPage context={context} />,
+      false,
+    )
+
+    expect(view.router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+      '/hilos/integrations/secrets',
+    )
+    expect(view.container.textContent).toContain('Set')
+    expect(
+      view.container.querySelector(
+        '[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+      ),
+    ).toBeNull()
+  })
+})
+
 describe('HilosSecurityOauthPage in the admin view mode', () => {
   const releases: (() => void)[] = []
 
@@ -816,12 +878,12 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
   })
 
   it('a viewer sees the provider configure link in place', () => {
-    const { context } = seededContext('https://a.example/cb')
+    const { context, sent } = seededContext('https://a.example/cb')
     bindSession(context.scopes).handshake(null, true)
-    render(
-      <HilosRouterContext.Provider value={router()}>
-        <HilosSecurityOauthPage context={context} />
-      </HilosRouterContext.Provider>,
+    const view = renderServiceKeysNeighbor(
+      oauthPath,
+      () => <HilosSecurityOauthPage context={context} />,
+      true,
     )
 
     expect(
@@ -834,6 +896,15 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
         .querySelector('[data-id="hilos-oauth-provider-open-oauth:google"]')
         ?.getAttribute('href'),
     ).toBe('/hilos/security/oauth/provider/google')
+    const integrationsLink = document.querySelector(
+      '[data-id="hilos-oauth-provider-integrations-oauth:github"]',
+    ) as HTMLAnchorElement
+    expect(integrationsLink.getAttribute('href')).toBe(
+      '/hilos/integrations/secrets',
+    )
+    fireEvent.click(integrationsLink)
+    expect(view.router.currentPath.get()).toBe('/hilos/integrations/secrets')
+    expect(sent).toEqual([])
   })
 
   it('an admin on a node in the mode has Save and Reset active', () => {
