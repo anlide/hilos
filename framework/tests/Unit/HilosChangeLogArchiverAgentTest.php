@@ -7,12 +7,16 @@ namespace Hilos\Tests\Unit;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
+use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
+use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -21,6 +25,7 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseConnectionPolicy;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\ChangeLogBatch as EntityChangeLogBatch;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Collection\ChangeLogBatches;
 use Hilos\Database\View\Item\ChangeLogBatch;
@@ -29,14 +34,17 @@ use Hilos\Fs\Exception\FileReadException;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use Throwable;
 
 final class HilosChangeLogArchiverAgentTest extends TestCase
 {
     private const string MONTH = '2001-03';
     private const string TRANSFER_LIST = 'archive change log: list interrupted months';
+    private const string DUE_LIST = 'archive change log: list due months';
     private const string RETURN_SCAN = 'return change log: verify';
     private const string CLEANUP_FAILURE = 'Cannot clean up unpublished change log return portions: Not connected to database at index '
         . ChangeLogDatabase::CONNECTION_INDEX;
@@ -115,6 +123,119 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertSame([self::CLEANUP_FAILURE, self::CLEANUP_FAILURE], $agent->errors);
     }
 
+    public function testTheArchiveOwnerRegistersTheNightlyRule(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $agent->onStart();
+
+        $rules = $agent->registeredCronRules();
+        self::assertCount(1, $rules);
+        [$rule] = $rules;
+        self::assertSame('hilos_change_log_transfer', $rule->name);
+        self::assertSame('30 4 * * *', $rule->expression);
+    }
+
+    public function testTheNightlyPassTransfersOneMonthPerTickOldestFirstAndClosesWhenDone(): void
+    {
+        $this->mountBatches()->expects(self::exactly(2))->method('interruptedMonths')->willReturn([]);
+        $agent = $this->startNightlyAgent();
+        $nextMonth = '2001-04';
+        $agent->monthsDue = [self::MONTH, $nextMonth];
+        $agent->transferResults[self::MONTH] = self::batch(self::MONTH, ChangeLogBatchState::Archived, false, 1, entries: 2);
+
+        $this->fireNightlyRule($agent);
+        self::assertSame([], $agent->attemptedMonths);
+        self::assertSame([self::TRANSFER_LIST, self::PORTION_SECONDS], end($agent->declarations));
+
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+        self::assertSame([self::DUE_LIST, self::PORTION_SECONDS], end($agent->declarations));
+
+        $agent->monthsDue = [$nextMonth];
+        $this->fireNightlyRule($agent);
+        self::assertSame([self::MONTH, $nextMonth], $agent->attemptedMonths);
+        self::assertSame(['Change log month ' . self::MONTH . ' moved to the archive: 2 entries'], $agent->infos);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+
+        $agent->monthsDue = [];
+        $agent->onTick();
+        $agent->monthsDue = ['2001-05'];
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth], $agent->attemptedMonths);
+    }
+
+    public function testForeverStillResumesAnInterruptedTransferBeforeClosingTheNightlyPass(): void
+    {
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturnOnConsecutiveCalls([], [self::MONTH]);
+        $batch = self::batch(self::MONTH, ChangeLogBatchState::Archived, false, 1);
+        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willReturn($batch);
+        $agent = $this->startNightlyAgent();
+        $agent->retention = ChangeLogRetention::FOREVER;
+        $agent->monthsDue = [self::MONTH];
+
+        $this->fireNightlyRule($agent);
+        self::assertSame(['archive change log ' . self::MONTH . ': write', self::PORTION_SECONDS], end($agent->declarations));
+        $afterRecovery = $agent->declarations;
+        $agent->onTick();
+
+        self::assertSame($afterRecovery, $agent->declarations);
+        self::assertSame([], $agent->attemptedMonths);
+    }
+
+    public function testTheNightlyPassLogsAFailedMonthAndRetriesItOnlyOnTheNextRun(): void
+    {
+        $this->mountBatches();
+        $agent = $this->startNightlyAgent();
+        $nextMonth = '2001-04';
+        $agent->monthsDue = [self::MONTH, $nextMonth];
+        $agent->transferResults[self::MONTH] = new DatabaseException('journal unavailable');
+        $agent->transferResults[$nextMonth] = self::batch($nextMonth, ChangeLogBatchState::Archived, false, 1);
+
+        $this->fireNightlyRule($agent);
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Nightly change log transfer of ' . self::MONTH . ' failed: journal unavailable',
+        ], $agent->errors);
+
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth], $agent->attemptedMonths);
+
+        $agent->monthsDue = [self::MONTH];
+        $agent->onTick();
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth], $agent->attemptedMonths);
+
+        $this->fireNightlyRule($agent);
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth, self::MONTH], $agent->attemptedMonths);
+    }
+
+    public function testChangingRetentionToForeverBetweenMonthsClosesTheNightlyPass(): void
+    {
+        $this->mountBatches();
+        $agent = $this->startNightlyAgent();
+        $nextMonth = '2001-04';
+        $agent->monthsDue = [self::MONTH, $nextMonth];
+        $agent->transferResults[self::MONTH] = self::batch(self::MONTH, ChangeLogBatchState::Archived, false, 1);
+        $retention = $agent->retention;
+
+        $this->fireNightlyRule($agent);
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+
+        $agent->monthsDue = [$nextMonth];
+        $agent->retention = ChangeLogRetention::FOREVER;
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+
+        $agent->retention = $retention;
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+    }
+
     public function testListFailuresAreLoggedOnceAndDoNotPreventTheOtherPassOrRearmTheTick(): void
     {
         $agent = new RecordingChangeLogArchiverAgent();
@@ -158,6 +279,81 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             [self::RETURN_SCAN, self::PORTION_SECONDS],
         ], $agent->declarations);
         self::assertSame([$message, self::CLEANUP_FAILURE], $agent->errors);
+    }
+
+    public function testNightlyRecoveryReportsOneBatchFailureAndContinuesToTheNextBatch(): void
+    {
+        $batches = $this->mountBatches();
+        $nextMonth = '2001-04';
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturnOnConsecutiveCalls([], [self::MONTH, $nextMonth]);
+        $batches->expects(self::exactly(2))->method('readForTransfer')
+            ->willReturnCallback(static function (string $month) use ($nextMonth): ChangeLogBatch {
+                if ($month === self::MONTH) {
+                    throw new DatabaseException('journal unavailable');
+                }
+                self::assertSame($nextMonth, $month);
+                return self::batch($month, ChangeLogBatchState::Archived, false, 1);
+            });
+        $agent = $this->startNightlyAgent();
+        $agent->retention = ChangeLogRetention::FOREVER;
+
+        $this->fireNightlyRule($agent);
+
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot resume nightly change log archive for ' . self::MONTH . ': journal unavailable',
+        ], $agent->errors);
+        self::assertSame([], $agent->attemptedMonths);
+    }
+
+    public function testNightlyRecoveryReportsAListFailureAtThePassLevel(): void
+    {
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('interruptedMonths')
+            ->willReturnCallback(static function (): array {
+                throw new DatabaseException('batch list unavailable');
+            });
+        $batches->expects(self::never())->method('readForTransfer');
+        $agent = $this->startNightlyAgent();
+
+        $this->fireNightlyRule($agent);
+
+        self::assertSame([
+            'Cannot resume interrupted change log archives: batch list unavailable',
+            self::CLEANUP_FAILURE,
+            'Cannot resume interrupted change log archives for the nightly pass: batch list unavailable',
+        ], $agent->errors);
+    }
+
+    /** @return iterable<string, array{bool}> Whether the interrupted batch list itself is refused */
+    public static function nightlyRecoveryRefusalSources(): iterable
+    {
+        yield 'list read' => [true];
+        yield 'batch read' => [false];
+    }
+
+    #[DataProvider('nightlyRecoveryRefusalSources')]
+    public function testNightlyRecoveryPropagatesTheSameWiringRefusal(bool $refuseList): void
+    {
+        $refusal = new DbCollectionNotReadableException('archive batch read was refused');
+        $batches = $this->mountBatches();
+        $list = $batches->expects(self::exactly(2))->method('interruptedMonths');
+        if ($refuseList) {
+            $list->willReturnOnConsecutiveCalls([], self::throwException($refusal));
+            $batches->expects(self::never())->method('readForTransfer');
+        } else {
+            $list->willReturnOnConsecutiveCalls([], [self::MONTH, '2001-04']);
+            $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willThrowException($refusal);
+        }
+        $agent = $this->startNightlyAgent();
+
+        try {
+            $this->fireNightlyRule($agent);
+            self::fail('Nightly recovery should propagate the refusal');
+        } catch (DbCollectionNotReadableException $caught) {
+            self::assertSame($refusal, $caught);
+        }
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
     }
 
     /** A non-file failure stops the pass and identifies the affected month. */
@@ -343,12 +539,13 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         ChangeLogBatchState $state,
         bool $protectedFromNight,
         int $fileVersion,
+        int $entries = 0,
     ): ChangeLogBatch {
         $entity = new EntityChangeLogBatch();
         $entity->month = $month;
         $entity->state = $state->value;
         $entity->protected_from_night = $protectedFromNight;
-        $entity->entries = 0;
+        $entity->entries = $entries;
         $entity->database_bytes = 0;
         $entity->file_bytes = null;
         $entity->file_version = $fileVersion;
@@ -356,6 +553,21 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $entity->open_receipts = '[]';
 
         return new ChangeLogBatch(ObjectChangeLogBatch::fromEntity($entity));
+    }
+
+    private function startNightlyAgent(): RecordingChangeLogArchiverAgent
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $agent->onStart();
+        $agent->registeredCronRules()[0]->pauseSchedule('unit');
+        $agent->onTick();
+        return $agent;
+    }
+
+    private function fireNightlyRule(RecordingChangeLogArchiverAgent $agent): void
+    {
+        self::assertNotNull($agent->armCronRuleForTest(ChangeLogNightlyTransfer::RULE_NAME));
+        $agent->onTick();
     }
 
     /** @return ChangeLogBatches&MockObject Double mounted at the normal View entrance */
@@ -390,8 +602,22 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     /** @var list<string> Diagnostics emitted by the archive owner */
     public array $errors = [];
 
+    /** @var list<string> Successful transfers logged by the archive owner */
+    public array $infos = [];
+
     /** @var list<CommandReplyDTO> Replies the command handler sent */
     public array $replies = [];
+
+    public int $retention = 12;
+
+    /** @var list<string> Due UTC months, oldest first */
+    public array $monthsDue = [];
+
+    /** @var array<string, ChangeLogBatch|Throwable> Transfer results by month, with missing results representing empty snapshots */
+    public array $transferResults = [];
+
+    /** @var list<string> UTC months attempted by the nightly pass */
+    public array $attemptedMonths = [];
 
     /** Observe the declaration the real long operation sends before running its work. */
     public function __construct()
@@ -407,7 +633,7 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
      */
     public function transfer(string $month): ?ChangeLogBatch
     {
-        return $this->transferMonth($month);
+        return parent::transferMonth($month);
     }
 
     public function restore(string $month): ChangeLogBatch
@@ -424,6 +650,44 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     public function replyToCommand(CommandReplyDTO $reply): void
     {
         $this->replies[] = $reply;
+    }
+
+    /** @return list<CronRule> Rules returned to the worker after each tick */
+    public function registeredCronRules(): array
+    {
+        return $this->cronRules();
+    }
+
+    protected function retentionMonths(): int
+    {
+        return $this->retention;
+    }
+
+    /** @param array<string, true> $unmovedMonths Months the owner has tried in this pass */
+    protected function firstDueMonth(int $retentionMonths, array $unmovedMonths): ?ChangeLogMonth
+    {
+        foreach ($this->monthsDue as $month) {
+            if (!isset($unmovedMonths[$month])) {
+                return ChangeLogMonth::fromString($month);
+            }
+        }
+        return null;
+    }
+
+    protected function transferMonth(string $month): ?ChangeLogBatch
+    {
+        $this->attemptedMonths[] = $month;
+        $result = $this->transferResults[$month] ?? null;
+        if ($result instanceof Throwable) {
+            throw $result;
+        }
+        return $result;
+    }
+
+    /** @param string $message Success reported under the agent */
+    protected function logAgentInfo(string $message): void
+    {
+        $this->infos[] = $message;
     }
 
     /** @param string $message Error reported under the agent */

@@ -6,6 +6,9 @@ namespace Hilos\Core\Agent\Hilos;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Core\Daemon\Cron\CronRule;
+use Hilos\Core\Daemon\Cron\CronRuleOrigin;
+use Hilos\Core\Daemon\Cron\Exception\CronRuleNameException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
@@ -16,18 +19,26 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
+use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\CollectionNotFoundException;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
+use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Database\View\Item\ChangeLogBatch;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\TestOnlyCommandRegistry;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\WiringRefusal;
 use Throwable;
 
-/** Cluster owner of the Change Log archive, hosted in a dedicated worker. */
+/** Cluster owner of the Change Log archive and of its nightly transfer rule. */
 abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER;
@@ -52,34 +63,51 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      */
     private bool $resumePending = false;
 
-    /** Schedule recovery for the first worker pass after startup. */
+    private ?CronRule $transferRule = null;
+
+    private bool $nightlyPassOpen = false;
+
+    /** @var array<string, true> Months attempted without a transfer during this owner's current nightly pass */
+    private array $unmovedMonths = [];
+
+    /**
+     * Schedules startup recovery and registers the nightly transfer rule.
+     *
+     * @throws CronRuleNameException When the nightly rule name does not match framework origin
+     */
     public function onStart(): void
     {
         $this->resumePending = true;
+        $this->nightlyPassOpen = false;
+        $this->transferRule = new CronRule(
+            ChangeLogNightlyTransfer::RULE_NAME,
+            ChangeLogNightlyTransfer::SCHEDULE,
+            CronRuleOrigin::FRAMEWORK,
+        );
     }
 
-    /** Resume interrupted batches once per start, before the worker can idle. */
+    /**
+     * Finishes startup recovery, then runs one step of the nightly pass per tick.
+     *
+     * @throws EnvException When the cron rule cannot read the project time zone
+     * @throws DbCollectionNotReadableException When this worker cannot read a required collection for the nightly pass
+     */
     public function onTick(): void
     {
-        if (!$this->resumePending) {
+        if ($this->resumePending) {
+            $this->resumePending = false;
+            $this->resumeAfterStart();
+        }
+
+        if ($this->transferRule?->shouldRun() === true && !$this->nightlyPassOpen) {
+            $this->nightlyPassOpen = true;
+            $this->unmovedMonths = [];
+            $this->resumeNightlyTransfers();
             return;
         }
 
-        $this->resumePending = false;
-        try {
-            (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
-                fn (FileReadException $failure) => $this->logAgentError($failure->getMessage()),
-            );
-        } catch (Throwable $failure) {
-            $this->logAgentError('Cannot resume interrupted change log archives: ' . $failure->getMessage());
-        }
-
-        try {
-            (new ChangeLogBatchReturn($this->longOperation(...)))->resumeInterrupted(
-                fn (HilosException $failure) => $this->logAgentError($failure->getMessage()),
-            );
-        } catch (Throwable $failure) {
-            $this->logAgentError('Cannot resume interrupted change log returns: ' . $failure->getMessage());
+        if ($this->nightlyPassOpen) {
+            $this->transferNextNightlyMonth();
         }
     }
 
@@ -114,6 +142,38 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
         }
 
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $payload));
+    }
+
+    /** @return list<CronRule> The archive owner's nightly transfer rule after startup */
+    protected function cronRules(): array
+    {
+        return $this->transferRule === null ? [] : [$this->transferRule];
+    }
+
+    /**
+     * @return ?int Current retention in months, or null without a settings accessor
+     * @throws SettingException When the retention setting cannot be read as an integer
+     * @throws DatabaseException When the persisted retention setting cannot be read
+     */
+    protected function retentionMonths(): ?int
+    {
+        $setting = Hilos::$setting;
+        return $setting === null ? null : $setting[ChangeLogRetention::SETTING_KEY]->int();
+    }
+
+    /**
+     * @param int $retentionMonths Current retention in months
+     * @param array<string, true> $unmovedMonths Months already attempted in this pass
+     * @return ?ChangeLogMonth Oldest eligible operation month, or null when none remain
+     * @throws InvalidArgumentException When the retention is negative
+     * @throws InvalidFormatException When a journal month or boundary has no YYYY-MM key
+     * @throws DatabaseException When the journal or batch facts cannot be read
+     * @throws CollectionNotFoundException When change log batches are not mounted
+     * @throws DbCollectionNotReadableException When this process cannot read change log batches
+     */
+    protected function firstDueMonth(int $retentionMonths, array $unmovedMonths): ?ChangeLogMonth
+    {
+        return ChangeLogNightlyTransfer::firstDueMonth($retentionMonths, TimeHelper::nowMs(), $unmovedMonths);
     }
 
     /**
@@ -154,5 +214,111 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     protected function sendMonthBack(string $month): ChangeLogBatch
     {
         return (new ChangeLogBatchReturn())->sendBack(ChangeLogMonth::fromString($month));
+    }
+
+    /** Resumes interrupted transfers and returns in the original startup order. */
+    private function resumeAfterStart(): void
+    {
+        try {
+            $this->resumeInterruptedTransfers();
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log archives: ' . $failure->getMessage());
+        }
+
+        try {
+            (new ChangeLogBatchReturn($this->longOperation(...)))->resumeInterrupted(
+                fn (HilosException $failure) => $this->logAgentError($failure->getMessage()),
+            );
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log returns: ' . $failure->getMessage());
+        }
+    }
+
+    /**
+     * Finishes interrupted transfers at startup, reporting file failures under the owner.
+     *
+     * @throws HilosException When the transfer or its recovery facts cannot be read or written
+     * @throws Throwable Any other failure while executing a transfer portion
+     */
+    private function resumeInterruptedTransfers(): void
+    {
+        (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
+            fn (FileReadException $failure) => $this->logAgentError($failure->getMessage()),
+        );
+    }
+
+    /**
+     * Attempts interrupted transfers before selecting any new month.
+     *
+     * @throws DbCollectionNotReadableException When this worker cannot read the batch collection
+     */
+    private function resumeNightlyTransfers(): void
+    {
+        try {
+            (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
+                onBatchFailure: function (string $month, Throwable $failure): void {
+                    $this->unmovedMonths[$month] = true;
+                    $this->logAgentError("Cannot resume nightly change log archive for {$month}: {$failure->getMessage()}");
+                },
+            );
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log archives for the nightly pass: ' . $failure->getMessage());
+        }
+    }
+
+    /**
+     * Rereads retention and attempts the oldest eligible month this pass has yet to move.
+     *
+     * @throws DbCollectionNotReadableException When this worker cannot read a collection needed for selection or transfer
+     */
+    private function transferNextNightlyMonth(): void
+    {
+        try {
+            $retention = $this->retentionMonths();
+            if ($retention === null || $retention === ChangeLogRetention::FOREVER) {
+                $this->nightlyPassOpen = false;
+                return;
+            }
+
+            $month = $this->longOperation(
+                'archive change log: list due months',
+                ChangeLogBatchTransfer::PORTION_SECONDS,
+                fn (): ?ChangeLogMonth => $this->firstDueMonth($retention, $this->unmovedMonths),
+            );
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (Throwable $failure) {
+            $this->nightlyPassOpen = false;
+            $this->logAgentError('Cannot list months due for nightly change log transfer: ' . $failure->getMessage());
+            return;
+        }
+
+        if ($month === null) {
+            $this->nightlyPassOpen = false;
+            return;
+        }
+        $this->transferNightlyMonth($month->toString());
+    }
+
+    /**
+     * @param string $month Oldest eligible UTC month in YYYY-MM form
+     * @throws DbCollectionNotReadableException When this worker cannot read a collection needed for the transfer
+     */
+    private function transferNightlyMonth(string $month): void
+    {
+        try {
+            $batch = $this->transferMonth($month);
+            if ($batch !== null) {
+                $this->logAgentInfo("Change log month {$month} moved to the archive: {$batch->entries} entries");
+                return;
+            }
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (Throwable $failure) {
+            $this->logAgentError("Nightly change log transfer of {$month} failed: {$failure->getMessage()}");
+        }
+        $this->unmovedMonths[$month] = true;
     }
 }

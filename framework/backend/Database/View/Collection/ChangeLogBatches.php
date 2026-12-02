@@ -62,4 +62,13 @@ class ChangeLogBatches extends DbCollection
     {
         return $this->getObjectCollection()?->interruptedReturnMonths() ?? [];
     }
+
+    /**
+     * @return list<string> Months of batches unavailable for nightly transfer, including protected returns
+     * @throws DatabaseException When the archive states cannot be read from the database
+     */
+    public function monthsKeptFromNight(): array
+    {
+        return $this->getObjectCollection()?->monthsKeptFromNight() ?? [];
+    }
 }

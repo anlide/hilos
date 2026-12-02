@@ -71,6 +71,22 @@ class ChangeLogBatches extends Objects
     }
 
     /**
+     * @return list<string> Months of batches unavailable for nightly transfer, including protected returns
+     * @throws DatabaseException When the batch binding or SQL cannot be read
+     */
+    public function monthsKeptFromNight(): array
+    {
+        return array_column(
+            $this->readBatchFacts(
+                '`month`',
+                'NOT (`state` = ? AND `protected_from_night` = FALSE)',
+                ChangeLogBatchState::Returned,
+            )->rows(),
+            EntityChangeLogBatch::month,
+        );
+    }
+
+    /**
      * @param string $month Batch key about to be acted on by the archive owner
      * @return ?ObjectChangeLogBatch Fresh persisted batch, or null before its first transfer
      * @throws DatabaseException When the batch cannot be read

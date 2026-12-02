@@ -11,6 +11,8 @@ use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos as ChatHilos;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
+use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -24,9 +26,12 @@ use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
+use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
+use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalReceiptData;
@@ -66,9 +71,11 @@ use Hilos\Database\Object\Collection\ChangeLogEntries as ObjectChangeLogEntries;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\ResultSet\ResultSetCollection;
+use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Database\View\Item\ChangeLogBatch as BatchView;
 use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsPath;
@@ -77,6 +84,7 @@ use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Utils\Helpers\TimeHelper;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -94,6 +102,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     private const string SETTING = 'journal.archive.transfer.setting';
     private const string RUN_ACTION = 'archive.test.run';
     private const string AGE_OWNER = 'archive-transfer-aging';
+    private const string RETENTION_OWNER = 'archive-transfer-retention';
     private const int BARRIER_TIMEOUT_SECONDS = 10;
     private const string PENDING_READ = 'SELECT CONNECTION_ID() AS id; SELECT GET_LOCK(?, ?)';
 
@@ -104,20 +113,30 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     private ?int $tableId = null;
     private ?int $fieldId = null;
 
+    /** Claims the archive owner for cases in either journal. */
     protected function setUp(): void
     {
         parent::setUp();
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         OwnershipDeclaration::claimDb(DemoHilosChangeLogArchiverAgent::class, self::OWNER);
+    }
+
+    private function createJournalMetadata(): void
+    {
         Database::sql('INSERT INTO ' . $this->table(ChangeLogTable::_table) . ' (name) VALUES (?)', [self::OWNER]);
         $this->tableId = Database::lastInsertId();
         Database::sql('INSERT INTO ' . $this->table(ChangeLogField::_table) . ' (table_id, name) VALUES (?, ?)', [$this->tableId, 'body']);
         $this->fieldId = Database::lastInsertId();
     }
 
+    /** Cleans journal rows and files owned by cases that use the shared archive. */
     protected function tearDown(): void
     {
         try {
+            if ($this->tableId === null) {
+                return;
+            }
+
             foreach ($this->entries as $entry) {
                 Database::sql(
                     'DELETE v FROM ' . $this->table(ChangeLogValue::_table) . ' v JOIN ' . $this->table(ChangeLogChange::_table)
@@ -130,15 +149,17 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
             foreach ($this->receipts as $receipt) {
                 Database::sql('DELETE FROM ' . $this->table(ChangeLogReceipt::_table) . ' WHERE id = ?', [$receipt]);
             }
-            foreach ([self::EARLIER, self::MONTH, self::NEIGHBOR, self::EMPTY] as $month) {
-                Database::sql('DELETE FROM ' . $this->table(ChangeLogBatch::_table) . ' WHERE month = ?', [$month]);
-                foreach ([1, 2] as $version) {
-                    $path = $this->path($month, $version);
-                    FsPath::delete($path);
-                    FsPath::delete($path . '.part');
+            if ($this->fieldId !== null) {
+                foreach ([self::EARLIER, self::MONTH, self::NEIGHBOR, self::EMPTY] as $month) {
+                    Database::sql('DELETE FROM ' . $this->table(ChangeLogBatch::_table) . ' WHERE month = ?', [$month]);
+                    foreach ([1, 2] as $version) {
+                        $path = $this->path($month, $version);
+                        FsPath::delete($path);
+                        FsPath::delete($path . '.part');
+                    }
                 }
+                Database::sql('DELETE FROM ' . $this->table(ChangeLogField::_table) . ' WHERE id = ?', [$this->fieldId]);
             }
-            Database::sql('DELETE FROM ' . $this->table(ChangeLogField::_table) . ' WHERE id = ?', [$this->fieldId]);
             Database::sql('DELETE FROM ' . $this->table(ChangeLogTable::_table) . ' WHERE id = ?', [$this->tableId]);
             // SQL fixtures dispose of the batches outside their ORM action path.
             Hilos::$db->forgetLoadedDataForTest();
@@ -150,6 +171,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testSelectsReceiptOperationsAndBareEntriesAtTheUtcBoundary(): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $receipt = $this->receipt($month->startMs() + 1, 2);
         $earlierReceipt = $this->receipt($month->startMs(), 1);
@@ -213,6 +235,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testWideUnsignedKeysStayExactAndOpenReceiptsMustFitMetadata(): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $neighbor = $this->receipt($month->endMs());
         $wideReceipt = '9223372036854775808';
@@ -272,6 +295,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testShortStorageWriteAfterReadbackLeavesTheWholeOperationLive(): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $receipt = $this->receipt($month->startMs(), 1);
         $entry = $this->entry($month->startMs(), $receipt, withValue: true);
@@ -310,6 +334,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testDiscardedSnapshotAndOrphanFileAreSafeToRetry(): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $receipt = $this->receipt($month->startMs(), 1);
         $entry = $this->entry($month->startMs(), $receipt, withValue: true);
@@ -365,6 +390,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     #[DataProvider('recoveryPaths')]
     public function testResumesTheSameVersionAfterOneWholeOperationCommits(bool $firstTick): void
     {
+        $this->createJournalMetadata();
         $partitions = $this->partitions();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $first = $this->receipt($month->startMs());
@@ -460,6 +486,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testOversizedOperationKeepsParentsUntilTheirChildrenAreDeleted(): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $receipt = $this->receipt($month->startMs(), 1);
         $entry = $this->entry($month->startMs(), $receipt, withValue: true);
@@ -492,6 +519,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testEmptyAndReturnedMonthsAndExactRefusals(): void
     {
+        $this->createJournalMetadata();
         $transfer = new ChangeLogBatchTransfer();
         self::assertNull($this->transfer(self::EMPTY, $transfer));
         self::assertArrayNotHasKey(self::EMPTY, Hilos::$db->changeLogBatches);
@@ -523,9 +551,125 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         self::assertSame('previous file version', FsPath::read($this->path(self::MONTH)));
     }
 
+    /** An entry follows its live receipt's month or uses its own month when its open receipt is in the archive. */
+    public function testOperationMonthsUseReceiptAndEntryDatesBeforeTheExclusiveLimit(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $receiptMonth = ChangeLogMonth::fromString(self::EARLIER);
+            $archivedReceipt = $this->receipt($receiptMonth->startMs(), 1);
+            $batch = $this->transfer(self::EARLIER, new ChangeLogBatchTransfer());
+            self::assertSame([$archivedReceipt], $batch->openReceipts);
+
+            $liveReceipt = $this->receipt($receiptMonth->startMs());
+            $this->entry(ChangeLogMonth::fromString(self::MONTH)->startMs(), null);
+            $this->entry(ChangeLogMonth::fromString(self::NEIGHBOR)->startMs(), $archivedReceipt);
+            $lateEntryMonth = ChangeLogMonth::fromString(self::EMPTY);
+            $this->entry($lateEntryMonth->startMs(), $liveReceipt);
+
+            $limit = ChangeLogMonth::current($lateEntryMonth->endMs());
+            $this->receipt($limit->startMs());
+            $archivedOpenReceipts = array_keys(Hilos::$db->changeLogBatches->openReceiptMonths());
+            self::assertSame(
+                [self::EARLIER, self::MONTH, self::NEIGHBOR],
+                ChangeLogBatchRows::forJournal()->operationMonthsBefore($limit, $archivedOpenReceipts),
+            );
+        });
+    }
+
+    /** A returned month becomes due again when its protection is removed. */
+    public function testDueMonthsRespectArchiveStateAndReturnProtection(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $transferring = '2000-12';
+            $oldestDue = '2001-01';
+            foreach ([$transferring, $oldestDue, self::EARLIER, self::MONTH, self::NEIGHBOR, self::EMPTY] as $month) {
+                $this->entry(ChangeLogMonth::fromString($month)->startMs(), null);
+            }
+            $this->batchState($transferring, ChangeLogBatchState::Transferring);
+            $this->batchState(self::EARLIER, ChangeLogBatchState::Archived);
+            $this->batchState(self::MONTH, ChangeLogBatchState::Returning);
+            $this->batchState(self::NEIGHBOR, ChangeLogBatchState::Returned, protected: true);
+            $this->batchState(self::EMPTY, ChangeLogBatchState::Returned);
+
+            $midnight = ChangeLogMonth::fromString('2002-06')->startMs();
+            $monthKey = static fn (ChangeLogMonth $month): string => $month->toString();
+            self::assertSame([$oldestDue], array_map($monthKey, ChangeLogNightlyTransfer::dueMonths(12, $midnight - 1)));
+            self::assertSame([$oldestDue, self::EMPTY], array_map(
+                $monthKey,
+                ChangeLogNightlyTransfer::dueMonths(12, $midnight),
+            ));
+        });
+    }
+
+    /** The nightly pass archives eligible months one at a time, oldest first. */
+    public function testNightlyTransferKeepsYoungAndProtectedMonthsInTheDatabase(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $oldReceipt = $this->receipt(ChangeLogMonth::fromString(self::EARLIER)->startMs());
+            $oldEntry = $this->entry(ChangeLogMonth::fromString(self::MONTH)->startMs(), null);
+            $protectedEntry = $this->entry(ChangeLogMonth::fromString(self::NEIGHBOR)->startMs(), null);
+            $this->batchState(self::NEIGHBOR, ChangeLogBatchState::Returned, protected: true);
+            $youngMonth = ChangeLogMonth::current(TimeHelper::nowMs())->monthsEarlier(1);
+            $youngEntry = $this->entry($youngMonth->startMs(), null);
+
+            $this->withRetention(3, function () use ($oldReceipt, $oldEntry, $protectedEntry, $youngMonth, $youngEntry): void {
+                $beforeSearch = null;
+                $selectionReads = null;
+                $agent = $this->fireNightlyTransfer(static function (string $operation) use (&$beforeSearch, &$selectionReads): void {
+                    if ($selectionReads !== null) {
+                        return;
+                    }
+                    if ($operation === 'archive change log: list due months') {
+                        $beforeSearch = self::primarySelectCount();
+                    } elseif ($operation === 'archive change log ' . self::EARLIER . ': write') {
+                        self::assertNotNull($beforeSearch);
+                        $selectionReads = self::primarySelectCount() - $beforeSearch;
+                    }
+                });
+                self::assertTrue($this->exists(ChangeLogReceipt::_table, $oldReceipt));
+
+                $this->underOwner($agent->onTick(...));
+                self::assertSame(3, $selectionReads, 'Selection reads two batch facts and seeks only the first eligible month');
+                self::assertSame(ChangeLogBatchState::Archived->value, $this->storedBatchState(self::EARLIER));
+                self::assertFalse($this->exists(ChangeLogReceipt::_table, $oldReceipt));
+                self::assertTrue($this->exists(ChangeLogEntry::_table, $oldEntry));
+
+                $this->underOwner($agent->onTick(...));
+                self::assertSame(ChangeLogBatchState::Archived->value, $this->storedBatchState(self::MONTH));
+                self::assertFalse($this->exists(ChangeLogEntry::_table, $oldEntry));
+
+                $this->underOwner($agent->onTick(...));
+                self::assertSame(ChangeLogBatchState::Returned->value, $this->storedBatchState(self::NEIGHBOR));
+                self::assertTrue($this->exists(ChangeLogEntry::_table, $protectedEntry));
+                self::assertNull(Hilos::$db->changeLogBatches->readForTransfer($youngMonth->toString()));
+                self::assertTrue($this->exists(ChangeLogEntry::_table, $youngEntry));
+            });
+        });
+    }
+
+    /** A fired nightly rule leaves old operations in the database with unlimited retention. */
+    public function testNightlyTransferKeepsOldOperationsForever(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $receipt = $this->receipt(ChangeLogMonth::fromString(self::MONTH)->startMs());
+            $entry = $this->entry(ChangeLogMonth::fromString(self::MONTH)->startMs(), $receipt);
+
+            $this->withRetention(ChangeLogRetention::FOREVER, function () use ($receipt, $entry): void {
+                $agent = $this->fireNightlyTransfer();
+                $this->underOwner($agent->onTick(...));
+                $this->underOwner($agent->onTick(...));
+
+                self::assertNull(Hilos::$db->changeLogBatches->readForTransfer(self::MONTH));
+                self::assertTrue($this->exists(ChangeLogReceipt::_table, $receipt));
+                self::assertTrue($this->exists(ChangeLogEntry::_table, $entry));
+            });
+        });
+    }
+
     /** A later part still writes under the receipt after its row has moved to the file. */
     public function testLocalPartsKeepTheirArchivedReceipt(): void
     {
+        $this->createJournalMetadata();
         $this->withSettingJournal(function (): void {
             $closed = JournalReceiptScope::run(
                 JournalReceiptData::agent('archive.test.age', self::OWNER),
@@ -588,6 +732,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     #[DataProvider('receiptCommitOrders')]
     public function testOrdinaryReceiptUsesTheHandoverCountFromTheSnapshot(bool $afterSnapshot): void
     {
+        $this->createJournalMetadata();
         $this->withSettingJournal(function () use ($afterSnapshot): void {
             $when = ChangeLogMonth::fromString(self::MONTH)->startMs();
             $trigger = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName()) . '.`archive_test_receipt_month`';
@@ -625,6 +770,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     /** A rollback drains unread results and keeps the read failure while ending the old read view. */
     public function testSnapshotRollsBackWithAnUnreadResult(): void
     {
+        $this->createJournalMetadata();
         $field = $this->table(ChangeLogField::_table);
         $read = 'SELECT name, CONNECTION_ID() AS connection_id FROM ' . $field . ' WHERE id = ?';
         $writer = self::openSecondSession();
@@ -1050,6 +1196,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     /** Exercises the retained mysqli handle of an ordinary transaction, including a lazy child level. */
     public function testReceiptReadRefusesAKnownLostApplicationSessionBeforeSql(): void
     {
+        $this->createJournalMetadata();
         $createdAt = ChangeLogMonth::fromString(self::MONTH)->startMs();
         $receipt = $this->receipt($createdAt);
         $committedEntry = $this->entry($createdAt, $receipt);
@@ -1118,6 +1265,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     public function testReceiptReadReusesTheReconnectedApplicationSessionAfterAStatementError(): void
     {
+        $this->createJournalMetadata();
         $createdAt = ChangeLogMonth::fromString(self::MONTH)->startMs();
         $receipt = $this->receipt($createdAt);
         $entry = $this->entry($createdAt, $receipt);
@@ -1162,6 +1310,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     /** Uses project savepoints to exercise a read from undo before MySQL has rolled back the child. */
     public function testReceiptReadRefusesAnUndoOfAnOpenApplicationSavepointBeforeSql(): void
     {
+        $this->createJournalMetadata();
         $createdAt = ChangeLogMonth::fromString(self::MONTH)->startMs();
         $receipt = $this->receipt($createdAt);
         $undoRead = null;
@@ -1221,6 +1370,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     #[DataProvider('journalReaders')]
     public function testJournalReadKeepsItsSnapshotThroughReceiptDeletion(string $reader): void
     {
+        $this->createJournalMetadata();
         $month = ChangeLogMonth::fromString(self::MONTH);
         $receipt = $this->receipt($month->startMs(), 1);
         $retainedCount = ViewChangeLogEntries::MAX_WINDOW_ROWS + 2;
@@ -1629,6 +1779,92 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         return ExecutionContext::run(new ExecutionFrame(self::OWNER), $work);
     }
 
+    /** @param Closure(): void $work Case run with a disposable journal and archive */
+    private function withIsolatedArchive(Closure $work): void
+    {
+        $journalRows = [$this->tableId, $this->fieldId, $this->entries, $this->receipts];
+        $previousFs = Hilos::$fs;
+        $previousRouter = Hilos::$sr;
+        $pair = new ChatDatabasePair();
+        $fixtureState = new TriggerFixtureState();
+        $path = sys_get_temp_dir() . '/hilos-nightly-archive-' . bin2hex(random_bytes(6));
+        self::assertTrue(mkdir($path, 0700));
+        FixtureCleanup::run(
+            function () use ($pair, $path, $work): void {
+                // There is no DB sync consumer for the disposable schemas.
+                Hilos::$sr = null;
+                Hilos::$fs = new NightlyArchiveFsContext($path);
+                Hilos::$fs->configure();
+                $pair->open();
+                $pair->migrateProject();
+                JournalTriggerInstaller::apply();
+                $this->entries = $this->receipts = [];
+                $this->createJournalMetadata();
+                $work();
+            },
+            function () use ($previousFs, $journalRows): void {
+                Hilos::$fs = $previousFs;
+                [$this->tableId, $this->fieldId, $this->entries, $this->receipts] = $journalRows;
+            },
+            static fn () => FixtureCleanup::removeTree($path),
+            $pair->close(...),
+            $pair->close(...),
+            $fixtureState->restore(...),
+            static fn () => Hilos::$sr = $previousRouter,
+        );
+    }
+
+    /** @return int SELECTs on the connection used for batch facts and journal seeks */
+    private static function primarySelectCount(): int
+    {
+        return (int)Database::sql(
+            "SHOW SESSION STATUS LIKE 'Com_select'",
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->field('Value');
+    }
+
+    /**
+     * @param int $months Persisted retention for the case
+     * @param Closure(): void $work Case run with the retention override in place
+     */
+    private function withRetention(int $months, Closure $work): void
+    {
+        OwnershipDeclaration::claimDb(SettingsLibraryAgent::class, self::RETENTION_OWNER);
+        $writer = new ExecutionFrame(self::RETENTION_OWNER);
+        try {
+            $setting = ExecutionContext::run($writer, static fn () => Hilos::$db->settings->actions->add(
+                ChangeLogRetention::SETTING_KEY,
+                $months,
+                Hilos::$setting->catalog(),
+            ));
+            try {
+                $work();
+            } finally {
+                ExecutionContext::run($writer, $setting->actions->delete(...));
+            }
+        } finally {
+            TruthSourceRegistry::unregisterAgent(self::RETENTION_OWNER);
+        }
+    }
+
+    /**
+     * @param ?Closure(string, float): void $declare Observer for watchdog declarations
+     * @return DemoHilosChangeLogArchiverAgent Archive owner after the forced cron tick
+     */
+    private function fireNightlyTransfer(?Closure $declare = null): DemoHilosChangeLogArchiverAgent
+    {
+        $agent = new DemoHilosChangeLogArchiverAgent();
+        $agent->bindLongOperation($declare ?? static function (): void {
+        });
+        $this->underOwner($agent->onStart(...));
+        $rule = $agent->armCronRuleForTest(ChangeLogNightlyTransfer::RULE_NAME);
+        self::assertNotNull($rule);
+        $this->underOwner($agent->onTick(...));
+        self::assertNotNull($rule->lastFiredAt);
+
+        return $agent;
+    }
+
     private function transfer(string $month, ChangeLogBatchTransfer $transfer): ?BatchView
     {
         return $this->underOwner(static fn (): ?BatchView => $transfer->transfer(ChangeLogMonth::fromString($month)));
@@ -1745,6 +1981,19 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
             . ' (month, state, protected_from_night, file_version, file_sha256, open_receipts) VALUES (?, ?, ?, 1, ?, ?)',
             [$month, $state->value, (int)$protected, str_repeat('0', 64), json_encode($openReceipts)],
         );
+    }
+}
+
+/** Gives the real archiver an empty cluster directory owned by the case. */
+final class NightlyArchiveFsContext extends FsContext
+{
+    public function __construct(private readonly string $path)
+    {
+    }
+
+    public function configure(): void
+    {
+        $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, $this->path, DirectoryScope::CLUSTER);
     }
 }
 

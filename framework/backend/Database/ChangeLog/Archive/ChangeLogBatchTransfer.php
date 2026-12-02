@@ -28,6 +28,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
+use Hilos\WiringRefusal;
 use Throwable;
 
 /**
@@ -91,11 +92,12 @@ final class ChangeLogBatchTransfer
 
     /**
      * @param ?Closure(FileReadException): void $onFileFailure Observer for a batch whose file could not be read
+     * @param ?Closure(string, Throwable): void $onBatchFailure Nightly observer that lets recovery continue after a batch fails
      * @return list<string> Interrupted months completed during this call
-     * @throws HilosException When a database operation fails
-     * @throws Throwable Whatever the portion executor raises
+     * @throws HilosException When the list cannot be read or a batch fails without an observer
+     * @throws Throwable When wiring is refused or an executor or observer failure propagates
      */
-    public function resumeInterrupted(?Closure $onFileFailure = null): array
+    public function resumeInterrupted(?Closure $onFileFailure = null, ?Closure $onBatchFailure = null): array
     {
         $read = $this->executor('archive change log: list interrupted months');
         $months = $read(static fn (): array => Hilos::$db->changeLogBatches->interruptedMonths());
@@ -105,14 +107,25 @@ final class ChangeLogBatchTransfer
                 if ($this->transfer(ChangeLogMonth::fromString($key)) !== null) {
                     $completed[] = $key;
                 }
-            } catch (FileReadException $failure) {
-                if ($onFileFailure === null) {
-                    Logger::error($failure->getMessage());
-                } else {
-                    $onFileFailure($failure);
+            } catch (WiringRefusal $refusal) {
+                throw $refusal;
+            } catch (Throwable $failure) {
+                if ($onBatchFailure !== null) {
+                    $onBatchFailure($key, $failure);
+                    continue;
                 }
-            } catch (HilosException $failure) {
-                throw new HilosException("Month {$key}: {$failure->getMessage()}", previous: $failure);
+                if ($failure instanceof FileReadException) {
+                    if ($onFileFailure === null) {
+                        Logger::error($failure->getMessage());
+                    } else {
+                        $onFileFailure($failure);
+                    }
+                    continue;
+                }
+                if ($failure instanceof HilosException) {
+                    throw new HilosException("Month {$key}: {$failure->getMessage()}", previous: $failure);
+                }
+                throw $failure;
             }
         }
         return $completed;

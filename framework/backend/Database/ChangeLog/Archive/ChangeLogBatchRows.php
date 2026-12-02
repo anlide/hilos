@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\ChangeLog\Archive;
 
 use Generator;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\TruthSource\DbWriteGuard;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
@@ -80,6 +81,85 @@ final class ChangeLogBatchRows
         }
         foreach ($this->select(ChangeLogEntry::_table, "{$monthRange} AND ({$bare})", $monthParams, $portionRows) as $entry) {
             yield from $this->entryRows($entry, $portionRows);
+        }
+    }
+
+    /**
+     * Uses the same month membership as operations(). Each seek advances past an entire occupied UTC month.
+     *
+     * @param ChangeLogMonth $limit First month outside the search
+     * @param list<int> $archivedOpenReceipts Receipt ids listed as open in current archive files
+     * @return list<string> Months with operations in the database, oldest first
+     * @throws DatabaseException When journal SQL fails
+     * @throws InvalidFormatException When a journal moment has no YYYY-MM key
+     */
+    public function operationMonthsBefore(ChangeLogMonth $limit, array $archivedOpenReceipts): array
+    {
+        $months = [];
+        foreach ($this->scanOperationMonthsBefore($limit, $archivedOpenReceipts) as $month) {
+            $months[] = $month->toString();
+        }
+        return $months;
+    }
+
+    /**
+     * Seeks only as far as the caller consumes.
+     *
+     * @param ChangeLogMonth $limit First month outside the search
+     * @param list<int> $archivedOpenReceipts Receipt ids listed as open in current archive files
+     * @return Generator<int, ChangeLogMonth> Occupied operation months in ascending order
+     * @throws DatabaseException When journal SQL fails
+     * @throws InvalidFormatException When a journal moment has no YYYY-MM key
+     */
+    public function scanOperationMonthsBefore(ChangeLogMonth $limit, array $archivedOpenReceipts): Generator
+    {
+        $receiptTable = $this->table(ChangeLogReceipt::_table);
+        $entryTable = $this->table(ChangeLogEntry::_table);
+        $archivedCandidates = '';
+        $receiptIdsJson = null;
+        if ($archivedOpenReceipts !== []) {
+            $receiptIdsJson = json_encode($archivedOpenReceipts);
+            // A scalar lookup keeps the live receipt check keyed by id, even across all partitions.
+            $archivedCandidates = <<<SQL
+                UNION ALL
+                SELECT (
+                    SELECT r.`created_at` FROM {$entryTable} r FORCE INDEX (`idx_hcl_receipt`)
+                    WHERE r.`receipt_id` = ids.id AND r.`created_at` >= ? AND r.`created_at` < ?
+                    ORDER BY r.`created_at` LIMIT 1
+                )
+                FROM JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT UNSIGNED PATH '$')) ids
+                WHERE (SELECT found.`id` FROM {$receiptTable} found WHERE found.`id` = ids.id LIMIT 1) IS NULL
+                SQL;
+        }
+        $seek = <<<SQL
+            SELECT MIN(candidate.`created_at`) AS `created_at`
+            FROM (
+                (SELECT r.`created_at` FROM {$receiptTable} r FORCE INDEX (`idx_hcl_receipt_created`)
+                 WHERE r.`created_at` >= ? AND r.`created_at` < ? ORDER BY r.`created_at` LIMIT 1)
+                UNION ALL
+                (SELECT r.`created_at` FROM {$entryTable} r FORCE INDEX (`idx_hcl_receipt`)
+                 WHERE r.`receipt_id` IS NULL AND r.`created_at` >= ? AND r.`created_at` < ?
+                 ORDER BY r.`created_at` LIMIT 1)
+                {$archivedCandidates}
+            ) candidate
+            SQL;
+
+        $start = PHP_INT_MIN;
+        $end = $limit->startMs();
+        while ($start < $end) {
+            $params = [$start, $end, $start, $end];
+            if ($receiptIdsJson !== null) {
+                array_push($params, $start, $end, $receiptIdsJson);
+            }
+            $createdAt = Database::sql($seek, $params, index: DatabaseConnectionDefaults::PRIMARY_INDEX)
+                ->field(ChangeLogEntry::created_at);
+            if ($createdAt === null) {
+                break;
+            }
+
+            $month = ChangeLogMonth::current((int)$createdAt);
+            yield $month;
+            $start = $month->endMs();
         }
     }
 

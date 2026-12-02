@@ -7,6 +7,7 @@ namespace Hilos\Database\ChangeLog\Archive;
 use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 
 /**
@@ -15,6 +16,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 final readonly class ChangeLogMonth
 {
     private const string FORMAT = 'Y-m';
+    private const int MONTHS_PER_YEAR = 12;
 
     private function __construct(private DateTimeImmutable $start)
     {
@@ -70,6 +72,26 @@ final readonly class ChangeLogMonth
     public function endMs(): int
     {
         return $this->start->modify('+1 month')->getTimestamp() * TimeConstants::MS_PER_SECOND;
+    }
+
+    /**
+     * @param int $months Nonnegative number of UTC calendar months to go back
+     * @return self UTC month at the shifted boundary
+     * @throws InvalidArgumentException When the offset is negative
+     * @throws InvalidFormatException When the shifted year cannot be represented in YYYY-MM form
+     */
+    public function monthsEarlier(int $months): self
+    {
+        if ($months < 0) {
+            throw new InvalidArgumentException('A change log month offset must be nonnegative');
+        }
+        $year = (int)$this->start->format('Y');
+        $month = (int)$this->start->format('n');
+        if ($months >= $year * self::MONTHS_PER_YEAR + $month) {
+            throw new InvalidFormatException('The earlier change log month is before year 0000');
+        }
+
+        return new self($this->start->modify("-{$months} months"));
     }
 
     /**

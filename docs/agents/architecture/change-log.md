@@ -671,9 +671,9 @@ Here “the archive” means the journal's archive, and a backup's file is a “
 
 - The journal has one setting for its retention term and defaults to forever.
 - Apply the current retention term on every node through ordinary settings
-  synchronization, without a restart (not in the code yet — HIL-2400).
-- Switching to forever stops the nightly transfer and keeps all batches already
-  in the archive listed and available to return (not in the code yet — HIL-2400).
+  synchronization, without a restart.
+- Switching to forever stops new nightly transfers and keeps all batches already
+  in the archive listed and available to return.
 
 ### A Batch Is The Month Of Its Receipts
 
@@ -764,9 +764,11 @@ A retry verifies structure and digest and reapplies the same keys safely. If
 recovery finds the file absent or damaged, deletion for that month does not
 proceed: the batch stays `transferring`, and the archive owner logs the month
 and reason before continuing with the remaining batches. The owner's first tick
-makes one recovery pass after each start.
-Nightly retry and reporting in the Cron table are pending
-(not in the code yet — HIL-2400).
+makes one recovery pass after each start. When a nightly transfer fails, any rows
+still in the database remain there. The owner logs the month and reason on its
+node and retries the month the next night. The Daemon section's Cron table shows
+the rule's last and next runs. Transfer failures appear in the node log, available
+in the Logs section.
 
 Entries committed after the snapshot stay in the database at their own moment.
 Vue's Feed, table history and entry detail identify a later change whose receipt
@@ -774,12 +776,24 @@ is in the archive.
 
 ### The Nightly Transfer
 
-- Give the archive owner one framework cron rule per cluster with the `hilos_`
-  prefix and `CronRuleOrigin::FRAMEWORK` ([Cron](daemon-lifecycle.md#cron)) (not in the code yet — HIL-2400).
-- Move a month once the whole month is older than the retention term, so with a
-  one-year term November 2025 moves on the night leading up to December 1, 2026 (not in the code yet — HIL-2400).
-- Move eligible months oldest first, skipping batches still protected after
-  return, and move no months when retention is forever (not in the code yet — HIL-2400).
+- The archive owner holds one framework [cron rule](daemon-lifecycle.md#cron)
+  per cluster. `hilos_change_log_transfer` uses `30 4 * * *`, which runs at 04:30
+  in the project time zone.
+- Eligibility uses UTC month boundaries. With a one-year term, November 2025
+  becomes eligible on December 1, 2026 at 00:00 UTC.
+  `ChangeLogNightlyTransfer::firstDueMonth()` stops reading the journal at the
+  first eligible month. `dueMonths()` reads the full list for the retention
+  preview described in [What The Screens See](#what-the-screens-see), using
+  the same rule.
+- The first tick of a nightly pass resumes interrupted transfers under any
+  retention term, including forever. Once the interrupted batches are listed,
+  an ordinary batch failure is logged with its month and reason and recovery
+  continues with the remaining batches. A wiring refusal propagates, and a
+  failure reading the list ends recovery for that tick.
+- Later ticks move at most one eligible month each, oldest first. The owner
+  rereads retention and batch facts before selecting each month, skips months
+  that failed in this pass, and closes the pass when retention is forever or
+  no eligible months remain. The next night retries failed transfers.
 
 ### Returning A Month
 
@@ -800,7 +814,7 @@ is in the archive.
 - Let an administrator send a returned batch back to the archive (not in the code yet — HIL-2406).
 - Once protection is lifted, move the batch on the next nightly run for which
   the whole month is older than the retention term, leaving it in the database
-  while retention is forever (not in the code yet — HIL-2400).
+  while retention is forever.
 - A subsequent return call resumes a returning batch using the verified
   manifest and its original portion boundaries. It skips exact keys already
   present. After trying interrupted transfers on its first pass, the owner
@@ -892,7 +906,8 @@ history, as do copy time, restore time, and temporary space.
   the night or shortening a timer.
   On request, age a receipt into one month and its changes into the next
   ([commands](../cli/commands.md#change-log-aging-command)).
-- Fire the nightly rule with the existing [`test:cron:fire`](../cli/commands.md#daemon-node-report-and-cron-firing-commands).
+- Fire the nightly rule with
+  [`test:cron:fire hilos_change_log_archiver/hilos_change_log_transfer`](../cli/commands.md#daemon-node-report-and-cron-firing-commands).
   Follow [Time — a command brings the moment to now](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
 - For the reset that empties the archive, see [Where The Journal Lives](#where-the-journal-lives).
 - Provide a command that prints every batch's state for integration and cluster
