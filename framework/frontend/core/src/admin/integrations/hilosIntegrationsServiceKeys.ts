@@ -43,8 +43,26 @@ const SERVICE_KEY_SECTION_FIELD = 'section'
 export const SERVICE_KEY_SOURCE_FIELD = 'source'
 /** Row payload key of whether the key owner offers a write. */
 const SERVICE_KEY_SETTABLE_FIELD = 'settable'
+/** Row payload key of the known environment presence across nodes. */
+const SERVICE_KEY_ENV_PRESENCE_FIELD = 'envPresence'
+/** Row payload key of the Daemon page for confirmed environment differences. */
+const SERVICE_KEY_DAEMON_MISMATCH_PAGE_FIELD = 'daemonMismatchPage'
 
 const serviceKeySourceSchema = z.enum(['here', 'env', 'none'])
+const serviceKeyEnvPresenceSchema = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('pending') }),
+  z
+    .strictObject({
+      state: z.literal('ready'),
+      setNodes: z.number().int().nonnegative(),
+      totalNodes: z.number().int().positive(),
+      unansweredNodes: z.number().int().nonnegative(),
+    })
+    .refine(
+      ({ setNodes, totalNodes, unansweredNodes }) =>
+        setNodes <= totalNodes - unansweredNodes,
+    ),
+])
 const serviceKeyDefaultSourceSchema = serviceKeySourceSchema.exclude(['here'])
 const serviceKeyResetInfoSchema = z.discriminatedUnion('source', [
   z.strictObject({
@@ -69,6 +87,8 @@ export interface HilosServiceKeyRow {
   readonly section: string
   readonly source: z.infer<typeof serviceKeySourceSchema>
   readonly settable: boolean
+  readonly envPresence?: z.infer<typeof serviceKeyEnvPresenceSchema>
+  readonly daemonMismatchPage?: typeof HilosPages.DAEMON_ENV_MISMATCH
 }
 
 /** Exact shape of the inline key slot sent in every snapshot and update. */
@@ -82,6 +102,10 @@ export const serviceKeyRowSchema = z.strictObject({
   [SERVICE_KEY_SECTION_FIELD]: z.string(),
   [SERVICE_KEY_SOURCE_FIELD]: serviceKeySourceSchema,
   [SERVICE_KEY_SETTABLE_FIELD]: z.boolean(),
+  [SERVICE_KEY_ENV_PRESENCE_FIELD]: serviceKeyEnvPresenceSchema.optional(),
+  [SERVICE_KEY_DAEMON_MISMATCH_PAGE_FIELD]: z
+    .literal(HilosPages.DAEMON_ENV_MISMATCH)
+    .optional(),
 })
 
 /** Section facet options sent with the page response. */
@@ -187,6 +211,10 @@ export function createHilosIntegrationsServiceKeysTable(
     {
       key: SERVICE_KEY_SOURCE_FIELD,
       label: copy.value,
+      reads: [
+        SERVICE_KEY_ENV_PRESENCE_FIELD,
+        SERVICE_KEY_DAEMON_MISMATCH_PAGE_FIELD,
+      ],
       source: INTEGRATIONS_SERVICE_KEY_SLOT,
     },
     {

@@ -107,6 +107,8 @@ use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Table\Definition\TableDefinition;
+use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\Migration\FrameworkMigrationStartupGuard;
@@ -593,6 +595,19 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         self::assertSame(DaemonCollectorAgentDaemon::class, AgentRegistry::daemonClass($collector));
         self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($collector));
         self::assertFalse((new DaemonCollectorAgentDaemon())->requiresMonopolisticProcess());
+    }
+
+    public function testIntegrationsEnvironmentSignalsHaveTheirOwnTypedRoutes(): void
+    {
+        $routes = [
+            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
+            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
+        ];
+        self::assertSame($routes, array_intersect_key(Hilos::getAgentSignalRoutes(), $routes));
+        self::assertSame([
+            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
+            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => DaemonPictureWatchSignalData::class,
+        ], array_intersect_key(Hilos::getAgentSignalDtoRoutes(), $routes));
     }
 
     /** The six Logs pages on the section agent, with their browser tables. */

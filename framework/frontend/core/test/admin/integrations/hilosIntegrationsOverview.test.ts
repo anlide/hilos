@@ -42,6 +42,32 @@ describe('createHilosIntegrationsOverview', () => {
     expect(signal.get()).toEqual(exact)
   })
 
+  it('reads cluster coverage alongside the original counts', () => {
+    const scopes = new ScopeManager()
+    const page = scopes.openPage(HilosPages.INTEGRATIONS)
+    const signal = createHilosIntegrationsOverview({ scopes })
+    page.data.set('integrationsOverview', overview)
+    expect(signal.get()).toEqual(overview)
+
+    const serviceKeys = { ...overview.serviceKeys, notOnAllNodes: 1 }
+    const clustered = {
+      serviceKeys: { ...serviceKeys, envCoverage: 'partial' },
+    }
+    page.data.set('integrationsOverview', clustered)
+    expect(signal.get()).toEqual(clustered)
+
+    for (const notOnAllNodes of [-1, 0.5]) {
+      page.data.set('integrationsOverview', {
+        serviceKeys: { ...clustered.serviceKeys, notOnAllNodes },
+      })
+      expect(signal.get()).toBeUndefined()
+    }
+    page.data.set('integrationsOverview', {
+      serviceKeys: { ...serviceKeys, envCoverage: 'unknown' },
+    })
+    expect(signal.get()).toBeUndefined()
+  })
+
   it.each([
     ['notSet above count', { serviceKeys: { count: 2, notSet: 3 } }],
     ['an extra overview field', { ...overview, extra: true }],
@@ -86,5 +112,35 @@ describe('hilosServiceKeysTile', () => {
       value: formatNumber(overview.serviceKeys.count),
       note: '3 not set',
     })
+  })
+
+  it('reports incomplete coverage and counts only confirmed differences', () => {
+    const serviceKeys = { count: 2000, notSet: 0, notOnAllNodes: 0 }
+    const pending = hilosServiceKeysTile({
+      serviceKeys: { ...serviceKeys, envCoverage: 'pending' },
+    })
+    expect(pending.note).toBe('Checking environment coverage')
+
+    const partial = hilosServiceKeysTile({
+      serviceKeys: { ...serviceKeys, envCoverage: 'partial' },
+    })
+    expect(partial.note).toBe('Some nodes have not reported')
+
+    const withDifferences = { ...serviceKeys, notOnAllNodes: 1200, notSet: 3 }
+    expect(
+      hilosServiceKeysTile({
+        serviceKeys: { ...withDifferences, envCoverage: 'partial' },
+      }).note,
+    ).toBe('3 not set · 1,200 set on some nodes · Some nodes have not reported')
+    expect(
+      hilosServiceKeysTile({
+        serviceKeys: { ...withDifferences, notSet: 0, envCoverage: 'complete' },
+      }).note,
+    ).toBe('1,200 set on some nodes')
+    expect(
+      hilosServiceKeysTile({
+        serviceKeys: { ...serviceKeys, envCoverage: 'complete' },
+      }).note,
+    ).toBe('All set')
   })
 })

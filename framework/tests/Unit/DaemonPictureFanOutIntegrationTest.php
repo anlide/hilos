@@ -6,14 +6,22 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosDaemonAgent;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\DaemonSection\ClusterDaemonPictureMirror;
 use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonCronRuleReport;
@@ -24,15 +32,25 @@ use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterCronSignalData;
 use Hilos\DaemonSection\DTO\DaemonNodePictureSignalData;
 use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
+use Hilos\DaemonSection\IntegrationsEnvNodePresence;
 use Hilos\DaemonSection\NodeDaemonPicture;
+use Hilos\DaemonSection\NodeEnvironmentKey;
+use Hilos\DaemonSection\NodeEnvironmentReading;
 use Hilos\DaemonSection\NodeEnvironmentSummary;
 use Hilos\DaemonSection\NodeEnvironmentFingerprint;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvSource;
 use Hilos\Environment\EnvResolution;
 use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\ServiceKeyRow;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 
@@ -43,12 +61,14 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
     private ?SignalRouter $previousRouter = null;
     private ?RtContext $previousRt = null;
     private ?ClusterContext $previousCluster = null;
+    private ?EnvAccessor $previousEnv = null;
 
     protected function setUp(): void
     {
         $this->previousRouter = Hilos::$sr;
         $this->previousRt = Hilos::$rt;
         $this->previousCluster = Hilos::$cluster;
+        $this->previousEnv = Hilos::$env;
         Hilos::$sr = new SignalRouter();
         Hilos::$rt = null;
         Hilos::$cluster = null;
@@ -66,6 +86,8 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
         Hilos::$cluster = $this->previousCluster;
+        Hilos::$env = $this->previousEnv;
+        ClusterServiceKeyPresence::forget();
         parent::tearDown();
     }
 
@@ -276,6 +298,261 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         self::assertSame(HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION, $onlyStatus[0]->signalName->getName());
     }
 
+    public function testIntegrationsReceivesStringKeyPresenceAndWaitsForAReportAfterReconnect(): void
+    {
+        Hilos::$rt = new DaemonPictureFanOutRtContext();
+        Hilos::$rt->configure();
+        Hilos::$rt->mountFeatureRuntime([]);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+        $this->publishNode('n1', true);
+        $this->publishNode('n2', true);
+        $collector = $this->collector();
+        $index = new DaemonPictureFanOutIndexAgent();
+
+        $secret = 'sample-service-secret';
+        $set = $this->environmentSummary('n1', $secret, EnvSource::PROCESS);
+        $empty = $this->environmentSummary('n2', '', EnvSource::EXAMPLE);
+        $nodeWire = $this->report($collector, 'n1', NodeRole::Master, $set)->toArray();
+        $this->report($collector, 'n2', NodeRole::Master, $this->environmentSummary('n2', '0', EnvSource::ENV_FILE));
+        self::assertSame(['SERVICE_SECRET'], $nodeWire['environment']['nonEmptyStringKeys']);
+        self::assertStringNotContainsString($secret, json_encode($nodeWire, JSON_THROW_ON_ERROR));
+
+        $this->sendIntegrationsWatch($collector, $index, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => ['SERVICE_SECRET'], 'n2' => ['SERVICE_SECRET']]);
+
+        $this->report($collector, 'n2', NodeRole::Master, $empty);
+        $collector->fanOutIfDue($this->at(0.6));
+        $this->assertIntegrationsPortion($index, false, ['n2' => []]);
+        $this->report($collector, 'n1', NodeRole::Master, $this->environmentSummary('n1', '', EnvSource::PROCESS));
+        $collector->fanOutIfDue($this->at(1.2));
+        $this->assertIntegrationsPortion($index, false, ['n1' => []]);
+        $this->sendIntegrationsWatch($collector, $index, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => [], 'n2' => []]);
+
+        $this->report($collector, 'n1', NodeRole::Master, $set);
+        $collector->fanOutIfDue($this->at(1.8));
+        $this->assertIntegrationsPortion($index, false, ['n1' => ['SERVICE_SECRET']]);
+        $this->publishNode('n1', false);
+        $collector->fanOutIfDue($this->at(2.4));
+        $this->assertIntegrationsPortion($index, false, ['n1' => null]);
+        $this->publishNode('n1', true);
+        $collector->fanOutIfDue($this->at(3.0));
+        $this->assertIntegrationsPortion($index, false, ['n1' => null]);
+        $this->report($collector, 'n1', NodeRole::Master, $set);
+        $collector->fanOutIfDue($this->at(3.6));
+        $this->assertIntegrationsPortion($index, false, ['n1' => ['SERVICE_SECRET']]);
+
+        $this->publishNode('n1', false);
+        $collector->onSignalRtSyncUpdated(
+            new RtSyncUpdatedSignalData(HilosClusterNode::RT_COLLECTION, 'n1', [HilosClusterNode::online => false]),
+            SignalSource::RT,
+            SignalConstants::RT_SYNC_UPDATED,
+        );
+        $this->publishNode('n1', true);
+        $this->publishNode('n3', true);
+        $this->publishNode('n4', true);
+        $oldSummary = new NodeEnvironmentSummary(0, 0, 0, 0, 0, []);
+        $oldWire = $this->report($collector, 'n3', NodeRole::Master, $oldSummary)->toArray();
+        self::assertArrayNotHasKey('nonEmptyStringKeys', $oldWire['environment']);
+        $collector->fanOutIfDue($this->at(4.2));
+        $this->assertIntegrationsPortion($index, false, ['n1' => null, 'n3' => null, 'n4' => null]);
+
+        $pages = new DaemonPictureFanOutProbeAgent();
+        ClusterDaemonPictureMirror::addViewer('ak');
+        $pages->tickAt($this->at(4.8));
+        $this->carryClaim($collector);
+        $nested = $this->carryPortion($pages)->toArray()['nodes'];
+        self::assertSame(['SERVICE_SECRET'], $nested[0]['picture']['environment']['nonEmptyStringKeys']);
+        self::assertSame([], $nested[1]['picture']['environment']['nonEmptyStringKeys']);
+        self::assertArrayNotHasKey('nonEmptyStringKeys', $nested[2]['picture']['environment']);
+    }
+
+    public function testIntegrationsLeaseClosesAndReopensIndependentlyOfDaemonAndStatus(): void
+    {
+        $collector = $this->collector();
+        $index = new DaemonPictureFanOutIndexAgent();
+        $this->sendIntegrationsWatch($collector, $index, 1);
+        $this->assertIntegrationsPortion($index, true, []);
+
+        $this->report($collector, 'n1', NodeRole::Master);
+        $collector->fanOutIfDue($this->at(0.6));
+        $this->assertIntegrationsPortion($index, false, ['n1' => null]);
+        $this->sendIntegrationsWatch($collector, $index, 0);
+        $this->report($collector, 'n2', NodeRole::Slave);
+        $collector->fanOutIfDue($this->at(1.2));
+        self::assertSame([], $this->drain());
+
+        $this->sendIntegrationsWatch($collector, $index, 2);
+        $this->assertIntegrationsPortion($index, true, ['n1' => null, 'n2' => null]);
+        $pages = new DaemonPictureFanOutProbeAgent();
+        ClusterDaemonPictureMirror::addViewer('ak');
+        $pages->tickAt($this->at(1.8));
+        $this->carryClaim($collector);
+        $this->carryPortion($pages);
+        $collector->onSignalAgent(
+            AgentSignalData::fromArray(new AgentSignalData(data: new DaemonPictureWatchSignalData(1))->toArray()),
+            'agent/' . HilosAgentType::HILOS_STATUS,
+            HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH,
+        );
+        $status = $this->drain();
+        self::assertCount(1, $status);
+        self::assertSame(HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION, $status[0]->signalName->getName());
+
+        $this->sendIntegrationsWatch($collector, $index, 0);
+        $this->report($collector, 'n3', NodeRole::Slave);
+        $collector->fanOutIfDue($this->at(2.4));
+        self::assertSame([
+            HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION,
+            HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION,
+        ], array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $this->drain()));
+
+        $this->sendIntegrationsWatch($collector, $index, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => null, 'n2' => null, 'n3' => null]);
+        $this->report($collector, 'n4', NodeRole::Slave);
+        $collector->fanOutIfDue($this->at(91.0));
+        self::assertSame([], $this->drain());
+    }
+
+    public function testIndexProjectsTheWholeRosterAndUpdatesOnlyReportedSlots(): void
+    {
+        Hilos::$rt = new DaemonPictureFanOutRtContext();
+        Hilos::$rt->mountFeatureRuntime([]);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+        $this->publishNode('n1', true);
+        $this->publishNode('n2', true);
+        $collector = $this->collector();
+        $index = $this->clusteredIndex();
+        $index->watchIntegrationsPage('ak', HilosPageConstants::HILOS_INTEGRATIONS);
+        $secret = $this->environmentSummary('n1', 'ordinary-test-secret', EnvSource::PROCESS);
+        $empty = $this->environmentSummary('n2', '', EnvSource::PROCESS);
+        $this->report($collector, 'n1', NodeRole::Master, $secret);
+        $this->report($collector, 'n2', NodeRole::Slave, $secret);
+
+        $index->tickAt($this->at(0.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => ['SERVICE_SECRET'], 'n2' => ['SERVICE_SECRET']]);
+        $this->assertKeyPresence(2, 2, 0);
+
+        $this->report($collector, 'n2', NodeRole::Slave, $empty);
+        $collector->fanOutIfDue($this->at(0.6));
+        $this->assertIntegrationsPortion($index, false, ['n2' => []]);
+        $this->assertKeyPresence(1, 2, 0);
+        $this->report($collector, 'n1', NodeRole::Master, $empty);
+        $collector->fanOutIfDue($this->at(1.2));
+        $this->assertIntegrationsPortion($index, false, ['n1' => []]);
+        $this->assertKeyPresence(0, 2, 0);
+
+        $this->report($collector, 'n2', NodeRole::Slave, new NodeEnvironmentSummary(0, 0, 0, 0, 0, []));
+        $collector->fanOutIfDue($this->at(1.8));
+        $this->assertIntegrationsPortion($index, false, ['n2' => null]);
+        $this->assertKeyPresence(0, 2, 1);
+        $this->report($collector, 'n2', NodeRole::Slave, $secret);
+        $collector->fanOutIfDue($this->at(2.4));
+        $this->assertIntegrationsPortion($index, false, ['n2' => ['SERVICE_SECRET']]);
+        $this->assertKeyPresence(1, 2, 0);
+    }
+
+    public function testIndexRenewsItsOwnLeaseAndDiscardsPicturesWhenInterestEnds(): void
+    {
+        $collector = $this->collector();
+        $index = $this->clusteredIndex();
+        $key = 'ak';
+        $overview = HilosPageConstants::HILOS_INTEGRATIONS;
+        $secrets = HilosPageConstants::HILOS_INTEGRATIONS_SECRETS;
+        $index->watchIntegrationsPage($key, $overview);
+        $index->watchIntegrationsPage($key, $secrets);
+        $index->unwatchIntegrationsPage($key, $overview);
+        $index->tickAt($this->at(0.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->drain(); // The first snapshot did not arrive.
+
+        $this->report($collector, 'n1', NodeRole::Master);
+        $collector->fanOutIfDue($this->at(0.6));
+        $this->assertIntegrationsPortion($index, false, ['n1' => null]);
+        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+        self::assertSame('pending', ClusterServiceKeyPresence::picture()->coverage());
+        $index->tickAt($this->at(0.9));
+        self::assertSame([], $this->drain());
+
+        $index->tickAt($this->at(1.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
+        $index->tickAt($this->at(30.9));
+        self::assertSame([], $this->drain());
+        $index->tickAt($this->at(31.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
+
+        $index->onSignalConnectionClose(new WebSocketCloseSignalDTO(acceptKey: $key), 'ws', SignalTypeConstants::CONNECTION_CLOSE);
+        $this->carryIntegrationsClaim($collector, 0);
+        $late = new IntegrationsEnvPortionSignalData(true, [new IntegrationsEnvNodePresence('n1', [])]);
+        $index->onSignalAgent(new AgentSignalData($late), 'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
+        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+
+        $index->watchIntegrationsPage($key, $overview);
+        $index->tickAt($this->at(31.1));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
+        $index->onStop();
+        $this->carryIntegrationsClaim($collector, 0);
+        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+    }
+
+    public function testIndexReleasesTheDepartedNodesViewersFromTheMembershipRoster(): void
+    {
+        Hilos::$rt = new DaemonPictureFanOutRtContext();
+        Hilos::$rt->mountFeatureRuntime([]);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+        $collector = $this->collector();
+        $index = $this->clusteredIndex(failoverGraceMs: 8000);
+        $remote = ClusterAcceptKey::compose('n2', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH));
+        $other = ClusterAcceptKey::compose('n3', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
+        $page = HilosPageConstants::HILOS_INTEGRATIONS;
+        $this->publishNode('n2', true);
+        $this->publishNode('n3', true);
+        $index->watchIntegrationsPage($remote, $page);
+        $index->tickAt($this->at(1.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
+
+        RtStaleness::mark(HilosClusterNode::RT_COLLECTION, ['n2'], $this->at(2.0));
+        try {
+            $this->publishNode('n2', false, $this->at(2.0));
+            $index->tickAt($this->at(3.0));
+            self::assertSame([], $this->drain());
+            self::assertTrue(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+            $this->publishNode('n2', true, $this->at(4.0));
+        } finally {
+            RtStaleness::clear(HilosClusterNode::RT_COLLECTION, ['n2']);
+        }
+
+        $index->watchIntegrationsPage($other, $page);
+        $index->tickAt($this->at(5.0));
+        $this->carryIntegrationsClaim($collector, 2);
+        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
+        $this->publishNode('n3', false, $this->at(6.0));
+        $index->tickAt($this->at(14.0));
+        $this->carryIntegrationsClaim($collector, 1);
+        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
+
+        $index->onSignalConnectionClose(new WebSocketCloseSignalDTO(acceptKey: $other), 'ws', SignalTypeConstants::CONNECTION_CLOSE);
+        self::assertSame([], $this->drain());
+        RtStaleness::mark(HilosClusterNode::RT_COLLECTION, ['n2'], $this->at(15.0));
+        try {
+            $this->publishNode('n2', false, $this->at(15.0));
+            $index->tickAt($this->at(22.9));
+            self::assertSame([], $this->drain());
+            self::assertTrue(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+            $index->tickAt($this->at(23.0));
+            $this->carryIntegrationsClaim($collector, 0);
+            self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
+        } finally {
+            RtStaleness::clear(HilosClusterNode::RT_COLLECTION, ['n2']);
+        }
+        $index->tickAt($this->at(38.0));
+        self::assertSame([], $this->drain());
+    }
+
     public function testMasterRosterReachesNodeCollectorAndMirrorAsOneWholeSlot(): void
     {
         $node = new DaemonNodeAgent();
@@ -333,14 +610,118 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         return $agent;
     }
 
-    private function report(DaemonCollectorAgent $collector, string $nodeId, NodeRole $role): void
-    {
-        $wire = new DaemonNodePictureSignalData(new NodeDaemonPicture($nodeId, $role, 10));
+    private function report(
+        DaemonCollectorAgent $collector,
+        string $nodeId,
+        NodeRole $role,
+        ?NodeEnvironmentSummary $environment = null,
+    ): DaemonNodePictureSignalData {
+        $wire = new DaemonNodePictureSignalData(new NodeDaemonPicture($nodeId, $role, 10, environment: $environment));
         $collector->onSignalAgent(
-            new AgentSignalData(data: DaemonNodePictureSignalData::fromArray($wire->toArray())),
+            AgentSignalData::fromArray(new AgentSignalData(data: $wire)->toArray()),
             'agent/hilos_daemon_node',
             HilosSignalConstants::DAEMON_NODE_PICTURE_REPORT,
         );
+
+        return $wire;
+    }
+
+    private function publishNode(string $nodeId, bool $online, ?float $at = null): void
+    {
+        Hilos::$rt->hilosClusterNodes->actions->publish(
+            $nodeId, 'Node ' . $nodeId, NodeRole::Master->value, [], null, $online, $at ?? $this->startedAt,
+        );
+        $this->drain();
+    }
+
+    private function environmentSummary(string $nodeId, string $value, EnvSource $source): NodeEnvironmentSummary
+    {
+        return new NodeEnvironmentReading($nodeId, 10, [
+            new NodeEnvironmentKey(
+                'SERVICE_SECRET',
+                EnvCatalogConstants::TYPE_STRING,
+                false,
+                false,
+                true,
+                false,
+                false,
+                new EnvResolution($source, $value),
+                null,
+            ),
+            new NodeEnvironmentKey(
+                'REQUEST_LIMIT',
+                EnvCatalogConstants::TYPE_INTEGER,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new EnvResolution(EnvSource::PROCESS, 1),
+                null,
+            ),
+        ], [])->summary();
+    }
+
+    private function clusteredIndex(int $failoverGraceMs = 8000): DaemonPictureFanOutIndexAgent
+    {
+        Hilos::$cluster = new ClusterContext();
+        $env = $this->getMockBuilder(EnvAccessor::class)->onlyMethods(['effectiveValueFor'])->getMock();
+        $env->method('effectiveValueFor')->willReturnMap([
+            [EnvConstants::CLUSTER_ENABLED->name, true],
+            [EnvConstants::CLUSTER_FAILOVER_GRACE_MS->name, $failoverGraceMs],
+        ]);
+        Hilos::$env = $env;
+
+        return new DaemonPictureFanOutIndexAgent();
+    }
+
+    private function assertKeyPresence(int $set, int $total, int $unanswered): void
+    {
+        $row = new ServiceKeyRow('service', 'Secret', 'Service', null, ServiceKeySource::NONE, 'SERVICE_SECRET');
+        self::assertSame([
+            'state' => 'ready',
+            'setNodes' => $set,
+            'totalNodes' => $total,
+            'unansweredNodes' => $unanswered,
+        ], ClusterServiceKeyPresence::picture()->presenceFor($row)?->toArray());
+    }
+
+    private function sendIntegrationsWatch(DaemonCollectorAgent $collector, DaemonPictureFanOutIndexAgent $index, int $viewers): void
+    {
+        $index->sendToAgent(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, new DaemonPictureWatchSignalData($viewers));
+        $this->carryIntegrationsClaim($collector, $viewers);
+    }
+
+    private function carryIntegrationsClaim(DaemonCollectorAgent $collector, int $viewers): void
+    {
+        $signals = $this->drain();
+        self::assertCount(1, $signals);
+        $signal = SignalDTO::fromArray($signals[0]->toArray());
+        self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $signal->signalName->getName());
+        self::assertSame(HilosAgentType::HILOS_INDEX, $signal->signalSource->getType());
+        self::assertInstanceOf(AgentSignalData::class, $signal->data);
+        self::assertInstanceOf(DaemonPictureWatchSignalData::class, $signal->data->data);
+        self::assertSame($viewers, $signal->data->data->viewers);
+        $collector->onSignalAgent($signal->data, 'agent/' . HilosAgentType::HILOS_INDEX, $signal->signalName->getName());
+    }
+
+    /** @param array<string, ?list<string>> $expected Exact presence per node in wire order */
+    private function assertIntegrationsPortion(DaemonPictureFanOutIndexAgent $index, bool $snapshot, array $expected): void
+    {
+        $signals = $this->drain();
+        self::assertCount(1, $signals);
+        $signal = SignalDTO::fromArray($signals[0]->toArray());
+        self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_PORTION, $signal->signalName->getName());
+        self::assertSame(HilosAgentType::HILOS_DAEMON_COLLECTOR, $signal->signalSource->getType());
+        self::assertInstanceOf(AgentSignalData::class, $signal->data);
+        self::assertInstanceOf(IntegrationsEnvPortionSignalData::class, $signal->data->data);
+        $index->onSignalAgent($signal->data, 'agent/' . HilosAgentType::HILOS_DAEMON_COLLECTOR, $signal->signalName->getName());
+        self::assertSame([
+            'snapshot' => $snapshot,
+            'nodes' => array_map(static fn (string $nodeId, ?array $keys): array => [
+                'nodeId' => $nodeId, 'nonEmptyStringKeys' => $keys,
+            ], array_keys($expected), array_values($expected)),
+        ], $signal->data->data->toArray());
     }
 
     private function carryClaim(DaemonCollectorAgent $collector): int
@@ -400,6 +781,15 @@ final class DaemonPictureFanOutProbeAgent extends AbstractHilosDaemonAgent
     public function tickAt(float $now): void
     {
         $this->watchIfDue($now);
+    }
+}
+
+/** Receives the typed Integrations portion on the existing index agent route. */
+final class DaemonPictureFanOutIndexAgent extends AbstractHilosIndexAgent
+{
+    public function tickAt(float $now): void
+    {
+        $this->watchIntegrationsIfDue($now);
     }
 }
 

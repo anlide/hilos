@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\DaemonSection;
 
 use Hilos\AdminViewMode\HiddenValue;
+use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\EnvResolution;
 use Hilos\Environment\EnvSource;
 
@@ -55,8 +56,12 @@ final readonly class NodeEnvironmentReading
         $fromExample = 0;
         $drifted = 0;
         $fingerprints = [];
+        $nonEmptyStringKeys = [];
         foreach ($this->keys as $key) {
             $fingerprints[] = NodeEnvironmentFingerprint::of($key->key, $key->type, $key->process, $key->perNode);
+            if ($key->type === EnvCatalogConstants::TYPE_STRING && is_string($key->process->value) && $key->process->value !== '') {
+                $nonEmptyStringKeys[] = $key->key;
+            }
             if ($key->required && $key->process->source === EnvSource::MISSING) {
                 $missingRequired++;
             }
@@ -68,7 +73,15 @@ final readonly class NodeEnvironmentReading
             }
         }
 
-        return new NodeEnvironmentSummary(count($this->keys), $missingRequired, $fromExample, $drifted, count($this->orphans), $fingerprints);
+        return new NodeEnvironmentSummary(
+            count($this->keys),
+            $missingRequired,
+            $fromExample,
+            $drifted,
+            count($this->orphans),
+            $fingerprints,
+            $nonEmptyStringKeys,
+        );
     }
 
     /**

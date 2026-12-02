@@ -251,13 +251,23 @@ Use the whole-copy chain in [logs.md](logs.md), *The Circulation*:
   by changed whole slots, and holds the mirror in worker memory.
 - “No picture yet”, “empty” and “node silent” are three distinct states. None
   is folded into zero.
-- While nobody watches the section, no frames travel above the node.
+- The Daemon pages receive frames while they hold a viewer lease.
 
 Status adds a permanent internal consumer: it renews its own collector lease
 independently of admin viewers. With that consumer present, “nobody watches”
 does not mean there is no interest or that the collector may stop its delivery.
 Use the existing whole-node picture chain, not the placement table or page
 mirror as a source; see [status-page.md](status-page.md#facts-and-ownership).
+
+`HILOS_INDEX` holds a separate viewer lease for Integrations Overview and Service
+keys, independent of Daemon viewers and the permanent Status lease. It releases
+the lease and drops its mirror when the last Integrations viewer leaves. The
+collector sends Integrations the roster and the cataloged names of environment
+keys with non-empty string values. Values and digests stay out of that feed.
+An offline node or a stale or missing presence report leaves presence unknown
+until a fresh report arrives. A fresh report with an empty list confirms zero
+set names. See [Where The Value Comes From](service-keys.md#where-the-value-comes-from)
+for the browser projection.
 
 Keep the collector and page agent separate: the source of the cluster picture
 and the surface that shows it are different owners. On a standalone installation

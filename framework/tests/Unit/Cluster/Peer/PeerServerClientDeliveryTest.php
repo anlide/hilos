@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -30,6 +31,7 @@ use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use Socket;
 
 /**
@@ -55,8 +57,8 @@ final class PeerServerClientDeliveryTest extends TestCase
     /** @var ?ClusterContext Previous cluster context to restore after the case */
     private ?ClusterContext $previousCluster = null;
 
-    /** @var ?Socket Dummy socket kept alive for the link under test */
-    private ?Socket $socket = null;
+    /** @var list<Socket> Dummy sockets kept alive for the links under test */
+    private array $sockets = [];
 
     protected function setUp(): void
     {
@@ -75,9 +77,8 @@ final class PeerServerClientDeliveryTest extends TestCase
 
     protected function tearDown(): void
     {
-        if ($this->socket !== null) {
-            socket_close($this->socket);
-            $this->socket = null;
+        foreach ($this->sockets as $socket) {
+            socket_close($socket);
         }
 
         Hilos::$env = $this->previousEnv;
@@ -129,6 +130,38 @@ final class PeerServerClientDeliveryTest extends TestCase
         );
 
         $this->assertSame('node-b', $index->nodeFor('ak-1'));
+    }
+
+    public function testAConfirmedSnapshotKeepsItsOriginalPeerRouteThroughDeferredDelivery(): void
+    {
+        $index = $this->registerIndex();
+        $server = $this->makeServer();
+        $confirmations = [];
+        $server->setConnectionsSnapshotSink(static function (PeerConnectionsSnapshotDTO $snapshot, Closure $isCurrent) use (
+            $index, &$confirmations,
+        ): void {
+            self::assertSame($snapshot->acceptKeys, $index->remoteAcceptKeys());
+            self::assertTrue($isCurrent());
+            $confirmations[] = [$snapshot, $isCurrent];
+        });
+
+        $remote = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []);
+        $original = $this->makeActiveLink($server, $remote);
+        $server->onConnectionsSnapshotReceived($original, new PeerConnectionsSnapshotDTO($remote->nodeId, ['ak-1']));
+        self::assertSame('node-b', $index->nodeFor('ak-1'));
+        self::assertCount(1, $confirmations);
+
+        $replacement = $this->makeActiveLink($server, $remote);
+        $server->onConnectionsSnapshotReceived($replacement, new PeerConnectionsSnapshotDTO($remote->nodeId, []));
+        self::assertNull($index->nodeFor('ak-1'));
+        self::assertCount(2, $confirmations);
+        $delivered = [];
+        foreach ($confirmations as [$snapshot, $isCurrent]) {
+            if ($isCurrent()) {
+                $delivered[] = $snapshot->acceptKeys;
+            }
+        }
+        self::assertSame([[]], $delivered);
     }
 
     public function testAReceivedDeltaLandsInThisNodesIndex(): void
@@ -546,6 +579,22 @@ final class PeerServerClientDeliveryTest extends TestCase
     }
 
     /**
+     * @param PeerServer $server Server accepting the link
+     * @param NodeIdentity $remote Identity confirmed by the handshake
+     * @return PeerLink Current working route for the peer
+     */
+    private function makeActiveLink(PeerServer $server, NodeIdentity $remote): PeerLink
+    {
+        $link = $this->makeLink($server);
+        new ReflectionMethod(PeerServer::class, 'addClient')->invoke($server, $link);
+        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
+        $link->activate($remote);
+        $server->onHandshakeComplete($link, $remote);
+
+        return $link;
+    }
+
+    /**
      * Creates a bare socket that satisfies the link constructor without any I/O.
      *
      * @return Socket Unconnected socket kept alive for the case's lifetime
@@ -554,7 +603,7 @@ final class PeerServerClientDeliveryTest extends TestCase
     {
         $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
         $this->assertNotFalse($socket);
-        $this->socket = $socket;
+        $this->sockets[] = $socket;
 
         return $socket;
     }

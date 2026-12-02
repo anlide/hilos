@@ -48,6 +48,7 @@ use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
+use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
@@ -77,6 +78,7 @@ use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
@@ -191,6 +193,8 @@ use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterReportNowSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterStandingSignalData;
+use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsPeerConnectionsSnapshotSignalData;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\ProtectedMode\Exception\ProtectedModeFreezeUnreadableException;
@@ -248,6 +252,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
+use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -1004,6 +1009,9 @@ abstract class DaemonManager extends BaseManager implements
     /** @var array<string, array{Closure(string): bool, ?Closure(): bool}> Sweep and source guard for each staged copy drop */
     private array $rtCopyDropSweeps = [];
 
+    /** @var array<string, int> Exact Integrations releases still on this master's effect FIFO, keyed by socket, page and token */
+    private array $queuedIntegrationsReleases = [];
+
     /**
      * Initializes daemon manager.
      *
@@ -1018,6 +1026,8 @@ abstract class DaemonManager extends BaseManager implements
     {
         Hilos::initSignalRouter($this->createSignalRouter());
         Hilos::$sr->setSubscriptionCleanup($this->deliveryCleanup());
+        $owner = WeakReference::create($this);
+        Hilos::$sr->setSocketNavigationObserver(static fn (SignalDTO $signal) => $owner->get()?->noteIntegrationsNavigation($signal));
         $this->agentManagerDaemon = $this->createAgentManagerDaemon();
         // Here and not in boot(): this constructor call starts the uptime clock the operator
         // reads, and the daemon is born when the master process is, not when it finishes binding.
@@ -3590,6 +3600,7 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($server instanceof PeerServer) {
             $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
+            $server->setConnectionsSnapshotSink($this->deliverIntegrationsPeerConnectionsSnapshot(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
             $server->setRtSyncStreamWake($this->wakeRtSyncStream(...));
@@ -4674,6 +4685,15 @@ abstract class DaemonManager extends BaseManager implements
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
     ): void {
+        $request = $signal->data;
+        $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        if ($agentType === HilosAgentType::HILOS_INDEX && $agentIndex === null
+            && $signal->signalType->getType() === SignalTypeConstants::PAGE_UNSUBSCRIBE
+            && $request instanceof WebSocketPageUnsubscribeSignalDTO && is_string($deliveryId)
+            && self::isIntegrationsPage($request->page ?? $signal->signalName->getName())) {
+            $this->queueLocalIntegrationsRelease($signal, $request, $deliveryId);
+            return;
+        }
         if ($this->signalDispatcher?->isAttached() ?? false) {
             $owner = WeakReference::create($this);
             $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use (
@@ -4846,6 +4866,31 @@ abstract class DaemonManager extends BaseManager implements
                 get_class($e) . ': ' . $e->getMessage(),
             );
         }
+    }
+
+    /**
+     * Queues the accepted socket list in local delivery order. The peer must still own
+     * the route when each worker link writes the confirmation.
+     *
+     * @param PeerConnectionsSnapshotDTO $snapshot Accepted snapshot from this master's peer
+     * @param Closure(): bool $isCurrent Authority of the inbound peer link
+     */
+    private function deliverIntegrationsPeerConnectionsSnapshot(PeerConnectionsSnapshotDTO $snapshot, Closure $isCurrent): void
+    {
+        $workerServer = $this->findWorkerServer();
+        if ($workerServer === null) {
+            return;
+        }
+
+        $delivery = $this->workerFrameDelivery($workerServer, new DaemonWorkerSignalDTO(
+            HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT,
+            new IntegrationsPeerConnectionsSnapshotSignalData($snapshot->nodeId, $snapshot->acceptKeys, microtime(true)),
+        ), permitted: $isCurrent);
+        $this->dispatchSourceWork(static function () use ($delivery, $isCurrent): Generator {
+            if ($isCurrent()) {
+                yield from $delivery;
+            }
+        }, null);
     }
 
     /**
@@ -6864,6 +6909,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $kind Source kind, or null for an unfiltered announcement
      * @param ?string $collectionKey Source collection, or null for an unfiltered announcement
      * @param ?int $exceptWorkerIndex Worker that already applied the announcement
+     * @param ?Closure(): bool $permitted Route authority for an order-sensitive worker signal
      * @return Generator<int, void> Effect-free initial yield, then one physical visit per step
      */
     private function workerFrameDelivery(
@@ -6872,8 +6918,9 @@ abstract class DaemonManager extends BaseManager implements
         ?string $kind = null,
         ?string $collectionKey = null,
         ?int $exceptWorkerIndex = null,
+        ?Closure $permitted = null,
     ): Generator {
-        return $this->walkWorkerFrame($server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex);
+        return $this->walkWorkerFrame($server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex, $permitted);
     }
 
     /**
@@ -6882,6 +6929,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $kind Source kind, or null for every worker
      * @param ?string $collectionKey Source collection, or null for every worker
      * @param ?int $exceptWorkerIndex Excluded worker index
+     * @param ?Closure(): bool $permitted Route authority for an order-sensitive worker signal
      * @return Generator<int, void> One bounded physical visit after the initial yield
      */
     private function walkWorkerFrame(
@@ -6890,6 +6938,7 @@ abstract class DaemonManager extends BaseManager implements
         ?string $kind,
         ?string $collectionKey,
         ?int $exceptWorkerIndex,
+        ?Closure $permitted,
     ): Generator {
         $frame = null;
         yield;
@@ -6898,7 +6947,10 @@ abstract class DaemonManager extends BaseManager implements
                 && ($exceptWorkerIndex === null || $client->getWorkerIndex() !== $exceptWorkerIndex)
                 && ($kind === null || $collectionKey === null || $this->workerReadsCollection($client, $kind, $collectionKey))) {
                 $frame ??= $dto->toJson();
-                if ($dto instanceof WorkerPageAccessReassessMessageDTO || $dto instanceof WorkerPageAccessReassessConnectionsMessageDTO) {
+                if ($dto instanceof DaemonWorkerSignalDTO
+                    && $dto->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT) {
+                    $client->sendInTurn($frame, HilosAgentType::HILOS_INDEX, $permitted);
+                } elseif ($dto instanceof WorkerPageAccessReassessMessageDTO || $dto instanceof WorkerPageAccessReassessConnectionsMessageDTO) {
                     // Pages re-decide against the worker's RT copy, so the writes streamed to it before go first.
                     $client->sendInTurn($frame);
                 } elseif ($dto instanceof WorkerRtStalenessMessageDTO) {
@@ -10184,6 +10236,78 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * Accepts the release before the FIFO can yield to another effect. The worker cohort and
+     * token cancellation belong to that cut, even while the bounded delivery is waiting.
+     *
+     * @param SignalDTO $signal Addressed unsubscribe for Index
+     * @param WebSocketPageUnsubscribeSignalDTO $request Socket leaving the page
+     * @param string $deliveryId Original socket delivery token
+     */
+    private function queueLocalIntegrationsRelease(
+        SignalDTO $signal, WebSocketPageUnsubscribeSignalDTO $request, string $deliveryId,
+    ): void {
+        $page = $request->page ?? $signal->signalName->getName();
+        $key = serialize([$request->acceptKey, $page, $deliveryId]);
+        $sequence = $this->agentManagerDaemon->acceptIntegrationsRelease();
+        $this->queuedIntegrationsReleases[$key] = $sequence;
+        $workers = $this->findWorkerServer();
+        $candidates = $workers?->clientCandidates();
+        $this->cancelHeldIntegrationsSubscribe($request->acceptKey, $page, $deliveryId);
+
+        $this->dispatchSourceWork(function () use ($signal, $request, $deliveryId, $page, $key, $sequence, $workers, $candidates): Generator {
+            try {
+                $this->cancelHeldIntegrationsSubscribe($request->acceptKey, $page, $deliveryId);
+                if ($workers !== null && $candidates !== null) {
+                    yield from $this->releaseIntegrationsPageLocally($signal, $sequence, $workers, $candidates);
+                }
+            } finally {
+                if (($this->queuedIntegrationsReleases[$key] ?? null) === $sequence) {
+                    unset($this->queuedIntegrationsReleases[$key]);
+                }
+            }
+        }, null);
+    }
+
+    /**
+     * @param string $acceptKey Original socket
+     * @param string $page Historical page
+     * @param string $deliveryId Exact token of the abandoned subscribe
+     */
+    private function cancelHeldIntegrationsSubscribe(string $acceptKey, string $page, string $deliveryId): void
+    {
+        $pending = $this->pendingPageIndex()->get($acceptKey, $deliveryId);
+        if ($pending !== null && $pending->nodeId === null && $pending->agentId === HilosAgentType::HILOS_INDEX && $pending->page === $page) {
+            $this->settleExpiredPageHandoff($pending);
+        }
+    }
+
+    /**
+     * An ordinary stop can leave the mirror on a live worker outside the Index roster entry.
+     *
+     * @param SignalDTO $signal Addressed unsubscribe for Index
+     * @param int $sequence Accepted master sequence
+     * @param WorkerServer $workers Historical worker server
+     * @param Generator<int, ?WorkerClientInterface> $candidates IPC links captured at acceptance
+     * @return Generator<int, void> Bounded visits in existing IPC order
+     * @throws InvalidArgumentException When the release cannot name its signal
+     */
+    private function releaseIntegrationsPageLocally(
+        SignalDTO $signal, int $sequence, WorkerServer $workers, Generator $candidates,
+    ): Generator {
+        $agentId = HilosAgentType::HILOS_INDEX;
+        $agent = $this->agentManagerDaemon->getAgent($agentId);
+        $active = $this->agentManagerDaemon->isAgentStarted($agentId) && $agent?->hasWorkerClient() === true
+            ? $agent->getWorkerClient() : null;
+        $active?->sendIntegrationsRelease($agentId, $signal, $sequence);
+        foreach ($candidates as $slot => $worker) {
+            yield;
+            if ($worker instanceof WorkerClient && $worker !== $active && $workers->isCurrentClient($slot, $worker)) {
+                $worker->sendIntegrationsRelease($agentId, $signal, $sequence);
+            }
+        }
+    }
+
+    /**
      * @param string $acceptKey Connection that held the subscription
      * @param string $page Original page
      * @param ?string $deliveryId Original token, absent for a legacy subscription
@@ -12827,7 +12951,17 @@ abstract class DaemonManager extends BaseManager implements
                 // The registry entry itself is dropped after routing, by
                 // {@see forgetSubscriptionsAfterRouting()}: it is what names the addressee.
                 if ($signal->data instanceof WebSocketPageUnsubscribeSignalDTO) {
-                    $previous = Hilos::$sr->pageSubscription($signal->data->acceptKey);
+                    $acceptKey = $signal->data->acceptKey;
+                    $previous = Hilos::$sr->pageSubscription($acceptKey);
+                    if ($previous?->page === $signalName && $previous->socketServingAgent !== null && $previous->socketDeliveryId !== null) {
+                        $original = new PageSubscriptionContext(Hilos::$sr, $acceptKey, $previous);
+                        $this->releaseIntegrationsRegistration($acceptKey, $previous);
+                        if ($original->isCurrent()) {
+                            Hilos::$sr->unsubscribeFromPage($signalName, $signal->data);
+                        }
+                        $dispatch->cancel();
+                        return;
+                    }
                     if ($previous?->page === $signalName && $previous->deliveryId !== null) {
                         $dispatch->replaceSignal(new SignalDTO(
                             $signal->signalSource, $signal->signalType, $signal->signalName, $signal->data,
@@ -13169,6 +13303,11 @@ abstract class DaemonManager extends BaseManager implements
             return $original;
         }
 
+        if ($previous->socketServingAgent !== null && $previous->socketDeliveryId !== null
+            && $dispatch->getSignal()?->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE) {
+            $this->releaseIntegrationsRegistration($original->acceptKey, $previous);
+            return $original;
+        }
         $nextAgent = $address !== null
             ? $original->router->pageServingAgent(new PageSubscription(
                 $page, [], $address->agentType, $address->agentIndex, $address->agentNode,
@@ -13216,6 +13355,99 @@ abstract class DaemonManager extends BaseManager implements
             $this->pageHandoffRelease($original->acceptKey, $previous->page, $previous->deliveryId),
         ));
         return $original;
+    }
+
+    /**
+     * @param string $acceptKey Socket moving away from its registration
+     * @param PageSubscription $registration Previous registration with its actual delivery address
+     * @throws Throwable When an old local hold cannot be retired
+     */
+    private function releaseIntegrationsRegistration(string $acceptKey, PageSubscription $registration): void
+    {
+        $deliveryId = $registration->socketDeliveryId;
+        if ($deliveryId === null) {
+            return;
+        }
+        $destination = $registration->socketServingAgent;
+        if ($destination instanceof RemoteAgentDestination) {
+            $pending = $this->pendingPageIndex()->get($acceptKey, $deliveryId);
+            if ($pending !== null) {
+                $this->settlePendingPageDelivery($pending);
+            }
+            $this->queueIntegrationsPeerRelease($acceptKey, $registration, $destination, $deliveryId);
+            return;
+        }
+        $this->queueLocalIntegrationsRegistrationRelease($acceptKey, $registration, $deliveryId);
+    }
+
+    /**
+     * Captures the exact historical release when browser navigation is queued.
+     * A returning peer can ask for the socket set before browser dispatch resumes.
+     *
+     * @param SignalDTO $signal Queued browser subscribe or unsubscribe
+     */
+    private function noteIntegrationsNavigation(SignalDTO $signal): void
+    {
+        $request = $signal->data;
+        if (!$request instanceof WebSocketPageSubscribeSignalDTO && !$request instanceof WebSocketPageUnsubscribeSignalDTO) {
+            return;
+        }
+        $registration = Hilos::$sr->pageSubscription($request->acceptKey);
+        $destination = $registration?->socketServingAgent;
+        $deliveryId = $registration?->socketDeliveryId;
+        if ($destination === null || $deliveryId === null
+            || ($request instanceof WebSocketPageSubscribeSignalDTO && $request->deliveryId === $deliveryId)
+            || ($request instanceof WebSocketPageUnsubscribeSignalDTO
+                && ($request->page ?? $signal->signalName->getName()) !== $registration->page)) {
+            return;
+        }
+        try {
+            if ($destination instanceof RemoteAgentDestination) {
+                $this->queueIntegrationsPeerRelease($request->acceptKey, $registration, $destination, $deliveryId);
+            } else {
+                $this->queueLocalIntegrationsRegistrationRelease($request->acceptKey, $registration, $deliveryId);
+            }
+        } catch (Throwable $failure) {
+            Logger::error('Integrations page release could not be queued with ' . $failure::class);
+        }
+    }
+
+    /**
+     * @param string $acceptKey Socket whose original page was left
+     * @param PageSubscription $registration Original subscription carrying its release state
+     * @param string $deliveryId Socket token attached to the original subscription
+     * @throws InvalidArgumentException When the subscription cannot name its release
+     */
+    private function queueLocalIntegrationsRegistrationRelease(string $acceptKey, PageSubscription $registration, string $deliveryId): void
+    {
+        if ($registration->socketReleaseQueued) {
+            return;
+        }
+        $release = $this->pageHandoffRelease($acceptKey, $registration->page, $deliveryId);
+        $this->queueLocalIntegrationsRelease($release, $release->data, $deliveryId);
+        $registration->socketReleaseQueued = true;
+    }
+
+    /**
+     * @param string $acceptKey Socket whose original page was left
+     * @param PageSubscription $registration Original subscription carrying its release state
+     * @param RemoteAgentDestination $destination Node that received the subscription
+     * @param string $deliveryId Socket token attached to the original subscription
+     * @throws InvalidArgumentException When the subscription cannot name its release
+     */
+    private function queueIntegrationsPeerRelease(
+        string $acceptKey, PageSubscription $registration, RemoteAgentDestination $destination, string $deliveryId,
+    ): void {
+        if ($registration->socketReleaseQueued) {
+            return;
+        }
+        $peer = $this->findPeerServer();
+        if ($peer !== null) {
+            $peer->releasePageBeforeConnectionsSnapshot(
+                $destination, $this->pageHandoffRelease($acceptKey, $registration->page, $deliveryId), $acceptKey, $deliveryId,
+            );
+            $registration->socketReleaseQueued = true;
+        }
     }
 
     /**
@@ -13754,18 +13986,25 @@ abstract class DaemonManager extends BaseManager implements
             if ($prepared === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
-            $delivered = $mesh->sendSignalToNode(
-                $destination->nodeId,
-                $destination->agentType,
-                $destination->agentIndex,
-                $relayOrder === null ? $prepared : new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $prepared->data, [
+            $outbound = $relayOrder === null ? $prepared
+                : new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $prepared->data, [
                     ...$signal->meta,
                     PageHandoffIdentity::META_RELAY_LEADER => $relayOrder->leaderNodeId,
                     PageHandoffIdentity::META_RELAY_TERM => $relayOrder->term,
                     PageHandoffIdentity::META_RELAY_SEQUENCE => $relayOrder->sequence,
-                ]),
-                placementRecoveryRelay: $relay,
-            );
+                ]);
+            if ($mesh instanceof PeerServer) {
+                $delivered = $mesh->sendSignalToNode(
+                    $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
+                    placementRecoveryRelay: $relay,
+                    mayAdmit: $this->integrationsWatchPermission($destination->agentType, $signal),
+                );
+            } else {
+                $delivered = $mesh->sendSignalToNode(
+                    $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
+                    placementRecoveryRelay: $relay,
+                );
+            }
             if (!$delivered) {
                 Logger::warning("Peer signal dropped: {$signalType}/{$signalName}"
                     . " -> node {$destination->nodeId} agent {$destination->agentType} - peer send refused");
@@ -13773,6 +14012,7 @@ abstract class DaemonManager extends BaseManager implements
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
+            $this->rememberIntegrationsServingAgent($prepared, $destination);
             if ($relay && $pending !== null && $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) === $pending) {
                 // The peer accepted the relay. Both the serving node and an unwritten position answer the socket owner.
                 $this->pendingPageIndex()->remove($pending->acceptKey, $pending->deliveryId);
@@ -13795,6 +14035,74 @@ abstract class DaemonManager extends BaseManager implements
         // callee's parameter type is what holds that reasoning to account, loudly, if a fourth
         // addressed destination is ever added without this method being told about it.
         return $this->sendSignalToAgentDestination($dispatch, $workerServer, $destination, $signal);
+    }
+
+    /**
+     * @param SignalDTO $signal First delivery being placed on the socket master's local or peer route
+     * @param AgentDestination|RemoteAgentDestination $destination Actual selected address
+     */
+    private function rememberIntegrationsServingAgent(SignalDTO $signal, AgentDestination|RemoteAgentDestination $destination): void
+    {
+        $request = $signal->data;
+        if ($destination->agentType !== HilosAgentType::HILOS_INDEX || !$request instanceof WebSocketPageSubscribeSignalDTO
+            || $signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE || $request->deliveryId === null) {
+            return;
+        }
+        $page = $request->page ?? $signal->signalName->getName();
+        if (!self::isIntegrationsPage($page)) {
+            return;
+        }
+        $registration = Hilos::$sr->pageSubscription($request->acceptKey);
+        if ($registration?->socketDeliveryId === $request->deliveryId && $registration->page === $page) {
+            $registration->socketServingAgent = $destination;
+        }
+    }
+
+    /**
+     * @param string $page Page being subscribed to or released
+     * @return bool Whether Index hosts the Integrations lease for this page
+     */
+    private static function isIntegrationsPage(string $page): bool
+    {
+        return $page === HilosPageConstants::HILOS_INTEGRATIONS || $page === HilosPageConstants::HILOS_INTEGRATIONS_SECRETS;
+    }
+
+    /**
+     * Keeps exact subscribe authority and the positive watch admission through the IPC write turn.
+     *
+     * @param DaemonAgentMessageDTO $message Envelope selected for the local holder
+     * @param ?PendingPageDelivery $pending Ledger entry of the original subscribe
+     * @return ?Closure(): bool Admission for the first byte, absent for other signals
+     */
+    private function integrationsWritePermission(DaemonAgentMessageDTO $message, ?PendingPageDelivery $pending): ?Closure
+    {
+        $signal = $message->signal;
+        if ($message->agentId === HilosAgentType::HILOS_INDEX && $pending !== null && self::isIntegrationsPage($pending->page)
+            && $signal->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE) {
+            $ledger = WeakReference::create($this->pendingPageIndex());
+            return static function () use ($ledger, $pending): bool {
+                $current = $ledger->get()?->get($pending->acceptKey, $pending->deliveryId);
+                return $current?->nodeId === null && $current?->agentId === $pending->agentId && $current?->page === $pending->page;
+            };
+        }
+        return $this->integrationsWatchPermission($message->agentId, $signal);
+    }
+
+    /**
+     * @param string $agentId Collector address chosen for this signal
+     * @param SignalDTO $signal Original envelope retained by the router
+     * @return ?Closure(): bool Applicability check for a positive watch at its transport boundary
+     */
+    private function integrationsWatchPermission(string $agentId, SignalDTO $signal): ?Closure
+    {
+        if ($agentId === HilosAgentType::HILOS_DAEMON_COLLECTOR
+            && $signal->signalName->getName() === HilosSignalConstants::INTEGRATIONS_ENV_WATCH
+            && $signal->data instanceof AgentSignalData && $signal->data->data instanceof DaemonPictureWatchSignalData
+            && $signal->data->data->viewers > 0) {
+            $router = Hilos::$sr;
+            return static fn (): bool => $router->isSignalApplicable($signal);
+        }
+        return null;
     }
 
     /**
@@ -13843,11 +14151,20 @@ abstract class DaemonManager extends BaseManager implements
         $signalName = $signal->signalName->getName();
 
         try {
+            $request = $signal->data;
+            if ($agentId === HilosAgentType::HILOS_INDEX && $signalType === SignalTypeConstants::PAGE_SUBSCRIBE
+                && $request instanceof WebSocketPageSubscribeSignalDTO && $request->deliveryId !== null
+                && isset($this->queuedIntegrationsReleases[serialize([$request->acceptKey, $request->page ?? $signalName, $request->deliveryId])])) {
+                return AgentDeliveryOutcome::Delivered;
+            }
             $recoveryOutcome = $this->parkForPlacementRecovery($dispatch, $workerServer, $destination, $signal, $localOnly);
             if ($recoveryOutcome !== null) {
                 return $recoveryOutcome;
             }
             $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
+            if (!$localOnly) {
+                $this->rememberIntegrationsServingAgent($signal, $destination);
+            }
             // An agent that has not reported its start is started here, as being addressed always
             // started it, and the frame waits in the master for the report instead of being written
             // behind the start: a start that fails inside the worker takes with it every frame
@@ -13923,12 +14240,14 @@ abstract class DaemonManager extends BaseManager implements
             if ($prepared === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
-            $workerServer->sendSignalToAgent(
-                $agentType,
-                $agentIndex,
-                new DaemonAgentMessageDTO(agentId: $agentId, signal: $prepared),
-                $this->signalLifecycleSink($dispatch),
-            );
+            $message = new DaemonAgentMessageDTO(agentId: $agentId, signal: $prepared);
+            $permission = $this->integrationsWritePermission($message, $pending);
+            $agent = $permission === null ? null : $this->agentManagerDaemon->getAgent($agentId);
+            if ($agent?->hasWorkerClient() === true) {
+                $agent->getWorkerClient()->sendInTurn($message->toJson(), $agentId, $permission);
+            } else {
+                $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
+            }
         } catch (HilosException $failure) {
             $report = $signal->data;
             if (!$localOnly

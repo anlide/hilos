@@ -35,6 +35,7 @@ final class DaemonNodePictureSignalData extends BaseDTO implements SignalDataInt
     public const string drifted = 'drifted';
     public const string orphans = 'orphans';
     public const string fingerprints = 'fingerprints';
+    public const string nonEmptyStringKeys = 'nonEmptyStringKeys';
     public const string key = 'key';
     public const string type = 'type';
     public const string source = 'source';
@@ -76,6 +77,9 @@ final class DaemonNodePictureSignalData extends BaseDTO implements SignalDataInt
                     self::perNode => $fingerprint->perNode,
                     self::digest => $fingerprint->digest,
                 ], $this->picture->environment->fingerprints),
+                ...($this->picture->environment->nonEmptyStringKeys === null ? [] : [
+                    self::nonEmptyStringKeys => $this->picture->environment->nonEmptyStringKeys,
+                ]),
             ],
             self::standing => $this->picture->standing === null
                 ? null
@@ -122,6 +126,7 @@ final class DaemonNodePictureSignalData extends BaseDTO implements SignalDataInt
                 self::nonNegativeInt($environment, self::drifted),
                 self::nonNegativeInt($environment, self::orphans),
                 self::fingerprintsFromArray($environment),
+                self::presenceFromArray($environment),
             ),
             $standing === null ? null : DaemonMasterStandingSignalData::standingFromArray($standing),
             $http === null ? null : DaemonMasterHttpSignalData::httpFromArray($http),
@@ -181,6 +186,25 @@ final class DaemonNodePictureSignalData extends BaseDTO implements SignalDataInt
             $fingerprints[] = new NodeEnvironmentFingerprint($key, $type, $source, $perNode, $digest);
         }
         return $fingerprints;
+    }
+
+    /**
+     * @param array<string, mixed> $environment Environment wire object
+     * @return ?list<string> Reported string keys, or null for a report that omitted presence
+     * @throws InvalidFormatException When reported presence is not a list of unique strings
+     */
+    private static function presenceFromArray(array $environment): ?array
+    {
+        if (!array_key_exists(self::nonEmptyStringKeys, $environment)) {
+            return null;
+        }
+
+        $keys = self::optionalStringList($environment, self::nonEmptyStringKeys);
+        if ($keys === null || count(array_unique($keys)) !== count($keys)) {
+            throw new InvalidFormatException('Daemon environment presence must be a list of unique strings');
+        }
+
+        return $keys;
     }
 
     /**

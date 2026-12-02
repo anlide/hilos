@@ -17,6 +17,8 @@ use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentId;
@@ -28,6 +30,8 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
@@ -40,6 +44,7 @@ use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
+use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Database\ReHydrateBarrierSink;
 use Hilos\Database\ReHydrateRound;
@@ -94,6 +99,9 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
 
     /** Membership and started-status revision for the master's process roster. */
     private int $rosterRevision = 0;
+
+    /** Framework-first: the accepted release count of this master, compared only on its own IPC links. */
+    private int $integrationsReleaseSequence = 0;
 
     /**
      * @var ?ReHydrateRound Barrier of the re-hydrate announcement in flight, null when none is.
@@ -658,6 +666,18 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $this->reportAgentStopped($dto->agentId);
     }
 
+    /** @return int Accepted releases when a new IPC link opens */
+    public function integrationsReleaseSequence(): int
+    {
+        return $this->integrationsReleaseSequence;
+    }
+
+    /** @return int Master order of the exact release being queued */
+    public function acceptIntegrationsRelease(): int
+    {
+        return ++$this->integrationsReleaseSequence;
+    }
+
     /**
      * Handle worker signal message (agent_message wire type)
      *
@@ -666,23 +686,52 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * (routing to other agents, WebSocket delivery to clients, etc.).
      *
      * @param WorkerAgentMessageDTO $dto DTO containing signal from worker
+     * @param ?WorkerClient $worker Actual ingress IPC, absent for in-process callers
      * @throws InvalidArgumentException When the worker's signal carries an empty name
      */
-    public function handleAgentMessage(WorkerAgentMessageDTO $dto): void
+    public function handleAgentMessage(WorkerAgentMessageDTO $dto, ?WorkerClient $worker = null): void
     {
-        if (isset($dto->signal->meta[PageHandoffIdentity::META_PROOF])
-            || isset($dto->signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
-            Hilos::$sr->queueSignalEnvelope($dto->signal);
+        $signal = $dto->signal;
+        if ($signal->signalName->getName() === HilosSignalConstants::INTEGRATIONS_ENV_WATCH
+            && $signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL
+            && $signal->data instanceof AgentSignalData && $signal->data->data instanceof DaemonPictureWatchSignalData
+            && $signal->data->data->viewers > 0) {
+            $sequence = $signal->meta[SignalDTO::integrationsReleaseSeq] ?? null;
+            if ($worker === null || !is_int($sequence) || !$this->permitsIntegrationsWatch($worker, $sequence)) {
+                return;
+            }
+            $link = WeakReference::create($worker);
+            Hilos::$sr->queueGuardedSignal(
+                $signal->signalSource, $signal->signalType, $signal->signalName, $signal->data,
+                fn (): bool => ($current = $link->get()) !== null && $this->permitsIntegrationsWatch($current, $sequence),
+            );
+            return;
+        }
+        if (isset($signal->meta[PageHandoffIdentity::META_PROOF])
+            || isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
+            Hilos::$sr->queueSignalEnvelope($signal);
             return;
         }
         // Simply queue signal in daemon's SignalRouter
         // DaemonManager will process it in dispatchSignals() and handle routing/delivery
         Hilos::$sr->queueSignal(
-            signalSource: $dto->signal->signalSource,
-            signalType: $dto->signal->signalType,
-            signalName: $dto->signal->signalName,
-            signalData: $dto->signal->data,
+            signalSource: $signal->signalSource,
+            signalType: $signal->signalType,
+            signalName: $signal->signalName,
+            signalData: $signal->data,
         );
+    }
+
+    /**
+     * @param WorkerClient $worker IPC which actually supplied the count
+     * @param int $sequence Last continuously applied release on that IPC
+     * @return bool Whether that exact link can still publish the count
+     */
+    private function permitsIntegrationsWatch(WorkerClient $worker, int $sequence): bool
+    {
+        $index = $this->getAgent(HilosAgentType::HILOS_INDEX);
+        return $index?->hasWorkerClient() === true && $index->getWorkerClient() === $worker
+            && $worker->coversIntegrationsReleases($sequence, $this->integrationsReleaseSequence);
     }
 
     /**

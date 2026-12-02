@@ -33,7 +33,13 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentRegistry;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Browser\Config\BrowserDataConfigKey;
 use Hilos\Core\Browser\Config\BrowserDataFieldKey;
 use Hilos\Core\Browser\Config\BrowserListConfigKey;
@@ -44,9 +50,12 @@ use Hilos\Core\Browser\Config\BrowserRefKey;
 use Hilos\Core\Browser\Config\BrowserRefType;
 use Hilos\Core\Browser\Config\BrowserRuntimeParam;
 use Hilos\Core\CLI\CliManager;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Group\AbstractGroup;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Table\Definition\TableDefinition;
+use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
 use Hilos\Database\Migration\FrameworkMigrationStartupGuard;
 use Hilos\Database\Object\Item\PushSubscription;
 use Hilos\Database\Object\Item\Session;
@@ -170,6 +179,33 @@ final class PmdTopologyRegistryTest extends TestCase
             self::assertTrue(new ReflectionClass($daemonClass)->isInstantiable());
             self::assertSame($agentType, $workerClass::AGENT_TYPE);
         }
+    }
+
+    public function testIntegrationsUsesTheDaemonDataAgentsWithoutTheDaemonSection(): void
+    {
+        self::assertFalse(Hilos::hasFeature(HilosFeature::DAEMON));
+        self::assertArrayNotHasKey(HilosAgentType::HILOS_DAEMON, Hilos::AGENTS);
+        self::assertArrayNotHasKey(HilosPageConstants::HILOS_DAEMON, Hilos::PAGES);
+
+        $node = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_NODE];
+        self::assertSame(DaemonNodeAgent::class, AgentRegistry::workerClass($node));
+        self::assertSame(DaemonNodeAgentDaemon::class, AgentRegistry::daemonClass($node));
+        self::assertSame(AgentScope::NODE, AgentRegistry::scope($node));
+
+        $collector = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_COLLECTOR];
+        self::assertSame(DaemonCollectorAgent::class, AgentRegistry::workerClass($collector));
+        self::assertSame(DaemonCollectorAgentDaemon::class, AgentRegistry::daemonClass($collector));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($collector));
+
+        $routes = [
+            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
+            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
+        ];
+        self::assertSame($routes, array_intersect_key(Hilos::getAgentSignalRoutes(), $routes));
+        self::assertSame([
+            HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
+            HilosSignalConstants::INTEGRATIONS_ENV_WATCH => DaemonPictureWatchSignalData::class,
+        ], array_intersect_key(Hilos::getAgentSignalDtoRoutes(), $routes));
     }
 
     /** Server tables are concrete; browser tables, lists and data retain their declared keys. */

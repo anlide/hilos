@@ -18,8 +18,11 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\AgentIdleTracker;
 use Hilos\Core\Agent\AgentId;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
@@ -103,6 +106,7 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\DaemonSection\DTO\DaemonAgentRestartRequestSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsPeerConnectionsSnapshotSignalData;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use LogicException as NativeLogicException;
@@ -213,6 +217,7 @@ use Throwable;
 use Hilos\Database\OrmTestConstants;
 use Hilos\Environment\NonProductionGate;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsSectionPage;
 use Hilos\Socket\Worker\DTO\WorkerTestOrmForgetDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestOrmForgottenDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestCronFireDTO;
@@ -450,6 +455,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * it replaced, which put every frame of the link by.
      */
     private array $parkedFrames = [];
+
+    /** Framework-first: contiguous applications on this worker's only IPC, including while Index is stopped. */
+    private int $integrationsReleaseSequence = 0;
 
     /** @var array<string, array<string, list<string>>> What each waiting consumer waits for, by source kind */
     private array $parkedSources = [];
@@ -1082,6 +1090,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     Logger::error("onDaemonSignal - unexpected type: " . get_class($data));
                     break;
                 }
+                if ($data->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT) {
+                    if ($data->data instanceof IntegrationsPeerConnectionsSnapshotSignalData) {
+                        $index = $this->agentManager->getAgent(HilosAgentType::HILOS_INDEX);
+                        AbstractHilosIndexAgent::settleIntegrationsConnections(
+                            $index instanceof AbstractHilosIndexAgent ? $index : null,
+                            $data->data,
+                        );
+                    }
+                    break;
+                }
                 $this->onDaemonSignal($data->signalName, $data->data);
                 break;
 
@@ -1543,6 +1561,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             if ($agent instanceof AbstractAgent) {
                 $agent->bindLongOperation(fn (string $what, float $seconds) => $this->declareLongOperation($agentId, $what, $seconds));
             }
+            if ($agent instanceof AbstractHilosIndexAgent && $this->integrationsReleaseSequence > 0) {
+                $agent->noteIntegrationsReleaseApplied($this->integrationsReleaseSequence);
+            }
 
             Logger::logAgentStart($agent->getId(), $agent->getType());
             // Before the start hook rather than after it: an agent whose onStart() throws is still an
@@ -1571,7 +1592,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 throw $refusal;
             }
         } catch (Throwable $failure) {
-            $this->settleRestartPageMirrors($agentId);
+            $this->settleRestartPageMirrors($agentId, discarded: true);
             // Includes factory and pre-registration declaration failures: their read interest
             // already stands even though no instance, claim or idle window has been registered.
             try {
@@ -1652,7 +1673,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
 
         if ($data->pageMirrors === AgentStopDTO::DISCARD_RESTART_MIRRORS) {
-            $this->settleRestartPageMirrors($agentId);
+            $this->settleRestartPageMirrors($agentId, discarded: true);
             return;
         }
 
@@ -2471,6 +2492,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return $this->heldForRtSyncStream !== [] && $message->frame->isPart();
         }
         if ($message instanceof DaemonAgentMessageDTO || $message instanceof WorkerPageAccessReassessMessageDTO
+            || ($message instanceof DaemonWorkerSignalDTO && $message->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT)
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof AgentStartDTO
             || ($message instanceof WorkerRtStalenessMessageDTO && $message->since === null)) {
             return $this->heldForRtSyncStream !== [] || $this->rtSyncStream?->isReading() === true;
@@ -2489,7 +2511,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return false;
         }
         foreach ($this->heldForRtSyncStream as $held) {
-            if (self::agentIdOf($held) === $agentId) {
+            // Socket evidence is ordered with the Index stop but can settle a retained
+            // mirror without an agent, so it has no agent key for source parking.
+            if (self::agentIdOf($held) === $agentId
+                || ($agentId === HilosAgentType::HILOS_INDEX && $held instanceof DaemonWorkerSignalDTO
+                    && $held->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT)) {
                 return true;
             }
         }
@@ -3100,7 +3126,20 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $releaseId = $data->signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
         if ($signalType === SignalTypeConstants::PAGE_UNSUBSCRIBE
             && $signalData instanceof WebSocketPageUnsubscribeSignalDTO && is_string($releaseId)) {
-            $this->releasePageHandoffMirror($agentId, $signalData, $source, $name, $releaseId);
+            $page = $signalData->page ?? $name;
+            if ($agentId === HilosAgentType::HILOS_INDEX) {
+                $this->dropParkedPageDelivery($agentId, $signalData->acceptKey, $page, $releaseId);
+            }
+            $this->releasePageHandoffMirror($agentId, $signalData, $source, $page, $releaseId);
+            if ($agentId === HilosAgentType::HILOS_INDEX
+                && ($page === HilosPageConstants::HILOS_INTEGRATIONS || $page === HilosPageConstants::HILOS_INTEGRATIONS_SECRETS)
+                && ($data->signal->meta[SignalDTO::integrationsReleaseSeq] ?? null) === $this->integrationsReleaseSequence + 1) {
+                $this->integrationsReleaseSequence++;
+                $index = $this->agentManager->getAgent($agentId);
+                if ($index instanceof AbstractHilosIndexAgent) {
+                    $index->noteIntegrationsReleaseApplied($this->integrationsReleaseSequence);
+                }
+            }
             return;
         }
         if ($signalType === SignalTypeConstants::CONNECTION_CLOSE && $signalData instanceof WebSocketCloseSignalDTO) {
@@ -3263,6 +3302,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         if (!$identityRouted) {
                             $this->getPageSignalRouter($agentId, $agent)->dispatchPageAccessReassess($signalData, $source, $name);
                             Hilos::$sr?->bindPageAgent($acceptKey, $page, $agent->getType(), $agent->getIndex());
+                            if ($agent instanceof AbstractHilosIndexAgent) {
+                                $agent->bindIntegrationsViewerMirror($acceptKey, $subscription);
+                            }
                         } elseif ($subscription?->page === $page && $subscription->agentType === $agent->getType()
                             && $subscription->agentIndex === $agent->getIndex()) {
                             $this->getPageSignalRouter($agentId, $agent)->dispatchPageAccessReassess($signalData, $source, $name);
@@ -3362,6 +3404,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     Hilos::$sr?->clearPageDeliveryFailure($signalData->acceptKey);
                     Hilos::$sr?->clearPageResource($signalData->acceptKey);
                     $before = Hilos::$sr?->pageSubscription($acceptKey);
+                    $previousAnswer = $agent instanceof AbstractHilosIndexAgent ? $agent->integrationsViewer($acceptKey) : null;
                     try {
                         $agent->onSignalPageSubscribe($signalData, $source, $name);
                         $pageRouter = $this->getPageSignalRouter($agentId, $agent);
@@ -3401,6 +3444,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         break;
                     }
                     $this->rememberPageSubscriptionAfterSubscribe($signalData, $name, $agent, $trackedHandoff ? $expected : null);
+                    if ($agent instanceof AbstractHilosIndexAgent) {
+                        $agent->bindIntegrationsViewerMirror($acceptKey, $before, $previousAnswer, newSubscribe: !$reassess);
+                    }
                     $this->agentIdleTracker->noteSubscriber($agentId, $signalData->acceptKey, microtime(true));
                 } else {
                     Logger::error("{$signalType} - invalid signal data type: " . get_class($signalData));
@@ -3869,7 +3915,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         $router = Hilos::$sr;
         $subscription = $router?->pageSubscription($acceptKey);
-        if ($subscription?->page !== $page || $subscription->deliveryId !== $deliveryId
+        $heldId = $deliveryId === null ? $subscription?->deliveryId : ($subscription?->deliveryId ?? $subscription?->socketDeliveryId);
+        if ($subscription?->page !== $page || $heldId !== $deliveryId
             || $this->agentManager->buildAgentId($subscription->agentType, $subscription->agentIndex) !== $agentId) {
             return;
         }
@@ -3893,9 +3940,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             Logger::error("Page handoff release on {$agentId} failed with " . $failure::class);
         } finally {
             if ($original->isCurrent()) {
+                AbstractHilosIndexAgent::forgetIntegrationsMirror($subscription);
                 $router->unsubscribeFromPage($page, $data);
                 $this->agentIdleTracker->dropSubscriber($agentId, $acceptKey, microtime(true));
-                if (!isset($this->parkedFrames[$consumer])) {
+                if (!isset($this->parkedFrames[$consumer]) || ($this->parkedSources[$consumer] ?? null) === []) {
                     $this->releaseSourceInterest($consumer);
                 }
             }
@@ -4666,6 +4714,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
             $frames = $this->parkedFrames[$consumerId];
             unset($this->parkedSources[$consumerId], $this->parkedSince[$consumerId], $this->parkedFrames[$consumerId]);
+            if ($sources === []) {
+                // The old head was released explicitly. The next frame must take up its own sources.
+                foreach ($frames as $message) {
+                    $this->handleReleasedFrame($message);
+                }
+                continue;
+            }
             $reportedSources = self::describeSources($ready ? $sources : $this->missingSources($sources));
             $this->reportSourceInterestWait($reportedSources, $ready, $now - $since);
             if (!$ready && $consumerId === self::PARKED_LINK_KEY) {
@@ -4706,6 +4761,48 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->endUnit(WorkerTickUnit::DAEMON_MESSAGE, $message->getType(), $failure);
         } finally {
             ExecutionContext::clear();
+        }
+    }
+
+    /**
+     * Removes only the matching first delivery from worker source waits, including before a mirror exists.
+     *
+     * @param string $agentId Historical index holder
+     * @param string $acceptKey Original socket
+     * @param string $page Original page
+     * @param string $deliveryId Exact socket token of the abandoned subscribe
+     * @throws LogicException When ending source interest reads an unconfigured DB collection
+     * @throws DatabaseException When ending source interest cannot re-read a DB collection
+     */
+    private function dropParkedPageDelivery(string $agentId, string $acceptKey, string $page, string $deliveryId): void
+    {
+        $pageConsumer = SourceConsumer::page($acceptKey);
+        foreach ([$pageConsumer, SourceConsumer::agent($agentId), self::PARKED_LINK_KEY] as $consumer) {
+            if (!isset($this->parkedFrames[$consumer])) {
+                continue;
+            }
+            $head = array_key_first($this->parkedFrames[$consumer]);
+            foreach ($this->parkedFrames[$consumer] as $position => $frame) {
+                if (!$frame instanceof DaemonAgentMessageDTO || $frame->agentId !== $agentId
+                    || $frame->signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE) {
+                    continue;
+                }
+                $request = $frame->signal->data;
+                if ($request instanceof WebSocketPageSubscribeSignalDTO && $request->acceptKey === $acceptKey
+                    && $request->deliveryId === $deliveryId && ($request->page ?? $frame->signal->signalName->getName()) === $page) {
+                    unset($this->parkedFrames[$consumer][$position]);
+                }
+            }
+            if ($consumer === $pageConsumer && $head !== null && !isset($this->parkedFrames[$consumer][$head])) {
+                if ($this->parkedFrames[$consumer] === []) {
+                    unset($this->parkedFrames[$consumer], $this->parkedSince[$consumer], $this->parkedSources[$consumer]);
+                } else {
+                    $this->parkedSources[$consumer] = [];
+                }
+                if (Hilos::$sr?->pageSubscription($acceptKey) === null) {
+                    $this->releaseSourceInterest($consumer);
+                }
+            }
         }
     }
 
@@ -4827,10 +4924,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *
      * @param string $agentType Agent type about to start here
      * @return list<string> RT collections its class declares, or none when the type is unknown
+     * @throws EnvException When the Index's cluster mode flag is invalid
      */
     private function agentReadsRt(string $agentType): array
     {
         $workerClass = AgentRegistry::workerClass(Hilos::appClass()::AGENTS[$agentType] ?? null);
+        if ($workerClass !== null && is_a($workerClass, AbstractHilosIndexAgent::class, true)) {
+            return [...$workerClass::READS_RT, ...$workerClass::integrationsRtReads()];
+        }
 
         return $workerClass === null ? [] : $workerClass::READS_RT;
     }
@@ -5341,9 +5442,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *
      * @param string $agentId Agent whose in-place restart has settled
      * @param list<string> $liveAcceptKeys Live sockets from the successful start request
+     * @param bool $discarded Whether the worker's retention ended without a local successor
      * @return list<string> Subscribers still bound to this agent after settlement
      */
-    private function settleRestartPageMirrors(string $agentId, array $liveAcceptKeys = []): array
+    private function settleRestartPageMirrors(string $agentId, array $liveAcceptKeys = [], bool $discarded = false): array
     {
         $router = Hilos::$sr;
         if ($router === null) {
@@ -5355,6 +5457,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $live = null;
         foreach ($subscribers as $index => $acceptKey) {
             $subscription = $router->pageSubscription($acceptKey);
+            if ($discarded && self::isIntegrationsMirror($subscription)) {
+                unset($subscribers[$index]);
+                $this->releaseStoppedPageMirror($agentId, $acceptKey, $subscription->page, $subscription->deliveryId, runHooks: false);
+                continue;
+            }
             if ($subscription?->deliveryId === null || !$subscription->retainedForRestart) {
                 continue;
             }
@@ -5466,6 +5573,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private function releaseDisconnectedRestartPageMirror(string $acceptKey): void
     {
         $subscription = Hilos::$sr?->pageSubscription($acceptKey);
+        if (self::isIntegrationsMirror($subscription)) {
+            AbstractHilosIndexAgent::forgetIntegrationsMirror($subscription);
+            if (!$this->agentManager->hasAgent(HilosAgentType::HILOS_INDEX)) {
+                $this->releaseStoppedPageMirror(
+                    HilosAgentType::HILOS_INDEX, $acceptKey, $subscription->page, $subscription->deliveryId, runHooks: false,
+                );
+                $this->dropParkedFrames(SourceConsumer::page($acceptKey));
+                return;
+            }
+        }
         if ($subscription?->deliveryId === null || !$subscription->retainedForRestart) {
             return;
         }
@@ -5473,6 +5590,16 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($agentId !== null) {
             $this->releaseStoppedPageMirror($agentId, $acceptKey, $subscription->page, $subscription->deliveryId, runHooks: false);
         }
+    }
+
+    /**
+     * @param ?PageSubscription $subscription Worker-local registration
+     * @return bool Whether the mirror belongs to the Index's Integrations lease
+     */
+    private static function isIntegrationsMirror(?PageSubscription $subscription): bool
+    {
+        return $subscription?->agentType === HilosAgentType::HILOS_INDEX
+            && AbstractHilosIntegrationsSectionPage::usesIntegrationsLease($subscription->page);
     }
 
     /**
@@ -5496,11 +5623,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @param string $agentId Holder of the original subscription
      * @param string $acceptKey Connection whose mirror is being released
      * @param string $page Original page
-     * @param string $deliveryId Original delivery token
+     * @param ?string $deliveryId Original delivery token, absent for an ordinary mirror
      * @param bool $runHooks Whether the original instance can still run its unsubscribe hooks
      */
     private function releaseStoppedPageMirror(
-        string $agentId, string $acceptKey, string $page, string $deliveryId, bool $runHooks = true,
+        string $agentId, string $acceptKey, string $page, ?string $deliveryId, bool $runHooks = true,
     ): void {
         try {
             $this->releasePageHandoffMirror(
@@ -5812,9 +5939,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *
      * The receiving half of {@see MasterSignalSender::sendToWorkers()}: project code on the
      * master loop is not allowed to do the work it discovers, so it says what happened here,
-     * where the database and the project's own state are at hand. Empty by default - the
-     * framework sends nothing through this door itself, and a project that overrides nothing
-     * loses nothing.
+     * where the database and the project's own state are at hand. The worker consumes its
+     * internal Integrations socket confirmation before dispatching project signals to this hook.
      *
      * Off the master's loop is not off every loop: this runs on the worker's tick, so it is
      * bound by the same bar as {@see onTick()} and every other signal handler - a blocking

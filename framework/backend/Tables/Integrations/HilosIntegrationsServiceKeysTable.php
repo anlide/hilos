@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tables\Integrations;
 
 use Hilos\AdminViewMode\WireField;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
@@ -27,6 +28,8 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Pages\PageCatalogResolver;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
+use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Tables\Security\HilosSecurityOAuthProvidersTable;
@@ -73,7 +76,37 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
         $key = HilosSecurityOAuthProvidersTable::providerKeyFromSourceChange($change);
         $row = $key === null ? null : (new ServiceKeyCatalog())->row($key);
 
-        return $row === null ? null : $this->mutation(TableMutationType::Update, $row->code, self::rowFor($row));
+        return $row === null ? null : $this->mutation(
+            TableMutationType::Update,
+            $row->code,
+            self::rowFor($row, ClusterServiceKeyPresence::current()),
+        );
+    }
+
+    /**
+     * @param ?ClusterServiceKeyPresence $before Leased picture before the frame, null to publish every current row
+     * @param ClusterServiceKeyPresence $after Leased picture after the frame
+     * @return list<TableRowMutationDTO> Updated rows from the whole catalog
+     * @throws DatabaseException When a provider's row cannot be read
+     * @throws EnvException When the environment configuration for a key is invalid
+     * @throws LogicException When the OAuth collections or provider declaration are misconfigured
+     * @throws InvalidArgumentException When a provider row lookup is invalid
+     */
+    public static function pictureMutations(?ClusterServiceKeyPresence $before, ClusterServiceKeyPresence $after): array
+    {
+        $mutations = [];
+        foreach ((new ServiceKeyCatalog())->rows() as $row) {
+            $previous = $before === null ? null : self::rowFor($row, $before);
+            $current = self::rowFor($row, $after);
+            if ($previous === null || $current->source !== $previous->source
+                || $current->envPresence?->toArray() !== $previous->envPresence?->toArray()
+                || $current->daemonMismatchPage !== $previous->daemonMismatchPage
+            ) {
+                $mutations[] = new TableRowMutationDTO(TableMutationType::Update, $row->code, $current);
+            }
+        }
+
+        return $mutations;
     }
 
     /**
@@ -102,6 +135,8 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
             HilosIntegrationsServiceKeysTableRow::section => WireField::notPersonal(),
             HilosIntegrationsServiceKeysTableRow::source => WireField::notPersonal(),
             HilosIntegrationsServiceKeysTableRow::settable => WireField::notPersonal(),
+            HilosIntegrationsServiceKeysTableRow::envPresence => WireField::notPersonal(),
+            HilosIntegrationsServiceKeysTableRow::daemonMismatchPage => WireField::notPersonal(),
         ];
     }
 
@@ -148,10 +183,15 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
 
     /**
      * @param ServiceKeyRow $row Catalog row to project
+     * @param ?ClusterServiceKeyPresence $picture Current leased picture, or null on standalone
      * @return HilosIntegrationsServiceKeysTableRow Browser payload for the catalog row
      */
-    public static function rowFor(ServiceKeyRow $row): HilosIntegrationsServiceKeysTableRow
+    public static function rowFor(ServiceKeyRow $row, ?ClusterServiceKeyPresence $picture = null): HilosIntegrationsServiceKeysTableRow
     {
+        $presence = $picture?->presenceFor($row);
+        $mismatch = $presence?->hasMismatch() === true
+            && isset(Hilos::appClass()::getPageRoutes()[HilosPageConstants::HILOS_DAEMON_ENV_MISMATCH]);
+
         return new HilosIntegrationsServiceKeysTableRow(
             code: $row->code,
             label: $row->label,
@@ -160,8 +200,10 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
             sectionParams: $row->section?->params ?? [],
             sectionLabel: $row->section?->label,
             section: self::sectionOf($row),
-            source: $row->source->value,
+            source: ($presence?->source() ?? $row->source)->value,
             settable: $row->settable,
+            envPresence: $presence,
+            daemonMismatchPage: $mismatch ? HilosPageConstants::HILOS_DAEMON_ENV_MISMATCH : null,
         );
     }
 
@@ -214,7 +256,7 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
     }
 
     /**
-     * @return list<array<string, mixed>> Service key payloads in catalog order
+     * @return list<HilosIntegrationsServiceKeysTableRow> Service key rows in catalog order
      * @throws DatabaseException When a provider's row cannot be read
      * @throws EnvException When the environment configuration for a key is invalid
      * @throws LogicException When the OAuth collections or provider declaration are misconfigured
@@ -222,28 +264,31 @@ final class HilosIntegrationsServiceKeysTable extends TableDefinition implements
      */
     private function rows(): array
     {
-        $rows = [];
-        foreach ((new ServiceKeyCatalog())->rows() as $row) {
-            $rows[] = self::rowFor($row)->toArray();
-        }
+        $picture = ClusterServiceKeyPresence::current();
 
-        return $rows;
+        return array_map(
+            static fn(ServiceKeyRow $row): HilosIntegrationsServiceKeysTableRow => self::rowFor($row, $picture),
+            (new ServiceKeyCatalog())->rows(),
+        );
     }
 
     /**
-     * @param list<array<string, mixed>> $rows Service key payloads in catalog order
+     * @param list<HilosIntegrationsServiceKeysTableRow> $rows Service key rows in catalog order
      * @param TableQueryDTO $query Source and section filters
-     * @return list<array<string, mixed>> Rows that satisfy both filters
+     * @return list<array<string, mixed>> Payloads that satisfy both filters
      */
     private function narrow(array $rows, TableQueryDTO $query): array
     {
         $source = HilosSecurityOAuthProvidersTable::filterString($query, self::FILTER_SOURCE);
         $section = HilosSecurityOAuthProvidersTable::filterString($query, self::FILTER_SECTION);
 
-        return array_values(array_filter(
-            $rows,
-            static fn(array $row): bool => ($source === null || $row[HilosIntegrationsServiceKeysTableRow::source] === $source)
-                && ($section === null || $row[HilosIntegrationsServiceKeysTableRow::section] === $section),
-        ));
+        $matches = [];
+        foreach ($rows as $row) {
+            if (($source === null || $row->knownSource() === $source) && ($section === null || $row->section === $section)) {
+                $matches[] = $row->toArray();
+            }
+        }
+
+        return $matches;
     }
 }

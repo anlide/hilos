@@ -8,7 +8,10 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Integrations\ServiceKey\ServiceKeyRow;
+use Hilos\Integrations\ServiceKey\ServiceKeySource;
 
 /** Complete read-only integrations overview, counted from the service-key catalog. */
 final readonly class HilosIntegrationsOverviewData
@@ -17,14 +20,20 @@ final readonly class HilosIntegrationsOverviewData
     public const string SERVICE_KEYS = 'serviceKeys';
     public const string COUNT = 'count';
     public const string NOT_SET = 'notSet';
+    public const string NOT_ON_ALL_NODES = 'notOnAllNodes';
+    public const string ENV_COVERAGE = 'envCoverage';
 
     /**
      * @param int $serviceKeyCount Declared service keys
-     * @param int $serviceKeysNotSet Declared keys with no configured value
+     * @param int $serviceKeysNotSet Declared keys confirmed absent
+     * @param ?int $notOnAllNodes Keys with different presence on reporting nodes
+     * @param 'pending'|'partial'|'complete'|null $envCoverage Coverage of the cluster roster, null on standalone
      */
     public function __construct(
         public int $serviceKeyCount,
         public int $serviceKeysNotSet,
+        public ?int $notOnAllNodes = null,
+        public ?string $envCoverage = null,
     ) {
     }
 
@@ -37,19 +46,33 @@ final readonly class HilosIntegrationsOverviewData
      */
     public static function fromCatalog(): self
     {
-        $rows = (new ServiceKeyCatalog())->rows();
-        $notSet = 0;
-        foreach ($rows as $row) {
-            if (!$row->isSet()) {
-                $notSet++;
-            }
-        }
-
-        return new self(serviceKeyCount: count($rows), serviceKeysNotSet: $notSet);
+        return self::fromRows((new ServiceKeyCatalog())->rows(), ClusterServiceKeyPresence::current());
     }
 
     /**
-     * @return array{serviceKeys: array{count: int, notSet: int}} Browser overview without credential values
+     * @param list<ServiceKeyRow> $rows Whole service key catalog
+     * @param ?ClusterServiceKeyPresence $picture Leased picture, or null on standalone
+     * @return self Overview counts for the supplied picture
+     */
+    public static function fromRows(array $rows, ?ClusterServiceKeyPresence $picture): self
+    {
+        $notSet = 0;
+        $mixed = 0;
+        foreach ($rows as $row) {
+            $presence = $picture?->presenceFor($row);
+            if (($presence === null ? $row->source : $presence->source()) === ServiceKeySource::NONE) {
+                $notSet++;
+            }
+            if ($presence?->hasMismatch() === true) {
+                $mixed++;
+            }
+        }
+
+        return new self(count($rows), $notSet, $picture === null ? null : $mixed, $picture?->coverage());
+    }
+
+    /**
+     * @return array{serviceKeys: array{count: int, notSet: int, notOnAllNodes?: int, envCoverage?: string}} Browser overview
      */
     public function toArray(): array
     {
@@ -57,6 +80,8 @@ final readonly class HilosIntegrationsOverviewData
             self::SERVICE_KEYS => [
                 self::COUNT => $this->serviceKeyCount,
                 self::NOT_SET => $this->serviceKeysNotSet,
+                ...($this->notOnAllNodes === null ? [] : [self::NOT_ON_ALL_NODES => $this->notOnAllNodes]),
+                ...($this->envCoverage === null ? [] : [self::ENV_COVERAGE => $this->envCoverage]),
             ],
         ];
     }

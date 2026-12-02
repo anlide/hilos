@@ -139,6 +139,7 @@ use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\View\Collection\HilosPresenceSource;
 use Hilos\Runtime\View\DTO\HilosUserPresenceSummary;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosMergeCandidatesTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserTableRow;
@@ -2765,6 +2766,20 @@ abstract class BrowserContext
      */
     public function publishPageData(string $page, string $acceptKey, Closure $build, array $fields): void
     {
+        $this->publishRecoveringPageData($page, $acceptKey, $build, $fields);
+    }
+
+    /**
+     * @param string $page Subscribed page
+     * @param string $acceptKey Returning connection
+     * @param Closure(): PagePayload $build Current data, or an empty payload when unchanged
+     * @param array<string, WireField> $fields Existing page-data field declarations
+     * @param ?Closure(): void $published Called after the current address was evaluated and any data queued
+     */
+    final public function publishRecoveringPageData(
+        string $page, string $acceptKey, Closure $build, array $fields, ?Closure $published = null,
+    ): void
+    {
         $context = $this->publicationAddress($page, $acceptKey);
         if ($context === null) {
             return;
@@ -2782,17 +2797,20 @@ abstract class BrowserContext
             ) {
                 throw new LogicException('Page-data publication must carry only data');
             }
-            if ($payload->data === [] || !$this->isFanOutCurrent($acceptKey)) {
+            if (!$this->isFanOutCurrent($acceptKey)) {
                 return;
             }
-            $data = $this->isPageViewer($page, $acceptKey)
-                ? $this->hideForViewer($payload->data, $fields)
-                : $payload->data;
-            $this->queueAddressedTableSignal(
-                SignalTypeConstants::PAGE_RESPONSE,
-                new PageResponseSignalData($page, new PagePayload(data: $data)),
-                $acceptKey,
-            );
+            if ($payload->data !== []) {
+                $data = $this->isPageViewer($page, $acceptKey) ? $this->hideForViewer($payload->data, $fields) : $payload->data;
+                $this->queueAddressedTableSignal(
+                    SignalTypeConstants::PAGE_RESPONSE,
+                    new PageResponseSignalData($page, new PagePayload(data: $data)),
+                    $acceptKey,
+                );
+            }
+            if ($published !== null && $this->isFanOutCurrent($acceptKey)) {
+                $published();
+            }
         } catch (Throwable $failure) {
             $this->failAddressedPublication($context, $failure);
         } finally {
@@ -2817,6 +2835,20 @@ abstract class BrowserContext
      */
     public function publishTableMutations(string $page, string $acceptKey, string $tableKey, Closure $build): void
     {
+        $this->publishRecoveringTableMutations($page, $acceptKey, $tableKey, $build);
+    }
+
+    /**
+     * @param string $page Subscribed page
+     * @param string $acceptKey Returning connection
+     * @param string $tableKey Page-bound viewport table
+     * @param Closure(ViewportTable, TableQueryDTO): list<TableRowMutationDTO> $build Changes for this viewer and subject
+     * @param ?Closure(): void $published Called after the current window was evaluated and its frames queued
+     * @param bool $reconcile Whether the complete projection must repair a window after a route loss
+     */
+    final public function publishRecoveringTableMutations(
+        string $page, string $acceptKey, string $tableKey, Closure $build, ?Closure $published = null, bool $reconcile = false,
+    ): void {
         $context = $this->publicationAddress($page, $acceptKey);
         if ($context === null) {
             return;
@@ -2863,11 +2895,31 @@ abstract class BrowserContext
                     $viewport = $current;
                 }
                 if ($context->router->isTableWindowOwed($acceptKey, $tableKey)) {
-                    $this->catchUpAtFlush[$acceptKey][$tableKey] = [$context, $current];
+                    if (!$reconcile) {
+                        $this->catchUpAtFlush[$acceptKey][$tableKey] = [$context, $current];
+                    }
 
                     return;
                 }
-                $this->emitViewportMutations($table, $current, $mutations, $acceptKey, $page, $tableKey, recountTotal: true);
+                $this->emitViewportMutations(
+                    $table, $current, $mutations, $acceptKey, $page, $tableKey, recountTotal: true, reconcile: $reconcile,
+                );
+                if ($published === null && !$reconcile) {
+                    return;
+                }
+                if (!$this->isFanOutCurrent($acceptKey, $current) || $this->windowSetAside($acceptKey, $current)) {
+                    return;
+                }
+                if ($reconcile) {
+                    $total = $this->viewportFilteredTotal($table, $current, $page, $acceptKey);
+                    if ($total === null || !$this->isFanOutCurrent($acceptKey, $current)) {
+                        return;
+                    }
+                    $this->sendViewportTotal($current, $total, $acceptKey, $page, $tableKey, reconcile: true);
+                }
+                if ($published !== null) {
+                    $published();
+                }
             } catch (Throwable $failure) {
                 $this->freezeViewport(
                     $page,
@@ -5194,6 +5246,7 @@ abstract class BrowserContext
      * @param ?string $origin Author of a DB/RT change, null for unsolicited pictures
      * @param ?string $originRequestId Author's action request, null for unsolicited pictures
      * @param bool $recountTotal Whether final-set publication settles the count once after all mutations
+     * @param bool $reconcile Whether the client's window can have missed earlier publications
      * @throws TableRowKeyMissingException When a mutated row carries no key
      * @throws InvalidArgumentException When a table frame cannot be named
      */
@@ -5207,6 +5260,7 @@ abstract class BrowserContext
         ?string $origin = null,
         ?string $originRequestId = null,
         bool $recountTotal = false,
+        bool $reconcile = false,
     ): void {
         if (!$this->isFanOutCurrent($acceptKey, $viewport)) {
             return;
@@ -5235,7 +5289,7 @@ abstract class BrowserContext
                 return;
             }
             $this->emitViewportMutation(
-                $table, $viewport, $mutation, $acceptKey, $page, $browserKey, $origin, $originRequestId, $recountTotal,
+                $table, $viewport, $mutation, $acceptKey, $page, $browserKey, $origin, $originRequestId, $recountTotal, $reconcile,
             );
         }
     }
@@ -5287,6 +5341,7 @@ abstract class BrowserContext
      * @param ?string $origin Author connection, null for unsolicited pictures
      * @param ?string $originRequestId Author action request, null for unsolicited pictures
      * @param bool $recountTotal Whether the batch will settle its final count instead of mutation arithmetic
+     * @param bool $reconcile Whether the client's window can have missed earlier publications
      * @throws TableRowKeyMissingException When a mutated row is a placeholder and carries no key
      * @throws InvalidArgumentException When a table signal cannot be named
      */
@@ -5300,6 +5355,7 @@ abstract class BrowserContext
         ?string $origin,
         ?string $originRequestId,
         bool $recountTotal,
+        bool $reconcile,
     ): void {
         $own = $origin !== null && $origin === $acceptKey;
         $rowKey = (string) $mutation->rowKey;
@@ -5381,7 +5437,9 @@ abstract class BrowserContext
             $placement,
         );
 
-        $delta = $this->rowDeltaForMutation($viewport, $table, $mutation, $page, $acceptKey, $browserKey, $own, $focused, $membership);
+        $delta = $this->rowDeltaForMutation(
+            $viewport, $table, $mutation, $page, $acceptKey, $browserKey, $own, $focused, $membership, $reconcile,
+        );
         if ($delta !== null) {
             $this->queueAddressedTableSignal(SignalTypeConstants::TABLE_VIEWPORT_DELTA, $delta, $acceptKey, window: $viewport);
         }
@@ -6841,6 +6899,7 @@ abstract class BrowserContext
      * @param string $acceptKey Target accept key
      * @param string $page Subscribed page key
      * @param string $browserKey Browser table key
+     * @param bool $reconcile Whether to repeat the count already recorded by the worker
      * @throws InvalidArgumentException When the viewport count signal cannot be named
      */
     private function sendViewportTotal(
@@ -6849,6 +6908,7 @@ abstract class BrowserContext
         string $acceptKey,
         string $page,
         string $browserKey,
+        bool $reconcile = false,
     ): void {
         if (!$this->isFanOutCurrent($acceptKey, $viewport)) {
             return;
@@ -6856,7 +6916,7 @@ abstract class BrowserContext
         $totalCount = $total[TableConstants::RESULT_KEY_TOTAL_COUNT];
         $totalExact = $total[TableConstants::RESULT_KEY_TOTAL_EXACT];
         $hasRowsAfter = $total[TableConstants::RESULT_KEY_HAS_ROWS_AFTER] ?? null;
-        if ($totalCount === $viewport->totalCount()
+        if (!$reconcile && $totalCount === $viewport->totalCount()
             && $totalExact === $viewport->totalExact()
             && ($hasRowsAfter === null || $hasRowsAfter === $viewport->hasRowsAfter())
         ) {
@@ -7233,6 +7293,7 @@ abstract class BrowserContext
      * @param bool $own Whether this receiver authored the change (applies at once, never gated)
      * @param bool $focused Whether this receiver holds the row in focus for an open dialog, so a removal carries the row
      * @param Closure(): ?bool $membership Whether the row is in the set now, asked at most once per change, null when the table would not say
+     * @param bool $reconcile Whether the client's window can have missed earlier publications
      * @return ?TableViewportDeltaDTO Pending row delta, or null when no row in the window changed
      * @throws TableRowKeyMissingException When the mutated row is a placeholder and carries no key
      */
@@ -7246,10 +7307,28 @@ abstract class BrowserContext
         bool $own,
         bool $focused,
         Closure $membership,
+        bool $reconcile,
     ): ?TableViewportDeltaDTO {
         $rowKey = (string) $mutation->rowKey;
-        if (!$this->isFanOutCurrent($acceptKey, $viewport) || !$viewport->hasRow($rowKey)) {
+        if (!$this->isFanOutCurrent($acceptKey, $viewport)) {
             return null;
+        }
+        if (!$viewport->hasRow($rowKey)) {
+            if (!$reconcile || !$viewport->hasDepartedRow($rowKey) || $mutation->row === null) {
+                return null;
+            }
+            // The browser may still hold a row the worker removed while the route was down.
+            $inSet = $membership();
+            if (!$this->isFanOutCurrent($acceptKey, $viewport) || $inSet === null) {
+                return null;
+            }
+            if ($inSet === false) {
+                return TableViewportDeltaDTO::rowRemoved($page, $browserKey, $mutation->rowKey, TableViewportDeltaDTO::REASON_LEFT_SET, $own);
+            }
+            $viewerTable = $this->viewerTableOf($page, $acceptKey, $table);
+            return TableViewportDeltaDTO::rowUpdated(
+                $page, $browserKey, $mutation->rowKey, $this->browserRowToWire($table->browserRow($mutation->row), $viewerTable), $own,
+            );
         }
 
         if ($mutation->type === TableMutationType::Delete) {
@@ -7282,13 +7361,13 @@ abstract class BrowserContext
             if (!$this->isFanOutCurrent($acceptKey, $viewport)) {
                 return null;
             }
-            $viewport->forgetRow($rowKey);
+            $viewport->forgetRow($rowKey, rememberDeparture: $table instanceof HilosIntegrationsServiceKeysTable);
 
             return TableViewportDeltaDTO::rowRemoved($page, $browserKey, $mutation->rowKey, TableViewportDeltaDTO::REASON_LEFT_SET, $own, $body);
         }
 
         $wireRow = $this->browserRowToWire($table->browserRow($mutation->row), $viewerTable);
-        if ($viewport->matchesRow($rowKey, $wireRow)) {
+        if (!$reconcile && $viewport->matchesRow($rowKey, $wireRow)) {
             return null;
         }
 
@@ -7296,7 +7375,7 @@ abstract class BrowserContext
         // one answer and no other: "the row changed where it stands". Leaving the set and moving
         // in the order are still judged on the whole row below, because a row does both over a
         // field nobody draws, and a screen kept quiet about it would disagree with its own set.
-        $drawnAsBefore = $viewport->matchesRenderedRow($rowKey, $wireRow);
+        $drawnAsBefore = !$reconcile && $viewport->matchesRenderedRow($rowKey, $wireRow);
 
         if (!$narrowed && $membership() === false) {
             // Still asked of a set that looks unnarrowed from outside: a table can carry a
@@ -7305,7 +7384,7 @@ abstract class BrowserContext
             if (!$this->isFanOutCurrent($acceptKey, $viewport)) {
                 return null;
             }
-            $viewport->forgetRow($rowKey);
+            $viewport->forgetRow($rowKey, rememberDeparture: $table instanceof HilosIntegrationsServiceKeysTable);
 
             return TableViewportDeltaDTO::rowRemoved(
                 $page,

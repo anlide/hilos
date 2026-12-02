@@ -7,7 +7,7 @@ import {
   type HilosServiceKeyRow,
   type ServiceKeyResetInfo,
 } from '@hilos/core/admin/integrations'
-import { HilosPages, hilosToasts } from '@hilos/core/base'
+import { formatNumber, HilosPages, hilosToasts } from '@hilos/core/base'
 import {
   computed,
   inject,
@@ -167,6 +167,43 @@ function sectionPath(row: HilosServiceKeyRow): string | undefined {
     : resolvePath(row.sectionPage, row.sectionParams)
 }
 
+function valueCell(row: HilosServiceKeyRow) {
+  const { envPresence, source } = row
+  const sourceLabel = copy.sources[source]
+  if (source === 'here' || envPresence === undefined) {
+    return { label: source === 'none' ? copy.notSet : copy.set, sourceLabel }
+  }
+  if (envPresence.state === 'pending') {
+    return { label: 'Checking environment coverage' }
+  }
+
+  const { setNodes, totalNodes, unansweredNodes } = envPresence
+  const reportedNodes = totalNodes - unansweredNodes
+  if (reportedNodes === 0) return { label: 'No nodes have reported' }
+  if (unansweredNodes === 0 && (setNodes === 0 || setNodes === totalNodes)) {
+    return { label: setNodes === 0 ? copy.notSet : copy.set, sourceLabel }
+  }
+
+  const status =
+    setNodes === 0
+      ? 'Not set on reporting nodes'
+      : `Set on ${formatNumber(setNodes)} of ${formatNumber(totalNodes)} nodes`
+  const unanswered =
+    unansweredNodes === 1
+      ? '1 node has not reported'
+      : `${formatNumber(unansweredNodes)} nodes have not reported`
+  const mismatchPath =
+    setNodes > 0 && setNodes < reportedNodes && row.daemonMismatchPage
+      ? resolvePath(HilosPages.DAEMON_ENV_MISMATCH, {})
+      : undefined
+
+  return {
+    label: unansweredNodes === 0 ? status : `${status} · ${unanswered}`,
+    sourceLabel: setNodes === 0 ? undefined : sourceLabel,
+    mismatchPath,
+  }
+}
+
 function actionLabel(row: HilosServiceKeyRow): string {
   return row.source === 'none' ? 'Set' : 'Replace'
 }
@@ -273,18 +310,26 @@ async function submitReset(): Promise<void> {
         </div>
       </template>
       <template #cell-source="{ row }">
-        <span
-          class="fst-italic small me-2"
-          data-id="integrations-service-key-value"
-        >
-          {{ row.source === 'none' ? copy.notSet : copy.set }}
-        </span>
-        <span
-          class="badge text-bg-secondary-subtle text-secondary-emphasis"
-          data-id="integrations-service-key-source"
-        >
-          {{ copy.sources[row.source] }}
-        </span>
+        <template v-for="(cell, index) in [valueCell(row)]" :key="index">
+          <span
+            class="fst-italic small me-2"
+            data-id="integrations-service-key-value"
+          >
+            {{ cell.label }}
+          </span>
+          <span
+            v-if="cell.sourceLabel"
+            class="badge text-bg-secondary-subtle text-secondary-emphasis"
+            data-id="integrations-service-key-source"
+          >
+            {{ cell.sourceLabel }}
+          </span>
+          <div v-if="cell.mismatchPath" class="small">
+            <HilosLink :to="cell.mismatchPath"
+              >Environment differences</HilosLink
+            >
+          </div>
+        </template>
       </template>
       <template #cell-actions="{ row, rowKey }">
         <div v-if="row.settable" class="d-flex justify-content-end gap-1">

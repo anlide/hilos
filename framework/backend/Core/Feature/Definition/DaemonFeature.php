@@ -54,8 +54,8 @@ final class DaemonFeature extends FeatureDefinition
                 AbstractHilosDaemonEnvOrphansPage::class,
                 AbstractHilosDaemonEnvMismatchPage::class,
             ],
-            requiredAgents: [
-                HilosAgentType::HILOS_DAEMON,
+            requiredAgents: [HilosAgentType::HILOS_DAEMON],
+            requiredSharedAgents: [
                 HilosAgentType::HILOS_DAEMON_NODE,
                 HilosAgentType::HILOS_DAEMON_COLLECTOR,
             ],

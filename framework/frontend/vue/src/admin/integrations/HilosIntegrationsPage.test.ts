@@ -135,4 +135,38 @@ describe('HilosIntegrationsPage', () => {
       body.find('[data-id="integrations-overview-service-keys"]').exists(),
     ).toBe(true)
   })
+
+  it('updates the Service keys tile from pending to confirmed counts with incomplete coverage', async () => {
+    const { view, scope, answer } = harness()
+    answer({
+      serviceKeys: {
+        count: 5,
+        notSet: 0,
+        notOnAllNodes: 0,
+        envCoverage: 'pending',
+      },
+    })
+    await nextTick()
+
+    const tile = view.get('[data-id="integrations-overview-service-keys"]')
+    expect(view.find('[data-id="hilos-skeleton"]').exists()).toBe(false)
+    expect(tile.text()).toContain('Checking environment coverage')
+    expect(tile.text()).not.toContain('All set')
+
+    scope.data.set(INTEGRATIONS_OVERVIEW_DATA, {
+      serviceKeys: {
+        count: 5,
+        notSet: 0,
+        notOnAllNodes: 1,
+        envCoverage: 'partial',
+      },
+    } satisfies HilosIntegrationsOverview)
+    await nextTick()
+
+    expect(tile.text()).toContain(
+      '1 set on some nodes · Some nodes have not reported',
+    )
+    expect(tile.text()).not.toContain('All set')
+    expect(tile.text()).not.toContain('Checking environment coverage')
+  })
 })

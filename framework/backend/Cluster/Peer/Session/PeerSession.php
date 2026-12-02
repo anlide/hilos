@@ -230,6 +230,21 @@ final class PeerSession
         return $this->writtenThrough;
     }
 
+    /**
+     * @param int $position Position assigned by this session
+     * @return bool Whether the other node accepted the position into its session
+     */
+    public function hasReceipt(int $position): bool
+    {
+        return $this->acknowledgedThrough >= $position;
+    }
+
+    /** @return int Position the next single payload would acquire */
+    public function nextPosition(): int
+    {
+        return $this->lastSequence + 1;
+    }
+
     /** @return int Last position accepted into this session, including during a delivery that threw */
     public function receivedThrough(): int
     {

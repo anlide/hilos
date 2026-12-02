@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\HilosAgentType;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
 use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
 use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosDaemonAgent;
@@ -16,6 +20,7 @@ use Hilos\Core\Feature\Definition\DaemonFeature;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Core\Feature\FeatureRegistry;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Topology\Exception\InvalidTopologyException;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Pages\Daemon\AbstractHilosDaemonAgentsPage;
@@ -29,6 +34,8 @@ use Hilos\Pages\Daemon\AbstractHilosDaemonPlacementPage;
 use Hilos\Pages\Daemon\AbstractHilosDaemonNodeOverviewPage;
 use Hilos\Pages\Daemon\AbstractHilosDaemonWebsocketsPage;
 use Hilos\Pages\Daemon\AbstractHilosDaemonWorkersPage;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
 use Hilos\Tables\Daemon\HilosDaemonAgentsTable;
 use Hilos\Tables\Daemon\HilosDaemonCronTable;
 use Hilos\Tables\Daemon\HilosDaemonEnvKeysTable;
@@ -37,6 +44,7 @@ use Hilos\Tables\Daemon\HilosDaemonEnvMismatchTable;
 use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
 use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
 use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /** Pins the real Daemon feature definition and its startup refusal contract. */
@@ -60,11 +68,11 @@ final class DaemonFeatureActivationTest extends TestCase
             AbstractHilosDaemonEnvOrphansPage::class,
             AbstractHilosDaemonEnvMismatchPage::class,
         ], $definition->requirements()->requiredPages);
+        self::assertSame([HilosAgentType::HILOS_DAEMON], $definition->requirements()->requiredAgents);
         self::assertSame([
-            HilosAgentType::HILOS_DAEMON,
             HilosAgentType::HILOS_DAEMON_NODE,
             HilosAgentType::HILOS_DAEMON_COLLECTOR,
-        ], $definition->requirements()->requiredAgents);
+        ], $definition->requirements()->requiredSharedAgents);
         self::assertSame([
             HilosDaemonCronTable::class,
             HilosDaemonWorkersTable::class,
@@ -271,11 +279,158 @@ final class DaemonFeatureActivationTest extends TestCase
     public function testRegistrationWithoutFeatureRefusesStartup(): void
     {
         $this->expectException(IncompleteFeatureActivationException::class);
-        $this->expectExceptionMessage('AGENTS registers ' . HilosAgentType::HILOS_DAEMON_NODE
+        $this->expectExceptionMessage('AGENTS registers ' . HilosAgentType::HILOS_DAEMON
             . ' but HilosFeature::DAEMON is not declared in FEATURES');
 
         DaemonFeatureUndeclaredHilos::validateFeatureActivation();
     }
+
+    public function testIndexOwnedIntegrationsRequiresBothDaemonDataAgents(): void
+    {
+        try {
+            DaemonFeatureIntegrationsHilos::validateTopology();
+            self::fail('Integrations was accepted without its Daemon data agents');
+        } catch (InvalidTopologyException $exception) {
+            self::assertStringContainsString('Integrations requires the Daemon node agent pair', $exception->getMessage());
+            self::assertStringContainsString('Integrations requires the Daemon collector agent pair', $exception->getMessage());
+        }
+    }
+
+    public function testIntegrationsWithBothDataAgentsCanStartWithoutTheDaemonSection(): void
+    {
+        DaemonFeatureCompleteIntegrationsHilos::validateTopology();
+        DaemonFeatureCompleteIntegrationsHilos::validateFeatureActivation();
+        self::assertFalse(DaemonFeatureCompleteIntegrationsHilos::hasFeature(HilosFeature::DAEMON));
+    }
+
+    /** @param class-string<HilosFacade> $project Project with one misassigned page */
+    #[DataProvider('integrationsPageOwnerMistakes')]
+    public function testEachIntegrationsPageRequiresAnIndexOwner(string $project, string $page): void
+    {
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage("PAGES[{$page}] requires " . HilosAgentType::HILOS_INDEX);
+
+        $project::validateTopology();
+    }
+
+    public function testIntegrationsRejectsAnIndexWorkerWithoutTheLease(): void
+    {
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage('worker extending ' . AbstractHilosIndexAgent::class . ' in AGENTS');
+
+        DaemonFeatureWrongIntegrationWorkerHilos::validateTopology();
+    }
+
+    /** @return iterable<string, array{class-string<HilosFacade>, string}> */
+    public static function integrationsPageOwnerMistakes(): iterable
+    {
+        yield 'overview' => [DaemonFeatureWrongOverviewOwnerHilos::class, DaemonFeatureIntegrationsPage::PAGE];
+        yield 'service keys' => [DaemonFeatureWrongServiceKeysOwnerHilos::class, DaemonFeatureIntegrationsSecretsPage::PAGE];
+    }
+}
+
+abstract class DaemonFeatureIntegrationsHilos extends HilosFacade
+{
+    public const array PAGES = [DaemonFeatureIntegrationsPage::PAGE => DaemonFeatureIntegrationsPage::class];
+
+    public const array AGENTS = [
+        HilosAgentType::HILOS_INDEX => [
+            AgentRegistryKey::WORKER => DaemonFeatureIntegrationIndexAgent::class,
+            AgentRegistryKey::DAEMON => DaemonFeatureIntegrationIndexDaemon::class,
+        ],
+    ];
+}
+
+abstract class DaemonFeatureCompleteIntegrationsHilos extends DaemonFeatureIntegrationsHilos
+{
+    public const array PAGES = [
+        DaemonFeatureIntegrationsPage::PAGE => DaemonFeatureIntegrationsPage::class,
+        DaemonFeatureIntegrationsSecretsPage::PAGE => DaemonFeatureIntegrationsSecretsPage::class,
+    ];
+
+    public const array AGENTS = [
+        ...parent::AGENTS,
+        HilosAgentType::HILOS_DAEMON_NODE => [
+            AgentRegistryKey::WORKER => DaemonNodeAgent::class,
+            AgentRegistryKey::DAEMON => DaemonNodeAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        HilosAgentType::HILOS_DAEMON_COLLECTOR => [
+            AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
+            AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+    ];
+}
+
+abstract class DaemonFeatureWrongOverviewOwnerHilos extends DaemonFeatureCompleteIntegrationsHilos
+{
+    public const array PAGES = [
+        ...parent::PAGES,
+        DaemonFeatureWrongOverviewOwnerPage::PAGE => DaemonFeatureWrongOverviewOwnerPage::class,
+    ];
+}
+
+abstract class DaemonFeatureWrongServiceKeysOwnerHilos extends DaemonFeatureCompleteIntegrationsHilos
+{
+    public const array PAGES = [
+        ...parent::PAGES,
+        DaemonFeatureWrongServiceKeysOwnerPage::PAGE => DaemonFeatureWrongServiceKeysOwnerPage::class,
+    ];
+}
+
+abstract class DaemonFeatureWrongIntegrationWorkerHilos extends DaemonFeatureCompleteIntegrationsHilos
+{
+    public const array AGENTS = [
+        ...parent::AGENTS,
+        HilosAgentType::HILOS_INDEX => [
+            AgentRegistryKey::WORKER => DaemonFeatureIndexWithoutLease::class,
+            AgentRegistryKey::DAEMON => DaemonFeatureIntegrationIndexDaemon::class,
+        ],
+    ];
+}
+
+final class DaemonFeatureIndexWithoutLease extends AbstractAgent
+{
+    public const string AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+
+    public function onStop(): void
+    {
+    }
+}
+
+final class DaemonFeatureIntegrationIndexAgent extends AbstractHilosIndexAgent
+{
+}
+
+final class DaemonFeatureIntegrationIndexDaemon extends AbstractAgentDaemon
+{
+    public const string AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+
+    public function requiresMonopolisticProcess(): bool
+    {
+        return false;
+    }
+}
+
+final class DaemonFeatureIntegrationsPage extends AbstractHilosIntegrationsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = AbstractHilosIndexAgent::AGENT_TYPE;
+}
+
+final class DaemonFeatureIntegrationsSecretsPage extends AbstractHilosIntegrationsSecretsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_INDEX;
+}
+
+final class DaemonFeatureWrongOverviewOwnerPage extends AbstractHilosIntegrationsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON_NODE;
+}
+
+final class DaemonFeatureWrongServiceKeysOwnerPage extends AbstractHilosIntegrationsSecretsPage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON_NODE;
 }
 
 /** Complete, otherwise empty application declaration for the real feature. */

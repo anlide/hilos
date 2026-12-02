@@ -56,6 +56,9 @@ final class TableViewportSubscription
     /** @var array<string, ?TableAnchorDTO> Place each delivered row stood at, keyed by row-id key, in display order */
     private array $rowAnchors = [];
 
+    /** @var array<string, true> Formerly held catalog keys this window may need to reconcile after a route loss */
+    private array $departedRows = [];
+
     /** Total rows matching the filter at the last window build. */
     private int $totalCount = 0;
 
@@ -144,6 +147,7 @@ final class TableViewportSubscription
         $this->rowDigests = array_map(self::digest(...), $wireRows);
         $this->renderedDigests = $this->rendered === [] ? [] : array_map($this->renderedDigest(...), $wireRows);
         $this->rowAnchors = $rowAnchors;
+        $this->departedRows = array_diff_key($this->departedRows, $wireRows);
         $this->totalCount = $totalCount;
         $this->totalExact = $totalExact;
         $this->builtRowCount = count($wireRows);
@@ -174,6 +178,7 @@ final class TableViewportSubscription
         ?int $position = null,
     ): void {
         $this->rowDigests[$rowKey] = self::digest($wireRow);
+        unset($this->departedRows[$rowKey]);
         if ($this->rendered !== []) {
             $this->renderedDigests[$rowKey] = $this->renderedDigest($wireRow);
         }
@@ -257,6 +262,7 @@ final class TableViewportSubscription
         $declared->windowIdentity = $this->windowIdentity;
         $declared->rowDigests = $this->rowDigests;
         $declared->rowAnchors = $this->rowAnchors;
+        $declared->departedRows = $this->departedRows;
         $declared->totalCount = $this->totalCount;
         $declared->totalExact = $this->totalExact;
         $declared->hasRowsAfter = $this->hasRowsAfter;
@@ -373,10 +379,23 @@ final class TableViewportSubscription
      * Drops a row from the delivered set (the row left the window).
      *
      * @param string $rowKey Row-id key to drop
+     * @param bool $rememberDeparture Whether this bounded catalog should remember the dropped key for reconciliation
      */
-    public function forgetRow(string $rowKey): void
+    public function forgetRow(string $rowKey, bool $rememberDeparture = false): void
     {
         unset($this->rowDigests[$rowKey], $this->renderedDigests[$rowKey], $this->rowAnchors[$rowKey]);
+        if ($rememberDeparture) {
+            $this->departedRows[$rowKey] = true;
+        }
+    }
+
+    /**
+     * @param string $rowKey Catalog key being reconciled
+     * @return bool Whether a departure for this key could have missed the browser
+     */
+    public function hasDepartedRow(string $rowKey): bool
+    {
+        return isset($this->departedRows[$rowKey]);
     }
 
     /**

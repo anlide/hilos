@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer;
 
 use Hilos\BaseDTO;
+use Hilos\Core\Daemon\PeerPageRelease;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
 use Generator;
@@ -52,6 +54,7 @@ use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEnd;
 use Hilos\Cluster\Peer\Session\PeerSessionOutcomes;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -282,6 +285,17 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var ?Closure(Closure(SignalDispatch): Generator<int, void>): void Existing master FIFO, absent for standalone servers */
     private ?Closure $sourceInterestDelivery = null;
+    /** @var ?Closure(PeerConnectionsSnapshotDTO, Closure(): bool): void Local consumer of complete socket snapshots */
+    private ?Closure $connectionsSnapshotSink = null;
+
+    /** @var array<string, array<string, PeerPageRelease>> Navigation releases in admission order per receiving node */
+    private array $pageReleases = [];
+
+    /** @var array<string, array<string, string>> Socket key to delivery token and historical node */
+    private array $pageReleaseNodes = [];
+
+    /** @var array<string, true> Complete connection lists owed once that node's releases are received */
+    private array $deferredConnectionSnapshots = [];
     /** @var ?Closure(RtSyncStreamChannel, ?SignalDispatch): void The master's pass each link's RT stream is pumped on; null pumps at once */
     private ?Closure $rtSyncStreamWake = null;
     /**
@@ -1922,6 +1936,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->onHandshakeComplete($link, $remote, adoptKnownTerm: false);
                 return;
             }
+            // Confirm the current socket set on the winning link, including an empty set.
+            Hilos::$cluster?->clientSignalSink()?->handOverConnections($remote->nodeId);
             // The old transport's pending inbound report is canceled by its exact source guard.
             // Both writers therefore announce their last complete pair afresh after ready/ack,
             // including an empty pair. The node's repeat arriving here is answered behind a hand-over
@@ -3811,9 +3827,10 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
-     * @return bool True when transport accepted the main frame or queued its RT turn
+     * @param ?Closure(): bool $mayAdmit Local permission checked at the frame's admission turn
+     * @return bool True when transport accepted the main frame, queued its RT turn, or skipped it at the caller's request
      */
-    public function sendToNode(string $nodeId, PeerDTO $frame): bool
+    public function sendToNode(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit = null): bool
     {
         $link = $this->activeLinkToNode($nodeId);
         if ($link === null || $link->isDraining()) {
@@ -3822,22 +3839,26 @@ final class PeerServer extends AbstractTlsServer implements
                 || !$frame->frameDelivery()->isNumbered()) {
                 return false;
             }
-            return $this->sendPackedToSession($held, $frame, $frame->toJson()) !== PeerSendAdmission::Refused;
+            return $this->sendPackedToSession($held, $frame, $frame->toJson(), $mayAdmit) !== PeerSendAdmission::Refused;
         }
-        return $link->sendPackedFrame($frame, $frame->toJson()) !== PeerSendAdmission::Refused;
+        return $link->sendPackedFrame($frame, $frame->toJson(), mayAdmit: $mayAdmit) !== PeerSendAdmission::Refused;
     }
 
     /**
      * @param PeerNodeSession $held Exact generation receiving the frame
      * @param PeerDTO $frame Main frame determining RT order and session numbering
      * @param string $json Main frame encoded by the sender
+     * @param ?Closure(): bool $mayAdmit Local permission checked by the writer or before numbering across a cut
      * @return PeerSendAdmission Disposition of the frame on the current writer or in the resend buffer
      */
-    private function sendPackedToSession(PeerNodeSession $held, PeerDTO $frame, string $json): PeerSendAdmission
+    private function sendPackedToSession(PeerNodeSession $held, PeerDTO $frame, string $json, ?Closure $mayAdmit = null): PeerSendAdmission
     {
         $writer = $held->link();
         if ($writer !== null && !$writer->shouldClose()) {
-            return $writer->sendPackedFrame($frame, $json);
+            return $writer->sendPackedFrame($frame, $json, mayAdmit: $mayAdmit);
+        }
+        if ($mayAdmit !== null && !$mayAdmit()) {
+            return PeerSendAdmission::Accepted;
         }
         try {
             $turn = PeerPackedTurn::pack($this, $frame, $json);
@@ -3863,7 +3884,8 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver on the target node
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
-     * @return bool True when the peer transport accepted the frame or queued its RT turn
+     * @param ?Closure(): bool $mayAdmit Local permission for the numbered signal at its admission turn
+     * @return bool True when transport accepted the frame, queued its RT turn, or skipped it at the caller's request
      */
     public function sendSignalToNode(
         string $targetNodeId,
@@ -3871,6 +3893,7 @@ final class PeerServer extends AbstractTlsServer implements
         ?string $agentIndex,
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
+        ?Closure $mayAdmit = null,
     ): bool
     {
         if ($signal->data instanceof WebSocketFrameBinarySignalDTO && $this->uploadMemory?->isBudgeted($signal->data)) {
@@ -3897,7 +3920,7 @@ final class PeerServer extends AbstractTlsServer implements
             $agentIndex,
             $signal,
             placementRecoveryRelay: $placementRecoveryRelay,
-        ));
+        ), $mayAdmit);
     }
 
     /**
@@ -5099,7 +5122,133 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function sendConnectionsSnapshotToNode(string $nodeId, array $acceptKeys): void
     {
+        if ($acceptKeys !== [] && isset($this->pageReleases[$nodeId])) {
+            $this->deferredConnectionSnapshots[$nodeId] = true;
+            $this->advancePageReleases($nodeId);
+            return;
+        }
+        unset($this->deferredConnectionSnapshots[$nodeId]);
         $this->sendToNode($nodeId, new PeerConnectionsSnapshotDTO($this->localIdentity->nodeId, $acceptKeys));
+    }
+
+    /**
+     * Keeps a departed page's exact release across link and session changes while its socket lives.
+     *
+     * @param RemoteAgentDestination $destination Actual recipient of the subscription
+     * @param SignalDTO $release Existing page unsubscribe with the original socket delivery token
+     * @param string $acceptKey Original socket, even after it subscribes to another page
+     * @param string $deliveryId Original subscription's token
+     */
+    public function releasePageBeforeConnectionsSnapshot(
+        RemoteAgentDestination $destination, SignalDTO $release, string $acceptKey, string $deliveryId,
+    ): void {
+        $nodeId = $destination->nodeId;
+        $this->pageReleases[$nodeId][$deliveryId] ??= new PeerPageRelease(new PeerSignalDTO(
+            $this->localIdentity->nodeId, $nodeId, $destination->agentType, $destination->agentIndex, $release,
+        ), $acceptKey);
+        $this->pageReleaseNodes[$acceptKey][$deliveryId] = $nodeId;
+        $this->advancePageReleases($nodeId);
+    }
+
+    /** @param ?PeerNodeSession $reader Session that just processed a read pass, including its receipts */
+    public function advancePageReleasesAfterReceipt(?PeerNodeSession $reader): void
+    {
+        if ($reader !== null && isset($this->pageReleases[$reader->nodeId]) && ($this->sessions[$reader->nodeId] ?? null) === $reader) {
+            $this->advancePageReleases($reader->nodeId);
+        }
+    }
+
+    /**
+     * An admission or a first write can still end without a receipt. A resumed session replays
+     * its own position; a fresh session starts with the same exact release.
+     *
+     * @param string $nodeId Node receiving the releases and its own copy of this node's socket set
+     */
+    private function advancePageReleases(string $nodeId): void
+    {
+        $link = $this->activeLinkToNode($nodeId);
+        if ($this->peerOwnersRetired || $link === null || $link->isDraining()) {
+            return;
+        }
+        $deliveryId = isset($this->pageReleases[$nodeId]) ? array_key_first($this->pageReleases[$nodeId]) : null;
+        if ($deliveryId === null) {
+            if (isset($this->deferredConnectionSnapshots[$nodeId])) {
+                unset($this->deferredConnectionSnapshots[$nodeId]);
+                $connections = Hilos::$cluster?->clientConnections();
+                if ($connections !== null) {
+                    $this->sendConnectionsSnapshotToNode($nodeId, $connections->announcedLocalKeys());
+                }
+            }
+            return;
+        }
+
+        $release = $this->pageReleases[$nodeId][$deliveryId];
+        $session = $release->session?->get();
+        if ($release->position !== null && $session?->hasReceipt($release->position) === true) {
+            $this->forgetPageRelease($nodeId, $deliveryId, $release->acceptKey);
+            $this->continuePeerCleanup(function () use ($nodeId): bool {
+                $this->advancePageReleases($nodeId);
+                return false;
+            });
+            return;
+        }
+        $activeSession = $link->nodeSession()?->session;
+        if ($activeSession === null || $session === $activeSession
+            || ($session === null && $release->writer?->get() === $link)) {
+            return;
+        }
+        $release->writer = WeakReference::create($link);
+        $release->session = null;
+        $release->position = null;
+        $writer = $release->writer;
+        $link->sendPackedFrame($release->frame, $release->frame->toJson(), positionAssigned:
+            static function (PeerSession $session, int $position) use ($release, $writer): void {
+                if ($release->writer === $writer) {
+                    $release->session = WeakReference::create($session);
+                    $release->position = $position;
+                }
+            },
+        );
+    }
+
+    /**
+     * @param string $nodeId Historical serving node
+     * @param string $deliveryId Exact completed or abandoned release
+     * @param string $acceptKey Original socket key
+     */
+    private function forgetPageRelease(string $nodeId, string $deliveryId, string $acceptKey): void
+    {
+        unset($this->pageReleases[$nodeId][$deliveryId], $this->pageReleaseNodes[$acceptKey][$deliveryId]);
+        if ($this->pageReleases[$nodeId] === []) {
+            unset($this->pageReleases[$nodeId]);
+        }
+        if ($this->pageReleaseNodes[$acceptKey] === []) {
+            unset($this->pageReleaseNodes[$acceptKey]);
+        }
+    }
+
+    /**
+     * @param list<string> $closed Sockets already absent from the daemon's announced set
+     * @return Generator<int, void> One socket visit or exact release per step
+     */
+    private function forgetClosedPageReleases(array $closed): Generator
+    {
+        foreach ($closed as $acceptKey) {
+            yield;
+            while (isset($this->pageReleaseNodes[$acceptKey])) {
+                $deliveryId = array_key_first($this->pageReleaseNodes[$acceptKey]);
+                $nodeId = $this->pageReleaseNodes[$acceptKey][$deliveryId];
+                $this->forgetPageRelease($nodeId, $deliveryId, $acceptKey);
+                $this->advancePageReleases($nodeId);
+                yield;
+            }
+        }
+    }
+
+    /** @param Closure(PeerConnectionsSnapshotDTO, Closure(): bool): void $sink Local delivery of an accepted snapshot */
+    public function setConnectionsSnapshotSink(Closure $sink): void
+    {
+        $this->connectionsSnapshotSink = $sink;
     }
 
     /**
@@ -5116,6 +5265,13 @@ final class PeerServer extends AbstractTlsServer implements
     public function broadcastConnectionsDelta(array $opened, array $closed): void
     {
         $this->broadcastToNodes(new PeerConnectionsDeltaDTO($this->localIdentity->nodeId, $opened, $closed));
+        if ($closed !== [] && $this->pageReleaseNodes !== []) {
+            $work = $this->forgetClosedPageReleases($closed);
+            $this->continuePeerCleanup(static function () use ($work): bool {
+                $work->next();
+                return $work->valid();
+            });
+        }
     }
 
     /**
@@ -5139,6 +5295,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         $connections->applySnapshot($frame->nodeId, $frame->acceptKeys);
+        if ($this->connectionsSnapshotSink !== null && $link->remoteIdentity()?->nodeId === $frame->nodeId
+            && $this->activeLinkToNode($frame->nodeId) === $link) {
+            ($this->connectionsSnapshotSink)($frame, $this->nodeRouteGuard($frame->nodeId));
+        }
     }
 
     /**

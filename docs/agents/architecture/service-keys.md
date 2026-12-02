@@ -126,11 +126,23 @@ Startup reports that refusal alongside the other topology errors.
 A secret in code lives in the repository, requires a deployment to rotate,
 and would return when an administrator resets the override.
 
-On one node, show simply “Set” or “Not set” alongside the source. When only
-some nodes supply an env key, show “Set on N of M nodes” and link to the
-environment differences in Daemon wherever that section is mounted
-(not in the code yet — HIL-2443). Keep that count live as the environment
-changes across the cluster (not in the code yet — HIL-2450).
+On a standalone node, show “Set” or “Not set” alongside the source. In a
+cluster, apply the same display to a stored override and to an env key whose
+reports cover the entire roster and agree on presence. When reports confirm
+both presence and absence, show “Set on N of M nodes” and link to Environment
+differences if the Daemon tab is served and the browser can resolve its route.
+
+Before a roster snapshot is available, show that coverage is being checked.
+A missing report leaves that node's presence unknown. Show how many nodes
+have the key and how many still owe a report. If all reports received omit the
+key, say it is unset on reporting nodes. If none have arrived, say so. Hide
+the source badge while presence is unknown and no report confirms it.
+
+Overview counts confirmed absences and confirmed differences. It calls out
+incomplete coverage and reserves “All set” for a conclusive picture. A new
+collector picture updates Overview and the Service keys table through the
+existing browser fan-out, including the table's current window and pending
+changes under Apply. HIL-2450 covers the live cluster browser verification.
 
 ## A Settable Key
 

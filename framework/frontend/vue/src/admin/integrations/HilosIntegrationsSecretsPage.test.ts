@@ -118,7 +118,7 @@ afterEach(() => {
   hilosToasts.clear()
 })
 
-function harness(viewer: boolean) {
+function harness(viewer: boolean, daemonServed = true) {
   const page = HilosPages.INTEGRATIONS_SECRETS
   const scopes = new ScopeManager()
   scopes.openPage(page)
@@ -214,7 +214,10 @@ function harness(viewer: boolean) {
         { page, label: 'Service keys' },
       ],
     }),
-    resolvePath: (key, params) => routes.path(key, params),
+    resolvePath: (key, params) =>
+      key === HilosPages.DAEMON_ENV_MISMATCH && !daemonServed
+        ? undefined
+        : routes.path(key, params),
     navigate: vi.fn(),
   } satisfies Pick<
     HilosRouter,
@@ -375,6 +378,97 @@ describe('HilosIntegrationsSecretsPage', () => {
       expect(outside.find('a').exists()).toBe(false)
     },
   )
+
+  it('shows cluster coverage in the table and card and links only to a served Daemon page', async () => {
+    const page = HilosPages.DAEMON_ENV_MISMATCH
+    const partial = {
+      ...outsideKey,
+      source: 'env',
+      envPresence: {
+        state: 'ready',
+        setNodes: 2,
+        totalNodes: 4,
+        unansweredNodes: 1,
+      },
+    } satisfies HilosServiceKeyRow
+    const linked = { ...partial, daemonMismatchPage: page }
+    const value = '[data-id="integrations-service-key-value"]'
+    const source = '[data-id="integrations-service-key-source"]'
+    const locations = [
+      rowSelector(partial.code),
+      `[data-id="hilos-table-card-${partial.code}"]`,
+    ]
+    const { view, push, navigate } = harness(true)
+    push([linked])
+    await nextTick()
+
+    const path = resolveHilosPath(page, {})
+    for (const location of locations) {
+      const row = view.get(location)
+      expect(row.get(value).text()).toBe(
+        'Set on 2 of 4 nodes · 1 node has not reported',
+      )
+      expect(row.get(source).text()).toBe('From env')
+      const link = row.get('a[href]')
+      expect(link.text()).toBe('Environment differences')
+      expect(link.attributes('href')).toBe(path)
+      await link.trigger('click')
+      expect(navigate).toHaveBeenLastCalledWith(path)
+    }
+
+    const ready = (
+      setNodes: number,
+      totalNodes: number,
+      unansweredNodes: number,
+    ) =>
+      ({
+        ...partial,
+        source: setNodes > 0 ? 'env' : 'none',
+        envPresence: { state: 'ready', setNodes, totalNodes, unansweredNodes },
+      }) satisfies HilosServiceKeyRow
+    for (const [row, label, badge] of [
+      [partial, 'Set on 2 of 4 nodes · 1 node has not reported', 'From env'],
+      [
+        ready(2, 3, 1),
+        'Set on 2 of 3 nodes · 1 node has not reported',
+        'From env',
+      ],
+      [
+        ready(0, 3, 2),
+        'Not set on reporting nodes · 2 nodes have not reported',
+      ],
+      [ready(0, 3, 3), 'No nodes have reported'],
+      [
+        { ...partial, envPresence: { state: 'pending' } },
+        'Checking environment coverage',
+      ],
+      [ready(3, 3, 0), 'Set', 'From env'],
+      [ready(0, 3, 0), 'Not set', 'Not set'],
+    ] as const) {
+      push([row])
+      await nextTick()
+      for (const location of locations) {
+        const displayed = view.get(location)
+        expect(displayed.get(value).text()).toBe(label)
+        expect(displayed.find('a[href]').exists()).toBe(false)
+        const sourceBadge = displayed.find(source)
+        expect(sourceBadge.exists() ? sourceBadge.text() : undefined).toBe(
+          badge,
+        )
+      }
+    }
+
+    const unavailable = harness(false, false)
+    unavailable.push([linked])
+    await nextTick()
+    for (const location of locations) {
+      const row = unavailable.view.get(location)
+      expect(row.get(value).text()).toBe(
+        'Set on 2 of 4 nodes · 1 node has not reported',
+      )
+      expect(row.find('a[href]').exists()).toBe(false)
+    }
+  })
 
   it('offers Set for an unset key and Replace for either configured source', async () => {
     const { view, push, dispatch } = harness(false)

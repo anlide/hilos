@@ -62,6 +62,44 @@ describe('Integrations Service keys wire data', () => {
     )
   })
 
+  it('accepts pending and ready rows and rejects inconsistent environment reports', () => {
+    const pending = { ...mailKey, envPresence: { state: 'pending' } }
+    const envPresence = {
+      state: 'ready',
+      setNodes: 2,
+      totalNodes: 4,
+      unansweredNodes: 1,
+    }
+    const ready = {
+      ...mailKey,
+      envPresence,
+      daemonMismatchPage: 'hilos_daemon_env_mismatch',
+    }
+    expect(serviceKeyRowSchema.parse(pending)).toEqual(pending)
+    expect(serviceKeyRowSchema.parse(ready)).toEqual(ready)
+
+    for (const report of [
+      { ...pending.envPresence, totalNodes: 4 },
+      { ...envPresence, setNodes: 0, totalNodes: 0, unansweredNodes: 0 },
+      { ...envPresence, setNodes: -1 },
+      { ...envPresence, unansweredNodes: -1 },
+      { ...envPresence, setNodes: 1.5 },
+      { ...envPresence, setNodes: 0, unansweredNodes: 5 },
+      { ...envPresence, setNodes: 4 },
+    ]) {
+      expect(
+        serviceKeyRowSchema.safeParse({ ...mailKey, envPresence: report })
+          .success,
+      ).toBe(false)
+    }
+    expect(
+      serviceKeyRowSchema.safeParse({
+        ...ready,
+        daemonMismatchPage: HilosPages.DAEMON,
+      }).success,
+    ).toBe(false)
+  })
+
   it.each([
     ['an extra display field', { ...mailKey, serviceLabel: 'Mail' }],
     ['a secret value', { ...providerKey, value: 'sample' }],
@@ -186,6 +224,56 @@ describe('Integrations Service keys table', () => {
       table.dispose()
       pages.unsubscribe()
       connection.close()
+    }
+  })
+
+  it('declares both Value dependencies and reads a coverage update with the same source', () => {
+    const scopes = new ScopeManager()
+    scopes.openPage(HilosPages.INTEGRATIONS_SECRETS)
+    const connection = new HilosConnection({ url: 'ws://test/ws' })
+    const table = createHilosIntegrationsServiceKeysTable({
+      scopes,
+      connection,
+      actions: new ActionLifecycle(connection),
+    })
+    const { controller } = table
+    const rowKey = mailKey.code
+    const pending = { ...mailKey, envPresence: { state: 'pending' } }
+    const ready = {
+      ...mailKey,
+      envPresence: {
+        state: 'ready',
+        setNodes: 2,
+        totalNodes: 2,
+        unansweredNodes: 0,
+      },
+    }
+
+    try {
+      controller.ingestSubscriptionWindow(
+        [{ rowKey, slots: { key: pending } }],
+        1,
+        true,
+        null,
+        null,
+        25,
+        [],
+        {},
+        [],
+      )
+      expect(controller.rows.get()[0]?.row).toEqual(pending)
+      expect(controller.descriptor()?.rendered).toEqual(
+        expect.arrayContaining(['source', 'envPresence', 'daemonMismatchPage']),
+      )
+
+      controller.ingestDelta({
+        kind: 'row_updated',
+        rowKey,
+        row: { rowKey, slots: { key: ready } },
+      })
+      expect(controller.rows.get()[0]?.row).toEqual(ready)
+    } finally {
+      table.dispose()
     }
   })
 

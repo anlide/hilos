@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Core\Router;
 
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 
 /**
  * A client's page subscription on the socket master or its serving worker.
@@ -25,6 +27,12 @@ final class PageSubscription
 
     /** Whether this exact delivery is waiting for its connection source to confirm the admitted identity again. */
     public bool $awaitingIdentityConfirmation = false;
+
+    /** Actual delivery address retained by the socket master for an Integrations registration. */
+    public AgentDestination|RemoteAgentDestination|null $socketServingAgent = null;
+
+    /** Whether the socket master already put its original peer release in delivery order. */
+    public bool $socketReleaseQueued = false;
 
     /** Original record of an ordinary subscription whose serving agent was bound. */
     private ?self $registration = null;
@@ -79,6 +87,8 @@ final class PageSubscription
         $updated->admittedIdentity = $this->admittedIdentity;
         $updated->retainedForRestart = $this->retainedForRestart;
         $updated->awaitingIdentityConfirmation = $this->awaitingIdentityConfirmation;
+        $updated->socketServingAgent = $this->socketServingAgent;
+        $updated->socketReleaseQueued = $this->socketReleaseQueued;
 
         return $updated;
     }
@@ -96,6 +106,8 @@ final class PageSubscription
         $bound = new self(
             $this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode, $this->socketDeliveryId,
         );
+        $bound->socketServingAgent = $this->socketServingAgent;
+        $bound->socketReleaseQueued = $this->socketReleaseQueued;
         if ($this->deliveryId === null) {
             $bound->registration = $this->registration ?? $this;
             if ($this->agentType === null

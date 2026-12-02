@@ -199,6 +199,9 @@ class SignalRouter
     /** @var ?Closure(): void Local dispatch cue; worker routers leave it unbound */
     private ?Closure $queueWake = null;
 
+    /** @var ?Closure(SignalDTO): void Socket navigation admitted on the master, before its dispatch can yield */
+    private ?Closure $socketNavigationObserver = null;
+
     /** @var bool Whether DB sync broadcast is enabled (false for CLI/migrations) */
     public bool $dbSyncBroadcastEnabled = true;
 
@@ -540,6 +543,17 @@ class SignalRouter
     {
         $this->queuedSignals->enqueue($signal);
         $this->queueWake?->__invoke();
+        if ($this->socketNavigationObserver !== null && $signal->signalSource->getSource() === SignalSource::WEBSOCKET
+            && ($signal->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE
+                || $signal->signalType->getType() === SignalTypeConstants::PAGE_UNSUBSCRIBE)) {
+            ($this->socketNavigationObserver)($signal);
+        }
+    }
+
+    /** @param Closure(SignalDTO): void $observer Master's observer for queued browser navigation */
+    public function setSocketNavigationObserver(Closure $observer): void
+    {
+        $this->socketNavigationObserver = $observer;
     }
 
     /**

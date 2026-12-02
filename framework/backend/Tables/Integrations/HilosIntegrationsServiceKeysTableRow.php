@@ -6,6 +6,7 @@ namespace Hilos\Tables\Integrations;
 
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\Row\AbstractTableRow;
+use Hilos\Integrations\ServiceKey\ServiceKeyEnvPresence;
 
 /**
  * Service key metadata for the browser table.
@@ -21,6 +22,8 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
     public const string section = 'section';
     public const string source = 'source';
     public const string settable = 'settable';
+    public const string envPresence = 'envPresence';
+    public const string daemonMismatchPage = 'daemonMismatchPage';
 
     /**
      * @param string $code Stable row key
@@ -32,6 +35,8 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
      * @param string $section Top-level section key or the outside-sections filter value
      * @param string $source Effective configuration source
      * @param bool $settable Whether the key owner offers a write
+     * @param ?ServiceKeyEnvPresence $envPresence Cluster counts for an environment-backed key
+     * @param ?string $daemonMismatchPage Served page for confirmed differences
      */
     public function __construct(
         public string $code,
@@ -43,7 +48,15 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
         public string $section,
         public string $source,
         public bool $settable,
+        public ?ServiceKeyEnvPresence $envPresence = null,
+        public ?string $daemonMismatchPage = null,
     ) {
+    }
+
+    /** @return ?string Confirmed source for filtering, or null while presence is unknown */
+    public function knownSource(): ?string
+    {
+        return $this->envPresence === null ? $this->source : $this->envPresence->source()?->value;
     }
 
     /** @return string Stable row key */
@@ -71,16 +84,20 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
             self::section => $this->section,
             self::source => $this->source,
             self::settable => $this->settable,
+            ...($this->envPresence === null ? [] : [self::envPresence => $this->envPresence->toArray()]),
+            ...($this->daemonMismatchPage === null ? [] : [self::daemonMismatchPage => $this->daemonMismatchPage]),
         ];
     }
 
     /**
      * @param array<string, mixed> $data Service key row payload
      * @return static Reconstructed row
-     * @throws InvalidFormatException When the settable flag is missing or invalid
+     * @throws InvalidFormatException When the settable flag is missing or environment metadata is invalid
      */
     public static function fromArray(array $data): static
     {
+        $presence = self::optionalArray($data, self::envPresence);
+
         return new static(
             code: $data[self::code],
             label: $data[self::label],
@@ -91,6 +108,8 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
             section: $data[self::section],
             source: $data[self::source],
             settable: self::requireBool($data, self::settable),
+            envPresence: $presence === null ? null : ServiceKeyEnvPresence::fromArray($presence),
+            daemonMismatchPage: self::optionalString($data, self::daemonMismatchPage),
         );
     }
 }

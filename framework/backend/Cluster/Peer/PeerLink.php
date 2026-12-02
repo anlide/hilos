@@ -667,22 +667,27 @@ final class PeerLink extends AbstractClient
      * @param PeerDTO $frame Frame the fan-out sends
      * @param string $frameJson The same frame packed, without the newline delimiter
      * @param bool $refused Set on a local refusal known before this call returns
-     * @return PeerSendAdmission Disposition of the main frame at return, including a pending RT turn
+     * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of a single page release
+     * @param ?Closure(): bool $mayAdmit Local permission checked after any RT wait, before admission
+     * @return PeerSendAdmission Disposition at return, with a pending or withdrawn turn counted as accepted
      */
-    public function sendPackedFrame(PeerDTO $frame, string $frameJson, bool &$refused = false): PeerSendAdmission
-    {
+    public function sendPackedFrame(
+        PeerDTO $frame, string $frameJson, bool &$refused = false, ?Closure $positionAssigned = null, ?Closure $mayAdmit = null,
+    ): PeerSendAdmission {
         $refused = true;
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
         }
         if ($this->frameRoute->successor !== null && !$frame instanceof PeerDrainDTO) {
-            return $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused) ?? PeerSendAdmission::Refused;
+            return $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused, $positionAssigned, $mayAdmit)
+                ?? PeerSendAdmission::Refused;
         }
         $turn = PeerPackedTurn::pack($this->server, $frame, $frameJson);
         if ($turn === null) {
             return PeerSendAdmission::Refused;
         }
-        $admission = $this->draining ? $this->queueSent($turn, false) : $this->queueFrame($frame, $turn);
+        $admission = $this->draining ? $this->queueSent($turn, false, $positionAssigned, $mayAdmit)
+            : $this->queueFrame($frame, $turn, $positionAssigned, $mayAdmit);
         $refused = $admission === PeerSendAdmission::Refused;
         return $admission;
     }
@@ -690,10 +695,15 @@ final class PeerLink extends AbstractClient
     /**
      * @param PeerPackedTurn $turn Complete packed turn in wire order
      * @param bool $budgeted Whether the turn carries a single upload portion covered by both grants
+     * @param ?Closure(PeerSession, int): void $positionAssigned Reports a page release after admission into the session
+     * @param ?Closure(): bool $mayAdmit Local permission for the turn to take a position or a write slot
      * @return PeerSendAdmission Disposition of the main frame
      */
-    private function queueSent(PeerPackedTurn $turn, bool $budgeted): PeerSendAdmission
+    private function queueSent(PeerPackedTurn $turn, bool $budgeted, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
+        if ($mayAdmit !== null && !$mayAdmit()) {
+            return PeerSendAdmission::Accepted;
+        }
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
         }
@@ -703,7 +713,15 @@ final class PeerLink extends AbstractClient
                 return $this->queueMixedTurn($turn->batch, $session);
             }
             if ($session !== null && $turn->slot !== null) {
-                return $turn->sendTo($session);
+                if ($positionAssigned === null) {
+                    return $turn->sendTo($session);
+                }
+                $position = $session->nextPosition();
+                $admission = $turn->sendTo($session);
+                if ($admission === PeerSendAdmission::Accepted) {
+                    $positionAssigned($session, $position);
+                }
+                return $admission;
             }
             if ($turn->batch instanceof PeerPlacementPrefix) {
                 $span = $turn->batch->span();
@@ -776,9 +794,11 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerDTO $frame Main frame that determines the turn
      * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param ?Closure(PeerSession, int): void $positionAssigned Reports the position after the RT turn runs
+     * @param ?Closure(): bool $mayAdmit Local permission carried with the turn across a writer change
      * @return PeerSendAdmission Synchronous admission or acceptance into the RT stream
      */
-    private function queueFrame(PeerDTO $frame, PeerPackedTurn $turn): PeerSendAdmission
+    private function queueFrame(PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
         $agentId = self::agentIdOf($frame);
         $answers = $frame instanceof PeerSourceInterestAnsweredDTO;
@@ -786,7 +806,7 @@ final class PeerLink extends AbstractClient
         $inTurn = self::readsBehindRtWrites($frame) || ($agentId !== null && isset($this->waitingInTurn[$agentId]))
             || ($frame instanceof PeerStopAgentDTO && $this->waitingPlacementTurns > 0);
         if ($this->rtSyncStream === null || !$inTurn || $this->getSocket() === null) {
-            return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null);
+            return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $positionAssigned, $mayAdmit);
         }
         if ($agentId !== null) {
             $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
@@ -796,7 +816,9 @@ final class PeerLink extends AbstractClient
         }
         $route = $this->frameRoute;
         $admission = PeerSendAdmission::Accepted;
-        $this->rtSyncStream->writeInTurn(static function () use ($route, $turn, $agentId, $answers, $placementTurn, &$admission): void {
+        $this->rtSyncStream->writeInTurn(static function () use (
+            $route, $turn, $agentId, $answers, $placementTurn, $positionAssigned, $mayAdmit, &$admission,
+        ): void {
             $owner = $route->current();
             if ($owner === null) {
                 $admission = PeerSendAdmission::Refused;
@@ -813,7 +835,7 @@ final class PeerLink extends AbstractClient
 
                 return;
             }
-            $admission = $owner->queueSent($turn, false);
+            $admission = $owner->queueSent($turn, false, $positionAssigned, $mayAdmit);
         });
         return $admission;
     }
@@ -1280,6 +1302,7 @@ final class PeerLink extends AbstractClient
             $this->inputCursor->compact($this->readBuffer);
         }
         $this->nodeSession?->session->flushAcknowledgement();
+        $this->server->advancePageReleasesAfterReceipt($this->nodeSession);
     }
 
     /**

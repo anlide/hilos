@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Generator;
 use WeakReference;
 use RuntimeException;
 use ReflectionFunction;
@@ -15,15 +16,20 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\AgentDeliveryOutcome;
+use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\ClientSignalSink;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockProbeDTO;
+use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerDrainDTO;
@@ -42,6 +48,7 @@ use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -49,16 +56,22 @@ use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
 use Hilos\Cluster\RtSyncSink;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsPeerConnectionsSnapshotSignalData;
 use Hilos\Files\Upload\DTO\UploadCreditRequestSignalData;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Files\Upload\UploadMemoryCreditDemand;
@@ -71,6 +84,12 @@ use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -1211,6 +1230,306 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame([], $this->network->membership('b')->left);
     }
 
+    /** @param list<string> $remaining Current socket set at the winning link's handover */
+    #[TestWith([[]])]
+    #[TestWith([['remaining-tab']])]
+    public function testTheWinningLinkRepeatsTheCurrentSocketSetAfterReadyAck(array $remaining): void
+    {
+        $sender = $this->network->server('a');
+        $receiver = $this->network->server('b');
+        $local = new ClusterClientLocation('a');
+        $remote = new ClusterClientLocation('b');
+        $local->diffLocal(['original-tab']);
+        $this->network->within('a', function () use ($sender, $local): void {
+            Hilos::$cluster->registerClientConnections($local);
+            $sink = $this->createStub(ClientSignalSink::class);
+            $sink->method('handOverConnections')->willReturnCallback(
+                static fn (string $target) => $sender->sendConnectionsSnapshotToNode($target, $local->announcedLocalKeys()),
+            );
+            Hilos::$cluster->registerClientSignalSink($sink);
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientConnections($remote));
+
+        $pair = [];
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        self::assertTrue(socket_set_nonblock($pair[1]));
+        $worker = new WorkerClient($pair[0], $this->createStub(AgentManagerDaemon::class), $this->createStub(WorkerServer::class));
+        $confirmations = [];
+        $receiver->setConnectionsSnapshotSink(static function (PeerConnectionsSnapshotDTO $snapshot, Closure $guard) use (
+            $remote, $worker, &$confirmations,
+        ): void {
+            self::assertSame($snapshot->acceptKeys, $remote->remoteAcceptKeys());
+            $confirmations[] = $snapshot->acceptKeys;
+            $message = new DaemonWorkerSignalDTO(
+                HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT,
+                new IntegrationsPeerConnectionsSnapshotSignalData($snapshot->nodeId, $snapshot->acceptKeys, microtime(true)),
+            );
+            $worker->sendInTurn($message->toJson(), HilosAgentType::HILOS_INDEX, $guard);
+        });
+        try {
+            $first = $this->network->link('b', 'a');
+            $this->network->run();
+            self::assertSame([['original-tab']], $confirmations);
+            self::assertTrue($worker->hasPendingWrite());
+
+            // Hold the original IPC's first byte and the old link's drain during ready/ack.
+            $local->diffLocal($remaining);
+            $first->hold('b');
+            $second = $this->network->link('a', 'b');
+            $this->network->run();
+            $first->release('b');
+            $this->network->run();
+            self::assertTrue($first->isCut());
+            self::assertFalse($second->isCut());
+            self::assertSame([['original-tab'], $remaining], $confirmations);
+            self::assertSame($remaining, $remote->remoteAcceptKeys());
+
+            while ($worker->hasPendingWrite()) {
+                $worker->write();
+            }
+            $wire = socket_read($pair[1], 4096);
+            self::assertIsString($wire);
+            $lines = explode("\n", trim($wire));
+            self::assertCount(1, $lines);
+            $message = WorkerDTO::factoryWorkerDTO($lines[0]);
+            self::assertInstanceOf(DaemonWorkerSignalDTO::class, $message);
+            self::assertInstanceOf(IntegrationsPeerConnectionsSnapshotSignalData::class, $message->data);
+            self::assertSame($remaining, $message->data->acceptKeys);
+        } finally {
+            $worker->close();
+            socket_close($pair[1]);
+        }
+    }
+
+    public function testConnectionListWaitsForPageReleaseThroughRtAndAReceipt(): void
+    {
+        $this->network->addNode('c');
+        $pipe = $this->network->link('a', 'b');
+        $this->network->link('a', 'c');
+        $this->network->run();
+        $local = $this->registerNavigationPath($events);
+        $other = new ClusterClientLocation('c');
+        $this->network->within('c', static fn () => Hilos::$cluster->registerClientConnections($other));
+        $server = $this->network->server('a');
+        $server->setRtSyncStreamWake(static function (): void {});
+        $writer = $this->session('a', 'b')->link();
+        $stream = $writer->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $pipe->hold('b');
+
+        $this->queueNavigationRelease();
+        $this->network->within('a', static function () use ($server, $local): void {
+            $server->sendConnectionsSnapshotToNode('b', $local->announcedLocalKeys());
+            $server->sendConnectionsSnapshotToNode('c', $local->announcedLocalKeys());
+        });
+        $this->network->run();
+        self::assertSame([], $events);
+        self::assertSame(['left-tab', 'other-tab'], $other->remoteAcceptKeys());
+
+        $this->network->within('a', $stream->releaseWaiting(...));
+        $this->network->run();
+        self::assertSame(['left-tab:1'], $events);
+        $pipe->release('b');
+        $this->network->run();
+        self::assertSame(['left-tab:1', ['left-tab', 'other-tab']], $events);
+    }
+
+    public function testNavigationQueuedDuringTheCutReleasesItsActualPeerBeforeDispatch(): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $roster = $this->createStub(AgentManagerDaemon::class);
+        $roster->method('buildAgentId')->willReturn(HilosAgentType::HILOS_INDEX);
+        [$master, $router] = $this->network->within('a', static function () use ($roster): array {
+            $master = new class ($roster) extends DaemonManager {
+                public function __construct(private readonly AgentManagerDaemon $roster)
+                {
+                    parent::__construct();
+                }
+
+                protected function createSignalRouter(): SignalRouter
+                {
+                    return new SignalRouter();
+                }
+
+                protected function createAgentManagerDaemon(): AgentManagerDaemon
+                {
+                    return $this->roster;
+                }
+            };
+            return [$master, Hilos::$sr];
+        });
+        $this->network->registerMaster('a', $master);
+        $server = $this->network->server('a');
+        $workers = $this->createStub(WorkerServer::class);
+        $firstDelivery = $this->createMock(AgentSignalSink::class);
+        $firstDelivery->expects(self::once())->method('deliverSignalToAgent');
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($firstDelivery));
+        $page = HilosPageConstants::HILOS_INTEGRATIONS;
+        $subscribe = new WebSocketPageSubscribeSignalDTO('left-tab', $page, deliveryId: 'left-tab:1');
+        $this->network->within('a', static function () use ($master, $router, $server, $workers, $page, $subscribe): void {
+            Hilos::$sr = $router;
+            $router->subscribeToPage($page, $subscribe);
+            $signal = new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE), new SignalName($page), $subscribe,
+            );
+            $dispatch = new SignalDispatch($signal, static function (): Generator {
+                yield;
+            });
+            $outcome = new ReflectionMethod(DaemonManager::class, 'deliverToAgentDestination')->invoke(
+                $master, $dispatch, $workers, $server, new RemoteAgentDestination('b', HilosAgentType::HILOS_INDEX), $signal,
+            );
+            self::assertSame(AgentDeliveryOutcome::Delivered, $outcome);
+        });
+        $this->network->run();
+        $pipe->cut();
+        $this->network->run();
+
+        $this->registerNavigationPath($events);
+        $this->network->within('a', static function () use ($router, $page): void {
+            Hilos::$sr = $router;
+            $router->queueSignal(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                new SignalName($page), new WebSocketPageSubscribeSignalDTO('left-tab', $page, deliveryId: 'left-tab:2'),
+            );
+        });
+        $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame(['left-tab:1', ['left-tab', 'other-tab']], $events);
+        self::assertSame('left-tab:1', $router->pageSubscription('left-tab')?->socketDeliveryId);
+        self::assertTrue($router->hasQueuedSignals());
+    }
+
+    /**
+     * @param ?DeliveryOutcome $end Whether the session ends before the receipt, and what it knows about the release
+     * @param bool $arrived Whether the old peer handled the release before its receipt was lost
+     */
+    #[TestWith([null, false])]
+    #[TestWith([DeliveryOutcome::NotDelivered, false])]
+    #[TestWith([DeliveryOutcome::Unknown, false])]
+    #[TestWith([DeliveryOutcome::Unknown, true])]
+    public function testConnectionListWaitsForTheExactReleaseAcrossResendAndSessionEnd(?DeliveryOutcome $end, bool $arrived): void
+    {
+        $pipe = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
+        $this->network->run();
+        $local = $this->registerNavigationPath($events);
+        $server = $this->network->server('a');
+        $session = $this->session('a', 'b')->session;
+        $seen = [];
+        $server->onSessionFrameOutcome(static function ($ended, PeerFrameOutcome $frame) use (&$seen): void {
+            if ($frame->frameType === PeerSignalDTO::MESSAGE_TYPE) {
+                $seen[] = $frame->outcome;
+            }
+        });
+        $pipe->hold('b');
+        if ($end === DeliveryOutcome::Unknown && !$arrived) {
+            $pipe->hold('a');
+        }
+        if ($end !== DeliveryOutcome::Unknown) {
+            $size = PeerSession::RESEND_LIMIT_BYTES;
+            $this->send($this->fact('window', str_repeat('x', $size - strlen($this->fact('window', '')->toJson()))));
+        }
+        $position = $session->counters()->sent + 1;
+        $this->queueNavigationRelease();
+        $this->network->within('a', static fn () => $server->sendConnectionsSnapshotToNode('b', $local->announcedLocalKeys()));
+        $this->network->run();
+        self::assertSame($arrived ? ['left-tab:1'] : [], $events);
+        self::assertSame($end === DeliveryOutcome::Unknown, $session->writtenThrough() >= $position);
+        self::assertLessThan($position, $session->counters()->acknowledged);
+
+        if ($end !== null) {
+            $this->network->within('a', static fn () => $session->end(PeerSessionEndReason::Silence));
+            $this->network->run();
+            self::assertSame([$end], $seen);
+            $this->network->link('a', 'b');
+        } else {
+            $pipe->release('b');
+        }
+        $this->network->run();
+        if ($end !== null) {
+            self::assertNotSame($session, $this->session('a', 'b')->session);
+        }
+        self::assertSame(
+            [...($arrived ? ['left-tab:1'] : []), 'left-tab:1', ['left-tab', 'other-tab']],
+            $events,
+        );
+    }
+
+    /** @param list<string> $remaining Current set after the departure delta */
+    #[TestWith([[]])]
+    #[TestWith([['other-tab']])]
+    public function testAClosedSocketCanSettleTheDeferredListByItsAbsence(array $remaining): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $local = $this->registerNavigationPath($events);
+        $server = $this->network->server('a');
+        $pipe->hold('b');
+        $this->queueNavigationRelease();
+        $this->network->within('a', static fn () => $server->sendConnectionsSnapshotToNode('b', $local->announcedLocalKeys()));
+        $this->network->run();
+        self::assertSame(['left-tab:1'], $events);
+
+        $changed = $local->diffLocal($remaining);
+        $this->network->within('a', static fn () => $server->broadcastConnectionsDelta($changed['opened'], $changed['closed']));
+        $this->network->run();
+        self::assertSame(['left-tab:1', $remaining], $events);
+    }
+
+    /**
+     * @param ?list<string|list<string>> $events Agent releases and full lists in their receiving order
+     * @return ClusterClientLocation Socket node's full-set source
+     */
+    private function registerNavigationPath(?array &$events): ClusterClientLocation
+    {
+        $events = [];
+        $sender = $this->network->server('a');
+        $local = new ClusterClientLocation('a');
+        $local->diffLocal(['left-tab', 'other-tab']);
+        $handover = $this->createStub(ClientSignalSink::class);
+        $handover->method('handOverConnections')->willReturnCallback(
+            static fn (string $nodeId) => $sender->sendConnectionsSnapshotToNode($nodeId, $local->announcedLocalKeys()),
+        );
+        $this->network->within('a', static function () use ($local, $handover): void {
+            Hilos::$cluster->registerClientConnections($local);
+            Hilos::$cluster->registerClientSignalSink($handover);
+        });
+        $releases = $this->createStub(AgentSignalSink::class);
+        $releases->method('deliverSignalToAgent')->willReturnCallback(
+            static function (string $type, ?string $index, SignalDTO $signal) use (&$events): void {
+                self::assertSame(HilosAgentType::HILOS_INDEX, $type);
+                self::assertNull($index);
+                self::assertSame(SignalTypeConstants::PAGE_UNSUBSCRIBE, $signal->signalType->getType());
+                $events[] = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID];
+            },
+        );
+        $this->network->within('b', static function () use ($releases): void {
+            Hilos::$cluster->registerClientConnections(new ClusterClientLocation('b'));
+            Hilos::$cluster->registerAgentSignalSink($releases);
+        });
+        $this->network->server('b')->setConnectionsSnapshotSink(static function (PeerConnectionsSnapshotDTO $snapshot) use (&$events): void {
+            $events[] = $snapshot->acceptKeys;
+        });
+        return $local;
+    }
+
+    private function queueNavigationRelease(): void
+    {
+        $server = $this->network->server('a');
+        $this->network->within('a', static fn () => $server->releasePageBeforeConnectionsSnapshot(
+            new RemoteAgentDestination('b', HilosAgentType::HILOS_INDEX),
+            new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET),
+                new SignalType(SignalTypeConstants::PAGE_UNSUBSCRIBE),
+                new SignalName(HilosPageConstants::HILOS_INTEGRATIONS),
+                new WebSocketPageUnsubscribeSignalDTO('left-tab'),
+                [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => 'left-tab:1'],
+            ),
+            'left-tab',
+            'left-tab:1',
+        ));
+    }
+
     public function testWorkingLinkSilenceStartsAFreshSessionWithoutReplayingTheHeldFrame(): void
     {
         $first = $this->network->link('a', 'b');
@@ -1450,6 +1769,52 @@ final class PeerSessionResumeTest extends TestCase
             self::assertSame($end + ($fitting + 1) * (strlen($ping->toJson()) + 1), $writer->uploadOutboundPosition());
         }
         $this->network->within('a', $server->stop(...));
+    }
+
+    /** @param bool $disconnected Whether admission uses the session held between writers */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAWithdrawnSignalStopsAtSynchronousAdmission(bool $disconnected): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $held = $this->session('a', 'b');
+        $server = $this->network->server('a');
+        if ($disconnected) {
+            $pipe->cut();
+            $this->network->run();
+            self::assertNull($held->link());
+        }
+
+        $received = [];
+        $sink = $this->createStub(AgentSignalSink::class);
+        $sink->method('deliverSignalToAgent')->willReturnCallback(
+            static function (string $agent, ?string $index, SignalDTO $signal) use (&$received): void {
+                $received[] = $signal->data->idString;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $maySend = true;
+        $current = static function () use (&$maySend): bool {
+            return $maySend;
+        };
+        $sent = $held->session->counters()->sent;
+        $admitted = $this->fact('admitted')->signal;
+        $withdrawn = $this->fact('withdrawn')->signal;
+        $this->network->within('a', static function () use ($server, $admitted, $withdrawn, $current, &$maySend): void {
+            self::assertTrue($server->sendSignalToNode('b', 'reader', null, $admitted, mayAdmit: $current));
+            $maySend = false;
+            self::assertTrue($server->sendSignalToNode('b', 'reader', null, $withdrawn, mayAdmit: $current));
+        });
+        self::assertSame($sent + 1, $held->session->counters()->sent);
+        self::assertSame([], $received);
+
+        if ($disconnected) {
+            $this->network->link('a', 'b');
+        }
+        $this->network->run();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertSame(['admitted'], $received);
     }
 
     public function testMixedPlacementTurnReleasedByRtKeepsOneFifoPosition(): void

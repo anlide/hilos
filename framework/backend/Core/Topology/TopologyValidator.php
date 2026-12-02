@@ -9,6 +9,8 @@ use Hilos\Auth\AccountOperation\AccountErasureProjectOwner;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -20,6 +22,11 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Config\AgentSignalConfigKey;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Config\BrowserDataConfigKey;
 use Hilos\Core\Browser\Config\BrowserDataFieldKey;
@@ -170,11 +177,13 @@ final class TopologyValidator
         $pageLists = $this->constantArray($hilosClass, self::SECTION_PAGE_LISTS, $errors);
         $pageData = $this->constantArray($hilosClass, self::SECTION_PAGE_DATA, $errors);
         $browserSources = $browserLists + $browserTables + $browserData;
+        $pageRoutes = $hilosClass::getPageRoutes();
         $commandAgentRoutes = $hilosClass::getCommandAgentRoutes();
 
         $this->validatePages($pages, $errors);
         $this->validateGroups($groups, $errors);
         $this->validateAgents($agents, $errors);
+        $this->validateIntegrationsCollector($pageRoutes, $agents, $errors);
         $this->validateDeclaredOwnership($agents, $hilosClass, $errors);
         $this->validateRegisteredTables($tables, $errors);
         $this->validateBrowserTables($browserTables, self::SECTION_BROWSER_TABLES, $errors);
@@ -184,7 +193,7 @@ final class TopologyValidator
         $this->validateBrowserSourceConfigs($browserTables, self::SECTION_BROWSER_TABLES, $errors);
         $this->validateBrowserSourceConfigs($browserLists, self::SECTION_BROWSER_LISTS, $errors);
         $this->validateBrowserSourceConfigs($browserData, self::SECTION_BROWSER_DATA, $errors);
-        $this->validatePageRoutes($pages, $hilosClass::getPageRoutes(), $errors);
+        $this->validatePageRoutes($pages, $pageRoutes, $errors);
         $this->validatePageAgentIndexRoutes($pages, $agents, $errors);
         $this->validateGroupRoutes($groups, $hilosClass::getGroupRoutes(), $agents, $errors);
         $this->validatePageActionRoutes($pages, $hilosClass::getPageActionRoutes(), $errors);
@@ -1044,6 +1053,51 @@ final class TopologyValidator
                     . ': an idle window is declared on an instance agent, and only an addressed'
                     . ' frame brings one back';
             }
+        }
+    }
+
+    /**
+     * @param array<string, string> $pageRoutes Agent type per served page
+     * @param array $agents Agent registry
+     * @param list<string> $errors Validation error accumulator
+     */
+    private function validateIntegrationsCollector(array $pageRoutes, array $agents, array &$errors): void
+    {
+        $integrations = array_intersect_key($pageRoutes, array_fill_keys([
+            HilosPageConstants::HILOS_INTEGRATIONS,
+            HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
+        ], true));
+        if ($integrations === []) {
+            return;
+        }
+
+        foreach ($integrations as $page => $owner) {
+            if ($owner !== HilosAgentType::HILOS_INDEX) {
+                $errors[] = "PAGES[{$page}] requires " . HilosAgentType::HILOS_INDEX . ' as its subscription owner';
+            }
+        }
+
+        $index = $agents[HilosAgentType::HILOS_INDEX] ?? null;
+        $worker = AgentRegistry::workerClass($index);
+        if ($worker === null || !is_subclass_of($worker, AbstractHilosIndexAgent::class)
+            || AgentRegistry::requiresIndex($index) || AgentRegistry::scope($index) !== AgentScope::CLUSTER) {
+            $errors[] = 'Integrations requires an unindexed CLUSTER ' . HilosAgentType::HILOS_INDEX
+                . ' worker extending ' . AbstractHilosIndexAgent::class . ' in AGENTS';
+        }
+
+        $node = $agents[DaemonNodeAgent::AGENT_TYPE] ?? null;
+        if (AgentRegistry::workerClass($node) !== DaemonNodeAgent::class
+            || AgentRegistry::daemonClass($node) !== DaemonNodeAgentDaemon::class
+            || AgentRegistry::scope($node) !== AgentScope::NODE) {
+            $errors[] = 'Integrations requires the Daemon node agent pair with NODE scope in AGENTS';
+        }
+        $collector = $agents[DaemonCollectorAgent::AGENT_TYPE] ?? null;
+        if (AgentRegistry::workerClass($collector) !== DaemonCollectorAgent::class
+            || AgentRegistry::daemonClass($collector) !== DaemonCollectorAgentDaemon::class
+            || AgentRegistry::scope($collector) !== AgentScope::CLUSTER
+            || AgentRegistry::placement($collector) !== AgentPlacement::POLICY
+            || AgentRegistry::requiresIndex($collector)) {
+            $errors[] = 'Integrations requires the Daemon collector agent pair with POLICY placement in AGENTS';
         }
     }
 

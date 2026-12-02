@@ -3546,6 +3546,15 @@ final class HilosSignalConstants
     /** Full snapshot or changed whole node views for the Status owner (HIL-1688). */
     public const string STATUS_DAEMON_PICTURE_PORTION = 'status_daemon_picture_portion';
 
+    /** Independent Integrations viewer lease from the index agent to the Daemon collector (HIL-2443). */
+    public const string INTEGRATIONS_ENV_WATCH = 'integrations_env_watch';
+
+    /** Whole snapshot or changed node slots of environment string key presence for the index agent (HIL-2443). */
+    public const string INTEGRATIONS_ENV_PORTION = 'integrations_env_portion';
+
+    /** Master-to-worker confirmation from a complete socket snapshot of a linked node. */
+    public const string INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT = 'integrations_peer_connections_snapshot';
+
     /** Empty hint after a public Status file pair or heartbeat is successfully published. */
     public const string STATUS_FILES_CHANGED = 'status_files_changed';
 

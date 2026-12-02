@@ -25,6 +25,7 @@ use Hilos\Core\Action\LookOnlyActions;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
+use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
@@ -85,6 +86,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Pages\Integrations\AbstractHilosIntegrationsSectionPage;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
@@ -589,6 +591,9 @@ class PageSignalRouter
                 if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
                     return PageResendOutcome::Unserved;
                 }
+                if ($pageInstance instanceof AbstractHilosIntegrationsSectionPage) {
+                    $pageInstance->recordIntegrationsPageAnswer($data->acceptKey, newSubscribe: $recordVisit);
+                }
                 if ($recordVisit) {
                     $this->recordPersonEvent($data->acceptKey, AnalyticsPersonEvent::PAGE_OPEN, page: $page, params: $params->toArray());
                 }
@@ -832,8 +837,8 @@ class PageSignalRouter
 
             try {
                 $params = new PageRouteParams($this->mergedSubscriptionParams($data));
-                $previousParams = Hilos::$sr?->getPageSubscriptions()[$data->acceptKey]
-                    [SignalPayloadConstants::SUBSCRIPTION_PARAMS_KEY] ?? [];
+                $previous = Hilos::$sr?->pageSubscription($data->acceptKey);
+                $previousParams = $previous?->params ?? [];
                 PageAccessGate::assert($pageInstance::class, $data->acceptKey);
                 Hilos::$browser?->assertSubscriptionAccess($page, $data->acceptKey, $params);
                 $pageInstance->onUpdateSubscription($data->acceptKey, $params);
@@ -849,6 +854,10 @@ class PageSignalRouter
                     // Written here, beside the verdict, and no longer by the caller — the
                     // answer that used to travel back as a bool never leaves this method.
                     Hilos::$sr?->updatePageSubscription($page, $data);
+                    $agent = $pageInstance->getAgent();
+                    if ($agent instanceof AbstractHilosIndexAgent) {
+                        $agent->bindIntegrationsViewerMirror($data->acceptKey, $previous);
+                    }
                 } catch (PageSubscriptionNotFoundException|PageSubscriptionMismatchException $e) {
                     // The registry moved under an accepted update. The client is told nothing:
                     // its update did happen, and the page already ran it.
@@ -2882,6 +2891,12 @@ class PageSignalRouter
         }
 
         try {
+            if ($page instanceof AbstractHilosIntegrationsSectionPage) {
+                $agent = $page->getAgent();
+                if ($agent instanceof AbstractHilosIndexAgent) {
+                    $agent->retainRefusedIntegrationsMirror($acceptKey, $page->getPageName());
+                }
+            }
             if ($keepRecovery) {
                 $page->onDeliveryFailure($acceptKey);
             } else {

@@ -10,12 +10,15 @@ use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\DaemonSection\ClusterDaemonNodeSlot;
 use Hilos\DaemonSection\ClusterDaemonNodeView;
 use Hilos\DaemonSection\ClusterDaemonPicture;
 use Hilos\DaemonSection\DTO\DaemonClusterPicturePortionSignalData;
 use Hilos\DaemonSection\DTO\DaemonNodePictureSignalData;
 use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
+use Hilos\DaemonSection\IntegrationsEnvNodePresence;
 use Hilos\DaemonSection\NodeDaemonPicture;
 use Hilos\DaemonSection\NodeEnvironmentFingerprint;
 use Hilos\Hilos;
@@ -35,6 +38,7 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
         HilosSignalConstants::DAEMON_NODE_PICTURE_REPORT => DaemonNodePictureSignalData::class,
         HilosSignalConstants::DAEMON_PICTURE_WATCH => DaemonPictureWatchSignalData::class,
         HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH => DaemonPictureWatchSignalData::class,
+        HilosSignalConstants::INTEGRATIONS_ENV_WATCH => DaemonPictureWatchSignalData::class,
     ];
 
     /** @var list<string> Cluster membership used only at delivery time */
@@ -49,6 +53,7 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
     private const array WATCH_REPLIES = [
         HilosSignalConstants::DAEMON_PICTURE_WATCH => HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION,
         HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH => HilosSignalConstants::STATUS_DAEMON_PICTURE_PORTION,
+        HilosSignalConstants::INTEGRATIONS_ENV_WATCH => HilosSignalConstants::INTEGRATIONS_ENV_PORTION,
     ];
 
     private ClusterDaemonPicture $picture;
@@ -59,6 +64,9 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
 
     /** @var array<string, int> Node id to last report or roster-change revision */
     private array $nodeRevisions = [];
+
+    /** @var array<string, true> Retained reports invalidated for presence by a disconnect */
+    private array $stalePresence = [];
 
     /** @var array<string, array{online: bool, name: ?string}> Last roster projection observed by this collector */
     private array $lastRoster = [];
@@ -102,6 +110,7 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
         $slot = new ClusterDaemonNodeSlot($picture->nodeId, $picture, time());
         $this->picture = $this->picture->withNode(new ClusterDaemonNodeView($picture->nodeId, false, $slot));
         $this->nodeRevisions[$picture->nodeId] = ++$this->revision;
+        unset($this->stalePresence[$picture->nodeId]);
     }
 
     /**
@@ -130,6 +139,7 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
 
             case HilosSignalConstants::DAEMON_PICTURE_WATCH:
             case HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH:
+            case HilosSignalConstants::INTEGRATIONS_ENV_WATCH:
                 $watch = $data->data;
                 if (!$watch instanceof DaemonPictureWatchSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, DaemonPictureWatchSignalData::class, $watch);
@@ -141,6 +151,23 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
 
             default:
                 throw new AgentUnknownSignalException($name);
+        }
+    }
+
+    /**
+     * Invalidates retained presence on a disconnect, even between projections or when no lease is live.
+     *
+     * @param RtSyncUpdatedSignalData $data Runtime update
+     * @param string $source Framework signal source (unused)
+     * @param string $name Framework signal name (unused)
+     */
+    public function onSignalRtSyncUpdated(RtSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        if ($data->collectionKey === HilosClusterNode::RT_COLLECTION
+            && ($data->row[HilosClusterNode::online] ?? null) === false
+            && $this->picture->node($data->stateId) !== null) {
+            $this->stalePresence[$data->stateId] = true;
+            $this->nodeRevisions[$data->stateId] = ++$this->revision;
         }
     }
 
@@ -262,6 +289,10 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
         $present = [];
         foreach ($views as $view) {
             $present[$view->nodeId] = true;
+            if (!$view->online && $view->slot !== null
+                && ($view->name !== null || ($this->lastRoster[$view->nodeId][DaemonClusterPicturePortionSignalData::online] ?? false))) {
+                $this->stalePresence[$view->nodeId] = true;
+            }
             $roster = [
                 DaemonClusterPicturePortionSignalData::online => $view->online,
                 DaemonClusterPicturePortionSignalData::name => $view->name,
@@ -280,9 +311,20 @@ final class DaemonCollectorAgent extends AbstractHilosAgent
      */
     private function sendPortion(string $sender, array $nodes, bool $snapshot, float $now): void
     {
+        $replySignal = $this->watchers[$sender][self::WATCH_REPLY_SIGNAL];
         $this->sendToAgent(
-            $this->watchers[$sender][self::WATCH_REPLY_SIGNAL],
-            new DaemonClusterPicturePortionSignalData($snapshot, $nodes),
+            $replySignal,
+            $replySignal === HilosSignalConstants::INTEGRATIONS_ENV_PORTION
+                ? new IntegrationsEnvPortionSignalData($snapshot, array_map(
+                    fn (ClusterDaemonNodeView $node): IntegrationsEnvNodePresence => new IntegrationsEnvNodePresence(
+                        $node->nodeId,
+                        $node->online && !isset($this->stalePresence[$node->nodeId])
+                            ? $node->slot?->picture->environment?->nonEmptyStringKeys
+                            : null,
+                    ),
+                    $nodes,
+                ))
+                : new DaemonClusterPicturePortionSignalData($snapshot, $nodes),
         );
         $this->watchers[$sender][self::WATCH_SENT_REVISION] = $this->revision;
         $this->lastFanoutAt = $now;

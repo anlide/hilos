@@ -26,6 +26,9 @@ use Throwable;
  */
 class SignalDTO extends BaseDTO
 {
+    /** IPC-only order of an exact Integrations release, or last contiguous application on a positive watch. */
+    public const string integrationsReleaseSeq = 'integrationsReleaseSeq';
+
     /**
      * Creates signal DTO with source, type, name and data.
      *

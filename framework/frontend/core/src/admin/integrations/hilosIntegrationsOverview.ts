@@ -7,11 +7,15 @@ import { computedSignal, type ReadonlySignal } from '../../state/signal.js'
 /** The page-data key of the complete Integrations overview. */
 export const INTEGRATIONS_OVERVIEW_DATA = 'integrationsOverview'
 
-/** Declared service keys and how many of them have no configured value. */
+const envCoverageSchema = z.enum(['pending', 'partial', 'complete'])
+
+/** Declared service keys, their configuration counts, and environment coverage. */
 export interface HilosIntegrationsOverview {
   readonly serviceKeys: {
     readonly count: number
     readonly notSet: number
+    readonly notOnAllNodes?: number
+    readonly envCoverage?: z.infer<typeof envCoverageSchema>
   }
 }
 
@@ -33,6 +37,8 @@ export const integrationsOverviewSchema = z.strictObject({
     .strictObject({
       count: z.number().int().nonnegative(),
       notSet: z.number().int().nonnegative(),
+      notOnAllNodes: z.number().int().nonnegative().optional(),
+      envCoverage: envCoverageSchema.optional(),
     })
     .refine(({ count, notSet }) => notSet <= count),
 })
@@ -56,18 +62,26 @@ export function createHilosIntegrationsOverview(
 }
 
 /**
- * Describe how many service keys are declared and how many still have no value.
+ * Describe the service-key counts and any gaps in environment coverage.
  *
  * @param overview Validated integrations overview.
  */
 export function hilosServiceKeysTile(
   overview: HilosIntegrationsOverview,
 ): HilosServiceKeysTile {
-  const { count, notSet } = overview.serviceKeys
+  const { count, notSet, notOnAllNodes = 0, envCoverage } = overview.serviceKeys
+  const notes: string[] = []
+
+  if (notSet > 0) notes.push(`${formatNumber(notSet)} not set`)
+  if (notOnAllNodes > 0) {
+    notes.push(`${formatNumber(notOnAllNodes)} set on some nodes`)
+  }
+  if (envCoverage === 'pending') notes.push('Checking environment coverage')
+  if (envCoverage === 'partial') notes.push('Some nodes have not reported')
 
   return {
     label: 'Service keys',
     value: formatNumber(count),
-    note: notSet === 0 ? 'All set' : `${formatNumber(notSet)} not set`,
+    note: notes.length === 0 ? 'All set' : notes.join(' · '),
   }
 }
