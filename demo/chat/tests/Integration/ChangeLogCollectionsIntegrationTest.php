@@ -5,18 +5,22 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Closure;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use DateTimeImmutable;
+use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
-use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Hilos;
+use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
+use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Table\DTO\TableQueryDTO;
@@ -26,6 +30,8 @@ use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalReceiptData;
@@ -65,6 +71,8 @@ use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Testing\BreaksOrmState;
 use Hilos\Testing\IntegrationTest;
@@ -2205,6 +2213,89 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
                 Database::useConnection(0);
             }
         }
+    }
+
+    /** The archive batch report sorts rows by month ascending, formats filenames, and answers through the owner. */
+    public function testChangeLogBatchReportOrdersRowsAndAnswersThroughOwner(): void
+    {
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sql("DELETE FROM {$journal}.`hilos_change_log_batch`", index: 0);
+        foreach ([
+            ['2026-03', ChangeLogBatchState::Returned->value, 1, 2],
+            ['2026-01', ChangeLogBatchState::Archived->value, 0, 1],
+            ['2026-02', ChangeLogBatchState::Transferring->value, 0, 1],
+            ['2026-04', ChangeLogBatchState::Returning->value, 0, 0],
+        ] as [$month, $state, $protectedFromNight, $fileVersion]) {
+            Database::sql(
+                "INSERT INTO {$journal}.`hilos_change_log_batch`"
+                . ' (`month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_version`, `open_receipts`)'
+                . ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                [$month, $state, $protectedFromNight, 0, 0, $fileVersion, '[]'],
+                index: 0,
+            );
+        }
+
+        $expectedJson = '{"batches":['
+            . '{"month":"2026-01","state":"archived","protectedFromNight":false,"file":"2026-01.v1.jsonl.gz"},'
+            . '{"month":"2026-02","state":"transferring","protectedFromNight":false,"file":"2026-02.v1.jsonl.gz"},'
+            . '{"month":"2026-03","state":"returned","protectedFromNight":true,"file":"2026-03.v2.jsonl.gz"},'
+            . '{"month":"2026-04","state":"returning","protectedFromNight":false,"file":null}'
+            . ']}';
+
+        $rows = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
+        $directPayload = ChangeLogBatchReport::payload($rows);
+        $this->assertSame($expectedJson, json_encode($directPayload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+        $previousRouter = Hilos::$sr;
+        Hilos::$sr = new SignalRouter();
+        try {
+            $agent = new DemoHilosChangeLogArchiverAgent();
+            $agent->onSignalCommand(
+                new CommandRequestDTO('cid', CliCommands::CHANGE_LOG_TEST_BATCHES),
+                '',
+                CliCommands::CHANGE_LOG_TEST_BATCHES,
+            );
+            $reply = self::consumeSingleCommandReply('cid');
+            $this->assertTrue($reply->isOk());
+            $this->assertSame($directPayload, $reply->payload);
+            $this->assertSame($expectedJson, json_encode($reply->payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+            Database::sql("DELETE FROM {$journal}.`hilos_change_log_batch`", index: 0);
+            $emptyRows = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
+            $emptyPayload = ChangeLogBatchReport::payload($emptyRows);
+            $this->assertSame('{"batches":[]}', json_encode($emptyPayload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+            $agent->onSignalCommand(
+                new CommandRequestDTO('cid-empty', CliCommands::CHANGE_LOG_TEST_BATCHES),
+                '',
+                CliCommands::CHANGE_LOG_TEST_BATCHES,
+            );
+            $emptyReply = self::consumeSingleCommandReply('cid-empty');
+            $this->assertTrue($emptyReply->isOk());
+            $this->assertSame($emptyPayload, $emptyReply->payload);
+            $this->assertSame('{"batches":[]}', json_encode($emptyReply->payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
+    }
+
+    /**
+     * @param string $correlationId Expected command correlation identifier
+     * @return CommandReplyDTO The single COMMAND_REPLY queued for the command
+     */
+    private static function consumeSingleCommandReply(string $correlationId): CommandReplyDTO
+    {
+        $signals = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $signals[] = $signal;
+        }
+        self::assertCount(1, $signals);
+        self::assertSame(SignalTypeConstants::COMMAND_REPLY, $signals[0]->signalType->getType());
+        self::assertSame($correlationId, $signals[0]->signalName->getName());
+        self::assertInstanceOf(CommandReplyDTO::class, $signals[0]->data);
+        self::assertSame($correlationId, $signals[0]->data->correlationId);
+
+        return $signals[0]->data;
     }
 
     /**

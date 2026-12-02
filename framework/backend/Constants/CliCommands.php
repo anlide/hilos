@@ -127,6 +127,9 @@ final class CliCommands
     /** @var string Command: Age change-log receipts into an earlier month (test-only) */
     public const string CHANGE_LOG_TEST_AGE = 'test:change-log:age';
 
+    /** @var string Command: Print every change-log archive batch as the archive owner sees it (test-only) */
+    public const string CHANGE_LOG_TEST_BATCHES = 'test:change-log:batches';
+
     /** @var string Command: Pull missing framework migration sources into project tracks */
     public const string DB_FRAMEWORK_PULL = 'db:framework:pull';
 

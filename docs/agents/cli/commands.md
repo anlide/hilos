@@ -619,6 +619,34 @@ Aged rows land in the journal's first partition, which takes every moment before
 bound; the command runs no DDL, and ChangeLogPartitions::ensure() accepts the shape unchanged.
 nothing is announced: no journal screen has a live source.
 
+### Change log batch state command
+
+| Command | Site | Description |
+|---|---|---|
+| `test:change-log:batches` | `daemon` | Print every archive batch as the archive owner sees it |
+
+```text
+test:change-log:batches
+```
+
+The archive owner answers — one per cluster, on the leader, so the command from any node routes to
+it. Success prints one JSON line ordered by month ascending:
+
+```json
+{"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"},{"month":"2026-09","state":"returned","protectedFromNight":true,"file":"2026-09.v1.jsonl.gz"}]}
+```
+
+Each entry in `batches` carries `month` (`YYYY-MM` UTC receipt month), `state` (`transferring`,
+`archived`, `returning`, or `returned`), `protectedFromNight` (`true` or `false`), and `file`
+(`<YYYY-MM>.v<N>.jsonl.gz`, or `null` when file version is 0; a returned batch keeps its archive
+file name). An empty archive prints `{"batches":[]}` and exits 0. Any argument prints
+`Usage: test:change-log:batches` and exits 2. Refusals print
+`No agent in this installation answers test:change-log:batches` when the journal is not enabled, or
+`Unknown command: <name>` for a foreign command name. A reply without `batches` or not encodable as
+JSON prints `Command failed: the reply is missing a field` and exits 1. While the archive owner is
+busy transferring or returning a batch, the command waits until that call finishes. Nothing is
+written and nothing is announced.
+
 ### Time-based features: no universal clock
 
 There is deliberately **no injectable clock, `now()` override, or global time-mock** in the

@@ -29,6 +29,7 @@ use Hilos\Core\CLI\Commands\BackupVerifyCommand;
 use Hilos\Core\CLI\Commands\ClusterNodesCommand;
 use Hilos\Core\CLI\Commands\ChangeLogGenerateCommand;
 use Hilos\Core\CLI\Commands\ChangeLogTestAgeCommand;
+use Hilos\Core\CLI\Commands\ChangeLogTestBatchesCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
 use Hilos\Core\CLI\Commands\ClusterTestAgentPlaceCommand;
 use Hilos\Core\CLI\Commands\ClusterTestClientAttachCommand;
@@ -244,6 +245,7 @@ class CliManager
         $this->commands[CliCommands::MIGRATION_RELEASE] = new MigrationReleaseCommand();
         $this->commands[CliCommands::CHANGE_LOG_GENERATE] = new ChangeLogGenerateCommand();
         $this->commands[CliCommands::CHANGE_LOG_TEST_AGE] = new ChangeLogTestAgeCommand();
+        $this->commands[CliCommands::CHANGE_LOG_TEST_BATCHES] = new ChangeLogTestBatchesCommand();
         $this->commands[CliCommands::DB_FRAMEWORK_PULL] = new FrameworkMigrationPullCommand();
         $this->commands[CliCommands::DB_FRAMEWORK_BASELINE] = new FrameworkMigrationBaselineCommand();
         $this->commands[CliCommands::SEED_APPLY] = new SeedApplyCommand();

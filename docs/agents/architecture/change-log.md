@@ -864,7 +864,7 @@ history, as do copy time, restore time, and temporary space.
   Follow [Time — a command brings the moment to now](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
 - For the reset that empties the archive, see [Where The Journal Lives](#where-the-journal-lives).
 - Provide a command that prints every batch's state for integration and cluster
-  checks (not in the code yet — HIL-2398).
+  checks ([commands](../cli/commands.md#change-log-batch-state-command)).
 - Use an e2e fixture that leaves one month in the archive with an operation that
   crosses its end, and cleans up after itself (not in the code yet — HIL-2399).
 

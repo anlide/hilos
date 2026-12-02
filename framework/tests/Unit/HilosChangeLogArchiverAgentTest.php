@@ -4,13 +4,23 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\TableConstants;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\ChangeLogBatch as EntityChangeLogBatch;
+use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Collection\ChangeLogBatches;
 use Hilos\Database\View\Item\ChangeLogBatch;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Hilos;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
@@ -122,6 +132,78 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         }
     }
 
+    public function testAnUnknownCommandIsAnError(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::never())->method('queryPageItems');
+
+        $agent->onSignalCommand(new CommandRequestDTO('cid', CliCommands::BACKUP_TEST_AGE), 'command', CliCommands::BACKUP_TEST_AGE);
+
+        self::assertCount(1, $agent->replies);
+        self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        self::assertSame(
+            'Unknown command: ' . CliCommands::BACKUP_TEST_AGE,
+            $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE],
+        );
+    }
+
+    public function testBatchesCommandRepliesWithSortedReportPayload(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::once())->method('queryPageItems')
+            ->with(self::callback(static fn (TableQueryDTO $query): bool => $query->limit === TableConstants::NO_LIMIT))
+            ->willReturn([
+                TableConstants::RESULT_KEY_ROWS => [
+                    self::batch('2026-09', ChangeLogBatchState::Returned, true, 1),
+                    self::batch('2026-08', ChangeLogBatchState::Archived, false, 1),
+                ],
+            ]);
+
+        $agent->onSignalCommand(
+            new CommandRequestDTO('cid', CliCommands::CHANGE_LOG_TEST_BATCHES),
+            'command',
+            CliCommands::CHANGE_LOG_TEST_BATCHES,
+        );
+
+        self::assertCount(1, $agent->replies);
+        self::assertTrue($agent->replies[0]->isOk());
+        self::assertSame([
+            ChangeLogBatchReport::batches => [
+                [
+                    ChangeLogBatchReport::month => '2026-08',
+                    ChangeLogBatchReport::state => ChangeLogBatchState::Archived->value,
+                    ChangeLogBatchReport::protectedFromNight => false,
+                    ChangeLogBatchReport::file => '2026-08.v1.jsonl.gz',
+                ],
+                [
+                    ChangeLogBatchReport::month => '2026-09',
+                    ChangeLogBatchReport::state => ChangeLogBatchState::Returned->value,
+                    ChangeLogBatchReport::protectedFromNight => true,
+                    ChangeLogBatchReport::file => '2026-09.v1.jsonl.gz',
+                ],
+            ],
+        ], $agent->replies[0]->payload);
+    }
+
+    public function testBatchesCommandRepliesWithErrorWhenReadFails(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::once())->method('queryPageItems')->willThrowException(new DatabaseException('batches unavailable'));
+
+        $agent->onSignalCommand(
+            new CommandRequestDTO('cid', CliCommands::CHANGE_LOG_TEST_BATCHES),
+            'command',
+            CliCommands::CHANGE_LOG_TEST_BATCHES,
+        );
+
+        self::assertCount(1, $agent->replies);
+        self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        self::assertSame('batches unavailable', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
     /** @return ChangeLogBatches&MockObject Double mounted at the normal View entrance */
     private function mountBatches(): ChangeLogBatches&MockObject
     {
@@ -132,6 +214,26 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
 
         return $batches;
     }
+
+    private static function batch(
+        string $month,
+        ChangeLogBatchState $state,
+        bool $protectedFromNight,
+        int $fileVersion,
+    ): ChangeLogBatch {
+        $entity = new EntityChangeLogBatch();
+        $entity->month = $month;
+        $entity->state = $state->value;
+        $entity->protected_from_night = $protectedFromNight;
+        $entity->entries = 0;
+        $entity->database_bytes = 0;
+        $entity->file_bytes = null;
+        $entity->file_version = $fileVersion;
+        $entity->file_sha256 = null;
+        $entity->open_receipts = '[]';
+
+        return new ChangeLogBatch(ObjectChangeLogBatch::fromEntity($entity));
+    }
 }
 
 final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiverAgent
@@ -141,6 +243,9 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
 
     /** @var list<string> Diagnostics emitted by the archive owner */
     public array $errors = [];
+
+    /** @var list<CommandReplyDTO> Replies the command handler sent */
+    public array $replies = [];
 
     /** Observe the declaration the real long operation sends before running its work. */
     public function __construct()
@@ -157,6 +262,12 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     public function transfer(string $month): ?ChangeLogBatch
     {
         return $this->transferMonth($month);
+    }
+
+    /** @param CommandReplyDTO $reply Reply the handler built */
+    public function replyToCommand(CommandReplyDTO $reply): void
+    {
+        $this->replies[] = $reply;
     }
 
     /** @param string $message Error reported under the agent */

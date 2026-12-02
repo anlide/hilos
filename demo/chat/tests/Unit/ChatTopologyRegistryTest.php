@@ -2484,6 +2484,7 @@ final class ChatTopologyRegistryTest extends TestCase
             CliCommands::MAINTENANCE_PASS => AgentType::HILOS_INDEX,
             AnalyticsCommandConstants::TEST_BROWSER_SESSION => AgentType::HILOS_ANALYTICS,
             CliCommands::CHANGE_LOG_TEST_AGE => HilosAgentType::HILOS_CHANGE_LOG,
+            CliCommands::CHANGE_LOG_TEST_BATCHES => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
             CliCommands::BACKUP_TEST_AGE => AgentType::HILOS_BACKUP,
             BackupConstants::PRUNE_COMMAND => AgentType::HILOS_BACKUP,
             BackupConstants::SHIP_COMMAND => AgentType::HILOS_BACKUP,

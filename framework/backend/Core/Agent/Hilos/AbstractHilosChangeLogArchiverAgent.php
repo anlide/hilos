@@ -4,20 +4,42 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Agent\Hilos;
 
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\View\Item\ChangeLogBatch;
 use Hilos\Fs\Exception\FileReadException;
+use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Command\TestOnlyCommandRegistry;
+use Hilos\WiringRefusal;
 use Throwable;
 
 /** Cluster owner of the Change Log archive, hosted in a dedicated worker. */
 abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER;
+
+    /**
+     * Test-only commands answered by the archive owner.
+     *
+     * The `test:` prefix marks the command test-only for {@see TestOnlyCommandRegistry}, so the
+     * command socket refuses it on production-like environments before it reaches this agent.
+     *
+     * @var list<string>
+     */
+    public const array AGENT_COMMANDS = [
+        CliCommands::CHANGE_LOG_TEST_BATCHES,
+    ];
 
     public const array OWNS_DB = [HilosDbContext::changeLogBatches => [TruthSourceOperation::Add, TruthSourceOperation::Update]];
 
@@ -48,6 +70,39 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
         } catch (HilosException $failure) {
             $this->logAgentError('Cannot resume interrupted change log archives: ' . $failure->getMessage());
         }
+    }
+
+    /**
+     * Returns every archive batch as this owner sees it, or refuses an unknown command name.
+     *
+     * Answers once on every path and neither writes nor announces anything. A wiring refusal
+     * propagates; any other read or formatting failure becomes an error reply.
+     *
+     * @param CommandRequestDTO $data Command request routed to this agent
+     * @param string $source Command source, unused
+     * @param string $name Signal name, unused
+     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     */
+    public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
+    {
+        if ($data->command !== CliCommands::CHANGE_LOG_TEST_BATCHES) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"));
+
+            return;
+        }
+
+        try {
+            $batches = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
+            $payload = ChangeLogBatchReport::payload($batches);
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (HilosException $failure) {
+            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
+
+            return;
+        }
+
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $payload));
     }
 
     /**
