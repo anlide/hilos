@@ -39,7 +39,7 @@ use ReflectionProperty;
 final class DbTestResetChangeLogIntegrationTest extends TestCase
 {
     private const array JOURNAL_TABLES = [
-        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_change', 'hilos_change_log_field',
+        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_batch_return_chunk', 'hilos_change_log_change', 'hilos_change_log_field',
         'hilos_change_log_receipt', 'hilos_change_log_table', 'hilos_change_log_value',
     ];
 
@@ -148,7 +148,10 @@ final class DbTestResetChangeLogIntegrationTest extends TestCase
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_table` (`name`) VALUES ('old-row')");
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_receipt` (`created_at`, `channel`, `action`) "
             . "VALUES (TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000, 'agent', 'old-operation')");
-        Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`) VALUES ('2026-08', 'archived')");
+        Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`, `file_version`, `return_manifest_sha256`) "
+            . "VALUES ('2026-08', 'returning', 1, SHA2('old-manifest', 256))");
+        Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_batch_return_chunk` "
+            . "(`month`, `file_version`, `chunk_number`, `keys_json`, `rows_sha256`) VALUES ('2026-08', 1, 1, '[]', SHA2('[]', 256))");
         Database::sqlRun("CREATE TABLE {$journal}.`stale_fixture` (`id` INT)");
 
         $archive = $this->temporaryPath . '/archive';

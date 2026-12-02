@@ -7,10 +7,13 @@ namespace Hilos\Core\Agent\Hilos;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\Context\HilosDbContext;
@@ -67,8 +70,16 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
             (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
                 fn (FileReadException $failure) => $this->logAgentError($failure->getMessage()),
             );
-        } catch (HilosException $failure) {
+        } catch (Throwable $failure) {
             $this->logAgentError('Cannot resume interrupted change log archives: ' . $failure->getMessage());
+        }
+
+        try {
+            (new ChangeLogBatchReturn($this->longOperation(...)))->resumeInterrupted(
+                fn (HilosException $failure) => $this->logAgentError($failure->getMessage()),
+            );
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log returns: ' . $failure->getMessage());
         }
     }
 
@@ -114,5 +125,34 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     protected function transferMonth(string $month): ?ChangeLogBatch
     {
         return (new ChangeLogBatchTransfer($this->longOperation(...)))->transfer(ChangeLogMonth::fromString($month));
+    }
+
+    /**
+     * @param string $month UTC archive month in YYYY-MM form
+     * @return ChangeLogBatch Returned batch with night protection
+     * @throws InvalidFormatException When the month key cannot be parsed
+     * @throws ValidationException When the month cannot be returned
+     * @throws HilosException When authorization, persistence, or archive configuration fails
+     * @throws Throwable Any other failure while executing a return portion
+     */
+    protected function returnMonth(string $month): ChangeLogBatch
+    {
+        return (new ChangeLogBatchReturn($this->longOperation(...)))->returnMonth(
+            ChangeLogMonth::fromString($month),
+            fn (HilosException $failure) => $this->logAgentError($failure->getMessage()),
+        );
+    }
+
+    /**
+     * @param string $month Returned UTC month in YYYY-MM form
+     * @return ChangeLogBatch Returned batch with night protection lifted
+     * @throws InvalidFormatException When the month key cannot be parsed
+     * @throws ValidationException When the month is not returned
+     * @throws HilosException When authorization or persistence fails
+     * @throws Throwable Any other failure during the write
+     */
+    protected function sendMonthBack(string $month): ChangeLogBatch
+    {
+        return (new ChangeLogBatchReturn())->sendBack(ChangeLogMonth::fromString($month));
     }
 }

@@ -40,6 +40,7 @@ use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
@@ -137,12 +138,6 @@ final class SecondFactorTrustRestrictionSweepIntegrationTest extends HilosSessio
         'hilos_account_operation_result',
     ];
 
-    /** Journal tables, children first, as a case raises and drops them. */
-    private const array JOURNAL_TABLES = [
-        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
-
     private SettingsLibraryAgent $settings;
 
     private TrustRestrictionSweepTestSessionsLibrary $sessions;
@@ -217,7 +212,7 @@ final class SecondFactorTrustRestrictionSweepIntegrationTest extends HilosSessio
         }
         if ($this->journalRaised) {
             $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-            foreach (self::JOURNAL_TABLES as $table) {
+            foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
                 Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
             }
         }
@@ -1497,7 +1492,7 @@ final class SecondFactorTrustRestrictionSweepIntegrationTest extends HilosSessio
         );
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $this->journalRaised = true;
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
         }
         Database::sqlRun(str_replace(

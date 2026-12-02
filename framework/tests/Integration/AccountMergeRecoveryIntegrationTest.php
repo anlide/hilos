@@ -72,6 +72,7 @@ use Hilos\Database\DbSyncAdmission;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Identity\IdentityType;
 use Hilos\Database\Identity\PasswordFate;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\View\Item\AccountOperation;
@@ -98,10 +99,6 @@ final class AccountMergeRecoveryIntegrationTest extends HilosSessionIntegrationT
     use PersonAgentFrames;
 
     private const array EXTRA_TABLES = ['hilos_passkey_credential', 'hilos_account_merge_copy'];
-    private const array JOURNAL_TABLES = [
-        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
 
     private ?MergeRecoveryHolder $holder = null;
     private MergeRecoveryProjectOwner $project;
@@ -154,7 +151,7 @@ final class AccountMergeRecoveryIntegrationTest extends HilosSessionIntegrationT
             $this->stubs(true);
             if ($this->journalRaised) {
                 $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-                foreach (self::JOURNAL_TABLES as $table) {
+                foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
                     Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
                 }
             }
@@ -1784,7 +1781,7 @@ final class AccountMergeRecoveryIntegrationTest extends HilosSessionIntegrationT
             ChangeLogDatabase::configuredName(), $primary->port, $primary->charset);
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $this->journalRaised = true;
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
         }
         Database::sqlRun(str_replace(JournalTriggerRenderer::DATABASE_TOKEN, $journal,

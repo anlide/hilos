@@ -35,6 +35,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Pages\HilosPageCatalog;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
@@ -93,8 +94,7 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
     {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         if ($down) {
-            foreach (['hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-                'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table'] as $table) {
+            foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
                 Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
             }
             return;

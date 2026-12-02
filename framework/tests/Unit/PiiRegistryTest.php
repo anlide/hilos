@@ -90,7 +90,12 @@ final class PiiRegistryTest extends TestCase
                 self::assertSame(1, $entityClass::getDatabase()->schemaIndex);
                 self::assertSame(0, $entityClass::getDatabase()->connectionIndex);
             }
-            self::assertCount(7, array_intersect(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $registry->declaredTables(1)));
+            $table = 'hilos_change_log_batch_return_chunk';
+            self::assertSame([], $registry->strategiesFor(1, $table));
+            self::assertSame(['month', 'file_version', 'chunk_number', 'keys_json', 'rows_sha256'], $registry->notPersonalColumns(1, $table));
+            self::assertContains($table, $registry->declaredTables(1));
+            self::assertNotContains($table, $registry->declaredTables(0));
+            self::assertCount(8, array_intersect(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $registry->declaredTables(1)));
             self::assertFalse(Database::isConnected(0));
             self::assertFalse(Database::isConnected(1));
         } finally {
@@ -158,6 +163,7 @@ final class PiiRegistryTest extends TestCase
         yield 'Batch' => [ChangeLogBatch::class, [], [
             'month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes',
             'file_version', 'file_sha256', 'open_receipts',
+            'return_refusal', 'return_manifest_sha256',
         ]];
     }
 
@@ -167,6 +173,7 @@ final class PiiRegistryTest extends TestCase
         Hilos::$db->configure();
 
         $registry = PiiRegistry::collect();
+        self::assertNotContains('hilos_change_log_batch_return_chunk', $registry->declaredTables(1));
         $tables = $registry->declaredTables(0);
 
         $this->assertGreaterThanOrEqual(

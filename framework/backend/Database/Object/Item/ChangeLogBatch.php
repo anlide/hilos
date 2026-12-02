@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\Object\Item;
 
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\Database;
@@ -23,6 +24,8 @@ use Hilos\Database\Object\Collection\ChangeLogBatches as ObjectChangeLogBatches;
  * @property-read int $fileVersion
  * @property-read ?string $fileSha256
  * @property-read list<int> $openReceipts
+ * @property-read ?string $returnRefusal
+ * @property-read ?string $returnManifestSha256
  */
 class ChangeLogBatch extends Object_
 {
@@ -38,6 +41,8 @@ class ChangeLogBatch extends Object_
     public const string fileVersion = 'fileVersion';
     public const string fileSha256 = 'fileSha256';
     public const string openReceipts = 'openReceipts';
+    public const string returnRefusal = 'returnRefusal';
+    public const string returnManifestSha256 = 'returnManifestSha256';
 
     /**
      * @param string $snapshot Stored JSON
@@ -75,6 +80,8 @@ class ChangeLogBatch extends Object_
             self::fileVersion => $this->entity->file_version,
             self::fileSha256 => $this->entity->file_sha256,
             self::openReceipts => self::decodeOpenReceipts($this->entity->open_receipts),
+            self::returnRefusal => $this->entity->return_refusal,
+            self::returnManifestSha256 => $this->entity->return_manifest_sha256,
             default => parent::__get($property),
         };
     }
@@ -130,5 +137,34 @@ class ChangeLogBatch extends Object_
     public function setArchived(): void
     {
         $this->entity->state = ChangeLogBatchState::Archived->value;
+    }
+
+    /** @param string $manifestSha256 Digest of the complete return manifest */
+    public function setReturning(string $manifestSha256): void
+    {
+        $this->entity->state = ChangeLogBatchState::Returning->value;
+        $this->entity->return_manifest_sha256 = $manifestSha256;
+        $this->entity->return_refusal = null;
+    }
+
+    public function setReturned(): void
+    {
+        $this->entity->state = ChangeLogBatchState::Returned->value;
+        $this->entity->protected_from_night = true;
+        $this->entity->return_manifest_sha256 = null;
+    }
+
+    /** @param ChangeLogBatchReturnRefusal $refusal Failed verification or fully undone replay */
+    public function setReturnRefusal(ChangeLogBatchReturnRefusal $refusal): void
+    {
+        $this->entity->state = ChangeLogBatchState::Archived->value;
+        $this->entity->return_manifest_sha256 = null;
+        $this->entity->return_refusal = $refusal->value;
+    }
+
+    /** @param bool $protected Whether the nightly transfer must skip the returned batch */
+    public function setNightProtection(bool $protected): void
+    {
+        $this->entity->protected_from_night = $protected;
     }
 }

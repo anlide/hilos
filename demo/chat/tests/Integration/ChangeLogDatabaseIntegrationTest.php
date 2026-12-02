@@ -55,7 +55,9 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
         'hilos_change_log_batch' => [
             'month', 'state', 'protected_from_night', 'entries', 'database_bytes', 'file_bytes',
             'file_version', 'file_sha256', 'open_receipts',
+            'return_refusal', 'return_manifest_sha256',
         ],
+        'hilos_change_log_batch_return_chunk' => ['month', 'file_version', 'chunk_number', 'keys_json', 'rows_sha256'],
     ];
 
     /** @var array<string, array<string, string>> Required indexes in column order. */
@@ -82,6 +84,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             'uk_hcl_value_change' => 'change_id,created_at',
         ],
         'hilos_change_log_batch' => ['PRIMARY' => 'month'],
+        'hilos_change_log_batch_return_chunk' => ['PRIMARY' => 'month,file_version,chunk_number'],
     ];
 
     /** Stable backup id for the test's isolated /tmp output. */
@@ -90,7 +93,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
     /**
      * @throws DatabaseException When the live schema cannot be inspected
      */
-    public function testSeparateSchemaHasTheSevenTablesAndTheirIndexes(): void
+    public function testSeparateSchemaHasTheEightTablesAndTheirIndexes(): void
     {
         $this->assertSame([0, 1], Database::getConfiguredIndices());
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX)->database;
@@ -191,6 +194,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             $this->assertSame(ChangeLogDatabase::CONNECTION_INDEX, $entity::getDatabase()->schemaIndex);
         }
         $this->assertSame([], EntitySchemaAudit::audit($entities, ChangeLogDatabase::CONNECTION_INDEX));
+        $this->assertSame([], EntitySchemaAudit::auditTableCoverage($entities, index: ChangeLogDatabase::CONNECTION_INDEX));
         EntityDatabaseStartupGuard::assertMountedSchemasMatch();
     }
 

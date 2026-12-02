@@ -21,6 +21,7 @@ use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogValue;
 use Hilos\Database\Entity\Item\ChangeLogBatch;
+use Hilos\Database\Schema\ChangeLogArchiveTablesWithoutEntity;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Hilos;
 
@@ -38,6 +39,7 @@ class FrameworkSchemaCatalog
         ChangeLogChange::_table,
         ChangeLogValue::_table,
         ChangeLogBatch::_table,
+        ChangeLogArchiveTablesWithoutEntity::RETURN_CHUNK_TABLE,
     ];
 
     private const string USER = 'user';

@@ -60,6 +60,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\PhpType;
@@ -116,12 +117,6 @@ final class AccountErasureRecoveryIntegrationTest extends HilosSessionIntegratio
         'hilos_account_operation',
         'hilos_account_operation_assignment',
         'hilos_account_operation_result',
-    ];
-
-    /** Journal tables, children first, as the receipt case raises and drops them. */
-    private const array JOURNAL_TABLES = [
-        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 
     /** @var list<AbstractAgent> Supporting owners whose result sets are claimed for each case */
@@ -193,7 +188,7 @@ final class AccountErasureRecoveryIntegrationTest extends HilosSessionIntegratio
             self::stubs(down: true);
             if ($this->journalRaised) {
                 $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-                foreach (self::JOURNAL_TABLES as $table) {
+                foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
                     Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
                 }
             }
@@ -1201,7 +1196,7 @@ final class AccountErasureRecoveryIntegrationTest extends HilosSessionIntegratio
         );
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $this->journalRaised = true;
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
         }
         Database::sqlRun(str_replace(

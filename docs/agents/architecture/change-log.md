@@ -468,6 +468,21 @@ active file. `open_receipts` holds the receipt numbers whose `open_handovers`
 was positive in the batch snapshot, in ascending order. It defaults to an
 empty JSON list.
 
+`return_refusal` holds the code for a refused return, one of `file_missing`,
+`file_damaged`, `file_schema` or `database`. `return_manifest_sha256` holds the
+SHA-256 of the published list of return keys. A `NULL` digest means there is no
+published list.
+
+The journal database also holds `hilos_change_log_batch_return_chunk`, an
+unpartitioned InnoDB table keyed by `(month, file_version, chunk_number)`.
+Each chunk has ordered `(table, id, created_at)` keys in `keys_json` and the
+SHA-256 of the corresponding file rows in `rows_sha256`. The table names come from
+`ChangeLogPartitions::TABLES`. Both numbers in a key are exact decimal strings
+in JSON. The full digest covers the month, version, active file SHA-256, chunk
+count and the ordered chunk numbers, keys and checksums. The stored keys
+identify journal rows and carry no row contents or person IDs. The delta's
+rollback checks for a published list before dropping any return storage.
+
 The cluster `change_log_archive` directory holds batch files named
 `<YYYY-MM>.v<N>.jsonl.gz`. The month is in UTC, and `N` is the positive
 file version for that month. A write uses the same name with `.part` appended
@@ -496,13 +511,12 @@ All seven Entities declare `_journaled = false` and `_setVia = Entity::SET_STAND
 The five trigger-written collections refuse ORM writes; the receipt is written by
 the framework. The aggregate `change_log` schema unit uses
 `FrameworkSchemaCatalog::CHANGE_LOG_TABLES`, which lists the six journal tables
-in creation order followed by the batch table. The aggregate DDL stubs include the
-batch table and keep the four partition declarations on the journal tables.
-Each Entity carries its exact personal-data verdict under schema
-index 1; see [The personal-data verdict](../orm/entity.md#the-personal-data-verdict).
-The removed `ChangeLogTablesWithoutEntity` provider is not needed for the journal;
-providers remain the mechanism for genuinely unmapped tables. Coverage,
-compatibility, column strategies and restore results are unchanged.
+in creation order followed by the batch and return chunk tables. The aggregate
+DDL stubs keep the four partition declarations on the journal tables. Each
+Entity carries its personal-data verdict under schema index 1. The unmapped
+return chunk table carries its verdict there through
+`ChangeLogArchiveTablesWithoutEntity` when the journal is mounted. See
+[The personal-data verdict](../orm/entity.md#the-personal-data-verdict).
 
 A project carrying `CHANGE_LOG` provisions the derived database and grants the
 app access to it before starting. Its `Database::openConnections()` configures
@@ -700,7 +714,8 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
   archive owner's long operation executor. Each SHA-256 pass updates one digest
   in declarations that read up to 4 MiB of compressed bytes. Listing interrupted
   months takes its own declaration before the recovery scan.
-  Declare a return under the same rule (not in the code yet — HIL-2392).
+  Return verification and cleanup, insertion, and undo also use separate
+  watchdog declarations for each portion.
 - In a project with the journal, register the archive as a `$fs`
   [cluster directory](filesystem.md#node-or-cluster) and refuse startup if it is
   missing or configured as a node directory.
@@ -768,20 +783,37 @@ is in the archive.
 
 ### Returning A Month
 
-- Return every row of the batch to its database partition, including changes in
-  the next month, so Feed and table history show the whole operation again while
-  the archive file stays in place (not in the code yet — HIL-2392).
-- Mark the batch as returning during the operation and as returned once every
-  row is back (not in the code yet — HIL-2392).
-- Protect a returned batch from the nightly transfer and lift that protection
-  when the batch is sent back so it can be selected again (not in the code yet — HIL-2392).
+- Verify the active compressed file against the batch digest, month, version,
+  entry count and live columns. The scan verifies the gzip trailer and all four
+  table counts. It saves the ordered keys and content digest of each portion.
+  Once the entire scan succeeds, mark the batch returning, publish the manifest
+  digest and clear any previous refusal in one write.
+- Compare each file portion with its published keys and content digest before
+  inserting its missing keys in one transaction. Each row keeps its original
+  timestamp and partition placement, including changes in the following month.
+  One transaction covers each operation that fits in a portion. Feed and history
+  read the rows again as they return, and the archive file stays in place.
+- Once the number of present rows matches the file count for each table, mark
+  the batch returned, clear the manifest digest and protect it from the nightly
+  transfer in one write. Sending it back lifts that protection. Returning it
+  again restores protection.
 - Let an administrator send a returned batch back to the archive (not in the code yet — HIL-2406).
 - Once protection is lifted, move the batch on the next nightly run for which
   the whole month is older than the retention term, leaving it in the database
   while retention is forever (not in the code yet — HIL-2400).
-- Resume an interrupted return and complete it without loss or duplicates (not in the code yet — HIL-2392).
-- Leave a failed return's batch in the archive with none of its parts in the
-  database (not in the code yet — HIL-2392).
+- A subsequent return call resumes a returning batch using the verified
+  manifest and its original portion boundaries. It skips exact keys already
+  present. After trying interrupted transfers on its first pass, the owner
+  sweeps unpublished portions and resumes interrupted returns.
+- A refusal before publication leaves the archive rows untouched. A refusal
+  after publication verifies the entire manifest against the active batch
+  before deleting its exact keys in reverse portion order, with children before
+  parents. The manifest suffices even when the file is lost. After successful
+  undo, mark the batch archived, record the refusal code and clear the manifest
+  digest in one write. A failed undo keeps the publication and returning state
+  for another attempt. Unpublished portions are removed in bounded groups.
+  The caller receives the server's wording, and the node log records the
+  underlying failure.
   Show the administrator the server's refusal (not in the code yet — HIL-2405).
 
 ### What The Screens See

@@ -65,6 +65,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     private const array JOURNAL_TABLES = [
         'hilos_change_log',
         'hilos_change_log_batch',
+        'hilos_change_log_batch_return_chunk',
         'hilos_change_log_change',
         'hilos_change_log_field',
         'hilos_change_log_receipt',
@@ -295,15 +296,15 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** Rewinds, archives and restores only the disposable pair mounted by the case. */
     private function restoreHistoricalArchive(): void
     {
-        $this->assertSame(180, Migration::getCurrentIndex());
-        $this->assertSame(71, Migration::migrateDown(109));
+        $this->assertSame(181, Migration::getCurrentIndex());
+        $this->assertSame(72, Migration::migrateDown(109));
         Schema::reset();
         Database::sql('INSERT INTO `moderator_prompt_piece` (`section`, `prompt_piece`) VALUES (?, ?)',
             ['message_rule', 'Historical non-personal moderation rule']);
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Historical archive person']);
         $userId = Database::lastInsertId();
         $this->seedEveryJournalField(legacy: true);
-        $historicalTables = array_values(array_diff(self::JOURNAL_TABLES, ['hilos_change_log_batch']));
+        $historicalTables = array_values(array_diff(self::JOURNAL_TABLES, ['hilos_change_log_batch', 'hilos_change_log_batch_return_chunk']));
         $this->assertSame($historicalTables, $this->tableNames(ChangeLogDatabase::configuredName()));
         $archivedCounts = $this->journalCounts($historicalTables);
 
@@ -327,14 +328,14 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 file_get_contents($this->storeRoot . '/unpacked/db-1.sql'));
         }
 
-        $this->assertSame(71, Migration::migrateUp());
+        $this->assertSame(72, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
         $decision = RestoreEnvGuard::decide(AppEnv::fromString($archive->env), AppEnv::TEST, false)->decision;
         $this->assertSame(RestoreEnvDecision::REQUIRE_ANONYMIZATION, $decision);
         new BackupRestorer()->restore(self::ARCHIVE_ID, BackupScope::FULL, $decision);
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
 
-        $this->assertSame(180, Migration::getCurrentIndex());
+        $this->assertSame(181, Migration::getCurrentIndex());
         $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->assertArrayNotHasKey('moderator_prompt_piece', $schema);
         $this->assertArrayHasKey('hilos_account_operation', $schema);

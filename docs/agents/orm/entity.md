@@ -350,9 +350,8 @@ declares the verdicts on its own columns and inherits the base's; see
 At backup and restore, `PiiRegistry` places the Entity's verdict under its
 binding's `schemaIndex`, independent of the row connection and ambient database
 index. The verdict itself does not name a connection index. Seven verdicts are
-collected from mounted Entities at schema index 1. The change-log database no
-longer has a `TablesWithoutEntityProvider` entry. Providers remain for tables that
-are genuinely unmapped.
+collected from mounted Entities at schema index 1. The archive's unmapped return
+chunk table also has a verdict at index 1 through `ChangeLogArchiveTablesWithoutEntity`.
 
 The change-log database Entity verdicts are:
 
@@ -364,7 +363,7 @@ The change-log database Entity verdicts are:
 | `ChangeLogEntry` | `record_key`: `AnonymizationStrategy::MASK`; `record_key_hash`: `AnonymizationStrategy::NULLIFY` | `id`, `created_at`, `receipt_id`, `table_id`, `mutation_type` |
 | `ChangeLogChange` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present` |
 | `ChangeLogValue` | `old_value`, `new_value`: `AnonymizationStrategy::MASK` | `id`, `created_at`, `change_id` |
-| `ChangeLogBatch` | `[]` | `month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_bytes`, `file_version`, `file_sha256`, `open_receipts` |
+| `ChangeLogBatch` | `[]` | `month`, `state`, `protected_from_night`, `entries`, `database_bytes`, `file_bytes`, `file_version`, `file_sha256`, `open_receipts`, `return_refusal`, `return_manifest_sha256` |
 
 How to choose a strategy, and what the gates of a restore and of a startup refuse
 on:

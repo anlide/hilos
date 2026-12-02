@@ -9,6 +9,6 @@ use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
 /** RobloxGameServer's Change Log archive owner. */
 final class DemoHilosChangeLogArchiverAgent extends AbstractHilosChangeLogArchiverAgent
 {
-    /** One pass after start finishes an interrupted transfer. No timer, queue, or cron rule follows it. */
+    /** One pass after start finishes interrupted transfers or returns. No timer, queue, or cron rule follows it. */
     protected const MAX_IDLE_SLEEP_SECONDS = 600;
 }

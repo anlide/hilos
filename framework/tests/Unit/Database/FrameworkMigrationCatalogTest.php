@@ -283,7 +283,7 @@ final class FrameworkMigrationCatalogTest extends TestCase
         );
         $journal = $units[array_key_last($units)];
         $this->assertSame(FrameworkSchemaCatalog::CHANGE_LOG_TABLES, $journal->tables);
-        $this->assertCount(7, $journal->tables);
+        $this->assertCount(8, $journal->tables);
         $this->assertSame(ChangeLogDatabase::CONNECTION_INDEX, $journal->connection);
         $this->assertFalse($journal->bootstrapOwned);
         $this->assertStringContainsString('{{change_log_database}}', file_get_contents($journal->upPath));

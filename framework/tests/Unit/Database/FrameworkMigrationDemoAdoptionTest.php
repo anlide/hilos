@@ -11,6 +11,7 @@ use Hilos\Database\Migration\FrameworkMigrationPart;
 use Hilos\Database\Migration\FrameworkMigrationProjectRegistry;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Fs\FsPath;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /** Reviewed repository artifacts; neither migration application nor legacy-track auto-adoption. */
@@ -35,6 +36,14 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
     private const string JOURNAL_BATCHES_CHANGE = '20261129233819038309_HIL-2390_change_log_batches';
 
     private const string JOURNAL_BATCHES_PAIR = 'framework_change_a2662b24afbba672c3731a54fe5de14d55ca4bcddc56a157afee243bfbf15058';
+
+    private const string JOURNAL_BATCH_FILES_CHANGE = '20261201063247873277_HIL-2391_change_log_batch_files';
+
+    private const string JOURNAL_BATCH_FILES_PAIR = 'framework_change_7d15007a42fdf90e79728c6cda7b2a5aaadba8454580ee1a7528970c6eeea991';
+
+    private const string JOURNAL_RETURN_MANIFEST_CHANGE = '20261202094421928427_HIL-2392_change_log_batch_return_manifest';
+
+    private const string JOURNAL_RETURN_MANIFEST_PAIR = 'framework_change_1207e823569b37a49e6b9663f70c9469a7d553003dc589f44254b280ea9c2b0a';
 
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
 
@@ -1029,9 +1038,13 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                     $origins[] = $install;
                 }
             }
-            $batchChangeIndices = [179, 136, 136, 118, 134, 119];
-            if (isset($batchChangeIndices[$index])) {
-                $base = $project->root . '/' . $batchChangeIndices[$index] . '_' . self::JOURNAL_BATCHES_PAIR;
+            $journalPairIndices = [
+                self::JOURNAL_BATCHES_PAIR => [179, 136, 136, 118, 134, 119],
+                self::JOURNAL_BATCH_FILES_PAIR => [180, 137, 137, 119, 136, 120],
+                self::JOURNAL_RETURN_MANIFEST_PAIR => [181, 138, 138, 120, 137, 121],
+            ];
+            foreach ($journalPairIndices as $pair => $indicesForPair) {
+                $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
@@ -1041,33 +1054,44 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         self::assertSame([[], [], [], [], [], [], [], [], [], [], [], [], []], array_column($plans, 'publications'));
     }
 
-    public function testJournalDemosCarryTheBatchChange(): void
+    #[DataProvider('journalChangePairs')]
+    public function testJournalDemosCarryTheBatchChanges(string $change, string $previous, string $pair, array $indices): void
     {
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
         $unit = $schema->unit(FrameworkSchemaCatalog::CHANGE_LOG);
-        $source = $catalog->part(self::JOURNAL_BATCHES_CHANGE, $unit->key);
-        self::assertSame([self::JOURNAL_MOMENTS_CHANGE . '/change_log'], $source->requires);
+        $source = $catalog->part($change, $unit->key);
+        self::assertSame([$previous . '/change_log'], $source->requires);
         self::assertFalse($source->introducesUnit);
         $catalog->verifyCurrentStubs([$unit->key]);
 
         $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
-        $indices = [179, 136, 136, 118, 134, 119, null, null, 21, null, 21, 20, null];
         foreach ($projects as $index => $project) {
             $selected = array_column($schema->selectedUnits($project->facade), 'key');
             $number = $indices[$index];
             if ($number === null) {
                 self::assertNotContains($unit->key, $selected);
-                self::assertSame([], glob($project->root . '/*_' . self::JOURNAL_BATCHES_PAIR . '*.sql'));
+                self::assertSame([], glob($project->root . '/*_' . $pair . '*.sql'));
                 continue;
             }
             self::assertContains($unit->key, $selected);
-            $base = $project->root . '/' . sprintf('%03d', $number) . '_' . self::JOURNAL_BATCHES_PAIR;
+            $base = $project->root . '/' . sprintf('%03d', $number) . '_' . $pair;
             $origin = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             self::assertSame(FrameworkMigrationOrigin::CHANGE, $origin->kind);
             self::assertSame([$unit->key], $origin->units);
             self::assertSame([$source->toArray()], $this->partRecords($origin->parts));
         }
+    }
+
+    /** @return iterable<string, array{string, string, string, list<?int>}> Change, dependency, pair, and project indices */
+    public static function journalChangePairs(): iterable
+    {
+        yield 'batches' => [self::JOURNAL_BATCHES_CHANGE, self::JOURNAL_MOMENTS_CHANGE, self::JOURNAL_BATCHES_PAIR,
+            [179, 136, 136, 118, 134, 119, null, null, 21, null, 21, 20, null]];
+        yield 'batch files' => [self::JOURNAL_BATCH_FILES_CHANGE, self::JOURNAL_BATCHES_CHANGE, self::JOURNAL_BATCH_FILES_PAIR,
+            [180, 137, 137, 119, 136, 120, null, null, 22, null, 22, 21, null]];
+        yield 'return manifest' => [self::JOURNAL_RETURN_MANIFEST_CHANGE, self::JOURNAL_BATCH_FILES_CHANGE, self::JOURNAL_RETURN_MANIFEST_PAIR,
+            [181, 138, 138, 120, 137, 121, null, null, 23, null, 23, 22, null]];
     }
 
     public function testEveryAuthDemoCarriesTheNewCopyInstallWithoutRewritingItsHistory(): void
@@ -1312,6 +1336,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->assertMergeObservationPair($root, 18, $catalog, $schema);
         $batchBase = $root . '/021_' . self::JOURNAL_BATCHES_PAIR;
         $momentChanges[] = $catalog->verifyPair(FsPath::read($batchBase . '.sql'), FsPath::read($batchBase . '_down.sql'));
+        $batchFilesBase = $root . '/022_' . self::JOURNAL_BATCH_FILES_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($batchFilesBase . '.sql'), FsPath::read($batchFilesBase . '_down.sql'));
+        $returnManifestBase = $root . '/023_' . self::JOURNAL_RETURN_MANIFEST_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($returnManifestBase . '.sql'), FsPath::read($returnManifestBase . '_down.sql'));
         $probeUnit = $schema->unit('probe_value');
         $probeBase = $root . '/015_framework_install_probe_value';
         $probeUp = FsPath::read($probeBase . '.sql');
@@ -1350,6 +1378,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             ...$this->mergeObservationFiles($root, 18),
             $batchBase . '.sql',
             $batchBase . '_down.sql',
+            $batchFilesBase . '.sql',
+            $batchFilesBase . '_down.sql',
+            $returnManifestBase . '.sql',
+            $returnManifestBase . '_down.sql',
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);
@@ -1594,6 +1626,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->assertMergeObservationPair($root, 16, $catalog, $schema);
         $batchBase = $root . '/020_' . self::JOURNAL_BATCHES_PAIR;
         $momentChanges[] = $catalog->verifyPair(FsPath::read($batchBase . '.sql'), FsPath::read($batchBase . '_down.sql'));
+        $batchFilesBase = $root . '/021_' . self::JOURNAL_BATCH_FILES_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($batchFilesBase . '.sql'), FsPath::read($batchFilesBase . '_down.sql'));
+        $returnManifestBase = $root . '/022_' . self::JOURNAL_RETURN_MANIFEST_PAIR;
+        $momentChanges[] = $catalog->verifyPair(FsPath::read($returnManifestBase . '.sql'), FsPath::read($returnManifestBase . '_down.sql'));
         self::assertSame([
             $base . '.sql',
             $base . '_down.sql',
@@ -1611,6 +1647,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             ...$this->mergeObservationFiles($root, 16),
             $batchBase . '.sql',
             $batchBase . '_down.sql',
+            $batchFilesBase . '.sql',
+            $batchFilesBase . '_down.sql',
+            $returnManifestBase . '.sql',
+            $returnManifestBase . '_down.sql',
         ], glob($root . '/*.sql'));
         $selectedUnits = array_column($schema->selectedUnits($facade), 'key');
         self::assertContains('change_log', $selectedUnits);

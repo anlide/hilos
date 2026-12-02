@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Database\ChangeLog\Archive;
 
+use Closure;
+use ErrorException;
 use FilesystemIterator;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnFileException;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnSnapshotException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\Entity\Item\ChangeLogChange;
@@ -16,8 +21,11 @@ use Hilos\Fs\Exception\FileAlreadyExistsException;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsPath;
+use Hilos\Tests\Fixtures\ChangeLogSnapshotIoFault;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+
+require_once dirname(__DIR__, 4) . '/Fixtures/ChangeLogSnapshotIoFault.php';
 
 final class ChangeLogBatchFileTest extends TestCase
 {
@@ -170,6 +178,339 @@ final class ChangeLogBatchFileTest extends TestCase
         $this->expectException(FileReadException::class);
         $this->expectExceptionMessage($path);
         iterator_to_array($rows);
+    }
+
+    public function testReturnKeepsReadingTheVerifiedBytesAfterThePathChanges(): void
+    {
+        $path = $this->directory . '/active.jsonl.gz';
+        $replacement = $this->directory . '/replacement.jsonl.gz';
+        $rows = self::rows();
+        $bareEntry = $rows[1];
+        $bareEntry['row'][ChangeLogEntry::id]++;
+        $bareEntry['row'][ChangeLogEntry::receipt_id] = null;
+        $counts = ChangeLogBatchFile::write($path, self::header(), [...$rows, $bareEntry]);
+        ChangeLogBatchFile::write($replacement, self::header(), [$bareEntry]);
+        $portions = [];
+        $verified = ChangeLogBatchFile::returnPortions(
+            $path,
+            ChangeLogMonth::fromString('2026-08'),
+            1,
+            FsPath::hash('sha256', $path),
+            2,
+            self::liveColumns(),
+            static function (array $portion) use (&$portions, $path, $replacement): void {
+                if ($portions === []) {
+                    FsPath::publish($replacement, $path);
+                }
+                $portions[] = $portion;
+            },
+            portionRows: 3,
+        );
+
+        self::assertSame($counts, $verified);
+        self::assertSame([
+            array_slice($rows, 0, 3),
+            [$rows[3], $bareEntry],
+        ], $portions);
+        self::assertSame([$bareEntry], iterator_to_array(ChangeLogBatchFile::read($path)));
+    }
+
+    public function testReturnDetachesAndClosesTheSnapshotInVerificationPortions(): void
+    {
+        $path = $this->directory . '/active.jsonl.gz';
+        ChangeLogBatchFile::write($path, self::header(), self::rows());
+        $snapshot = [];
+        $closedDuringVerification = false;
+        $verify = static function (Closure $work) use (&$snapshot, &$closedDuringVerification): mixed {
+            $wasOpen = is_resource($snapshot[0] ?? null);
+            $result = $work();
+            if (is_array($result) && is_resource($result[0] ?? null)) {
+                $snapshot = $result;
+                self::assertSame(0, fstat($snapshot[0])['nlink']);
+            }
+            if ($wasOpen && !is_resource($snapshot[0]) && !is_resource($snapshot[1])) {
+                $closedDuringVerification = true;
+            }
+            return $result;
+        };
+        ChangeLogBatchFile::returnPortions(
+            $path,
+            ChangeLogMonth::fromString('2026-08'),
+            1,
+            FsPath::hash('sha256', $path),
+            1,
+            self::liveColumns(),
+            static function (array $portion): void {
+                self::assertSame(self::rows(), $portion);
+            },
+            $verify,
+        );
+        self::assertTrue($closedDuringVerification);
+    }
+
+    #[DataProvider('snapshotIoFailures')]
+    public function testReturnSeparatesLocalSnapshotIoFromArchiveDamage(?int $read, ?string $close, string $diagnostic): void
+    {
+        $path = $this->directory . '/active.jsonl.gz';
+        $counts = ChangeLogBatchFile::write($path, self::header(), self::rows());
+        $digest = FsPath::hash('sha256', $path);
+        $fault = new ChangeLogSnapshotIoFault($read, $close);
+        $accepted = [];
+
+        try {
+            $fault->run(static function () use ($path, $digest, $fault, &$accepted): void {
+                ChangeLogBatchFile::returnPortions(
+                    $path,
+                    ChangeLogMonth::fromString('2026-08'),
+                    1,
+                    $digest,
+                    1,
+                    self::liveColumns(),
+                    static function (array $portion) use (&$accepted): void {
+                        $accepted[] = $portion;
+                    },
+                    $fault->execute(...),
+                );
+            });
+            self::fail('Return verification accepted a failed snapshot operation');
+        } catch (FileReadException $failure) {
+            self::assertNotInstanceOf(ChangeLogBatchReturnFileException::class, $failure);
+            self::assertStringContainsString($diagnostic, $failure->getMessage());
+        } finally {
+            self::assertCount(2, $fault->handles);
+            self::assertFalse(is_resource($fault->handles[0]));
+            self::assertFalse(is_resource($fault->handles[1]));
+        }
+
+        self::assertSame($read === null ? [self::rows()] : [], $accepted);
+        ChangeLogBatchFile::verify($path, $digest, $counts, self::liveColumns());
+    }
+
+    public static function snapshotIoFailures(): iterable
+    {
+        yield 'signature read' => [1, null, 'cannot read the gzip signature'];
+        yield 'trailer read' => [2, null, 'cannot read the gzip trailer'];
+        yield 'gzip close after successful read' => [null, 'gzip', 'gzip reader'];
+        yield 'raw close after successful read' => [null, 'raw', 'raw stream'];
+        yield 'primary read error when close also fails' => [1, 'gzip', 'cannot read the gzip signature'];
+    }
+
+    #[DataProvider('snapshotGzipReadFailures')]
+    public function testReturnReportsSystemGzipReadFailures(
+        int $readNumber,
+        string|false $result,
+        string $diagnostic = ChangeLogSnapshotIoFault::GZIP_READ_NOTICE,
+        bool $reportNotice = true,
+    ): void {
+        $path = $this->directory . '/active.jsonl.gz';
+        ChangeLogBatchFile::write($path, self::header(), self::rows());
+        $fault = new ChangeLogSnapshotIoFault(gzipReadNumber: $readNumber, gzipRead: static function () use ($result, $diagnostic): string|false {
+            ChangeLogSnapshotIoFault::emitGzipNotice($diagnostic);
+            return $result;
+        });
+        $handler = static function (int $severity, string $message, string $file, int $line): bool {
+            if (error_reporting() & $severity) {
+                throw new ErrorException($message, 0, $severity, $file, $line);
+            }
+            return false;
+        };
+
+        $this->expectException(ChangeLogBatchReturnSnapshotException::class);
+        $this->expectExceptionMessage($diagnostic);
+        $reporting = error_reporting();
+        set_error_handler($handler);
+        try {
+            error_reporting($reportNotice ? $reporting | E_NOTICE : $reporting & ~E_NOTICE);
+            $fault->run(static fn () => ChangeLogBatchFile::returnPortions(
+                $path,
+                ChangeLogMonth::fromString('2026-08'),
+                1,
+                FsPath::hash('sha256', $path),
+                1,
+                self::liveColumns(),
+                static fn () => self::fail('A failed snapshot read accepted a portion'),
+                $fault->execute(...),
+            ));
+        } finally {
+            $restoredHandler = get_error_handler();
+            restore_error_handler();
+            error_reporting($reporting);
+            self::assertSame($handler, $restoredHandler);
+        }
+    }
+
+    public static function snapshotGzipReadFailures(): iterable
+    {
+        yield 'failed body read' => [2, false];
+        yield 'partial body line' => [2, '{"table"'];
+        // The header, four rows and end counts consumed the first six reads.
+        yield 'failed read after end counts' => [7, false];
+        yield 'failed body read with docref' => [2, false, ChangeLogSnapshotIoFault::GZIP_READ_DOCREF_NOTICE];
+        yield 'failed body read with docref and masked notice' => [2, false, ChangeLogSnapshotIoFault::GZIP_READ_DOCREF_NOTICE, false];
+    }
+
+    public function testReturnForwardsUnrelatedGzipDiagnosticsAndRestoresTheHandler(): void
+    {
+        $path = $this->directory . '/active.jsonl.gz';
+        ChangeLogBatchFile::write($path, self::header(), self::rows());
+        $unrelatedDocref = ChangeLogSnapshotIoFault::GZIP_DOCREF_ORIGIN . 'Unrelated notice';
+        $fault = new ChangeLogSnapshotIoFault(gzipReadNumber: 2, gzipRead: static function ($gzip) use ($unrelatedDocref): string|false {
+            trigger_error('Unrelated user warning', E_USER_WARNING);
+            ChangeLogSnapshotIoFault::emitGzipNotice('gzgets(): Unrelated notice');
+            ChangeLogSnapshotIoFault::emitGzipNotice($unrelatedDocref);
+            return gzgets($gzip);
+        });
+        $diagnostics = [];
+        $handler = static function (int $severity, string $message) use (&$diagnostics): bool {
+            $diagnostics[] = [$severity, $message];
+            return true;
+        };
+        set_error_handler($handler);
+        try {
+            $fault->run(static fn () => ChangeLogBatchFile::returnPortions(
+                $path,
+                ChangeLogMonth::fromString('2026-08'),
+                1,
+                FsPath::hash('sha256', $path),
+                1,
+                self::liveColumns(),
+                static function (array $portion) use ($handler): void {
+                    self::assertSame(self::rows(), $portion);
+                    self::assertSame($handler, get_error_handler());
+                },
+                $fault->execute(...),
+            ));
+            self::assertSame($handler, get_error_handler());
+        } finally {
+            restore_error_handler();
+        }
+
+        self::assertSame([
+            [E_USER_WARNING, 'Unrelated user warning'],
+            [E_NOTICE, 'gzgets(): Unrelated notice'],
+            [E_NOTICE, $unrelatedDocref],
+        ], $diagnostics);
+    }
+
+    #[DataProvider('malformedArchives')]
+    public function testReturnAndScanRejectMalformedArchives(string $compressed, string $diagnostic): void
+    {
+        $path = $this->directory . '/malformed.jsonl.gz';
+        FsPath::write($path, $compressed);
+        try {
+            ChangeLogBatchFile::returnPortions(
+                $path,
+                ChangeLogMonth::fromString('2026-08'),
+                1,
+                FsPath::hash('sha256', $path),
+                1,
+                self::liveColumns(),
+                static fn () => self::fail('A malformed archive was accepted'),
+            );
+            self::fail('Return verification accepted a malformed archive');
+        } catch (ChangeLogBatchReturnFileException $failure) {
+            self::assertSame(ChangeLogBatchReturnRefusal::FileDamaged, $failure->refusal);
+            self::assertStringContainsString($diagnostic, $failure->getPrevious()->getMessage());
+        }
+
+        $this->expectException(FileReadException::class);
+        $this->expectExceptionMessage($diagnostic);
+        iterator_to_array(ChangeLogBatchFile::read($path));
+    }
+
+    public static function malformedArchives(): iterable
+    {
+        yield 'valid signature but no trailer' => ["\x1f\x8b\x08", 'cannot locate the gzip trailer'];
+        $compressed = gzencode("{}\n");
+        $compressed[10] = "\xff";
+        yield 'corrupted deflate data' => [$compressed, 'cannot read the gzip stream'];
+        yield 'complete gzip with an incomplete line' => [gzencode('{"format":"hilos-change-log-batch"}'), 'incomplete JSONL line'];
+    }
+
+    public function testReturnKeepsASmallOperationInOnePortion(): void
+    {
+        $path = $this->directory . '/operations.jsonl.gz';
+        $rows = self::rows();
+        $firstReceipt = $rows[0];
+        $firstReceipt['row'][ChangeLogReceipt::id]--;
+        $counts = ChangeLogBatchFile::write($path, self::header(), [$firstReceipt, ...$rows]);
+        $portions = [];
+        $verified = ChangeLogBatchFile::returnPortions(
+            $path,
+            ChangeLogMonth::fromString('2026-08'),
+            1,
+            FsPath::hash('sha256', $path),
+            1,
+            self::liveColumns(),
+            static function (array $portion) use (&$portions): void {
+                $portions[] = $portion;
+            },
+            portionRows: 4,
+        );
+
+        self::assertSame($counts, $verified);
+        self::assertSame([[$firstReceipt], $rows], $portions);
+    }
+
+    #[DataProvider('returnFileMismatches')]
+    public function testReturnDiagnosesFileFailures(string $fixture, ChangeLogBatchReturnRefusal $refusal): void
+    {
+        $path = $this->directory . '/active.jsonl.gz';
+        $header = self::header();
+        $rows = self::rows();
+        $entries = 1;
+        switch ($fixture) {
+            case 'month':
+                $header['month'] = '2026-07';
+                break;
+            case 'version':
+                $header['fileVersion']++;
+                break;
+            case 'entries':
+                $entries++;
+                break;
+            case 'schema':
+            case 'interrupted':
+            case 'digest':
+                unset($rows[3]['row'][ChangeLogValue::old_value]);
+                break;
+        }
+        $digest = str_repeat('0', 64);
+        if ($fixture !== 'missing') {
+            ChangeLogBatchFile::write($path, $header, $rows);
+            if ($fixture === 'interrupted') {
+                FsPath::write($path, substr(FsPath::read($path), 0, -1));
+            }
+            if ($fixture !== 'digest') {
+                $digest = FsPath::hash('sha256', $path);
+            }
+        }
+
+        try {
+            ChangeLogBatchFile::returnPortions(
+                $path,
+                ChangeLogMonth::fromString('2026-08'),
+                1,
+                $digest,
+                $entries,
+                self::liveColumns(),
+                static fn () => self::fail('An unverified operation was accepted'),
+            );
+            self::fail('Return verification accepted a different or incomplete file');
+        } catch (ChangeLogBatchReturnFileException $failure) {
+            self::assertSame($refusal, $failure->refusal);
+        }
+    }
+
+    public static function returnFileMismatches(): iterable
+    {
+        yield 'absent file' => ['missing', ChangeLogBatchReturnRefusal::FileMissing];
+        yield 'archive for another month' => ['month', ChangeLogBatchReturnRefusal::FileDamaged];
+        yield 'archive for another version' => ['version', ChangeLogBatchReturnRefusal::FileDamaged];
+        yield 'metadata for another entry count' => ['entries', ChangeLogBatchReturnRefusal::FileDamaged];
+        yield 'confirmed file from a different journal schema' => ['schema', ChangeLogBatchReturnRefusal::FileSchema];
+        yield 'interrupted copy from a different journal schema' => ['interrupted', ChangeLogBatchReturnRefusal::FileDamaged];
+        yield 'unconfirmed file from a different journal schema' => ['digest', ChangeLogBatchReturnRefusal::FileDamaged];
     }
 
     public function testWriteReportsAPathInAMissingDirectory(): void

@@ -41,7 +41,8 @@ final class ChangeLogBatchTransfer
     /** Bounds buffered SQL rows and keys sent in one deletion transaction. */
     public const int PORTION_ROWS = 5000;
 
-    private const int PORTION_SECONDS = 120;
+    /** Watchdog budget for one archive or return portion. */
+    public const int PORTION_SECONDS = 120;
 
     /**
      * @param ?Closure(string, int, Closure): mixed $longOperation Synchronous watchdog executor, or null for direct calls

@@ -28,6 +28,8 @@ use Throwable;
  */
 final class ChangeLogBatchRows
 {
+    private const string KEY_PAIR = '(CAST(? AS UNSIGNED), CAST(? AS SIGNED))';
+
     /** @param string $schema Configured physical journal database */
     private function __construct(private readonly string $schema)
     {
@@ -125,7 +127,7 @@ final class ChangeLogBatchRows
                     continue;
                 }
                 // Legacy files carry decimal strings. Cast in SQL to compare exact integer keys across the full BIGINT range.
-                $pairs = implode(', ', array_fill(0, count($keys), '(CAST(? AS UNSIGNED), CAST(? AS SIGNED))'));
+                $pairs = implode(', ', array_fill(0, count($keys), self::KEY_PAIR));
                 Database::sql(
                     'DELETE FROM ' . $this->table($table) . " WHERE (`id`, `created_at`) IN ({$pairs})",
                     array_merge(...$keys),
@@ -133,6 +135,34 @@ final class ChangeLogBatchRows
                 );
             }
             Database::transactionCommit($index);
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent($index);
+            throw $failure;
+        }
+    }
+
+    /**
+     * Restore a verified portion in parent-first order. Rows already present keep their live values.
+     *
+     * @param array<string, list<SqlRow>> $rowsByTable Rows from one verified file portion, with binary hashes decoded
+     * @return array<string, int> Number of exact keys present per table at commit, including zero counts
+     * @throws HilosException When authorization, insertion or commit fails
+     * @throws Throwable Any other failure, preserved through rollback
+     */
+    public function insertMissing(array $rowsByTable): array
+    {
+        $index = ChangeLogDatabase::CONNECTION_INDEX;
+        DbWriteGuard::guardCollectionWrite(HilosDbContext::changeLogBatches, TruthSourceOperation::Update);
+        Database::assertCanWrite($index);
+
+        Database::transactionStart($index);
+        try {
+            $counts = [];
+            foreach (ChangeLogPartitions::TABLES as $table) {
+                $counts[$table] = $this->restoreTableRows($table, $rowsByTable[$table] ?? []);
+            }
+            Database::transactionCommit($index);
+            return $counts;
         } catch (Throwable $failure) {
             Database::transactionRollbackSilent($index);
             throw $failure;
@@ -155,6 +185,81 @@ final class ChangeLogBatchRows
             $columns[$row['TABLE_NAME']][] = $row['COLUMN_NAME'];
         }
         return $columns;
+    }
+
+    /**
+     * @param string $table Physical journal table
+     * @param list<SqlRow> $rows Verified rows for the current portion
+     * @return int Number of distinct exact keys present after the inserts
+     * @throws DatabaseException When selecting or inserting journal rows fails
+     */
+    private function restoreTableRows(string $table, array $rows): int
+    {
+        if ($rows === []) {
+            return 0;
+        }
+
+        $keys = [];
+        foreach ($rows as $row) {
+            $keys[] = [$row[ChangeLogEntry::id], $row[ChangeLogEntry::created_at]];
+        }
+        $pairs = implode(', ', array_fill(0, count($keys), self::KEY_PAIR));
+        $present = [];
+        foreach (Database::sql(
+            'SELECT `id`, `created_at` FROM ' . $this->table($table) . " WHERE (`id`, `created_at`) IN ({$pairs}) FOR UPDATE",
+            array_merge(...$keys),
+            index: ChangeLogDatabase::CONNECTION_INDEX,
+        )->rows() as $key) {
+            $present[self::keyIndex($key)] = true;
+        }
+
+        foreach ($rows as $row) {
+            $key = self::keyIndex($row);
+            if (!isset($present[$key])) {
+                $this->insertRow($table, $row);
+                $present[$key] = true;
+            }
+        }
+
+        return count($present);
+    }
+
+    /**
+     * @param SqlRow $row Row carrying the composite physical key
+     * @return string Exact key, with the delimiter separating two decimal integers
+     */
+    private static function keyIndex(array $row): string
+    {
+        return $row[ChangeLogEntry::id] . ':' . $row[ChangeLogEntry::created_at];
+    }
+
+    /**
+     * @param string $table Physical journal table
+     * @param SqlRow $row Decoded values of one missing row
+     * @throws DatabaseException When the insert fails
+     */
+    private function insertRow(string $table, array $row): void
+    {
+        $columns = [];
+        $values = [];
+        foreach ($row as $column => $value) {
+            $columns[] = ChangeLogDatabase::identifier($column);
+            $values[] = match ($column) {
+                ChangeLogEntry::id => 'CAST(? AS UNSIGNED)',
+                ChangeLogEntry::created_at => 'CAST(? AS SIGNED)',
+                ChangeLogEntry::record_key_hash => 'UNHEX(?)',
+                default => '?',
+            };
+            if ($column === ChangeLogEntry::record_key_hash && $value !== null) {
+                $row[$column] = bin2hex($value);
+            }
+        }
+        // A single row can contain a long value. Keep each SQL statement to one such row.
+        Database::sql(
+            'INSERT INTO ' . $this->table($table) . ' (' . implode(', ', $columns) . ') VALUES (' . implode(', ', $values) . ')',
+            array_values($row),
+            index: ChangeLogDatabase::CONNECTION_INDEX,
+        );
     }
 
     /** @return string Placeholders for the four archived physical tables */

@@ -15,9 +15,11 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogValue;
 use Hilos\Files\ContentHash;
 use Hilos\Fs\Exception\FileNotFoundException;
+use Hilos\Fs\Exception\FilePermissionException;
 use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsPath;
+use Hilos\Utils\Logger;
 use JsonException;
 use stdClass;
 use Throwable;
@@ -44,8 +46,12 @@ final class ChangeLogBatchFile
     private const int RECORD_HASH_BYTES = 32;
     private const string GZIP_SIGNATURE = "\x1f\x8b\x08";
     private const int GZIP_TRAILER_BYTES = 8;
+    // PHP can insert a docref link between the function origin and the diagnostic body.
+    private const string GZIP_READ_ERRNO_PATTERN =
+        "~\Agzgets\(\)(?: \[<a href='.*?'>.*?</a>\])?: Read of [0-9]+ bytes failed with errno=-?[0-9]+ ~s";
     /** Bound compressed bytes read and hashed per watchdog declaration. */
     private const int HASH_PORTION_BYTES = 4 * 1024 * 1024;
+    private const string SNAPSHOT_PREFIX = 'hilos-change-log-return-';
     private const string UNSIGNED_BIGINT_MAX = '18446744073709551615';
 
     /** Integer columns other than id and created_at, which every archived table has. */
@@ -112,6 +118,110 @@ final class ChangeLogBatchFile
     public static function read(string $path): iterable
     {
         return self::scan($path);
+    }
+
+    /**
+     * Deliver bounded, parent-first portions from a private copy of the exact compressed bytes hashed below.
+     * During preparation the consumer may only save candidate chunks. During replay it must validate each
+     * portion against the published manifest before writing, and reconcile counts only after this call returns.
+     *
+     * @param string $path Absolute path of the published batch file
+     * @param ChangeLogMonth $month Archive month from the batch
+     * @param int $version Active file version from the batch
+     * @param string $expectedSha256 Published digest of the compressed file
+     * @param int $expectedEntries Journal entry count from the batch
+     * @param array<string, list<string>> $liveColumns Live journal column names by table
+     * @param Closure(list<array{table: string, row: array<string, int|string|null>}>): void $accept Consumes one whole portion
+     * @param ?Closure(Closure): mixed $withinPortion Synchronous executor for snapshot I/O, hashing and reading
+     * @param int $portionRows Positive maximum rows per portion
+     * @param ?Closure(int): int $publishedPortionRows Published size of each one-based portion, or null when preparing a candidate
+     * @return array<string, int> Counts verified against the end of the stream and batch metadata
+     * @throws ChangeLogBatchReturnFileException When the file is absent, damaged or has different columns
+     * @throws ChangeLogBatchReturnSnapshotException When a private snapshot read or close fails at the filesystem level
+     * @throws FileWriteException When a private snapshot cannot be created or written
+     * @throws FilePermissionException When the private snapshot cannot be restricted to the worker user
+     * @throws LogicException When the portion size is invalid
+     * @throws Throwable Any consumer or executor failure
+     */
+    public static function returnPortions(
+        string $path,
+        ChangeLogMonth $month,
+        int $version,
+        string $expectedSha256,
+        int $expectedEntries,
+        array $liveColumns,
+        Closure $accept,
+        ?Closure $withinPortion = null,
+        int $portionRows = self::STREAM_BUFFER_ROWS,
+        ?Closure $publishedPortionRows = null,
+    ): array {
+        if ($portionRows < 1) {
+            throw new LogicException('A change log return portion must hold at least one row');
+        }
+
+        $open = static fn (): array => FsPath::openUnlinkedGzipSnapshot(self::SNAPSHOT_PREFIX);
+        [$snapshot, $gzip] = $withinPortion === null ? $open() : $withinPortion($open);
+        $readComplete = false;
+        try {
+            try {
+                $snapshotBytes = self::copyVerifiedBytes($path, $snapshot, $expectedSha256, $withinPortion);
+            } catch (ChangeLogBatchReturnFileException $failure) {
+                throw $failure;
+            } catch (FileReadException $failure) {
+                $refusal = $failure->getPrevious() instanceof FileNotFoundException
+                    ? ChangeLogBatchReturnRefusal::FileMissing
+                    : ChangeLogBatchReturnRefusal::FileDamaged;
+                throw new ChangeLogBatchReturnFileException($refusal, "Cannot verify change log batch {$path}", $failure);
+            }
+            $checkHeader = static function (array $header) use ($path, $month, $version): void {
+                if ($header[self::MONTH_KEY] !== $month->toString() || $header[self::FILE_VERSION_KEY] !== $version) {
+                    throw self::readFailure($path, 'header month or version differs from batch metadata');
+                }
+            };
+            try {
+                $readTrailer = static fn (): string => self::readGzipTrailerFromHandle($snapshot, $path, $snapshotBytes);
+                $trailer = $withinPortion === null ? $readTrailer() : $withinPortion($readTrailer);
+                $steps = self::streamPortions(
+                    self::scanStream($gzip, $path, $trailer, verifyHeader: $checkHeader, privateSnapshot: true),
+                    $publishedPortionRows ?? $portionRows,
+                    $withinPortion,
+                );
+                $counts = self::consumeReturnPortions(
+                    $steps, $path, $expectedEntries, $liveColumns, $accept, $portionRows, $publishedPortionRows !== null,
+                );
+                $readComplete = true;
+                return $counts;
+            } catch (ChangeLogBatchReturnFileException | ChangeLogBatchReturnSnapshotException $failure) {
+                throw $failure;
+            } catch (FileReadException $failure) {
+                throw new ChangeLogBatchReturnFileException(
+                    ChangeLogBatchReturnRefusal::FileDamaged,
+                    "Cannot verify change log batch {$path}",
+                    $failure,
+                );
+            }
+        } finally {
+            $close = static function () use ($snapshot, $gzip, $path, $readComplete): void {
+                // warning-suppressed: a failed close triggers a retry after a complete read or is logged on an aborted one
+                $closedReader = @gzclose($gzip);
+                // warning-suppressed: the raw close is checked alongside the gzip close
+                $closedSnapshot = @fclose($snapshot);
+                if ($closedReader && $closedSnapshot) {
+                    return;
+                }
+                $failedHandles = match (true) {
+                    $closedReader => 'raw stream',
+                    $closedSnapshot => 'gzip reader',
+                    default => 'gzip reader and raw stream',
+                };
+                $message = "Cannot close the private return snapshot for {$path}: {$failedHandles}";
+                if ($readComplete) {
+                    throw new ChangeLogBatchReturnSnapshotException($message);
+                }
+                Logger::error($message);
+            };
+            $withinPortion === null ? $close() : $withinPortion($close);
+        }
     }
 
     /**
@@ -208,16 +318,16 @@ final class ChangeLogBatchFile
      * @template TValue
      * @template TResult
      * @param Generator<int, TValue, mixed, TResult> $steps A stream yielding once per row
-     * @param int $portionRows Positive maximum rows per executor call
+     * @param int|Closure(int): int $portionRows Positive row limit, fixed or supplied for each one-based portion
      * @param ?Closure(Closure): mixed $withinPortion Synchronous executor, or null for direct calls
      * @return Generator<int, list<TValue>, mixed, TResult> Items read in each portion, followed by the stream result
      */
-    public static function streamPortions(Generator $steps, int $portionRows, ?Closure $withinPortion): Generator
+    public static function streamPortions(Generator $steps, int|Closure $portionRows, ?Closure $withinPortion): Generator
     {
         $started = false;
-        $read = static function () use ($steps, $portionRows, &$started): array {
+        $read = static function (int $limit) use ($steps, &$started): array {
             $portion = [];
-            for ($offset = 0; $offset < $portionRows; ++$offset) {
+            for ($offset = 0; $offset < $limit; ++$offset) {
                 if ($started) {
                     $steps->next();
                 }
@@ -230,28 +340,69 @@ final class ChangeLogBatchFile
             return $portion;
         };
 
+        $number = 0;
         do {
-            $portion = $withinPortion === null ? $read() : $withinPortion($read);
+            ++$number;
+            $limit = $portionRows instanceof Closure ? $portionRows($number) : $portionRows;
+            $portion = $withinPortion === null ? $read($limit) : $withinPortion(static fn (): array => $read($limit));
             if ($portion !== []) {
                 yield $portion;
             }
-        } while (count($portion) === $portionRows);
+        } while (count($portion) === $limit);
 
         return $steps->getReturn();
     }
 
     /**
+     * @param string $path Absolute path of the archive
+     * @param resource $snapshot Unlinked file receiving the hashed compressed bytes
+     * @param string $expectedSha256 Digest stored with the archive batch
+     * @param ?Closure(Closure): mixed $withinPortion Synchronous executor for copying and hashing
+     * @return int Verified size of the private snapshot in bytes
+     * @throws FileReadException When the archive cannot be read or its digest differs
+     * @throws FileWriteException When the snapshot cannot be written in full
+     */
+    private static function copyVerifiedBytes(string $path, $snapshot, string $expectedSha256, ?Closure $withinPortion): int
+    {
+        $copiedBytes = 0;
+        $copy = static function (string $bytes) use ($snapshot, $path, &$copiedBytes): void {
+            // warning-suppressed: a failed or short write becomes FileWriteException below
+            if (@fwrite($snapshot, $bytes) !== strlen($bytes)) {
+                throw new FileWriteException("Cannot write the full private return snapshot for {$path}");
+            }
+            $copiedBytes += strlen($bytes);
+        };
+        if (self::digest($path, $withinPortion, $copy) !== $expectedSha256) {
+            throw self::readFailure($path, 'SHA-256 differs');
+        }
+        $check = static function () use ($path, $snapshot, $copiedBytes): void {
+            // warning-suppressed: a failed flush becomes FileWriteException below
+            if (!@fflush($snapshot)) {
+                throw new FileWriteException("Cannot flush the private return snapshot for {$path}");
+            }
+            // warning-suppressed: a failed stat or incomplete snapshot becomes FileWriteException below
+            $stat = @fstat($snapshot);
+            if ($stat === false || $stat['size'] !== $copiedBytes) {
+                throw new FileWriteException("Cannot write the full private return snapshot for {$path}");
+            }
+        };
+        $withinPortion === null ? $check() : $withinPortion($check);
+        return $copiedBytes;
+    }
+
+    /**
      * @param string $path Absolute batch path
      * @param ?Closure(Closure): mixed $withinPortion Synchronous executor for each compressed byte range
+     * @param ?Closure(string): void $copy Receives each block of the compressed bytes when returning a batch
      * @return string SHA-256 of the compressed bytes
      * @throws FileReadException When the file is absent or unreadable
      */
-    private static function digest(string $path, ?Closure $withinPortion): string
+    private static function digest(string $path, ?Closure $withinPortion, ?Closure $copy = null): string
     {
         $hash = ContentHash::start();
         $offset = 0;
         do {
-            $consume = static fn (): int|string => self::digestBlock($path, $offset, $hash);
+            $consume = static fn (): int|string => self::digestBlock($path, $offset, $hash, $copy);
             $result = $withinPortion === null ? $consume() : $withinPortion($consume);
             if (is_string($result)) {
                 return $result;
@@ -264,13 +415,14 @@ final class ChangeLogBatchFile
      * @param string $path Absolute batch path
      * @param int $offset Number of compressed bytes already hashed
      * @param ContentHash $hash Running SHA-256 for the file
+     * @param ?Closure(string): void $copy Receives each block of the compressed bytes when returning a batch
      * @return int|string Bytes consumed, or the digest at EOF
      * @throws FileReadException When the next block cannot be read or hashed
      */
-    private static function digestBlock(string $path, int $offset, ContentHash $hash): int|string
+    private static function digestBlock(string $path, int $offset, ContentHash $hash, ?Closure $copy): int|string
     {
         try {
-            return FsPath::readWith($path, static function ($handle) use ($path, $offset, $hash): int|string {
+            return FsPath::readWith($path, static function ($handle) use ($path, $offset, $hash, $copy): int|string {
                 // warning-suppressed: a failed seek becomes FileReadException below
                 if (@fseek($handle, $offset) !== 0) {
                     throw self::readFailure($path, 'cannot seek to the next SHA-256 block');
@@ -283,11 +435,24 @@ final class ChangeLogBatchFile
                 if ($bytes === '') {
                     return $hash->finish();
                 }
+                $copy?->__invoke($bytes);
                 $hash->update($bytes);
                 return strlen($bytes);
             });
         } catch (FileNotFoundException $error) {
             throw self::readFailure($path, 'file not found during SHA-256 verification', $error);
+        } catch (FileReadException $error) {
+            if ($copy !== null) {
+                clearstatcache(true, $path);
+                if (!is_file($path)) {
+                    throw new ChangeLogBatchReturnFileException(
+                        ChangeLogBatchReturnRefusal::FileMissing,
+                        "Cannot open change log batch {$path}",
+                        $error,
+                    );
+                }
+            }
+            throw $error;
         } catch (LogicException $error) {
             throw self::readFailure($path, 'cannot complete SHA-256 verification', $error);
         }
@@ -376,6 +541,98 @@ final class ChangeLogBatchFile
             // The verification executor checks each portion before advancing.
         }
         return $portions->getReturn();
+    }
+
+    /**
+     * @param Generator<int, list<array{table: string, row: array<string, int|string|null>}>, mixed, array<string, int>> $steps
+     * @param string $path Original archive path
+     * @param int $expectedEntries Journal entry count from the batch
+     * @param array<string, list<string>> $liveColumns Live journal column names by table
+     * @param Closure(list<array{table: string, row: array<string, int|string|null>}>): void $accept Consumes one whole portion
+     * @param int $portionRows Maximum rows per portion
+     * @param bool $published Whether the stream already uses the manifest's exact portion boundaries
+     * @return array<string, int> Verified counts by table
+     * @throws FileReadException When the entry count or schema differs
+     * @throws Throwable Any consumer or executor failure
+     */
+    private static function consumeReturnPortions(
+        Generator $steps,
+        string $path,
+        int $expectedEntries,
+        array $liveColumns,
+        Closure $accept,
+        int $portionRows,
+        bool $published,
+    ): array {
+        $differentTable = null;
+        $receiptId = null;
+        $pending = [];
+        $operation = [];
+        foreach ($steps as $portion) {
+            foreach ($portion as $item) {
+                $table = $item[self::TABLE_KEY];
+                $row = $item[self::ROW_KEY];
+                $columns = $liveColumns[$table] ?? null;
+                if ($columns === null || !self::columnsMatch($row, $columns)) {
+                    $differentTable ??= $table;
+                }
+                if ($differentTable !== null || $published) {
+                    continue;
+                }
+                if (
+                    $table === ChangeLogReceipt::_table
+                    || ($table === ChangeLogEntry::_table
+                        && ($receiptId === null || (string)$row[ChangeLogEntry::receipt_id] !== $receiptId))
+                ) {
+                    self::queueReturnOperation($pending, $operation, $accept, $portionRows);
+                    $operation = [];
+                    $receiptId = $table === ChangeLogReceipt::_table ? (string)$row[ChangeLogReceipt::id] : null;
+                }
+                $operation[] = $item;
+                if (count($operation) === $portionRows) {
+                    self::queueReturnOperation($pending, $operation, $accept, $portionRows);
+                    $operation = [];
+                }
+            }
+            if ($published && $differentTable === null) {
+                $accept($portion);
+            }
+        }
+
+        $counts = $steps->getReturn();
+        if ($counts[ChangeLogEntry::_table] !== $expectedEntries) {
+            throw self::readFailure($path, 'entry count differs from batch metadata');
+        }
+        if ($differentTable !== null) {
+            throw new ChangeLogBatchReturnFileException(
+                ChangeLogBatchReturnRefusal::FileSchema,
+                "Cannot return change log batch {$path}: column set differs for {$differentTable}",
+            );
+        }
+        self::queueReturnOperation($pending, $operation, $accept, $portionRows);
+        if ($pending !== []) {
+            $accept($pending);
+        }
+        return $counts;
+    }
+
+    /**
+     * @param list<array{table: string, row: array<string, int|string|null>}> $pending Complete operations buffered for one portion
+     * @param list<array{table: string, row: array<string, int|string|null>}> $operation Whole operation or full piece of a larger one
+     * @param Closure(list<array{table: string, row: array<string, int|string|null>}>): void $accept Consumes one whole portion
+     * @param int $portionRows Maximum rows per portion
+     */
+    private static function queueReturnOperation(array &$pending, array $operation, Closure $accept, int $portionRows): void
+    {
+        if (count($pending) + count($operation) > $portionRows) {
+            $accept($pending);
+            $pending = [];
+        }
+        array_push($pending, ...$operation);
+        if (count($pending) === $portionRows) {
+            $accept($pending);
+            $pending = [];
+        }
     }
 
     /**
@@ -515,59 +772,92 @@ final class ChangeLogBatchFile
             throw self::readFailure($path, 'cannot open the gzip stream');
         }
 
-        $counts = self::emptyCounts();
-        $crc = hash_init('crc32b');
-        $decodedBytes = 0;
         $finished = false;
         try {
-            $header = self::readLine($gzip, $path);
-            if ($header === null) {
-                throw self::readFailure($path, 'missing header');
-            }
-            try {
-                self::validateHeader(self::decodeLine($path, $header));
-            } catch (InvalidFormatException $error) {
-                throw self::readFailure($path, $error->getMessage(), $error);
-            }
-            hash_update($crc, $header);
-            $decodedBytes += strlen($header);
-
-            while (($line = self::readLine($gzip, $path)) !== null) {
-                hash_update($crc, $line);
-                $decodedBytes += strlen($line);
-                $item = self::decodeLine($path, $line);
-                if (array_key_exists(self::END_KEY, $item)) {
-                    self::verifyEnd($gzip, $path, $item, $counts);
-                    if ($gzipTrailer !== strrev(hash_final($crc, true)) . pack('V', $decodedBytes)) {
-                        throw self::readFailure($path, 'gzip trailer does not match the decoded stream');
-                    }
-                    $finished = true;
-
-                    return $counts;
-                }
-
-                $item = self::decodeRow($path, $item, $counts);
-                $table = $item[self::TABLE_KEY];
-                ++$counts[$table];
-                if ($liveColumns === null) {
-                    yield $item;
-                    continue;
-                }
-                $row = $item[self::ROW_KEY];
-                $columns = $liveColumns[$table] ?? null;
-                if ($columns === null || count($columns) !== count($row) || array_diff($columns, array_keys($row)) !== []) {
-                    throw self::readFailure($path, "column set differs for {$table}");
-                }
-                yield null;
-            }
-
-            throw self::readFailure($path, 'missing end counts');
+            $counts = yield from self::scanStream($gzip, $path, $gzipTrailer, $liveColumns);
+            $finished = true;
+            return $counts;
         } finally {
             // warning-suppressed: a close failure refuses a fully consumed stream and preserves any earlier failure
             if (!@gzclose($gzip) && $finished) {
                 throw self::readFailure($path, 'cannot close the gzip stream');
             }
         }
+    }
+
+    /**
+     * @param resource $gzip Open gzip reader owned by the caller
+     * @param string $path Archive path for diagnostics
+     * @param string $gzipTrailer Raw CRC32 and uncompressed-size trailer
+     * @param ?array<string, list<string>> $liveColumns When set, verify columns and yield one empty step per row
+     * @param ?Closure(array<string, mixed>): void $verifyHeader Optional check of the validated header against the batch
+     * @param bool $privateSnapshot Whether system read failures came from the private return snapshot
+     * @return Generator<int, array{table: string, row: array<string, int|string|null>}|null, mixed, array<string, int>> Scan steps and counts
+     *
+     * @throws FileReadException When the batch cannot be read to a valid end
+     */
+    private static function scanStream(
+        $gzip,
+        string $path,
+        string $gzipTrailer,
+        ?array $liveColumns = null,
+        ?Closure $verifyHeader = null,
+        bool $privateSnapshot = false,
+    ): Generator {
+        $counts = self::emptyCounts();
+        $crc = hash_init('crc32b');
+        $decodedBytes = 0;
+        $header = self::readLine($gzip, $path, $privateSnapshot);
+        if ($header === null) {
+            throw self::readFailure($path, 'missing header');
+        }
+        try {
+            $metadata = self::decodeLine($path, $header);
+            self::validateHeader($metadata);
+        } catch (InvalidFormatException $error) {
+            throw self::readFailure($path, $error->getMessage(), $error);
+        }
+        $verifyHeader?->__invoke($metadata);
+        hash_update($crc, $header);
+        $decodedBytes += strlen($header);
+
+        while (($line = self::readLine($gzip, $path, $privateSnapshot)) !== null) {
+            hash_update($crc, $line);
+            $decodedBytes += strlen($line);
+            $item = self::decodeLine($path, $line);
+            if (array_key_exists(self::END_KEY, $item)) {
+                self::verifyEnd($gzip, $path, $item, $counts, $privateSnapshot);
+                if ($gzipTrailer !== strrev(hash_final($crc, true)) . pack('V', $decodedBytes)) {
+                    throw self::readFailure($path, 'gzip trailer does not match the decoded stream');
+                }
+                return $counts;
+            }
+
+            $item = self::decodeRow($path, $item, $counts);
+            $table = $item[self::TABLE_KEY];
+            ++$counts[$table];
+            if ($liveColumns === null) {
+                yield $item;
+                continue;
+            }
+            $columns = $liveColumns[$table] ?? null;
+            if ($columns === null || !self::columnsMatch($item[self::ROW_KEY], $columns)) {
+                throw self::readFailure($path, "column set differs for {$table}");
+            }
+            yield null;
+        }
+
+        throw self::readFailure($path, 'missing end counts');
+    }
+
+    /**
+     * @param array<string, int|string|null> $row SQL row from the archive
+     * @param list<string> $columns Live column names for its table
+     * @return bool Whether both sets name the same columns
+     */
+    private static function columnsMatch(array $row, array $columns): bool
+    {
+        return count($columns) === count($row) && array_diff($columns, array_keys($row)) === [];
     }
 
     /**
@@ -582,42 +872,83 @@ final class ChangeLogBatchFile
     private static function readGzipTrailer(string $path): string
     {
         try {
-            return FsPath::readWith($path, static function ($handle) use ($path): string {
-                // warning-suppressed: a short or failed read becomes FileReadException below
-                $signature = @fread($handle, strlen(self::GZIP_SIGNATURE));
-                if ($signature !== self::GZIP_SIGNATURE) {
-                    throw self::readFailure($path, 'invalid gzip signature');
-                }
-
-                // warning-suppressed: a failed seek becomes FileReadException below
-                if (@fseek($handle, -self::GZIP_TRAILER_BYTES, SEEK_END) !== 0) {
-                    throw self::readFailure($path, 'cannot locate the gzip trailer');
-                }
-
-                // warning-suppressed: a short or failed read becomes FileReadException below
-                $trailer = @fread($handle, self::GZIP_TRAILER_BYTES);
-                if ($trailer === false || strlen($trailer) !== self::GZIP_TRAILER_BYTES) {
-                    throw self::readFailure($path, 'cannot read the gzip trailer');
-                }
-
-                return $trailer;
-            });
+            return FsPath::readWith($path, static fn ($handle): string => self::readGzipTrailerFromHandle($handle, $path));
         } catch (FileNotFoundException $error) {
             throw self::readFailure($path, 'file not found', $error);
         }
     }
 
     /**
+     * @param resource $handle Open compressed file, initially at any offset
+     * @param string $path Archive path for diagnostics
+     * @param ?int $snapshotBytes Verified local snapshot size, or null for a direct archive scan
+     * @return string Raw CRC32 and uncompressed-size trailer
+     * @throws FileReadException When the gzip framing cannot be read
+     */
+    private static function readGzipTrailerFromHandle($handle, string $path, ?int $snapshotBytes = null): string
+    {
+        // warning-suppressed: a failed rewind becomes a framing I/O exception below
+        if (!@rewind($handle)) {
+            throw self::framingIoFailure($path, 'cannot locate the gzip signature', $snapshotBytes);
+        }
+        // warning-suppressed: the system failure and invalid signature are checked separately below
+        $signature = @fread($handle, strlen(self::GZIP_SIGNATURE));
+        if ($signature === false && $snapshotBytes !== null) {
+            throw self::framingIoFailure($path, 'cannot read the gzip signature', $snapshotBytes);
+        }
+        if ($signature !== self::GZIP_SIGNATURE) {
+            throw self::readFailure($path, 'invalid gzip signature');
+        }
+
+        if ($snapshotBytes !== null && $snapshotBytes < self::GZIP_TRAILER_BYTES) {
+            throw self::readFailure($path, 'cannot locate the gzip trailer');
+        }
+        // warning-suppressed: a failed seek becomes a framing I/O exception below
+        if (@fseek($handle, -self::GZIP_TRAILER_BYTES, SEEK_END) !== 0) {
+            throw self::framingIoFailure($path, 'cannot locate the gzip trailer', $snapshotBytes);
+        }
+
+        // warning-suppressed: the system failure and short trailer are checked separately below
+        $trailer = @fread($handle, self::GZIP_TRAILER_BYTES);
+        if ($trailer === false) {
+            throw self::framingIoFailure($path, 'cannot read the gzip trailer', $snapshotBytes);
+        }
+        if (strlen($trailer) !== self::GZIP_TRAILER_BYTES) {
+            throw self::readFailure($path, 'cannot read the gzip trailer');
+        }
+
+        return $trailer;
+    }
+
+    /**
+     * @param string $path Archive path for diagnostics
+     * @param string $reason Failed gzip framing operation
+     * @param ?int $snapshotBytes Verified local snapshot size, or null for a direct archive scan
+     * @return FileReadException Failure classified by the source of the read
+     */
+    private static function framingIoFailure(string $path, string $reason, ?int $snapshotBytes): FileReadException
+    {
+        return $snapshotBytes === null
+            ? self::readFailure($path, $reason)
+            : new ChangeLogBatchReturnSnapshotException("Cannot read the private return snapshot for {$path}: {$reason}");
+    }
+
+    /**
      * @param resource $gzip Open gzip reader
      * @param string $path Absolute batch path
+     * @param bool $privateSnapshot Whether the reader is over the private return snapshot
      * @return ?string Complete JSONL line, or null at the end of the stream
      *
      * @throws FileReadException When a line fails to read or ends without a newline
      */
-    private static function readLine($gzip, string $path): ?string
+    private static function readLine($gzip, string $path, bool $privateSnapshot): ?string
     {
-        // warning-suppressed: false away from EOF becomes FileReadException below
-        $line = @gzgets($gzip);
+        if ($privateSnapshot) {
+            $line = self::readSnapshotGzipLine($gzip, $path);
+        } else {
+            // warning-suppressed: false away from EOF becomes FileReadException below
+            $line = @gzgets($gzip);
+        }
         if ($line === false) {
             if (!gzeof($gzip)) {
                 throw self::readFailure($path, 'cannot read the gzip stream');
@@ -627,6 +958,39 @@ final class ChangeLogBatchFile
         }
         if (!str_ends_with($line, "\n")) {
             throw self::readFailure($path, 'incomplete JSONL line');
+        }
+
+        return $line;
+    }
+
+    /**
+     * PHP emits an errno notice when zlib reports a system read failure.
+     *
+     * @param resource $gzip Open gzip reader over the private return snapshot
+     * @param string $path Archive path for diagnostics
+     * @return string|false Line data or the gzip reader's false result
+     * @throws ChangeLogBatchReturnSnapshotException When PHP reports a system read failure
+     */
+    private static function readSnapshotGzipLine($gzip, string $path): string|false
+    {
+        $diagnostic = null;
+        $previous = get_error_handler();
+        set_error_handler(static function (int $severity, string $message, string $file, int $line) use ($previous, &$diagnostic): bool {
+            if ($severity === E_NOTICE && preg_match(self::GZIP_READ_ERRNO_PATTERN, $message) === 1) {
+                $diagnostic ??= $message;
+                return true;
+            }
+
+            return $previous !== null && $previous($severity, $message, $file, $line) !== false;
+        });
+        try {
+            $line = gzgets($gzip);
+        } finally {
+            restore_error_handler();
+        }
+
+        if ($diagnostic !== null) {
+            throw new ChangeLogBatchReturnSnapshotException("Cannot read the private return snapshot for {$path}: {$diagnostic}");
         }
 
         return $line;
@@ -690,16 +1054,17 @@ final class ChangeLogBatchFile
      * @param string $path Absolute batch path
      * @param array<string, mixed> $item Decoded final line
      * @param array<string, int> $counts Actual row counts
+     * @param bool $privateSnapshot Whether the reader is over the private return snapshot
      *
-     * @throws FileReadException When end counts differ or more data follows them
+     * @throws FileReadException When end counts differ, the final read fails, or more data follows the counts
      */
-    private static function verifyEnd($gzip, string $path, array $item, array $counts): void
+    private static function verifyEnd($gzip, string $path, array $item, array $counts, bool $privateSnapshot): void
     {
         if (count($item) !== 1 || !$item[self::END_KEY] instanceof stdClass) {
             throw self::readFailure($path, 'invalid end counts');
         }
         self::assertCounts($path, $counts, (array)$item[self::END_KEY], 'end counts');
-        if (self::readLine($gzip, $path) !== null) {
+        if (self::readLine($gzip, $path, $privateSnapshot) !== null) {
             throw self::readFailure($path, 'data follows the end counts');
         }
     }

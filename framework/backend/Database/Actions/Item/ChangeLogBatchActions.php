@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\Actions\Item;
 
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Item\ChangeLogBatch;
@@ -54,6 +55,78 @@ class ChangeLogBatchActions extends DbActions
             throw new ValidationException('Only a transferring batch can be marked archived');
         }
         $this->object->setArchived();
+        $this->object->sync();
+    }
+
+    /**
+     * @param string $manifestSha256 Digest of the complete return manifest
+     * @throws ValidationException When the batch is not archived
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function startReturn(string $manifestSha256): void
+    {
+        $this->ensureCanWrite();
+        if ($this->object->state !== ChangeLogBatchState::Archived->value) {
+            throw new ValidationException('Only an archived batch can start its return');
+        }
+        $this->object->setReturning($manifestSha256);
+        $this->object->sync();
+    }
+
+    /**
+     * @throws ValidationException When the batch is not returning
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function markReturned(): void
+    {
+        $this->ensureCanWrite();
+        if ($this->object->state !== ChangeLogBatchState::Returning->value) {
+            throw new ValidationException('Only a returning batch can be marked returned');
+        }
+        $this->object->setReturned();
+        $this->object->sync();
+    }
+
+    /**
+     * @param ChangeLogBatchReturnRefusal $refusal Failed verification or fully undone replay
+     * @throws ValidationException When the batch is neither archived nor returning
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function refuseReturn(ChangeLogBatchReturnRefusal $refusal): void
+    {
+        $this->ensureCanWrite();
+        if (!in_array($this->object->state, [ChangeLogBatchState::Archived->value, ChangeLogBatchState::Returning->value], true)) {
+            throw new ValidationException('Only an archived or returning batch can record a return refusal');
+        }
+        $this->object->setReturnRefusal($refusal);
+        $this->object->sync();
+    }
+
+    /**
+     * @throws ValidationException When the batch is not returned
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function protectFromNight(): void
+    {
+        $this->ensureCanWrite();
+        if ($this->object->state !== ChangeLogBatchState::Returned->value) {
+            throw new ValidationException('Only a returned month can be protected from nightly transfer');
+        }
+        $this->object->setNightProtection(true);
+        $this->object->sync();
+    }
+
+    /**
+     * @throws ValidationException When the batch is not returned
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function sendBack(): void
+    {
+        $this->ensureCanWrite();
+        if ($this->object->state !== ChangeLogBatchState::Returned->value) {
+            throw new ValidationException('Only a returned month can be sent back');
+        }
+        $this->object->setNightProtection(false);
         $this->object->sync();
     }
 }

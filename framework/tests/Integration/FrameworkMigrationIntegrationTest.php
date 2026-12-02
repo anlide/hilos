@@ -390,6 +390,50 @@ final class FrameworkMigrationIntegrationTest extends FrameworkIntegrationTestCa
         $this->assertUnapplied($file);
     }
 
+    public function testArchiveRollbackPreservesAPublishedReturnManifest(): void
+    {
+        $this->configureDatabase(ChangeLogDatabase::CONNECTION_INDEX, $this->journal, create: true);
+        $schema = new FrameworkSchemaCatalog();
+        $unit = $schema->unit('change_log');
+        $catalog = new FrameworkMigrationCatalog($schema);
+        $change = $catalog->part('20261202094421928427_HIL-2392_change_log_batch_return_manifest', $unit->key);
+        foreach (MigrationSqlReader::statements(file_get_contents($unit->upPath)) as $statement) {
+            Database::sql($statement);
+        }
+        $journal = ChangeLogDatabase::identifier($this->journal);
+        Database::sql("INSERT INTO {$journal}.`hilos_change_log_batch` (`month`, `state`, `file_version`, `return_manifest_sha256`) "
+            . "VALUES ('2026-08', 'returning', 1, SHA2('published-manifest', 256))");
+        Database::sql("INSERT INTO {$journal}.`hilos_change_log_batch_return_chunk` "
+            . "(`month`, `file_version`, `chunk_number`, `keys_json`, `rows_sha256`) VALUES ('2026-08', 1, 1, '[]', SHA2('[]', 256))");
+
+        $downgrades = [
+            'A published change log return manifest still exists' => $change->downSql,
+            'hilos_change_log_batch is not empty' => file_get_contents($unit->downPath),
+        ];
+        foreach ($downgrades as $message => $sql) {
+            try {
+                foreach (MigrationSqlReader::statements($sql) as $statement) {
+                    Database::sql($statement);
+                }
+                self::fail('Rollback accepted a published return manifest');
+            } catch (DatabaseException $refusal) {
+                self::assertSame($message, $refusal->getMysqlErrorMessage());
+            }
+            self::assertSame(hash('sha256', 'published-manifest'), Database::sql(
+                "SELECT `return_manifest_sha256` FROM {$journal}.`hilos_change_log_batch`",
+            )->field('return_manifest_sha256'));
+            self::assertSame('[]', Database::sql("SELECT `keys_json` FROM {$journal}.`hilos_change_log_batch_return_chunk`")->field('keys_json'));
+        }
+
+        Database::sql("UPDATE {$journal}.`hilos_change_log_batch` SET `state` = 'archived', `return_manifest_sha256` = NULL");
+        Database::sql("DELETE FROM {$journal}.`hilos_change_log_batch_return_chunk`");
+        foreach (MigrationSqlReader::statements($change->downSql) as $statement) {
+            Database::sql($statement);
+        }
+        self::assertNotContains('hilos_change_log_batch_return_chunk', $this->tables($this->journal));
+        self::assertSame('archived', Database::sql("SELECT `state` FROM {$journal}.`hilos_change_log_batch`")->field('state'));
+    }
+
     /**
      * A reviewed legacy adoption executes only comments and records its own successful index.
      *

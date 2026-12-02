@@ -47,6 +47,7 @@ use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\ModerationRule;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
@@ -71,10 +72,6 @@ use RuntimeException;
 final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCase
 {
     private const array TABLES = ['hilos_user', 'hilos_user_merge', 'hilos_account_deletion', 'hilos_moderation_rule'];
-    private const array JOURNAL_TABLES = [
-        'hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
     private const string ACCEPT = 'rule-admin';
 
     private ?HilosDbContext $previousDb = null;
@@ -446,7 +443,7 @@ final class ModerationRuleAddIntegrationTest extends FrameworkIntegrationTestCas
     private function dropJournalTables(): void
     {
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_TABLES as $table) {
+        foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$database}.`{$table}`");
         }
     }

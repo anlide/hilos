@@ -8,11 +8,14 @@ use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupTableResolver;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Backup\Exception\BackupException;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\NamedDatabaseException;
+use Hilos\Database\Schema\ChangeLogArchiveTablesWithoutEntity;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Database\Schema\TablesWithoutEntityProvider;
 use Hilos\Hilos;
@@ -70,8 +73,11 @@ final class PiiRegistry
     {
         $rows = [];
         $notPersonal = [];
+        $journalMounted = false;
         foreach (self::classifiedEntities() as $entityClass) {
-            $index = $entityClass::getDatabase()->schemaIndex;
+            $binding = $entityClass::getDatabase();
+            $index = $binding->schemaIndex;
+            $journalMounted = $journalMounted || $binding->name === DatabaseNames::CHANGE_LOG;
             $table = $entityClass::_table;
             $row = self::normalizeRow($entityClass, $table, constant("{$entityClass}::" . Entity::META_PII));
             $rows[$index][$table] = $row;
@@ -85,7 +91,7 @@ final class PiiRegistry
             );
         }
 
-        foreach (self::tablesWithoutEntityProviders() as $index => $providers) {
+        foreach (self::tablesWithoutEntityProviders($journalMounted) as $index => $providers) {
             foreach ($providers as $provider) {
                 $declaredNotPersonal = $provider::piiNotPersonal();
                 foreach ($provider::pii() as $table => $declaredRow) {
@@ -213,24 +219,18 @@ final class PiiRegistry
      * Names the providers of tables that live outside the ORM, keyed by connection index.
      *
      * The framework's own on the primary database always, and on every database where
-     * the project names a provider. The project's provider follows the framework's under
-     * the connection index it was declared for.
+     * the project names a provider. The archive provider applies to the mounted journal.
+     * The project's provider follows the framework's providers at its declared index.
      *
+     * @param bool $journalMounted Whether a classified Entity is mounted on the journal schema
      * @return array<int, list<class-string<TablesWithoutEntityProvider>>> Connection index to provider classes
      * @throws AnonymizationConfigException When the catalog names something that is not a provider map
      */
-    private static function tablesWithoutEntityProviders(): array
+    private static function tablesWithoutEntityProviders(bool $journalMounted): array
     {
         $providers = [DatabaseConnectionDefaults::PRIMARY_INDEX => [FrameworkTablesWithoutEntity::class]];
         $catalogClass = Hilos::getBackupCatalogClass();
-        if ($catalogClass === null) {
-            return $providers;
-        }
-
-        $declared = $catalogClass::getCatalog()[BackupConstants::CATALOG_TABLES_WITHOUT_ENTITY] ?? null;
-        if ($declared === null) {
-            return $providers;
-        }
+        $declared = $catalogClass === null ? [] : ($catalogClass::getCatalog()[BackupConstants::CATALOG_TABLES_WITHOUT_ENTITY] ?? []);
         if (!is_array($declared)) {
             throw new AnonymizationConfigException(
                 'Backup catalog key [' . BackupConstants::CATALOG_TABLES_WITHOUT_ENTITY . '] must map a connection index to a '
@@ -245,7 +245,13 @@ final class PiiRegistry
                 );
             }
             $providers[$index] ??= [FrameworkTablesWithoutEntity::class];
+            if ($journalMounted && $index === ChangeLogDatabase::CONNECTION_INDEX) {
+                $providers[$index][] = ChangeLogArchiveTablesWithoutEntity::class;
+            }
             $providers[$index][] = $class;
+        }
+        if ($journalMounted) {
+            $providers[ChangeLogDatabase::CONNECTION_INDEX] ??= [ChangeLogArchiveTablesWithoutEntity::class];
         }
 
         return $providers;

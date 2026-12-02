@@ -14,6 +14,7 @@ use Hilos\Database\Migration\FrameworkMigrationOrigin;
 use Hilos\Database\Migration\FrameworkMigrationPart;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Migration\FrameworkSchemaUnit;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -92,7 +93,18 @@ final class FrameworkMigrationSourcesTest extends TestCase
                 $catalog->selectedParts(MigrationSourceCoreHilos::class),
             ),
         );
-        $this->assertSame(1, $schema->unit('change_log')->connection);
+        $journal = $schema->unit('change_log');
+        $this->assertSame(1, $journal->connection);
+        $journalParts = $catalog->partsForUnits([$journal->key]);
+        $this->assertSame([
+            '20261110164648748072_HIL-1929_journal_moments/change_log',
+            '20261129233819038309_HIL-2390_change_log_batches/change_log',
+            '20261201063247873277_HIL-2391_change_log_batch_files/change_log',
+            '20261202094421928427_HIL-2392_change_log_batch_return_manifest/change_log',
+        ], array_map(static fn (FrameworkMigrationPart $part): string => $part->key(), $journalParts));
+        $manifest = $journalParts[array_key_last($journalParts)];
+        $this->assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($journal->upPath)), $manifest->afterStubUpSha256);
+        $this->assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($journal->downPath)), $manifest->afterStubDownSha256);
         $this->assertNull($schema->unit('migration')->upPath);
         $this->assertSame([], $schema->unit('status_silence_period')->dependencies);
         $silence = $catalog->partsForUnits(['status_silence_period']);

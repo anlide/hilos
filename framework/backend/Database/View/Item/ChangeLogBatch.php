@@ -21,6 +21,8 @@ use Hilos\HilosException;
  * @property-read int $fileVersion
  * @property-read ?string $fileSha256
  * @property-read list<int> $openReceipts
+ * @property-read ?string $returnRefusal
+ * @property-read ?string $returnManifestSha256
  * @property-read ChangeLogBatchActions $actions Batch writes
  */
 class ChangeLogBatch extends DbItem
@@ -42,6 +44,8 @@ class ChangeLogBatch extends DbItem
             ObjectChangeLogBatch::fileVersion => $this->_object->fileVersion,
             ObjectChangeLogBatch::fileSha256 => $this->_object->fileSha256,
             ObjectChangeLogBatch::openReceipts => $this->_object->openReceipts,
+            ObjectChangeLogBatch::returnRefusal => $this->_object->returnRefusal,
+            ObjectChangeLogBatch::returnManifestSha256 => $this->_object->returnManifestSha256,
             default => parent::__get($name),
         };
     }

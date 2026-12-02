@@ -33,6 +33,7 @@ final class FsPath
 {
     private const int FILE_TYPE_MASK = 0170000;
     private const int REGULAR_FILE_TYPE = 0100000;
+    private const int PRIVATE_TEMP_FILE_MODE = 0600;
 
     /**
      * @param string $path Absolute file path
@@ -440,6 +441,41 @@ final class FsPath
         }
 
         return $path;
+    }
+
+    /**
+     * Open raw and gzip handles on the same empty file, then remove its name before it receives any bytes.
+     * The gzip reader starts at offset zero when first read, independently of the raw writer's offset.
+     * The filesystem reclaims the data when both handles close, including on process death.
+     *
+     * @param string $prefix Basename prefix for the empty file
+     * @return array{resource, resource} Raw read-write handle and gzip read handle, both owned by the caller
+     *
+     * @throws FilePermissionException If the empty file cannot be restricted to the process user
+     * @throws FileWriteException If either handle cannot be opened or the file cannot be unlinked
+     */
+    public static function openUnlinkedGzipSnapshot(string $prefix): array
+    {
+        $path = self::createTempFile($prefix, self::PRIVATE_TEMP_FILE_MODE);
+        try {
+            // warning-suppressed: false becomes FileWriteException below
+            $raw = @fopen($path, 'r+be');
+            if ($raw === false) {
+                throw new FileWriteException("Cannot open temporary snapshot: {$path}");
+            }
+            // warning-suppressed: false becomes FileWriteException below
+            $gzip = @gzopen($path, 'rb');
+            if ($gzip === false) {
+                throw new FileWriteException("Cannot open temporary gzip reader: {$path}");
+            }
+        } finally {
+            // warning-suppressed: the snapshot cannot receive data unless unlink succeeds
+            if (!@unlink($path)) {
+                throw new FileWriteException("Cannot unlink empty temporary snapshot: {$path}");
+            }
+        }
+
+        return [$raw, $gzip];
     }
 
     /**

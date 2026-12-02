@@ -6,6 +6,7 @@ namespace Hilos\Database\Schema;
 
 use FilesystemIterator;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseConnectionDefaults;
@@ -328,8 +329,8 @@ final class EntitySchemaAudit
      * Audit the live schema on `$index` the other way round: every base table must
      * be claimed, either by an audited Entity or by a declaration that it has none.
      *
-     * The framework's own unmapped tables ({@see FrameworkTablesWithoutEntity}) are
-     * subtracted for the caller; a project names its own through
+     * The framework's own unmapped tables are subtracted for the caller, including
+     * the archive tables when auditing the journal schema. A project names its own through
      * `$allowedTablesWithoutEntity` and by that admits it looked at them.
      *
      * @param list<class-string<Entity>> $entityClasses Entities whose _table counts as claimed
@@ -345,11 +346,16 @@ final class EntitySchemaAudit
         ?int $index = null,
     ): array {
         $index ??= Database::getCurrentIndex();
-        $identity = (new DatabaseBinding(DatabaseNames::PRIMARY, $index, $index))->getIdentity();
-        $claimed = array_fill_keys(
-            [...FrameworkTablesWithoutEntity::tables(), ...$allowedTablesWithoutEntity],
-            true,
-        );
+        $binding = new DatabaseBinding(DatabaseNames::PRIMARY, $index, $index);
+        $identity = $binding->getIdentity();
+        $frameworkTables = FrameworkTablesWithoutEntity::tables();
+        if (
+            in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getConfiguredIndices(), true)
+            && ChangeLogDatabase::isJournalConnection($index, $binding->getDatabaseName())
+        ) {
+            $frameworkTables = [...$frameworkTables, ...ChangeLogArchiveTablesWithoutEntity::tables()];
+        }
+        $claimed = array_fill_keys([...$frameworkTables, ...$allowedTablesWithoutEntity], true);
         foreach ($entityClasses as $entityClass) {
             if ($entityClass::getDatabase()->getIdentity() === $identity) {
                 $claimed[constant("{$entityClass}::" . Entity::META_TABLE)] = true;

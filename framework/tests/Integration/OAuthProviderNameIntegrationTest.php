@@ -51,6 +51,7 @@ use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Database;
 use Hilos\Database\Identity\IdentityType;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\View\Collection\Identities;
 use Hilos\Hilos;
@@ -431,8 +432,7 @@ final class OAuthProviderNameIntegrationTest extends ProfileIntegrationTestCase
         Database::configure(1, $primary->host, $primary->user, $primary->password,
             ChangeLogDatabase::configuredName(), $primary->port, $primary->charset);
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        $tables = ['hilos_change_log_batch', 'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-            'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table'];
+        $tables = array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES);
         foreach ($tables as $table) {
             Database::sqlRun("DROP TABLE IF EXISTS {$journal}.`{$table}`");
         }

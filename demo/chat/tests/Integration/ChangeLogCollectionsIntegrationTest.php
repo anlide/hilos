@@ -66,6 +66,7 @@ use Hilos\Database\Object\Collection\ChangeLogTables as ObjectChangeLogTables;
 use Hilos\Database\Object\Collection\Users as ObjectUsers;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\PhpType;
+use Hilos\Database\Schema\ChangeLogArchiveTablesWithoutEntity;
 use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournaledTables;
@@ -592,11 +593,17 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
                 index: ChangeLogDatabase::CONNECTION_INDEX,
             )->field('bytes');
             $this->assertGreaterThan(0, $batch);
+            $returnChunk = (int)Database::sql(
+                'SELECT DATA_LENGTH + INDEX_LENGTH AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+                [ChangeLogDatabase::configuredName(), ChangeLogArchiveTablesWithoutEntity::RETURN_CHUNK_TABLE],
+                index: ChangeLogDatabase::CONNECTION_INDEX,
+            )->field('bytes');
+            $this->assertGreaterThan(0, $returnChunk);
             $all = (int)Database::sql(
                 'SELECT SUM(DATA_LENGTH + INDEX_LENGTH) AS bytes FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?',
                 [ChangeLogDatabase::configuredName()], index: ChangeLogDatabase::CONNECTION_INDEX,
             )->field('bytes');
-            $this->assertSame($expected + $other + $batch, $all);
+            $this->assertSame($expected + $other + $batch + $returnChunk, $all);
             $this->assertSame($index, Database::getCurrentIndex());
         }
     }

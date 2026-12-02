@@ -40,7 +40,7 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
     private const string KEY_PREFIX = 'journal.activation.hil1453.';
 
     private const array JOURNAL_SCHEMA_TABLES = [
-        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_change', 'hilos_change_log_field',
+        'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_batch_return_chunk', 'hilos_change_log_change', 'hilos_change_log_field',
         'hilos_change_log_receipt', 'hilos_change_log_table', 'hilos_change_log_value',
     ];
 

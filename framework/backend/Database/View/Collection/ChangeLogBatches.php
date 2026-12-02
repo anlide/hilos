@@ -53,4 +53,13 @@ class ChangeLogBatches extends DbCollection
     {
         return $this->getObjectCollection()?->interruptedMonths() ?? [];
     }
+
+    /**
+     * @return list<string> Months with an interrupted return
+     * @throws DatabaseException When the archive states cannot be read from the database
+     */
+    public function interruptedReturnMonths(): array
+    {
+        return $this->getObjectCollection()?->interruptedReturnMonths() ?? [];
+    }
 }
