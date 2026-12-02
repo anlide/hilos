@@ -12,6 +12,7 @@ use Hilos\Tests\CodeStyle\Rule\CronNamespaceRule;
 use Hilos\Tests\CodeStyle\Rule\ErrorSuppressionRule;
 use Hilos\Tests\CodeStyle\Rule\FsSeamRule;
 use Hilos\Tests\CodeStyle\Rule\MagicRepeatRule;
+use Hilos\Tests\CodeStyle\Rule\Page404FactoryRule;
 use Hilos\Tests\CodeStyle\Rule\RandomSourceRule;
 use Hilos\Tests\CodeStyle\Rule\TruthSourceClaimRule;
 use Hilos\Tests\CodeStyle\Rule\WiringRefusalSwallowedRule;
@@ -49,9 +50,8 @@ enum RootKind
      * Production code that runs as a PHP process of its own, outside every Hilos
      * manager: it loads no framework class and installs no warning handler, so the
      * false result of a failing path primitive reaches the code that checks it, and
-     * `Hilos\Fs` is not there to call. Judged by every rule, as production is; the
-     * one thing withheld is the third sign of FS-SEAM, which the rule itself withholds
-     * when handed this kind.
+     * `Hilos\Fs` is not there to call. FS-SEAM withholds its third sign for this kind.
+     * A standalone script also has no page subscriptions to serve.
      */
     case Standalone;
 
@@ -64,6 +64,7 @@ enum RootKind
      */
     private const array PRODUCTION_ONLY_RULES = [
         AgentSignalPayloadRule::ID,
+        Page404FactoryRule::ID,
         CollectionObjectListRule::ID,
         CollectionSqlReadRule::ID,
         CollectionItemNarrowingRule::ID,
@@ -83,7 +84,8 @@ enum RootKind
     public function allows(string $ruleId): bool
     {
         return match ($this) {
-            self::Production, self::Standalone => true,
+            self::Production => true,
+            self::Standalone => $ruleId !== Page404FactoryRule::ID,
             self::Suite => !in_array($ruleId, self::PRODUCTION_ONLY_RULES, true),
         };
     }

@@ -195,6 +195,33 @@ intermediate link without an address remains text: do not substitute another
 address or discard the link. The shared Vue head draws the breadcrumb this way,
 and so do React's and Angular's.
 
+### Page Refusal Breadcrumbs
+
+A page subscription refused with HTTP 404 uses the shared
+`PageSubscriptionErrorSignalData::forStatus()` factory. When the refusal is
+eligible for a trail, the factory reads `PageCatalogResolver::refusalBreadcrumb()`
+from the in-memory page catalog; the refusal path does not query the database.
+The trail follows catalog ancestors from the root and stops before the first
+entity boundary. Addressable ancestors are links; an intermediate ancestor
+without an address remains text under the rule above. The refused page is the
+last item and is text, never a link to itself. Do not add an instance name.
+
+An administrator `not_served` refusal does not open a catalog branch or carry a
+trail. If the remaining entries resolve to no link, omit the whole breadcrumb.
+
+`PAGE-404-FACTORY` checks how production PHP constructs and sends page refusals
+at every HTTP status. The [automated checks](../code-style/automated-checks.md)
+list the accepted sender forms.
+
+### Manual Breadcrumbs
+
+A page that draws its own breadcrumb markup still needs its own registered page
+key in the catalog, including when a child component draws the trail or when
+every crumb links to another page. Those destinations do not replace the
+identity of the page whose view a 404 replaces.
+
+Checked automatically: `PAGE-404-BREADCRUMB-CATALOG`.
+
 ## Tabs
 
 Build the row in catalog order: the owner first as Overview, then its child
@@ -409,11 +436,13 @@ error. The boundary is opt-in: a page passes `preserveModalDraftsOnDelete` to
 `HilosAdminPage` (default off) and hands the shell its dialogs apart from its
 body (Vue `#modals`, React `modals`, Angular `#pageModals` beside `#pageBody`).
 The current error then replaces the head, breadcrumb, row, cards and body with
-one `ErrorPage`, and only the dialogs stay on the same mount; the routed outlet
-keeps the same page instance instead of drawing its own error. Both country tabs
-opt in with their edit window, the country window and the name window. Their
-delete dialogs stay in the body and go with it. Without the opt-in the outlet
-replaces the whole page, as before.
+one `ErrorPage`. Its 404 breadcrumb comes from the refused page's catalog trail,
+per [Page Refusal Breadcrumbs](#page-refusal-breadcrumbs), rather than the
+previous head. Only the dialogs stay on the same mount; the routed outlet keeps
+the same page instance instead of drawing its own error. Both country tabs opt
+in with their edit window, the country window and the name window. Their delete
+dialogs stay in the body and go with it. Without the opt-in the outlet replaces
+the whole page, as before.
 
 The server's one line is the existing `error.transitionMessage`, drawn by
 `ErrorPage` as plain text under the description whenever the current error

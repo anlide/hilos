@@ -18,6 +18,7 @@ use Hilos\Tests\CodeStyle\Rule\FsSeamRule;
 use Hilos\Tests\CodeStyle\Rule\LineLengthRule;
 use Hilos\Tests\CodeStyle\Rule\MagicRepeatRule;
 use Hilos\Tests\CodeStyle\Rule\MemberIndentRule;
+use Hilos\Tests\CodeStyle\Rule\Page404FactoryRule;
 use Hilos\Tests\CodeStyle\Rule\PayloadSentinelRule;
 use Hilos\Tests\CodeStyle\Rule\PhpDocFqnRule;
 use Hilos\Tests\CodeStyle\Rule\RandomSourceRule;
@@ -33,7 +34,7 @@ use PHPUnit\Framework\TestCase;
  * directory is called. `scripts/` is the case that says so — it holds code that runs
  * under a name no suffix rule would have recognized, and until it was declared it was
  * scanned by nobody at all. It is declared standalone: judged by every rule as
- * production is, with the one sign that presumes a Hilos process withheld.
+ * production is, except for checks that require a Hilos process or a page subscription.
  *
  * The declaration is what this test pins; the behavior behind it is pinned by the
  * baseline, where `scripts/` now owes MAGIC-REPEAT records that only a production
@@ -89,6 +90,14 @@ final class ScannedRootsTest extends TestCase
         $this->assertSame(RootKind::Standalone, $roots['scripts'] ?? null);
     }
 
+    /** Standalone tooling and suite fixtures can build sample frames. */
+    public function testOnlyFrameworkAndDemoProductionCodeIsCheckedForPageRefusals(): void
+    {
+        $this->assertTrue(RootKind::Production->allows(Page404FactoryRule::ID));
+        $this->assertFalse(RootKind::Suite->allows(Page404FactoryRule::ID));
+        $this->assertFalse(RootKind::Standalone->allows(Page404FactoryRule::ID));
+    }
+
     public function testTheFrameworkSuiteIsDeclaredSuite(): void
     {
         $roots = ScannedRoots::all($this->repositoryRoot());
@@ -126,7 +135,7 @@ final class ScannedRootsTest extends TestCase
         }
     }
 
-    public function testStandaloneIsJudgedByEveryRuleAsProductionIs(): void
+    public function testStandaloneRunsTheRulesItSharesWithProduction(): void
     {
         foreach ([...self::PRODUCTION_ONLY_RULE_IDS, ...self::EVERY_ROOT_RULE_IDS] as $ruleId) {
             $this->assertTrue(RootKind::Standalone->allows($ruleId), $ruleId . ' judges standalone code');

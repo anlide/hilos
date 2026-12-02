@@ -68,6 +68,10 @@ import {
   NUMBER_FORMAT_RULE_ID,
 } from './numberFormat.js'
 import {
+  checkRepository as checkPage404BreadcrumbCatalog,
+  PAGE_404_BREADCRUMB_CATALOG_RULE_ID,
+} from './page404BreadcrumbCatalog.js'
+import {
   checkRepository as checkShellParity,
   SHELL_PARITY_RULE_ID,
 } from './shellParity.js'
@@ -130,6 +134,10 @@ const RULES: { id: string; check: (root: string) => string[] }[] = [
   { id: MODAL_FOCUS_RULE_ID, check: checkModalFocus },
   { id: MOMENT_FORMAT_RULE_ID, check: checkMomentFormat },
   { id: NUMBER_FORMAT_RULE_ID, check: checkNumberFormat },
+  {
+    id: PAGE_404_BREADCRUMB_CATALOG_RULE_ID,
+    check: checkPage404BreadcrumbCatalog,
+  },
   { id: SHELL_PARITY_RULE_ID, check: checkShellParity },
   { id: UNBUILT_PAGE_RULE_ID, check: checkUnbuiltPages },
   { id: SPELLING_RULE_ID, check: checkSpelling },

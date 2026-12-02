@@ -28,6 +28,7 @@ use Hilos\Tests\CodeStyle\Rule\MalformedInputMarkerRule;
 use Hilos\Tests\CodeStyle\Rule\MemberIndentRule;
 use Hilos\Tests\CodeStyle\Rule\NestableTransactionRule;
 use Hilos\Tests\CodeStyle\Rule\ObjectStoreMutationRule;
+use Hilos\Tests\CodeStyle\Rule\Page404FactoryRule;
 use Hilos\Tests\CodeStyle\Rule\PageReachRule;
 use Hilos\Tests\CodeStyle\Rule\PayloadSentinelRule;
 use Hilos\Tests\CodeStyle\Rule\PhpDocFqnRule;
@@ -334,6 +335,7 @@ final class CodeStyleGuardTest extends TestCase
     {
         return [
             new AgentSignalPayloadRule(),
+            new Page404FactoryRule(),
             new CodeFqnRule($this->repositoryRoot() . '/' . $root),
             new PhpDocFqnRule($this->repositoryRoot() . '/' . $root),
             new CollectionObjectListRule($root),

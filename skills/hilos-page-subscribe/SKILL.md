@@ -14,6 +14,8 @@ signals back to their source.
 
 - Before declaring backend catalog identity or including it in a head redraw's
   page reply: `docs/agents/architecture/page-head.md`
+- The catalog trail carried by an eligible subscription 404 and the admin
+  `not_served` exception: `docs/agents/architecture/page-head.md#page-refusal-breadcrumbs`
 - Page registration and subscription routing:
   `docs/agents/app-topology.md`
 - A page served by the agent of ONE entity — how the instance is named, when the

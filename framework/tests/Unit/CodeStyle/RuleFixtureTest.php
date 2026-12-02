@@ -24,6 +24,7 @@ use Hilos\Tests\CodeStyle\Rule\MalformedInputMarkerRule;
 use Hilos\Tests\CodeStyle\Rule\MemberIndentRule;
 use Hilos\Tests\CodeStyle\Rule\NestableTransactionRule;
 use Hilos\Tests\CodeStyle\Rule\ObjectStoreMutationRule;
+use Hilos\Tests\CodeStyle\Rule\Page404FactoryRule;
 use Hilos\Tests\CodeStyle\Rule\PayloadSentinelRule;
 use Hilos\Tests\CodeStyle\Rule\PhpDocFqnRule;
 use Hilos\Tests\CodeStyle\Rule\ProcessForkRule;
@@ -526,6 +527,16 @@ final class RuleFixtureTest extends TestCase
                     . 'the class body it sits in asks for 12 (see docs/code-style.md)',
                 'MEMBER-INDENT Bad/MemberIndentSamples.php:79 — member line is indented 16 spaces; '
                     . 'the class body it sits in asks for 12 (see docs/code-style.md)',
+                'PAGE-404-FACTORY Bad/Page404FactorySamples.php:15 — Build the page refusal with '
+                    . 'PageSubscriptionErrorSignalData::forStatus() (see docs/agents/architecture/page-head.md)',
+                'PAGE-404-FACTORY Bad/Page404FactorySamples.php:20 — Send the page refusal with PageSubscriptionErrorSignalData::forStatus() '
+                    . 'directly or via a local assigned once (see docs/agents/architecture/page-head.md)',
+                'PAGE-404-FACTORY Bad/Page404FactorySamples.php:24 — Send the page refusal with PageSubscriptionErrorSignalData::forStatus() '
+                    . 'directly or via a local assigned once (see docs/agents/architecture/page-head.md)',
+                'PAGE-404-FACTORY Bad/Page404FactorySamples.php:26 — Send the page refusal with PageSubscriptionErrorSignalData::forStatus() '
+                    . 'directly or via a local assigned once (see docs/agents/architecture/page-head.md)',
+                'PAGE-404-FACTORY Bad/Page404FactorySamples.php:29 — Send the page refusal with PageSubscriptionErrorSignalData::forStatus() '
+                    . 'directly or via a local assigned once (see docs/agents/architecture/page-head.md)',
                 'PAYLOAD-SENTINEL Bad/PayloadMarkerWithoutReason.php:28 — the `// external-boundary:` '
                     . 'marker above the fallback names no reason '
                     . '(see docs/agents/code-style/method-contracts.md)',
@@ -1493,6 +1504,7 @@ final class RuleFixtureTest extends TestCase
     {
         return [
             new AgentSignalPayloadRule(),
+            new Page404FactoryRule(),
             new CodeFqnRule($this->fixtureRoot()),
             new PhpDocFqnRule($this->fixtureRoot()),
             new CollectionObjectListRule('framework/backend'),

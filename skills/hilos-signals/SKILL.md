@@ -30,6 +30,8 @@ Use this skill for every change that affects signal shape, route, subscription, 
 - Writing, carrying or reading the words of a server refusal:
   `docs/agents/frontend/wire-protocol.md`
   (section "A failure reason is a domain sentence, never an engine message")
+- The catalog trail carried by an eligible page subscription 404:
+  `docs/agents/architecture/page-head.md#page-refusal-breadcrumbs`
 - Adding or reading an absolute moment in a payload:
   `docs/agents/frontend/wire-protocol.md` (section "Moments on the wire")
   and `docs/agents/architecture/time-zones.md`

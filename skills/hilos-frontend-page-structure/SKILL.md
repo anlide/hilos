@@ -13,6 +13,8 @@ frontend page, or when you place a frontend TypeScript type. Start with
 
 - Before building or redrawing a page head or its entity block content:
   `docs/agents/architecture/page-head.md`
+- The catalog identity required when a page draws its own breadcrumb markup:
+  `docs/agents/architecture/page-head.md#manual-breadcrumbs`
 - Page module structure (canonical rule): `docs/agents/frontend/page-module-structure.md`
 - The render-state rule — a page shows a placeholder until its subscription
   answers, never page content early: `docs/agents/frontend/core-and-connection.md`

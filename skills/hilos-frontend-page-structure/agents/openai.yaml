@@ -1,4 +1,4 @@
 interface:
   display_name: "Hilos Frontend Page Module Structure"
   short_description: "Per-page folders, view/Page/Actions files, and type placement"
-  default_prompt: "Use $hilos-frontend-page-structure when organizing page files or types, adding first-render data, or building or redrawing a page head and its entity block content; read the page-head canon before the redraw."
+  default_prompt: "Use $hilos-frontend-page-structure when organizing page files or types, adding first-render data, or building or redrawing a page head and its entity block content; read the page-head canon before the redraw or when adding manual breadcrumb markup."
