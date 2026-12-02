@@ -19,6 +19,7 @@ use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Testing\IntegrationTest;
 
@@ -26,7 +27,7 @@ use Hilos\Testing\IntegrationTest;
 #[IntegrationTest]
 final class CheckoutPageTest extends CartPageEnvironment
 {
-    /** An account gets the same cart summary on both pages, with the checkout response carrying only cart data. */
+    /** An account gets the same cart summary on both pages, with checkout carrying cart data and page catalog identity. */
     public function testFirstAnswerMatchesTheAccountCart(): void
     {
         $userId = self::person();
@@ -53,7 +54,14 @@ final class CheckoutPageTest extends CartPageEnvironment
         self::assertSame(CheckoutPage::PAGE, $reply->pageKey);
         self::assertNull($reply->pageSubscriptionProof);
         $wire = PageResponseSignalData::fromArray($reply->toArray())->payload->data;
-        self::assertSame([CheckoutPage::DATA_CART => $cart], $wire);
+        self::assertSame([
+            CheckoutPage::DATA_CART,
+            PageCatalogConstants::WIRE_PAGE_LABEL,
+            PageCatalogConstants::WIRE_PAGE_LEAD,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB,
+            PageCatalogConstants::WIRE_PAGE_CHILDREN,
+        ], array_keys($wire));
+        self::assertSame($cart, $wire[CheckoutPage::DATA_CART]);
         self::assertSame($userId, $cart['userId']);
         self::assertNull($cart['guestCartKey']);
         self::assertSame([$firstLine, $secondLine], array_column($cart['lines'], 'lineId'));
@@ -100,7 +108,13 @@ final class CheckoutPageTest extends CartPageEnvironment
         self::assertSame(CheckoutPage::PAGE, $reply->pageKey);
         self::assertNull($reply->pageSubscriptionProof);
         $wire = PageResponseSignalData::fromArray($reply->toArray())->payload->data;
-        self::assertSame([CheckoutPage::DATA_CART], array_keys($wire));
+        self::assertSame([
+            CheckoutPage::DATA_CART,
+            PageCatalogConstants::WIRE_PAGE_LABEL,
+            PageCatalogConstants::WIRE_PAGE_LEAD,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB,
+            PageCatalogConstants::WIRE_PAGE_CHILDREN,
+        ], array_keys($wire));
         $cart = $wire[CheckoutPage::DATA_CART];
         self::assertSame($userId, $cart['userId']);
         self::assertNull($cart['guestCartKey']);

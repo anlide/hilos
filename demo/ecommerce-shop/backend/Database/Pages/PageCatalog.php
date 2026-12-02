@@ -11,12 +11,13 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 
 /**
- * PageCatalog - the shop's own admin pages, its dashboard group, and adopted framework heads.
+ * PageCatalog - the shop's storefront and admin pages, its dashboard group, and adopted framework heads.
  *
  * Besides the framework owners whose shared head the demo adopts, the catalog carries the
- * screens the framework does not know about — the shop's administration: the warehouses, the
- * categories and the products. They hang off the dashboard, so they reach the panel as cards of their own group,
- * and one product's page hangs off the products as an entity of its own.
+ * screens the framework does not know about: the shop's administration (warehouses, categories,
+ * products, and vouchers, hanging off the dashboard as cards of their own group, with one
+ * product's page hanging off products as an entity of its own) and the public storefront tree
+ * rooted at Home (category, product, cart, and checkout under cart).
  *
  * The captions live here rather than on the frontend for the reason the whole catalog does: a
  * heading is text in the visitor's language, and only the backend knows the language.
@@ -29,7 +30,7 @@ final class PageCatalog implements PageCatalogProviderInterface
      * @return array<string, array{
      *     label: string, lead: string, parent?: string,
      *     breadcrumb?: string, entity?: bool, pageHead?: bool
-     * }> The shop's admin pages and the framework entries whose head the demo adopts
+     * }> The shop's storefront and admin pages, plus the framework entries whose head the demo adopts
      */
     public static function pages(): array
     {
@@ -103,6 +104,30 @@ final class PageCatalog implements PageCatalogProviderInterface
                 PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_DASHBOARD,
                 PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Vouchers',
                 PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD => true,
+            ],
+            PageConstants::MAIN => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Home',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Storefront home page with featured products and categories.',
+            ],
+            PageConstants::CATEGORY => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Category',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Products in one storefront category.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageConstants::MAIN,
+            ],
+            PageConstants::PRODUCT => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Product',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'One product on the storefront with its price, picture, and stock.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageConstants::MAIN,
+            ],
+            PageConstants::CART => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Cart',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Items the visitor has gathered before checkout.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageConstants::MAIN,
+            ],
+            PageConstants::CHECKOUT => [
+                PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Checkout',
+                PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Order confirmation and payment for the current cart.',
+                PageCatalogConstants::CATALOG_ENTRY_PARENT => PageConstants::CART,
             ],
         ];
     }

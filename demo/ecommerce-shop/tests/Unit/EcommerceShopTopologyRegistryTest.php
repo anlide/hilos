@@ -230,6 +230,7 @@ use Hilos\Core\CLI\Commands\CommandExecutionSite;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Database\Pages\PageCatalogConstants;
+use Hilos\Database\Pages\PageCatalogResolver;
 use Demo\EcommerceShop\Runtime\View\Collection\ProductViewerCounts;
 use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Demo\EcommerceShop\Tables\Category\CategoriesTable;
@@ -1907,6 +1908,38 @@ final class EcommerceShopTopologyRegistryTest extends TestCase
                 ],
             ],
         ], PageCatalog::dashboardSections());
+    }
+
+    /** The public storefront branch hangs off Home outside the admin tree and carries five pages. */
+    public function testThePublicStorefrontCatalogBranchHangsOffHomeOutsideTheDashboard(): void
+    {
+        $pages = PageCatalog::pages();
+        $expected = [
+            PageConstants::MAIN => ['Home', null],
+            PageConstants::CATEGORY => ['Category', PageConstants::MAIN],
+            PageConstants::PRODUCT => ['Product', PageConstants::MAIN],
+            PageConstants::CART => ['Cart', PageConstants::MAIN],
+            PageConstants::CHECKOUT => ['Checkout', PageConstants::CART],
+        ];
+
+        $dashboardItems = array_merge(...array_column(PageCatalog::dashboardSections(), PageCatalogConstants::SECTION_ITEMS));
+        foreach ($expected as $page => [$label, $parent]) {
+            self::assertArrayHasKey($page, $pages);
+            $entry = $pages[$page];
+            self::assertSame($label, $entry[PageCatalogConstants::CATALOG_ENTRY_LABEL]);
+            self::assertIsString($entry[PageCatalogConstants::CATALOG_ENTRY_LEAD]);
+            self::assertNotSame('', $entry[PageCatalogConstants::CATALOG_ENTRY_LEAD]);
+            if ($parent === null) {
+                self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_PARENT, $entry);
+            } else {
+                self::assertSame($parent, $entry[PageCatalogConstants::CATALOG_ENTRY_PARENT]);
+            }
+            self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_ENTITY, $entry);
+            self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_PAGE_HEAD, $entry);
+            self::assertArrayNotHasKey(PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB, $entry);
+            self::assertNull(PageCatalogResolver::rowOwnerOf($page, PageCatalog::class));
+            self::assertNotContains($page, $dashboardItems);
+        }
     }
 
     /** The categories table is registered under its key, for the page that binds it. */

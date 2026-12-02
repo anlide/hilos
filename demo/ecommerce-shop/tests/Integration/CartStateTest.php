@@ -87,6 +87,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\Exception\SqlRuntime\LockWaitTimeoutException;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -2634,7 +2635,13 @@ final class CartStateTest extends IntegrationTestCase
                 self::assertInstanceOf(PageResponseSignalData::class, $frame->data);
                 self::assertSame(CartPage::PAGE, $frame->data->pageKey);
                 $response = PageResponseSignalData::fromArray($frame->data->toArray());
-                self::assertSame([CartPage::DATA_CART], array_keys($response->payload->data));
+                self::assertSame([
+                    CartPage::DATA_CART,
+                    PageCatalogConstants::WIRE_PAGE_LABEL,
+                    PageCatalogConstants::WIRE_PAGE_LEAD,
+                    PageCatalogConstants::WIRE_PAGE_BREADCRUMB,
+                    PageCatalogConstants::WIRE_PAGE_CHILDREN,
+                ], array_keys($response->payload->data));
                 $pages[$frame->targetAcceptKey] = $response;
             }
         }

@@ -44,6 +44,7 @@ use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -459,7 +460,13 @@ abstract class CartPageEnvironment extends StockLibraryEnvironment
         self::assertInstanceOf(PageResponseSignalData::class, $reply);
         self::assertSame($page, $reply->pageKey);
         $wire = PageResponseSignalData::fromArray($reply->toArray())->payload->data;
-        self::assertSame([CartPage::DATA_CART], array_keys($wire));
+        self::assertSame([
+            CartPage::DATA_CART,
+            PageCatalogConstants::WIRE_PAGE_LABEL,
+            PageCatalogConstants::WIRE_PAGE_LEAD,
+            PageCatalogConstants::WIRE_PAGE_BREADCRUMB,
+            PageCatalogConstants::WIRE_PAGE_CHILDREN,
+        ], array_keys($wire));
 
         return $wire[CartPage::DATA_CART];
     }

@@ -6,6 +6,7 @@ import {
   PAGE_READY,
   PAGE_REFUSED,
   cleanupFixtures,
+  expectBreadcrumbLabels,
   expectDocumentUnchanged,
   expectPageReady,
   gotoPage,
@@ -114,6 +115,20 @@ test('a guest browses shop categories and sees a refusal for an unknown category
     await gotoPage(expect, page, '/category/unknown-category', PAGE_REFUSED)
     const error = page.getByTestId('page-error')
     await expect(error).toHaveAttribute('data-error-code', '404')
+    const trail = error.getByRole('navigation', { name: 'breadcrumb' })
+    await expectBreadcrumbLabels(expect, trail.locator('li'), [
+      'Home',
+      'Category',
+    ])
+    await expect(
+      trail.getByRole('link', { name: 'Home', exact: true }),
+    ).toHaveAttribute('href', '/')
+    await expectBreadcrumbLabels(
+      expect,
+      trail.locator('[aria-current="page"]'),
+      ['Category'],
+    )
+    await expect(trail.locator('[aria-current="page"] a')).toHaveCount(0)
     await expect(
       error.getByText('Page Not Found', { exact: true }),
     ).toBeVisible()
@@ -140,8 +155,28 @@ test('a guest browses shop categories and sees a refusal for an unknown category
     )
     const error = page.getByTestId('page-error')
     await expect(error).toHaveAttribute('data-error-code', '404')
+    const trail = error.getByRole('navigation', { name: 'breadcrumb' })
+    await expectBreadcrumbLabels(expect, trail.locator('li'), [
+      'Home',
+      'Product',
+    ])
+    await expect(
+      trail.getByRole('link', { name: 'Home', exact: true }),
+    ).toHaveAttribute('href', '/')
+    await expectBreadcrumbLabels(
+      expect,
+      trail.locator('[aria-current="page"]'),
+      ['Product'],
+    )
+    await expect(trail.locator('[aria-current="page"] a')).toHaveCount(0)
     await expect(error.getByText(title, { exact: true })).toBeVisible()
     await expect(error.getByText(message, { exact: true })).toBeVisible()
+
+    await trail.getByTestId('hilos-breadcrumb-main').click()
+    await expect(page).toHaveURL('/')
+    await expectPageReady(expect, page)
+    await expect(page.getByTestId('page-error')).toHaveCount(0)
+    await expect(bouquets).toBeVisible()
   })
 })
 
