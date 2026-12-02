@@ -18,6 +18,8 @@ final readonly class MigrationOperation
      * @param ?TableName $trigger Physical trigger name, separate from its table owner
      * @param bool $ifExists Whether a trigger drop admits an absent trigger
      * @param list<FunctionCall> $calls Scalar calls within admitted data expressions
+     * @param bool $requiresArchiveLevel Whether the operation requires a proven position in the archive's UP history
+     * @param ?string $refusalReason Why an opaque operation could not be read
      */
     public function __construct(
         public MigrationOperationKind $kind,
@@ -31,6 +33,8 @@ final readonly class MigrationOperation
         public ?TableName $trigger = null,
         public bool $ifExists = false,
         public array $calls = [],
+        public bool $requiresArchiveLevel = false,
+        public ?string $refusalReason = null,
     ) {
     }
 

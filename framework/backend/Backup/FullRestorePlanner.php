@@ -158,7 +158,17 @@ final readonly class FullRestorePlanner
             }
         }
         foreach ($pending as $step) {
-            self::bootstrapEffects($step->operation, $targets, $schema);
+            $operation = $step->operation;
+            if ($operation->requiresArchiveLevel) {
+                $up = basename($step->file->path);
+                if ($sourceFacts->facts->archiveLevel === null) {
+                    throw new RestoreFailedException("Counter migration in {$up} requires a proven archive migration level");
+                }
+                if ($operation->table?->isBootstrap()) {
+                    throw new RestoreFailedException("Conditional ADD COLUMN in {$up} touches a bootstrap table");
+                }
+            }
+            self::bootstrapEffects($operation, $targets, $schema);
         }
         $sourceIndex = $sourceFacts->binding->source->connection->index;
         $metadata = $schema->servers[$schema->schemas[$sourceIndex]->server];
@@ -166,15 +176,15 @@ final readonly class FullRestorePlanner
         $sourceDefaults = $schema->schemas[$sourceIndex]->structureDefaults;
         if ($sourceFacts->facts->archiveLevel === null) {
             foreach ($pending as $step) {
-                $file = $step->file;
+                $up = basename($step->file->path);
                 $operation = $step->operation;
                 if ($operation->kind === MigrationOperationKind::UNKNOWN) {
-                    throw new RestoreFailedException('Opaque UP operation in ' . basename($file->path));
+                    throw self::opaqueOperation($step);
                 }
-                DependencyProof::assertReplayCallsSupported($operation, $sqlMode, $metadata, basename($file->path));
+                DependencyProof::assertReplayCallsSupported($operation, $sqlMode, $metadata, $up);
                 if ($operation->kind === MigrationOperationKind::DATA) {
                     foreach ($operation->references as $table) {
-                        self::dataScope($table, $targets);
+                        self::dataScope($table, $targets, $up);
                     }
                 } elseif ($operation->kind === MigrationOperationKind::DROP_TRIGGER) {
                     self::dropTrigger($operation, self::archive($targets, $schema), $targets, $schema);
@@ -379,7 +389,7 @@ final readonly class FullRestorePlanner
         }
         if ($operation->kind === MigrationOperationKind::DATA) {
             if ($validateReferences) {
-                self::dataReferences($operation, $objects, $targets);
+                self::dataReferences($step, $objects, $targets);
             }
             return;
         }
@@ -388,21 +398,23 @@ final readonly class FullRestorePlanner
             return;
         }
         if ($operation->kind === MigrationOperationKind::UNKNOWN || $operation->table === null) {
-            throw new RestoreFailedException('Opaque UP operation in ' . basename($step->file->path));
+            throw self::opaqueOperation($step);
         }
         $table = $operation->table;
         if ($table->isBootstrap()) {
             return;
         }
         $key = self::key($table);
+        $up = basename($step->file->path);
+        $context = "Object {$table->database}.{$table->table}";
         if (!isset($targets[$table->database])) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP writes outside its prepared source destinations");
+            throw new RestoreFailedException("{$context}: UP writes outside its prepared source destinations in {$up}");
         }
         if (($objects[$key] ?? null)?->retained) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP intersects unproven target-only rows");
+            throw new RestoreFailedException("{$context}: UP intersects unproven target-only rows in {$up}");
         }
         if (isset($objects[$key]) && !$objects[$key]->baseTable) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: table UP intersects a view");
+            throw new RestoreFailedException("{$context}: table UP intersects a view in {$up}");
         }
         if ($operation->kind === MigrationOperationKind::CREATE_TABLE) {
             if (isset($objects[$key])) {
@@ -438,7 +450,7 @@ final readonly class FullRestorePlanner
             }
             unset($objects[$key]);
         } elseif (!isset($objects[$key])) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP expects an absent table");
+            throw new RestoreFailedException("{$context}: UP expects an absent table in {$up}");
         } elseif ($operation->kind === MigrationOperationKind::RENAME_TABLE) {
             $new = $operation->renamedTo;
             if ($new === null || $new->database !== $table->database || $new->isBootstrap() || isset($objects[self::key($new)])) {
@@ -452,9 +464,13 @@ final readonly class FullRestorePlanner
             }
         } elseif ($operation->kind === MigrationOperationKind::ALTER_TABLE) {
             if ($objects[$key]->structure === null) {
-                throw new RestoreFailedException("Object {$table->database}.{$table->table}: ALTER structure is opaque");
+                throw new RestoreFailedException("{$context}: ALTER structure is opaque in {$up}");
             }
-            $objects[$key]->structure->alter($operation);
+            try {
+                $objects[$key]->structure->alter($operation);
+            } catch (RestoreFailedException $failure) {
+                throw new RestoreFailedException("{$context}: ALTER in {$up}: " . $failure->getMessage(), previous: $failure);
+            }
         }
         if ($validateReferences) {
             foreach ($objects as $object) {
@@ -495,27 +511,43 @@ final readonly class FullRestorePlanner
     }
 
     /**
+     * @param MigrationStep $step Opaque operation and its UP file
+     * @return RestoreFailedException Preparation refusal with the reader's reason when available
+     */
+    private static function opaqueOperation(MigrationStep $step): RestoreFailedException
+    {
+        $message = 'Opaque UP operation in ' . basename($step->file->path);
+        $reason = $step->operation->refusalReason;
+        if ($reason !== null) {
+            $message .= ': ' . $reason;
+        }
+        return new RestoreFailedException($message);
+    }
+
+    /**
      * Current successful history proves structural provenance only. These requirements apply to
      * the complete future queue, after cleanup and import, rather than to the live target's rows.
      *
-     * @param MigrationOperation $operation Complete direct DML effects
+     * @param MigrationStep $step Complete direct DML effects and their UP file
      * @param array<string, ProjectedObject> $objects Tables available at this execution position
      * @param array<string, PreparedTarget> $targets Schemas prepared on this source
      * @throws RestoreFailedException When data access reaches unavailable or unproven rows
      */
-    private static function dataReferences(MigrationOperation $operation, array $objects, array $targets): void
+    private static function dataReferences(MigrationStep $step, array $objects, array $targets): void
     {
-        foreach ($operation->references as $table) {
-            self::dataScope($table, $targets);
+        $up = basename($step->file->path);
+        foreach ($step->operation->references as $table) {
+            self::dataScope($table, $targets, $up);
+            $context = "Object {$table->database}.{$table->table}: UP data access";
             $object = $objects[self::key($table)] ?? null;
             if ($object === null) {
-                throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP data access requires an absent table");
+                throw new RestoreFailedException("{$context} requires an absent table in {$up}");
             }
             if ($object->retained) {
-                throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP data access intersects unproven target-only rows");
+                throw new RestoreFailedException("{$context} intersects unproven target-only rows in {$up}");
             }
             if (!$object->baseTable) {
-                throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP data access through a view is opaque");
+                throw new RestoreFailedException("{$context} through a view is opaque in {$up}");
             }
         }
     }
@@ -523,15 +555,17 @@ final readonly class FullRestorePlanner
     /**
      * @param TableName $table Direct data requirement, including the legacy unknown-level path
      * @param array<string, PreparedTarget> $targets Selected schemas on this execution source
+     * @param string $up Basename of the UP file that requires the table
      * @throws RestoreFailedException When DML bypasses bootstrap ownership or prepared bindings
      */
-    private static function dataScope(TableName $table, array $targets): void
+    private static function dataScope(TableName $table, array $targets, string $up): void
     {
+        $context = "Object {$table->database}.{$table->table}: UP data access";
         if ($table->isBootstrap()) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP data access touches a bootstrap table");
+            throw new RestoreFailedException("{$context} touches a bootstrap table in {$up}");
         }
         if (!isset($targets[$table->database])) {
-            throw new RestoreFailedException("Object {$table->database}.{$table->table}: UP data access is outside prepared destinations");
+            throw new RestoreFailedException("{$context} is outside prepared destinations in {$up}");
         }
     }
 

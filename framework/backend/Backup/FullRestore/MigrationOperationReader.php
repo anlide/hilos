@@ -33,8 +33,8 @@ final class MigrationOperationReader
                 return [new MigrationOperation(MigrationOperationKind::UNKNOWN, $sql)];
             }
             return self::operations(new SqlTokens($tokens), $sql, $database);
-        } catch (RestoreFailedException) {
-            return [new MigrationOperation(MigrationOperationKind::UNKNOWN, $sql)];
+        } catch (RestoreFailedException $failure) {
+            return [new MigrationOperation(MigrationOperationKind::UNKNOWN, $sql, refusalReason: $failure->getMessage())];
         }
     }
 
@@ -103,6 +103,7 @@ final class MigrationOperationReader
         }
         if ($cursor->takeIf('ALTER')) {
             $cursor->expect('TABLE');
+            $target = clone $cursor;
             $table = self::table($cursor, $database);
             $clauses = SqlTokens::split($cursor->consumeRest());
             $first = new SqlTokens($clauses[0]);
@@ -112,11 +113,22 @@ final class MigrationOperationReader
                 return [new MigrationOperation(MigrationOperationKind::RENAME_TABLE, $sql, $table, $renamedTo)];
             }
             $references = [];
+            $conditionalAdd = false;
             foreach ($clauses as $clause) {
-                array_push($references, ...self::alterClause(new SqlTokens($clause), $table->database));
+                $clauseCursor = new SqlTokens($clause);
+                if (TableStructure::conditionalAdd(clone $clauseCursor) !== null) {
+                    $target->ordinaryName();
+                    if ($target->is('.') || count($clauses) !== 1) {
+                        throw new RestoreFailedException('Conditional ADD COLUMN requires one ALTER clause on an unqualified table');
+                    }
+                    $conditionalAdd = true;
+                } else {
+                    array_push($references, ...self::alterClause($clauseCursor, $table->database));
+                }
             }
             return [new MigrationOperation(
                 MigrationOperationKind::ALTER_TABLE, $sql, $table, clauses: $clauses, references: $references,
+                requiresArchiveLevel: $conditionalAdd,
             )];
         }
         foreach (['INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'SELECT', 'DO'] as $verb) {

@@ -13,6 +13,17 @@ use PHPUnit\Framework\TestCase;
 /** Complete direct requirements, separate from runtime execution and current successful history. */
 final class FullRestoreMigrationDataTest extends TestCase
 {
+    private const string GROUPED_UPDATE = <<<'SQL'
+        update `notebooks`
+        left join (
+            select `notebook_id`, count(*) as `total`
+            from `entries`
+            where `NOTEBOOK_ID` is not null
+            group by `notebook_id`
+        ) as `totals` on `totals`.`notebook_id` = `notebooks`.`id`
+        set `notebooks`.`entry_count` = coalesce(`totals`.`total`, 0)
+        SQL;
+
     /**
      * @param string $sql One execution unit
      * @param list<array{string, string}> $expected Physical schema/table requirements in occurrence order
@@ -49,6 +60,43 @@ final class FullRestoreMigrationDataTest extends TestCase
             [['primary', 'notes'], ['journal', 'same_name']]];
         yield 'scalar select' => ["SELECT 'FROM later', COALESCE(NULL,1)", []];
         yield 'scalar do' => ['DO 1', []];
+    }
+
+    /** The derived alias is local to ON and SET. The SELECT reads the physical source. */
+    public function testGroupedUpdateRequirements(): void
+    {
+        $operation = MigrationOperationReader::read(self::GROUPED_UPDATE, 'primary')[0];
+        $this->assertSame(MigrationOperationKind::DATA, $operation->kind);
+        $this->assertFalse($operation->isProvenanceSource());
+        $this->assertEquals([new TableName('primary', 'notebooks'), new TableName('primary', 'entries')], $operation->references);
+        $this->assertSame(['count', 'coalesce'], array_column($operation->calls, 'name'));
+        $this->assertSame(['primary', 'primary'], array_column($operation->calls, 'database'));
+        $this->assertSame([false, false], array_column($operation->calls, 'qualified'));
+    }
+
+    /**
+     * @param string $original One fragment of the grouped UPDATE
+     * @param string $replacement Ordinary SQL outside the supported form
+     */
+    #[DataProvider('unsupportedGroupedUpdates')]
+    public function testGroupedUpdateRequiresTheWholeCounterShape(string $original, string $replacement): void
+    {
+        $sql = str_replace($original, $replacement, self::GROUPED_UPDATE);
+        $this->assertSame([MigrationOperationKind::UNKNOWN], array_column(MigrationOperationReader::read($sql, 'primary'), 'kind'));
+    }
+
+    /** @return iterable<string, array{string, string}> Other joined backfills */
+    public static function unsupportedGroupedUpdates(): iterable
+    {
+        yield 'target alias' => ['update `notebooks`', 'update `notebooks` as `n`'];
+        yield 'extra projection' => ['count(*) as `total`', 'count(*) as `total`, max(`id`) as `last_id`'];
+        yield 'qualified source' => ['from `entries`', 'from `primary`.`entries`'];
+        yield 'missing filter' => ['where `NOTEBOOK_ID` is not null', ''];
+        yield 'wrong grouping key' => ['group by `notebook_id`', 'group by `id`'];
+        yield 'wrong join key' => ['on `totals`.`notebook_id`', 'on `totals`.`total`'];
+        yield 'wrong total' => ['coalesce(`totals`.`total`, 0)', 'coalesce(`totals`.`notebook_id`, 0)'];
+        yield 'second assignment' => ['.`total`, 0)', '.`total`, 0), `notebooks`.`needs_refresh` = 0'];
+        yield 'trailing filter' => ['.`total`, 0)', '.`total`, 0) where `notebooks`.`active` = 1'];
     }
 
     /** @param string $sql Unproven or dynamic row access */

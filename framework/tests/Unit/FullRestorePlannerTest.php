@@ -40,6 +40,23 @@ use ReflectionProperty;
 /** Pure planning fixtures; actual privilege and metadata visibility is covered by integration tests. */
 final class FullRestorePlannerTest extends TestCase
 {
+    private const string COUNTER_ADD = 'ALTER TABLE `notebooks`'
+        . ' ADD COLUMN IF NOT EXISTS `entry_count` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`';
+    private const string GROUPED_UPDATE = <<<'SQL'
+        UPDATE `notebooks`
+        LEFT JOIN (
+            SELECT `notebook_id`, COUNT(*) AS `total`
+            FROM `entries`
+            WHERE `notebook_id` IS NOT NULL
+            GROUP BY `notebook_id`
+        ) AS `stats` ON `stats`.`notebook_id` = `notebooks`.`id`
+        SET `notebooks`.`entry_count` = COALESCE(`stats`.`total`, 0)
+        SQL;
+    private const array COUNTER_ARCHIVE = [
+        'notebooks' => 'CREATE TABLE notebooks(id INT PRIMARY KEY, entry_count INT UNSIGNED NOT NULL DEFAULT 0)',
+        'entries' => 'CREATE TABLE entries(notebook_id INT, amount INT)',
+    ];
+
     /** MariaDB's physical declaration of the production analytics JSON parent. */
     private const string JSON_PARENT = <<<'SQL'
 CREATE TABLE `hilos_analytics_payload_json` (
@@ -179,6 +196,71 @@ SQL;
         yield 'nested source' => ['SELECT (SELECT id FROM absent)'];
         yield 'unknown operation' => ['TRUNCATE TABLE carried'];
         yield 'unconditional trigger drop' => ['DROP TRIGGER absent'];
+    }
+
+    /** The same conditional ALTER supplies successful lineage and the ordered future projection. */
+    public function testCounterMigrationUsesBothStructureProjections(): void
+    {
+        $this->assertSame(['notebooks'], array_column($this->plan([
+            2 => "CREATE TABLE notebooks(id INT PRIMARY KEY);\n" . self::COUNTER_ADD . ";\n" . self::GROUPED_UPDATE,
+        ], ['notebooks' => self::COUNTER_ARCHIVE['notebooks']], archive: ['entries' => self::COUNTER_ARCHIVE['entries']]), 'table'));
+    }
+
+    /** A backfill for account balances would require a different aggregate. */
+    public function testGroupedUpdateRefusesAnotherAggregateBeforeImport(): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('Opaque UP operation in 2.sql: Unsupported grouped UPDATE: Expected the COUNT call');
+        $this->plan([2 => str_replace('COUNT(*)', 'SUM(`amount`)', self::GROUPED_UPDATE)], [], archive: self::COUNTER_ARCHIVE);
+    }
+
+    /** The exact backfill still requires its physical source at the execution position. */
+    public function testGroupedUpdateRequiresItsPhysicalSource(): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('target.entries: UP data access requires an absent table in 2.sql');
+        $this->plan([2 => self::GROUPED_UPDATE], [], archive: ['notebooks' => self::COUNTER_ARCHIVE['notebooks']]);
+    }
+
+    /** The grouped SELECT does not give the planner permission to read retained rows. */
+    public function testGroupedUpdateRefusesARetainedSource(): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('target.entries: UP data access intersects unproven target-only rows in 2.sql');
+        $this->plan([2 => self::GROUPED_UPDATE], ['entries' => self::COUNTER_ARCHIVE['entries']],
+            archive: ['notebooks' => self::COUNTER_ARCHIVE['notebooks']]);
+    }
+
+    /** Even the exact two calls require a visible routine and UDF catalog. */
+    public function testGroupedUpdateRequiresCompleteCatalog(): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('2.sql: routine/UDF visibility is not proven');
+        $this->plan([2 => self::GROUPED_UPDATE], [], archive: self::COUNTER_ARCHIVE, visible: false);
+    }
+
+    /** @param string $sql One supported counter operation that requires a known UP boundary */
+    #[DataProvider('counterOperations')]
+    public function testCounterMigrationRequiresAKnownArchiveLevel(string $sql): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('Counter migration in 2.sql requires a proven archive migration level');
+        $this->plan([2 => $sql], [], archive: self::COUNTER_ARCHIVE, level: null);
+    }
+
+    /** @return iterable<string, array{string}> Each new form on its own */
+    public static function counterOperations(): iterable
+    {
+        yield 'conditional add' => [self::COUNTER_ADD];
+        yield 'grouped update' => [self::GROUPED_UPDATE];
+    }
+
+    /** The conditional counter ADD supplies no proof for an ALTER on a bootstrap table. */
+    public function testConditionalCounterDoesNotAuthorizeBootstrapAlteration(): void
+    {
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('Conditional ADD COLUMN in 2.sql touches a bootstrap table');
+        $this->plan([2 => str_replace('notebooks', 'hilos_database_marker', self::COUNTER_ADD)], []);
     }
 
     /**

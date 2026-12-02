@@ -85,6 +85,8 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
     private const string CHILD_TABLE = 'hilos_fw_restore_child';
     private const string INDEPENDENT_TABLE = 'hilos_fw_restore_independent';
 
+    private const string REPLY_TABLE = 'hilos_fw_restore_probe_reply';
+
     /** Chat 166 silence period without its named CHECK, as Status declares it (HIL-1886). */
     private const string SILENCE_PERIOD_COLUMNS = '`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT, `public_id` CHAR(32) NOT NULL,'
         . ' `started_at` BIGINT NOT NULL, `ended_at` BIGINT NOT NULL, PRIMARY KEY (`id`),'
@@ -249,7 +251,8 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
             }
         }];
         if (!$this->disposablePair && Database::isConnected(DatabaseConnectionDefaults::PRIMARY_INDEX)) {
-            foreach ([self::CHILD_TABLE, self::LATE_TABLE, self::INDEPENDENT_TABLE, self::PROBE_TABLE, self::TOKEN_TABLE] as $table) {
+            foreach ([self::CHILD_TABLE, self::LATE_TABLE, self::INDEPENDENT_TABLE, self::REPLY_TABLE, self::PROBE_TABLE,
+                self::TOKEN_TABLE] as $table) {
                 $steps[] = static fn () => Database::sql('DROP TABLE IF EXISTS `' . $table . '`',
                     index: DatabaseConnectionDefaults::PRIMARY_INDEX);
             }
@@ -710,7 +713,7 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
         } catch (RestoreFailedException $failure) {
             $this->assertFalse($failure->databaseTouched());
             $this->assertSame('Full restore planner, connection 0: Opaque UP operation in '
-                . self::CODE_MIGRATION_INDEX . '_up.sql', $failure->getMessage());
+                . self::CODE_MIGRATION_INDEX . '_up.sql: Unsupported legacy physical identifier in full dump', $failure->getMessage());
             $this->assertSame([['7', 'untouched']], $this->probeRows());
             $this->assertSame([['id' => '13']], Database::sql('SELECT * FROM `' . self::INDEPENDENT_TABLE . '`')->rows());
             $this->assertSame($history, Database::sql('SELECT * FROM migration ORDER BY `index`')->rows());
@@ -1548,6 +1551,164 @@ SQL);
         $this->assertSame([['1', 'alpha']], $this->probeRows(), 'The imported rows must survive the migration');
     }
 
+    /** @param bool $hasArchivedCount Whether the old archive already carries a counter with its own definition */
+    #[DataProvider('archivedCountForms')]
+    public function testOldFullBackfillsGroupedCountsWithOrWithoutTheColumn(bool $hasArchivedCount): void
+    {
+        $this->connectWithFullCatalog();
+        $probeTable = self::PROBE_TABLE;
+        $replyTable = self::REPLY_TABLE;
+        $this->listFixtureMigration(<<<SQL
+            ALTER TABLE `$probeTable`
+                ADD COLUMN IF NOT EXISTS `reply_count` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`;
+            UPDATE `$probeTable`
+            LEFT JOIN (
+                SELECT `probe_id`, COUNT(*) AS `total`
+                FROM `$replyTable`
+                WHERE `probe_id` IS NOT NULL
+                GROUP BY `probe_id`
+            ) AS `totals` ON `totals`.`probe_id` = `$probeTable`.`id`
+            SET `$probeTable`.`reply_count` = COALESCE(`totals`.`total`, 0)
+            SQL);
+
+        $columns = ['id INT PRIMARY KEY', 'label VARCHAR(32) NOT NULL'];
+        if ($hasArchivedCount) {
+            $columns[] = 'reply_count SMALLINT UNSIGNED NOT NULL DEFAULT 7';
+        }
+        $probeColumns = implode(', ', $columns);
+        $this->publishFixtureBackup(<<<SQL
+            DROP TABLE IF EXISTS `$probeTable`;
+            CREATE TABLE `$probeTable` ($probeColumns);
+            INSERT INTO `$probeTable` (id, label) VALUES (1, 'first'), (2, 'second'), (3, 'third');
+            DROP TABLE IF EXISTS `$replyTable`;
+            CREATE TABLE `$replyTable` (id INT PRIMARY KEY, probe_id INT NULL);
+            INSERT INTO `$replyTable` VALUES (1, 1), (2, 1), (3, 2), (4, NULL);
+
+            SQL, self::ARCHIVE_MIGRATION_INDEX);
+
+        $showTable = "SHOW CREATE TABLE `$probeTable`";
+        $readCounts = "SELECT id, reply_count FROM `$probeTable` ORDER BY id";
+        $readHistory = 'SELECT `index`, `failed` FROM `migration` ORDER BY `index`';
+        $archivedHistory = [['index' => (string)self::ARCHIVE_MIGRATION_INDEX, 'failed' => '0']];
+        $archivedShape = '`reply_count` smallint(5) unsigned NOT NULL DEFAULT 7';
+        $phases = [];
+        new BackupRestorer()->restore(
+            self::BACKUP_ID,
+            BackupScope::FULL,
+            RestoreEnvDecision::ALLOW,
+            null,
+            function (RestorePhase $phase) use (
+                &$phases, $showTable, $readCounts, $readHistory, $archivedHistory, $hasArchivedCount, $archivedShape,
+            ): void {
+                $phases[] = $phase;
+                if ($phase !== RestorePhase::MIGRATING) {
+                    return;
+                }
+
+                $this->assertSame($archivedHistory, Database::sql($readHistory)->rows());
+                $this->assertSame($hasArchivedCount ? ['id', 'label', 'reply_count'] : ['id', 'label'], $this->probeColumns());
+                if ($hasArchivedCount) {
+                    $this->assertStringContainsString($archivedShape, Database::sql($showTable)->field('Create Table'));
+                    $this->assertSame([
+                        ['id' => '1', 'reply_count' => '7'],
+                        ['id' => '2', 'reply_count' => '7'],
+                        ['id' => '3', 'reply_count' => '7'],
+                    ], Database::sql($readCounts)->rows());
+                }
+            },
+        );
+
+        $this->assertContains(RestorePhase::MIGRATING, $phases);
+        $this->assertSame([
+            ...$archivedHistory,
+            ['index' => (string)self::CODE_MIGRATION_INDEX, 'failed' => '0'],
+        ], Database::sql($readHistory)->rows());
+        $this->assertSame([
+            ['id' => '1', 'reply_count' => '2'],
+            ['id' => '2', 'reply_count' => '1'],
+            ['id' => '3', 'reply_count' => '0'],
+        ], Database::sql($readCounts)->rows());
+        $this->assertSame($hasArchivedCount ? ['id', 'label', 'reply_count'] : ['id', 'reply_count', 'label'], $this->probeColumns());
+        $this->assertStringContainsString(
+            $hasArchivedCount ? $archivedShape : '`reply_count` int(10) unsigned NOT NULL DEFAULT 0',
+            Database::sql($showTable)->field('Create Table'),
+        );
+    }
+
+    /** @return iterable<string, array{bool}> Whether the archived schema already declares the counter */
+    public static function archivedCountForms(): iterable
+    {
+        yield 'column absent' => [false];
+        yield 'column already present' => [true];
+    }
+
+    /** A conditional ADD with a different counter type is refused during preparation. */
+    public function testConditionalBigintCounterInFutureUpRefusesBeforeAnyRestoreWrite(): void
+    {
+        $this->connectWithFullCatalog();
+        $this->listFixtureMigration('ALTER TABLE `' . self::PROBE_TABLE . '`'
+            . ' ADD COLUMN IF NOT EXISTS `reply_count` BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`');
+        $this->publishFixtureBackup($this->probeDumpSql([['1', 'archive']]), self::ARCHIVE_MIGRATION_INDEX);
+        $this->assertPreparationKeepsPrimary(
+            'Opaque UP operation in ' . self::CODE_MIGRATION_INDEX . '_up.sql: Unsupported dump syntax: expected INT',
+            withFailedHistory: false,
+        );
+    }
+
+    /** A backfill with missing quotes on the grouping key is refused during preparation. */
+    public function testUnquotedCounterGroupingKeyInFutureUpRefusesBeforeAnyRestoreWrite(): void
+    {
+        $this->connectWithFullCatalog();
+        $probeTable = self::PROBE_TABLE;
+        $replyTable = self::REPLY_TABLE;
+        $this->listFixtureMigration(<<<SQL
+            UPDATE `$probeTable`
+            LEFT JOIN (
+                SELECT `probe_id`, COUNT(*) AS `total`
+                FROM `$replyTable`
+                WHERE `probe_id` IS NOT NULL
+                GROUP BY probe_id
+            ) AS `totals` ON `totals`.`probe_id` = `$probeTable`.`id`
+            SET `$probeTable`.`reply_count` = COALESCE(`totals`.`total`, 0)
+            SQL);
+        $this->publishFixtureBackup(<<<SQL
+            DROP TABLE IF EXISTS `$probeTable`;
+            CREATE TABLE `$probeTable` (id INT PRIMARY KEY, label VARCHAR(32) NOT NULL, reply_count INT UNSIGNED NOT NULL DEFAULT 0);
+            INSERT INTO `$probeTable` (id, label) VALUES (1, 'archive');
+            DROP TABLE IF EXISTS `$replyTable`;
+            CREATE TABLE `$replyTable` (id INT PRIMARY KEY, probe_id INT NULL);
+            INSERT INTO `$replyTable` VALUES (1, 1);
+
+            SQL, self::ARCHIVE_MIGRATION_INDEX);
+        $this->assertPreparationKeepsPrimary(
+            'Opaque UP operation in ' . self::CODE_MIGRATION_INDEX . '_up.sql: Unsupported grouped UPDATE: '
+                . 'Expected a complete backtick-quoted migration identifier',
+            withFailedHistory: false,
+        );
+    }
+
+    /** A conditional ADD with a digit at the start of its AFTER column is refused during preparation. */
+    public function testDigitFirstCounterPlacementInFutureUpRefusesBeforeAnyRestoreWrite(): void
+    {
+        $this->connectWithFullCatalog();
+        $probeTable = self::PROBE_TABLE;
+        $this->listFixtureMigration(<<<SQL
+            ALTER TABLE `$probeTable`
+                ADD COLUMN IF NOT EXISTS `reply_count` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `2024`
+            SQL);
+        $this->publishFixtureBackup(<<<SQL
+            DROP TABLE IF EXISTS `$probeTable`;
+            CREATE TABLE `$probeTable` (id INT PRIMARY KEY, label VARCHAR(32) NOT NULL, `2024` INT);
+            INSERT INTO `$probeTable` (id, label) VALUES (1, 'archive');
+
+            SQL, self::ARCHIVE_MIGRATION_INDEX);
+        $this->assertPreparationKeepsPrimary(
+            'Opaque UP operation in ' . self::CODE_MIGRATION_INDEX . '_up.sql: Migration identifier must start with an ASCII letter or underscore'
+                . ' and contain only ASCII letters, digits, or underscores',
+            withFailedHistory: false,
+        );
+    }
+
     public function testUpSessionSqlModeDriftBeforeUpRefusesAfterImport(): void
     {
         $this->listFixtureMigration();
@@ -2312,16 +2473,21 @@ SQL);
             database: $database, port: $port ?? $config->port, charset: $config->charset, socket: $config->socket);
     }
 
-    /** @param bool $duplicateRow Whether mysql should fail after the archive's first committed row */
-    private function prepareLateTables(bool $duplicateRow = false): void
+    /** DROP and UP proof need server-wide metadata on the dedicated restore endpoint. */
+    private function connectWithFullCatalog(): void
     {
-        // DROP proof needs the real server-wide metadata that the stand's application account cannot see.
         $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Database::close(DatabaseConnectionDefaults::PRIMARY_INDEX);
         Database::configure(index: DatabaseConnectionDefaults::PRIMARY_INDEX, host: $config->host, user: 'root',
             password: Hilos::$env[EnvConstants::DB_ROOT_PASSWORD]->string(), database: $config->database,
             port: $config->port, charset: $config->charset, socket: $config->socket);
         Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+    }
+
+    /** @param bool $duplicateRow Whether mysql should fail after the archive's first committed row */
+    private function prepareLateTables(bool $duplicateRow = false): void
+    {
+        $this->connectWithFullCatalog();
         $lateSql = 'CREATE TABLE IF NOT EXISTS `' . self::LATE_TABLE . "` (id INT PRIMARY KEY);\n"
             . 'CREATE TABLE `' . self::CHILD_TABLE . '` (id INT PRIMARY KEY, parent_id INT, CONSTRAINT restore_late_fk'
             . ' FOREIGN KEY(parent_id) REFERENCES `' . self::LATE_TABLE . '`(id) ON DELETE CASCADE)';
@@ -2403,13 +2569,19 @@ SQL);
     /**
      * @param string $reason Expected refusal detail
      * @param int $restoreIndex Caller connection to preserve through the failed restore
+     * @param bool $withFailedHistory Whether to seed a failed migration beside the applied one
      */
-    private function assertPreparationKeepsPrimary(string $reason, int $restoreIndex = DatabaseConnectionDefaults::PRIMARY_INDEX): void
-    {
+    private function assertPreparationKeepsPrimary(
+        string $reason,
+        int $restoreIndex = DatabaseConnectionDefaults::PRIMARY_INDEX,
+        bool $withFailedHistory = true,
+    ): void {
         $this->raiseUntouchedProbe();
         Migration::initialize();
-        Database::sql('INSERT INTO `migration` (`index`, `failed`) VALUES (?,0),(?,1)',
-            [self::TARGET_APPLIED_INDEX, self::TARGET_FAILED_INDEX]);
+        Database::sql('INSERT INTO `migration` (`index`, `failed`) VALUES (?,0)', [self::TARGET_APPLIED_INDEX]);
+        if ($withFailedHistory) {
+            Database::sql('INSERT INTO `migration` (`index`, `failed`) VALUES (?,1)', [self::TARGET_FAILED_INDEX]);
+        }
         $history = Database::sql('SELECT `index`, `failed` FROM `migration` ORDER BY `index`')->rows();
         $marker = new DatabaseMarkerRow(self::TARGET_MARKER, 'target-node', 1788256800123);
         DatabaseMarker::put($marker);

@@ -85,6 +85,24 @@ final class SqlTokens
     }
 
     /**
+     * @return string Counter migration identifier from a complete backtick-quoted token
+     * @throws RestoreFailedException When the token is missing or fails the quoting or ASCII name rule
+     */
+    public function ordinaryName(): string
+    {
+        $token = $this->take();
+        if (!$token->complete || $token->kind !== SqlToken::IDENTIFIER) {
+            throw new RestoreFailedException('Expected a complete backtick-quoted migration identifier');
+        }
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/D', $token->value) !== 1) {
+            throw new RestoreFailedException(
+                'Migration identifier must start with an ASCII letter or underscore and contain only ASCII letters, digits, or underscores',
+            );
+        }
+        return $token->value;
+    }
+
+    /**
      * @return list<string> Parenthesized identifier list
      * @throws RestoreFailedException When the column list is not readable
      */

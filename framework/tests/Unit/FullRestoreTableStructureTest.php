@@ -390,6 +390,67 @@ final class FullRestoreTableStructureTest extends TestCase
         yield 'drop' => ['DROP COLUMN payload_json'];
     }
 
+    /** A missing counter takes the declared type, default and position. */
+    public function testConditionalAddProjectsAMissingColumn(): void
+    {
+        $structure = $this->structure('id INT PRIMARY KEY, priority INT, tail INT');
+        $operation = MigrationOperationReader::read(
+            'ALTER TABLE `t` add column if not exists `score` int unsigned not null default 0 after `priority`',
+            'target',
+        )[0];
+        $this->assertSame(MigrationOperationKind::ALTER_TABLE, $operation->kind);
+        $this->assertSame([], $operation->references);
+        $structure->alter($operation);
+        $this->assertSame(['id', 'priority', 'score', 'tail'], array_keys($structure->columns));
+        $this->assertSame(
+            $this->structure('id INT PRIMARY KEY, priority INT, score INT UNSIGNED NOT NULL DEFAULT 0, tail INT')->fingerprint(),
+            $structure->fingerprint(),
+        );
+    }
+
+    /** A counter already present keeps its physical definition and position. */
+    public function testConditionalAddPreservesAnExistingColumn(): void
+    {
+        $structure = $this->structure('id INT, score SMALLINT NOT NULL DEFAULT 7, priority INT');
+        $before = $structure->fingerprint();
+        $operation = MigrationOperationReader::read(
+            'ALTER TABLE `t` ADD COLUMN IF NOT EXISTS `SCORE` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `priority`',
+            'target',
+        )[0];
+        $this->assertSame(MigrationOperationKind::ALTER_TABLE, $operation->kind);
+        $structure->alter($operation);
+        $this->assertSame(['id', 'score', 'priority'], array_keys($structure->columns));
+        $this->assertSame($before, $structure->fingerprint());
+    }
+
+    /** An ordinary ADD still refuses a duplicate column name. */
+    public function testAddColumnRejectsDuplicateName(): void
+    {
+        $structure = $this->structure('id INT, score SMALLINT');
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('Ambiguous repeated structural declaration score');
+        $structure->alter(MigrationOperationReader::read('ALTER TABLE t ADD COLUMN `SCORE` BIGINT FIRST', 'target')[0]);
+    }
+
+    /** @param string $sql Conditional ALTER outside the supported declaration */
+    #[DataProvider('unsupportedConditionalAdds')]
+    public function testConditionalAddRequiresTheCompleteCounterShape(string $sql): void
+    {
+        $operations = MigrationOperationReader::read($sql, 'target');
+        $this->assertSame([MigrationOperationKind::UNKNOWN], array_column($operations, 'kind'));
+        $this->assertNotNull($operations[0]->refusalReason);
+    }
+
+    /** @return iterable<string, array{string}> Other conditional ADD declarations */
+    public static function unsupportedConditionalAdds(): iterable
+    {
+        yield 'different type' => ['ALTER TABLE `t` ADD COLUMN IF NOT EXISTS `score` BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`'];
+        yield 'inline key' => ['ALTER TABLE `t` ADD COLUMN IF NOT EXISTS `score` INT UNSIGNED NOT NULL DEFAULT 0 UNIQUE KEY AFTER `id`'];
+        yield 'first' => ['ALTER TABLE `t` ADD COLUMN IF NOT EXISTS `score` INT UNSIGNED NOT NULL DEFAULT 0 FIRST'];
+        yield 'compound' => ['ALTER TABLE `t` ADD COLUMN IF NOT EXISTS `score` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`, ADD `note` INT'];
+        yield 'qualified table' => ['ALTER TABLE `target`.`t` ADD COLUMN IF NOT EXISTS `score` INT UNSIGNED NOT NULL DEFAULT 0 AFTER `id`'];
+    }
+
     /**
      * A foreign key would either follow the renamed column or break, and the proof does not guess which.
      *

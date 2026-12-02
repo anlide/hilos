@@ -8,7 +8,8 @@ use Hilos\Backup\Exception\RestoreFailedException;
 
 /**
  * Direct row access for ordinary UP statements, without executing or evaluating expressions.
- * Scalar expressions may contain functions; subqueries, derived tables and dynamic SQL refuse.
+ * The counter backfill has a dedicated grammar. Ordinary scalar expressions may contain
+ * functions, while other subqueries, derived tables and dynamic SQL refuse.
  * Every returned table is required at this exact execution position, for reads and writes alike.
  */
 final class MigrationDataReader
@@ -41,8 +42,126 @@ final class MigrationDataReader
     public static function read(SqlTokens $cursor, string $sql, string $database): MigrationOperation
     {
         $reader = new self($database);
+        if (self::startsGroupedUpdate(clone $cursor)) {
+            try {
+                $references = $reader->groupedUpdate($cursor);
+            } catch (RestoreFailedException $failure) {
+                throw new RestoreFailedException('Unsupported grouped UPDATE: ' . $failure->getMessage(), previous: $failure);
+            }
+            return new MigrationOperation(
+                MigrationOperationKind::DATA, $sql, references: $references, calls: $reader->calls, requiresArchiveLevel: true,
+            );
+        }
         $references = $reader->references($cursor, $database);
         return new MigrationOperation(MigrationOperationKind::DATA, $sql, references: $references, calls: $reader->calls);
+    }
+
+    /**
+     * @param SqlTokens $cursor Copy of the execution unit
+     * @return bool Whether UPDATE has an immediate derived LEFT JOIN after the target token
+     * @throws RestoreFailedException When an UPDATE has no target
+     */
+    private static function startsGroupedUpdate(SqlTokens $cursor): bool
+    {
+        if (!$cursor->takeIf('UPDATE')) {
+            return false;
+        }
+        $cursor->take();
+        return $cursor->takeIf('LEFT') && $cursor->takeIf('JOIN') && $cursor->is('(');
+    }
+
+    /**
+     * @param SqlTokens $cursor Complete counter backfill
+     * @return list<TableName> The physical write target and the physical read source
+     * @throws RestoreFailedException When any part of the backfill differs from the supported form
+     */
+    private function groupedUpdate(SqlTokens $cursor): array
+    {
+        $cursor->expect('UPDATE');
+        $target = $cursor->ordinaryName();
+        $cursor->expect('LEFT');
+        $cursor->expect('JOIN');
+        $select = new SqlTokens($cursor->group());
+        $select->expect('SELECT');
+        $key = $select->ordinaryName();
+        $select->expect(',');
+        $this->openGroupedCall($select, 'COUNT');
+        $select->expect('*');
+        $select->expect(')');
+        $select->expect('AS');
+        $total = $select->ordinaryName();
+        $select->expect('FROM');
+        $source = $select->ordinaryName();
+        $select->expect('WHERE');
+        $filteredKey = $select->ordinaryName();
+        $select->expect('IS');
+        $select->expect('NOT');
+        $select->expect('NULL');
+        $select->expect('GROUP');
+        $select->expect('BY');
+        $groupedKey = $select->ordinaryName();
+        if (!$select->ended() || strcasecmp($key, $filteredKey) !== 0 || strcasecmp($key, $groupedKey) !== 0) {
+            throw new RestoreFailedException('The SELECT must filter and group by its projected key');
+        }
+        if ($source === $target || strcasecmp($key, $total) === 0) {
+            throw new RestoreFailedException('The physical tables and the two SELECT output names must be distinct');
+        }
+
+        $cursor->expect('AS');
+        $alias = $cursor->ordinaryName();
+        if ($alias === $target) {
+            throw new RestoreFailedException('The derived alias must differ from the UPDATE target');
+        }
+        $cursor->expect('ON');
+        if (strcasecmp(self::qualifiedColumn($cursor, $alias), $key) !== 0) {
+            throw new RestoreFailedException('ON must join the projected key to the target key');
+        }
+        $cursor->expect('=');
+        self::qualifiedColumn($cursor, $target);
+        $cursor->expect('SET');
+        self::qualifiedColumn($cursor, $target);
+        $cursor->expect('=');
+        $this->openGroupedCall($cursor, 'COALESCE');
+        if (strcasecmp(self::qualifiedColumn($cursor, $alias), $total) !== 0) {
+            throw new RestoreFailedException('SET must use the projected COUNT total');
+        }
+        $cursor->expect(',');
+        $cursor->expect('0');
+        $cursor->expect(')');
+        if (!$cursor->ended()) {
+            throw new RestoreFailedException('Unexpected clause after the counter assignment');
+        }
+        return [new TableName($this->database, $target), new TableName($this->database, $source)];
+    }
+
+    /**
+     * @param SqlTokens $cursor Qualified reference in ON or SET
+     * @param string $qualifier Required target name or derived alias
+     * @return string Simple column name
+     * @throws RestoreFailedException When the reference is outside the expected scope
+     */
+    private static function qualifiedColumn(SqlTokens $cursor, string $qualifier): string
+    {
+        if ($cursor->ordinaryName() !== $qualifier) {
+            throw new RestoreFailedException("Expected a column qualified by {$qualifier}");
+        }
+        $cursor->expect('.');
+        return $cursor->ordinaryName();
+    }
+
+    /**
+     * @param SqlTokens $cursor Beginning of the required unqualified call
+     * @param string $name Exact function expected by the grammar
+     * @throws RestoreFailedException When the call is absent or cannot be read
+     */
+    private function openGroupedCall(SqlTokens $cursor, string $name): void
+    {
+        $function = $cursor->takeIf($name);
+        $opening = $cursor->takeIf('(');
+        if ($function === null || $opening === null) {
+            throw new RestoreFailedException("Expected the {$name} call");
+        }
+        array_push($this->calls, ...FunctionCall::read([$function, $opening], $this->database));
     }
 
     /**

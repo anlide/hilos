@@ -118,6 +118,14 @@ final class TableStructure
     {
         foreach ($operation->clauses as $clause) {
             $cursor = new SqlTokens($clause);
+            $conditional = self::conditionalAdd(clone $cursor);
+            if ($conditional !== null) {
+                $name = strtolower((clone $conditional)->ordinaryName());
+                if (!isset($this->columns[$name])) {
+                    $this->add($conditional, create: false);
+                }
+                continue;
+            }
             if ($cursor->takeIf('DROP')) {
                 if ($cursor->takeIf('PRIMARY')) {
                     $cursor->expect('KEY');
@@ -172,6 +180,35 @@ final class TableStructure
             self::end($cursor);
         }
         $this->finish();
+    }
+
+    /**
+     * @param SqlTokens $cursor Copy of one complete ALTER clause
+     * @return ?SqlTokens Validated conditional column declaration with placement, or null for an ordinary clause
+     * @throws RestoreFailedException When a conditional ADD is outside the supported counter declaration
+     */
+    public static function conditionalAdd(SqlTokens $cursor): ?SqlTokens
+    {
+        if (!$cursor->takeIf('ADD')) {
+            return null;
+        }
+        $column = $cursor->takeIf('COLUMN');
+        if (!$cursor->takeIf('IF')) {
+            return null;
+        }
+        if ($column === null) {
+            throw new RestoreFailedException('Conditional ADD requires ADD COLUMN IF NOT EXISTS');
+        }
+        $cursor->expect('NOT');
+        $cursor->expect('EXISTS');
+        $definition = clone $cursor;
+        $definition->ordinaryName();
+        foreach (['INT', 'UNSIGNED', 'NOT', 'NULL', 'DEFAULT', '0', 'AFTER'] as $keyword) {
+            $definition->expect($keyword);
+        }
+        $definition->ordinaryName();
+        self::end($definition);
+        return $cursor;
     }
 
     /**
