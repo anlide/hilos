@@ -191,7 +191,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     /** @var ?WeakReference<SourceReaderMap> Exact source of the complete pending pair */
     private ?WeakReference $changedReaderInterestMap = null;
 
-    /** @var ?Closure(Closure(SignalDispatch): Generator<int, void>): void Exact master's guarded source FIFO, absent for consuming callers */
+    /** @var ?Closure(Closure(SignalDispatch): Generator<int, void>, bool): void Exact master's guarded source FIFO, absent for consuming callers */
     private ?Closure $readerInterestDelivery = null;
 
     /**
@@ -1376,16 +1376,16 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         $announced = $this->workerReaderMap()->unionPlan();
         $this->workerReaderMap()->release(self::workerHolderId($workerIndex));
         $this->rtCopyConfirmation()->forgetWorker($workerIndex);
-        $this->noteReaderInterestChange($announced);
+        $this->noteReaderInterestChange($announced, workerLost: true);
     }
 
-    /** @param Closure(Closure(SignalDispatch): Generator<int, void>): void $deliver Exact master's existing guarded source FIFO */
+    /** @param Closure(Closure(SignalDispatch): Generator<int, void>, bool): void $deliver Exact master's existing guarded source FIFO */
     public function setReaderInterestDelivery(Closure $deliver): void
     {
         $this->readerInterestDelivery = $deliver;
     }
 
-    /** @param Closure(Closure(SignalDispatch): Generator<int, void>): void $deliver Original binding, unable to remove its replacement */
+    /** @param Closure(Closure(SignalDispatch): Generator<int, void>, bool): void $deliver Original binding, unable to remove its replacement */
     public function removeReaderInterestDelivery(Closure $deliver): void
     {
         if ($this->readerInterestDelivery === $deliver) {
@@ -1400,9 +1400,10 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * cross-process reader or shared domain state.
      *
      * @param SourceReaderUnion $announced Original complete or privately preparing BEFORE basis
+     * @param bool $workerLost Whether the close callback leaves comparison for guarded dispatch
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      */
-    private function noteReaderInterestChange(SourceReaderUnion $announced): void
+    private function noteReaderInterestChange(SourceReaderUnion $announced, bool $workerLost = false): void
     {
         $reads = $this->workerReaderMap()->unionPlan();
         $owner = WeakReference::create($this);
@@ -1438,7 +1439,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             foreach ($work() as $_) {
             }
         } else {
-            ($this->readerInterestDelivery)($work);
+            ($this->readerInterestDelivery)($work, $workerLost);
         }
     }
 

@@ -68,12 +68,34 @@ final class DaemonManagerShutdownOrderTest extends TestCase
         $this->assertSame(0, $browsers->releaseCount);
 
         $workers->ready = true;
+        $workers->outcomesPending = true;
         $release->invoke($manager);
         $this->assertSame(0, $browsers->releaseCount, 'Worker departure still owes the independent final dispatch prefix');
         new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($manager);
         $release->invoke($manager);
         $release->invoke($manager);
         $this->assertSame(1, $browsers->releaseCount);
+    }
+
+    public function testWithoutBrowsersTheMasterWaitsForLocalOutcomesWithinTheShutdownDeadline(): void
+    {
+        $manager = new ShutdownOrderTestManager();
+        $workers = new ShutdownOrderTestWorkerServer();
+        $workers->ready = true;
+        $workers->outcomesPending = true;
+        $manager->registerServer($workers);
+        $manager->handleShutdown();
+        new ReflectionProperty(DaemonManager::class, 'shutdownStartTime')->setValue($manager, microtime(true));
+        $deadline = new ReflectionProperty(DaemonManager::class, 'shutdownDeadline');
+        $deadline->setValue($manager, hrtime(true) / 1e9 + 60);
+        $running = new ReflectionMethod(DaemonManager::class, 'shouldContinueRunning');
+        self::assertTrue($running->invoke($manager));
+
+        $workers->outcomesPending = false;
+        self::assertFalse($running->invoke($manager));
+        $workers->outcomesPending = true;
+        $deadline->setValue($manager, 0.0);
+        self::assertFalse($running->invoke($manager));
     }
 
     public function testReadinessDoesNotReopenTheEntranceDuringShutdown(): void
@@ -114,6 +136,7 @@ final class ShutdownOrderTestManager extends DaemonManager
 final class ShutdownOrderTestWorkerServer extends WorkerServer
 {
     public bool $ready = false;
+    public bool $outcomesPending = false;
 
     public function __construct()
     {
@@ -127,6 +150,11 @@ final class ShutdownOrderTestWorkerServer extends WorkerServer
     public function isReadyToShutdown(): bool
     {
         return $this->ready;
+    }
+
+    public function hasPendingAgentOutcomes(): bool
+    {
+        return $this->outcomesPending;
     }
 
     protected function onStart(): void

@@ -34,6 +34,9 @@ final class WorkerConstants
     /** @var string Launch number of the process occupying this slot */
     public const string FIELD_WORKER_LAUNCH = 'launch';
 
+    /** Correlates a local agent signal delivery with its worker's report. */
+    public const string FIELD_DELIVERY_ID = 'deliveryId';
+
     /** @var string Regular worker type */
     public const string TYPE_REGULAR = 'regular';
 
@@ -194,6 +197,9 @@ final class WorkerConstants
 
     /** Declare how long an agent may keep this worker silent. */
     public const string MESSAGE_WORKER_LONG_OPERATION = 'worker_long_operation';
+
+    /** Report the outcome of an agent signal delivery to the master. */
+    public const string MESSAGE_WORKER_AGENT_SIGNAL_OUTCOME = 'worker_agent_signal_outcome';
 
     /** @var string Agent started notification */
     public const string MESSAGE_AGENT_STARTED = 'agent_started';

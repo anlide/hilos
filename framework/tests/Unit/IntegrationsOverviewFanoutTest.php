@@ -1451,6 +1451,10 @@ final class IntegrationsOverviewFanoutTest extends TestCase
             self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
             self::assertSame(HilosAgentType::HILOS_DAEMON_COLLECTOR, $frame->agentId);
             self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $frame->signal->signalName->getName());
+            if ($frame->signal->data->data->viewers > 0) {
+                self::assertGreaterThan(0, $frame->deliveryId);
+                self::assertGreaterThan(0, $frame->deadlineAtMs);
+            }
             self::assertArrayNotHasKey(SignalDTO::integrationsReleaseSeq, $frame->signal->meta);
             self::assertSame([DaemonPictureWatchSignalData::viewers], array_keys($frame->signal->data->data->toArray()));
             $viewers[] = $frame->signal->data->data->viewers;

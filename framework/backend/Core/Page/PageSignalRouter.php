@@ -2756,17 +2756,18 @@ class PageSignalRouter
      * @param AgentSignalData $data Wrapped agent signal payload
      * @param string $sender Sender in full - source, then agent type, then index
      * @param string $name Signal name
+     * @return ?ValidationException The handler failure answered by the page action hook, when present
      * @throws AgentException
      * @throws FramePopOrderException When the execution frame is unwound out of order
      * @throws ValidationException When a validation failure cannot be mapped to an action error
      * @throws InvalidArgumentException When the action-error signal cannot be named
      */
-    public function dispatchAgentSignal(AgentSignalData $data, string $sender, string $name): void
+    public function dispatchAgentSignal(AgentSignalData $data, string $sender, string $name): ?ValidationException
     {
         if ($name === $this->throttleVerdictSignal) {
             if ($data->data instanceof ThrottleVerdictSignalData) {
                 $this->applyThrottleVerdict($data->data);
-                return;
+                return null;
             }
 
             // The payload arrives typed only when the receiving agent declares the verdict
@@ -2782,12 +2783,12 @@ class PageSignalRouter
                     . ' arrived as ' . $data->data::class . '; the page agent must declare it in AGENT_SIGNALS'
                     . ' with ' . ThrottleVerdictSignalData::class,
             );
-            return;
+            return null;
         }
 
         $pageInstance = $this->resolveSignalPage(SignalTypeConstants::AGENT_SIGNAL, $name);
         if ($pageInstance === null) {
-            return;
+            return null;
         }
 
         $innerPayload = $this->pageFactory->createPageSignalPayloadDTO(
@@ -2801,7 +2802,9 @@ class PageSignalRouter
             $pageInstance->onSignalAgent($signalData, $sender, $name);
         } catch (ValidationException $e) {
             $this->dispatchAgentSignalActionException($pageInstance, $signalData, $e);
+            return $e;
         }
+        return null;
     }
 
     /**

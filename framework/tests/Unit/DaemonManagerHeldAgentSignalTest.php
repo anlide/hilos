@@ -88,6 +88,7 @@ use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\WebSocketServer;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
@@ -3224,9 +3225,15 @@ final class HeldAgentSignalTestWorkerServer extends WorkerServer
     /** Roster the stand-in start registers its record in */
     private AgentManagerDaemon $roster;
 
+    private readonly WorkerClient $worker;
+
     public function __construct(AgentManagerDaemon $roster)
     {
         $this->roster = $roster;
+        new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($this, $roster);
+        $this->worker = new ReflectionClass(WorkerClient::class)->newInstanceWithoutConstructor();
+        $this->worker->setWorkerIndex(1);
+        new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($this->worker, true);
     }
 
     /**
@@ -3260,7 +3267,9 @@ final class HeldAgentSignalTestWorkerServer extends WorkerServer
      */
     public function seatAgentUnderWay(string $agentType): void
     {
-        $this->roster->addAgent($agentType, new HeldAgentSignalTestAgentDaemon(), 1, false);
+        $agent = new HeldAgentSignalTestAgentDaemon();
+        $agent->setWorkerClient($this->worker);
+        $this->roster->addAgent($agentType, $agent, 1, false);
         new ReflectionProperty(WorkerServer::class, 'agentHoldWake')->getValue($this)?->__invoke($agentType);
     }
 
@@ -3360,15 +3369,10 @@ final class HeldAgentSignalTestWebSocketServer extends WebSocketServer
 }
 
 /**
- * Agent daemon that stands linked to a worker without a worker client behind it.
+ * Agent daemon seated on the fixture's registered worker.
  */
 final class HeldAgentSignalTestAgentDaemon extends AbstractAgentDaemon
 {
-    public function hasWorkerClient(): bool
-    {
-        return true;
-    }
-
     public function requiresMonopolisticProcess(): bool
     {
         return false;

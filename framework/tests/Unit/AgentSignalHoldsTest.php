@@ -8,6 +8,8 @@ use Generator;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\AgentSignalHold;
 use Hilos\Core\Daemon\AgentSignalHolds;
+use Hilos\Core\Daemon\DirectSignalDecision;
+use Hilos\Core\Daemon\SignalHoldCancellation;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -18,10 +20,12 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Files\Upload\UploadMemoryPool;
+use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
@@ -233,6 +237,127 @@ final class AgentSignalHoldsTest extends TestCase
         self::assertSame([$otherPage->id, $newer->id], iterator_to_array($holds->connectionCandidates('socket'), false));
         self::assertSame($otherSocket, $holds->get($otherSocket->id));
         self::assertFalse($holds->isCanceled($newer));
+    }
+
+    #[TestWith([1])]
+    #[TestWith([130])]
+    #[TestWith([4096])]
+    public function testDirectObservationsSpendBoundedVisitsAndKeepTheOriginalGeneration(int $size): void
+    {
+        $holds = new AgentSignalHolds();
+        $connection = $this->pageHold($holds, 'shared', 'page');
+        $visits = new class extends SignalHoldCancellation {
+            public int $reads = 0;
+            public int $closes = 0;
+
+            public function canceledAt(int $observation): bool
+            {
+                ++$this->reads;
+                return parent::canceledAt($observation);
+            }
+
+            public function close(int $observation): void
+            {
+                ++$this->closes;
+                parent::close($observation);
+            }
+        };
+        $connection->presence->caller = $visits;
+        $sources = new ReflectionProperty($holds, 'byAcceptKey')->getValue($holds);
+        $generations = new ReflectionProperty($holds, 'cancellations')->getValue($holds);
+        $generations[$sources['shared']] = $visits;
+        unset($sources);
+        for ($i = 1; $i < $size; ++$i) {
+            $this->pageHold($holds, 'shared', $i % 2 === 0 ? 'page' : 'other');
+        }
+        // One caller can address other agents too. Closing it must not visit those memberships.
+        for ($i = 0; $i < $size; ++$i) {
+            $holds->add(new ParkedAgentSignal($connection->getSignal(), 'other-' . $i, 0.0, false));
+        }
+        $retirement = [];
+        $cleanup = new DeliveryCleanup(static function (Generator $work) use (&$retirement): void {
+            $retirement[] = $work;
+        });
+        $canceled = $holds->cancelConnection('shared');
+        self::assertSame(1, $visits->closes);
+        self::assertSame(0, $visits->reads);
+        $decision = $holds->directPredecessor('owner', $cleanup);
+        self::assertSame($size === 1 ? 1 : 2, $visits->reads);
+        if ($size === 1) {
+            self::assertFalse($decision);
+            return;
+        }
+        self::assertInstanceOf(DirectSignalDecision::class, $decision);
+        $new = $this->pageHold($holds, 'shared', 'page');
+        self::assertTrue($holds->directPredecessor('owner', $cleanup));
+        $again = $holds->cancelConnection('shared', 'page');
+        self::assertTrue($holds->isCanceled($new));
+        // Release a physical prefix between capture and the very first visit.
+        $canceled->next();
+        $canceled->next();
+        $before = $visits->reads;
+        $walk = $decision->resolve();
+        foreach ($walk as $_) {
+            self::assertLessThanOrEqual(1, $visits->reads - $before);
+            $before = $visits->reads;
+        }
+        self::assertFalse($decision->held);
+        self::assertSame($size + 3, $visits->reads);
+        foreach ($retirement as $release) {
+            iterator_to_array($release);
+        }
+        iterator_to_array($again);
+    }
+
+    public function testMixedCallerAndPageGenerationsKeepTheirOriginalDirectVerdicts(): void
+    {
+        $holds = new AgentSignalHolds();
+        $command = new ParkedAgentSignal(new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+            new SignalName('read'), new CommandRequestDTO('caller', 'read')), 'owner', 0.0, false);
+        $holds->add($command);
+        $live = $this->pageHold($holds, 'browser', 'original');
+        $holds->release($live->id);
+        $holds->begin($live->id, new SignalDispatch($live->getSignal(), static function (): Generator { yield; }));
+        $this->pageHold($holds, 'browser', 'second');
+        $oldCommands = $holds->cancelCorrelation('caller');
+        $otherPage = $holds->cancelConnection('browser', 'second');
+        $retirement = [];
+        $cleanup = new DeliveryCleanup(static function (Generator $work) use (&$retirement): void {
+            $retirement[] = $work;
+        });
+        $first = $holds->directPredecessor('owner', $cleanup);
+        self::assertInstanceOf(DirectSignalDecision::class, $first);
+        $wholeConnection = $holds->cancelConnection('browser');
+        $second = $holds->directPredecessor('owner', $cleanup);
+        self::assertInstanceOf(DirectSignalDecision::class, $second);
+        $holds->add($command);
+        self::assertTrue($holds->directPredecessor('owner', $cleanup));
+        foreach ([$oldCommands, $wholeConnection, $otherPage] as $physical) {
+            iterator_to_array($physical);
+        }
+        iterator_to_array($second->resolve());
+        self::assertTrue($first->held);
+        self::assertFalse($second->held);
+        self::assertTrue($holds->directPredecessor('owner', $cleanup));
+        foreach ($retirement as $release) {
+            iterator_to_array($release);
+        }
+    }
+
+    public function testAnExecutingHoldAndTheWorkerLossWatermarkBoundDirectAdmission(): void
+    {
+        $holds = new AgentSignalHolds();
+        $before = $this->hold($holds, 'before');
+        $holds->captureWorkerLoss(['owner']);
+        $cleanup = new DeliveryCleanup();
+        self::assertFalse($holds->directPredecessor('owner', $cleanup));
+        $live = $this->hold($holds, 'after');
+        $holds->release($live->id);
+        $holds->begin($live->id, new SignalDispatch($live->getSignal(), static function (): Generator { yield; }));
+        self::assertTrue($holds->directPredecessor('owner', $cleanup));
+        $holds->settle($live->id);
+        self::assertFalse($holds->directPredecessor('owner', $cleanup));
+        self::assertSame($before, $holds->get($before->id));
     }
 
     public function testAnOlderConnectionCleanupCannotClearANewerInvalidationOrCancelAReplacement(): void

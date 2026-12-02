@@ -32,12 +32,11 @@ This page replaces "best-effort" with one rule, in three parts:
 - A sender whose class owes it an outcome gets exactly one outcome:
   - a node that sends a request to another node
     (not in the code yet — HIL-2359);
-  - a master that hands a confirmed signal to its worker, by the report of the
-    handler, or `unknown` when the worker dies
-    (not in the code yet — HIL-2361);
-  - a master whose worker no longer has the agent a signal names, by a
-    refusal with a reason
-    (not in the code yet — HIL-2362);
+  - a master that hands a confirmed signal to its worker, by the worker's
+    report, or `unknown` if the link closes after the first byte without a report;
+  - a master whose worker no longer hosts the addressed agent receives
+    `refused/agent_stopped`. Returning local refusals to the sender belongs
+    to HIL-2362;
   - a master that orders its worker to start or stop an agent, by the worker's
     report or by a refusal with a reason
     (not in the code yet — HIL-2362);
@@ -97,9 +96,10 @@ here.
   message to its agent: `no_agent`, `agent_stopped`, `start_refused`,
   `hold_full`, and `busy` with the moment `until`
   (not in the code yet — HIL-2362).
-- **Refusal reason `handler_failed`** — what comes with `refused` when the
-  recipient's handler threw
-  (not in the code yet — HIL-2361).
+- **Worker refusal reasons** — `handler_failed` when the handler threw,
+  `agent_stopped` when the worker no longer hosts the addressee, and
+  `page_connection_closed` when closing a page connection discards its
+  signal while it waits for sources.
 - **Mark `after`** — a field of a control frame: the number of the last
   operation the RT stream took before the frame
   (not in the code yet — HIL-2383).
@@ -124,15 +124,15 @@ receiving master read the frame, not that a worker was handed it. This is the
 most expensive meaning to report and the only one a sender can act on: every
 earlier point leaves open whether the work was done.
 
-- For a signal to an agent the handler is the agent's, and the worker that ran
-  it reports to its master how it ended
-  (not in the code yet — HIL-2361).
+- For a confirmed local agent signal the worker reports to its master how
+  the agent or page handler ended.
 - For a frame a master handles itself the handler is the master's own, and its
   return is what the outcome `done` reports
   (not in the code yet — HIL-2359).
 
-Today no sender learns it. A master hands a signal to a worker and forgets it,
-and a handler that throws leaves a line in the worker's log.
+The local master consumes the worker's report. Returning it across nodes
+(not in the code yet — HIL-2363) and notifying the sending agent
+(not in the code yet — HIL-2364) are separate steps.
 
 ## Four Delivery Classes
 
@@ -629,15 +629,15 @@ application wait open.
 | Reason | When | Status |
 |---|---|---|
 | `no_agent` | there is no agent to hand the message to: no route leads to it, or it was not placed | (not in the code yet — HIL-2362) |
-| `agent_stopped` | the agent has stopped | (not in the code yet — HIL-2362) |
+| `agent_stopped` | the agent has stopped | worker report today, return to sender in HIL-2362 |
 | `start_refused` | the agent had to be started for the message, and its start was refused or failed | (not in the code yet — HIL-2362) |
 | `hold_full` | the bounded hold the master keeps for a starting agent is full | (not in the code yet — HIL-2362) |
 | `busy`, with `until` | the agent declared a long operation that ends after the message's deadline | (not in the code yet — HIL-2362) |
-| `handler_failed` | the handler threw | (not in the code yet — HIL-2361) |
+| `handler_failed` | the handler threw | worker report today |
+| `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | worker report today |
 
 - When a handler throws, the outcome is `refused` with `handler_failed`, and
-  what the handler wrote before the exception stays written
-  (not in the code yet — HIL-2361).
+  what the handler wrote before the exception stays written.
 
 A project's own reason to say no is not on this list and does not belong
 there: the recipient answers with a signal of its own. A leaf that introduces a
@@ -714,12 +714,83 @@ The numbers are the ones the container watchdog already holds the master to:
 
 **A dead worker.**
 
-- A worker reports to its master how each confirmed signal ended in its
-  handler, so the master knows which signals a worker had taken
-  (not in the code yet — HIL-2361).
-- When a worker dies, the signals it had taken end in `unknown`, and those not
-  yet handed to it go to the new instance while their deadline holds
-  (not in the code yet — HIL-2361).
+The master assigns a delivery ID and a 30-second UTC deadline when a local
+`AGENT_SIGNAL` reaches a registered worker for an agent that has reported its
+start. Both travel on the envelope, including when the signal arrived from a
+peer. The worker checks the deadline after its RT and source waits, immediately
+before invoking the handler. Closing a page connection also settles each
+confirmed signal removed from its source wait. At or past the deadline the
+worker reports `expired` in either case.
+
+| Worker observation | Outcome | Reason |
+|---|---|---|
+| Deadline reached before handling | `expired` | — |
+| Agent or page handler returned | `done` | — |
+| Handler threw, including a page validation error answered by the page | `refused` | `handler_failed` |
+| The worker no longer hosts the agent | `refused` | `agent_stopped` |
+| Page connection closed during the source wait, within the deadline | `refused` | `page_connection_closed` |
+
+The worker queues its report behind its preceding RT writes. The master
+consumes a complete report once on the same connection, including the last
+frame before EOF. Once the transport accepts the first byte, loss of that
+connection without a report ends the delivery as `unknown`. An outstanding
+handler can finish after its deadline and report its actual outcome.
+
+With zero bytes accepted, including a frame still behind RT, the master
+retains the original envelope, address, ID and deadline. It hands recoverable
+signals to the replacement in admission order for that address, ahead of any
+new signal admitted during the loss walk. Recovery waits for the old worker's
+RT writes and the replacement's reported start. If a started replacement is
+departing, the next start waits for its loss and its preceding RT writes too.
+The original deadline and recovery permission apply through the first byte on
+the replacement, including an RT wait or a socket write that accepted zero bytes.
+For a cluster POLICY address, a new signal and the recovering FIFO wait for
+the old IPC, the local RT barrier and placement's peer stop acknowledgements.
+The original delivery deadline continues to run throughout that wait. Once
+the stop facts have left the node, demand goes to the placement authority.
+A hosted order waits for its worker report. The master checks the exact IPC,
+started roster and current worker-confirmed order at admission, at the RT
+turn and before the first byte. The worker's confirmation can precede the
+published placement view. After a local assignment, a remote move takes effect
+when the remote worker confirms a strictly later order. A positive placement
+reply supplies the host while the FIFO waits for its worker. Adoption of the
+same local order by a new leader wakes the FIFO with its original deadlines.
+
+A direct send to a started worker takes its place behind the holds that were
+live at the call. Logical cancellation releases that place before physical
+cleanup. Dispatch resolves a mixed prefix in portions. If every predecessor
+was already canceled, the send keeps its original IPC position and deadline
+across a worker loss during that walk. A predecessor canceled after the call
+still counts for the original startup hold.
+
+The recovery FIFO supplies its last local order when it asks for placement.
+The sent request keeps its own deadline even after the last IPC head expires.
+An exact `Unplaced` reply can settle unwritten admissions and the agent
+signals held at that point while the view still names a strictly older
+confirmed remote worker. Placement checks the request, its leader and term,
+and the addressed order at receipt and at each guarded refusal. Republishing
+the older worker or changing another agent preserves the request. A new
+request, a current local order, a superseding assignment or a change of
+authority retires the old decision. The authority change wakes IPC demand
+in dispatch portions even when the address has no startup holds.
+
+The first accepted byte releases the address and cues guarded dispatch. Dispatch
+packs the next head and advances loss walks in bounded portions. A head timer
+or placement notification cues the same work. A routed signal to a healthy
+address can reach its worker while other channels still have outcomes to report.
+EOF, RT release, placement and worker lifecycle callbacks on the live master
+queue their signal work for the same guarded portion. A temporary gap in
+worker confirmation withdraws the unwritten slot. Its FIFO head keeps its
+identity and deadline until placement can admit it again or a terminal fact
+ends recovery. Each RT and write callback belongs to one physical attempt.
+A packing failure before IPC admission ends the assigned delivery once as
+`not_delivered`.
+
+Expiry, a failed or lost start, and withdrawal of local recovery permission
+each end the unwritten delivery as `not_delivered`. During graceful shutdown
+the master finishes outstanding local outcomes in dispatch portions up to the
+shutdown deadline. Browser release still follows the final browser dispatch prefix.
+
 - Nothing addressed to an agent is dropped in silence on its node: every
   refusal reaches the sender with its reason
   (not in the code yet — HIL-2362).
@@ -1027,9 +1098,11 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `rt_source_registered` | lost with the worker: the master releases the worker's RT sources by itself | `reliable` | today |
 | `rt_source_released` | as `rt_source_registered` | `reliable` | today |
 | **Signals to agents, master to worker** | | | |
-| `daemon_agent_message` | lost with the worker in silence; a message for an agent the worker no longer has leaves a line in the worker's log | of the signal: `request` when `confirmed`, ended by the handler's report; `unguaranteed` when `unconfirmed` | the handler's report (not in the code yet — HIL-2361); the signal's delivery (not in the code yet — HIL-2364) |
+| `daemon_agent_message` | first byte accepted and no report before close gives `unknown`. An unwritten confirmed agent signal goes through local recovery | `request` for a confirmed agent signal | confirmed today, signal type declaration (not in the code yet — HIL-2364) |
 | `protected_mode_ready` | the agent that asked for the freeze waits out its own deadline | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
 | `protected_mode_refused` | as `protected_mode_ready` | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
+| **Signal outcome, worker to master** | | | |
+| `worker_agent_signal_outcome` | a complete report settles its delivery on this connection before EOF | `reliable` | today |
 | **Signals from agents, worker to master** | | | |
 | `agent_message` | lost with the worker process, and nobody is told: what its agents queued and the worker had not written is gone | `reliable`; the outcome of the signal it carries returns to the agent | the outcome (not in the code yet — HIL-2364) |
 | `group_join` | lost with the worker process | `reliable` | today |

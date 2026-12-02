@@ -15,6 +15,7 @@ use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
@@ -149,6 +150,15 @@ class SignalDispatcher
     /** Retired socket arrays remain private to this master's guarded effect queue. */
     private ?DeliveryCleanup $deliveryCleanup = null;
 
+    /** The synchronous causal owner, released before another native callback can run. */
+    private ?SignalDispatch $runningPortion = null;
+
+    /** Discovery and accounting also spend the guarded pass's budget. */
+    private bool $dispatching = false;
+
+    /** Local worker walks share dispatch portions and stop prefixes. Their ordering belongs to the worker address. */
+    private ?DeliveryCleanup $workerDeliveryCleanup = null;
+
     /** @var array<string, array<string, PendingPageDelivery>> Connection and attempt to selected serving address */
     private array $pendingPageDeliveries = [];
 
@@ -203,11 +213,16 @@ class SignalDispatcher
     public function dispatch(?WorkerServer $workers, ?WebSocketServer $browsers, ?CommandServer $commands,
         ?HttpServer $http, ?PeerServer $peers, bool $shuttingDown): void
     {
-        $this->captureSignalDispatchPrefixes($workers, $shuttingDown);
+        $this->dispatching = true;
         try {
+            $this->captureSignalDispatchPrefixes($workers, $shuttingDown);
             $this->drainSignals($workers, $browsers, $commands, $http, $peers);
         } finally {
-            $this->host->afterSignalDispatch();
+            try {
+                $this->host->afterSignalDispatch();
+            } finally {
+                $this->dispatching = false;
+            }
         }
         $state = $this->signalDispatchState();
         if ($state->stop?->isReadyForAccounting()) {
@@ -226,7 +241,10 @@ class SignalDispatcher
     public function advanceInitialSignalEffect(SignalDispatch $effect): void
     {
         $state = $this->signalDispatchState();
-        if (key($state->effects) === $effect->effectId) {
+        if ($this->dispatching || $this->runningPortion !== null) {
+            return;
+        }
+        if (key($state->causalEffects) === $effect->effectId) {
             for ($step = 0; $step < self::AGENT_REPORT_STEPS_PER_PORTION && isset($state->effects[$effect->effectId]); $step++) {
                 $this->advanceSignalEffect($effect->effectId);
             }
@@ -574,7 +592,7 @@ class SignalDispatcher
         $first = $state->effectCohorts->successor(null);
         if (($first !== null && $first <= $dispatch->effectCohortWatermark)
             || ($dispatch->effectCohortId !== null && isset($state->effectCohortCounts[$dispatch->effectCohortId]))) {
-            $effectId = key($state->effects);
+            $effectId = key($state->causalEffects);
             if ($effectId !== null) {
                 $this->advanceSignalEffect($effectId);
                 return;
@@ -713,6 +731,7 @@ class SignalDispatcher
      * @param ?SignalDispatch $origin Explicit causal owner; null starts an independent root
      * @param ?string $peerApplyContext Original peer apply warning context, inherited only by its cleanup effects
      * @param ?RtReplicaConfirmation $rtConfirmation Original RT receipt interval, absent for other lifecycle work
+     * @param bool $workerLifecycle Whether a synchronous worker fact inherits the executing portion
      * @return SignalDispatch Newly queued effect, eligible for a separate bounded initial portion
      */
     public function queueSignalEffect(
@@ -720,12 +739,38 @@ class SignalDispatcher
         ?SignalDispatch $origin,
         ?string $peerApplyContext = null,
         ?RtReplicaConfirmation $rtConfirmation = null,
+        bool $workerLifecycle = false,
     ): SignalDispatch {
         $state = $this->signalDispatchState();
+        if ($workerLifecycle) {
+            $origin ??= $this->runningPortion;
+        }
         $effect = new SignalDispatch(null, $work, cleanup: $this->signalDeliveryCleanup());
-        $effect->effectId = ++$state->effectSequence;
         $effect->peerApplyContext = $peerApplyContext ?? $origin?->peerApplyContext;
         $effect->rtConfirmation = $rtConfirmation;
+        $this->inheritEffectPrefixes($state, $effect, $origin);
+        $cohortId = $origin?->effectCohortId;
+        if ($cohortId === null || !isset($state->effectCohortCounts[$cohortId])) {
+            $cohortId = ++$state->effectCohortSequence;
+            $state->effectCohorts->add($cohortId);
+        }
+        if ($origin !== null && ($origin->effectId === null || isset($state->causalEffects[$origin->effectId]))) {
+            $origin->effectCohortId = $cohortId;
+        }
+        $effect->effectCohortId = $cohortId;
+        $state->effectCohortCounts[$cohortId] = ($state->effectCohortCounts[$cohortId] ?? 0) + 1;
+        $this->registerSignalEffect($state, $effect);
+        $state->causalEffects[$effect->effectId] = true;
+        return $effect;
+    }
+
+    /**
+     * @param SignalDispatchState $state Guarded stop and browser boundaries
+     * @param SignalDispatch $effect Synchronously admitted child
+     * @param ?SignalDispatch $origin Exact parent, absent on a transport callback outside dispatch
+     */
+    private function inheritEffectPrefixes(SignalDispatchState $state, SignalDispatch $effect, ?SignalDispatch $origin): void
+    {
         $hold = $origin?->heldId === null ? null : $this->agentSignalHolds()->get($origin->heldId);
         $effect->stopPrefixId = $origin?->stopPrefixId;
         $effect->browserPrefixId = $origin?->browserPrefixId;
@@ -738,20 +783,17 @@ class SignalDispatcher
                 $effect->browserPrefixId = $state->browsers->id;
             }
         }
-        unset($hold);
-        $cohortId = $origin?->effectCohortId;
-        if ($cohortId === null || !isset($state->effectCohortCounts[$cohortId])) {
-            $cohortId = ++$state->effectCohortSequence;
-            $state->effectCohorts->add($cohortId);
-        }
-        if ($origin !== null) {
-            $origin->effectCohortId = $cohortId;
-        }
-        $effect->effectCohortId = $cohortId;
-        $state->effectCohortCounts[$cohortId] = ($state->effectCohortCounts[$cohortId] ?? 0) + 1;
+    }
+
+    /**
+     * @param SignalDispatchState $state This master's guarded queues
+     * @param SignalDispatch $effect Finite work included in the stop and browser prefixes
+     */
+    private function registerSignalEffect(SignalDispatchState $state, SignalDispatch $effect): void
+    {
+        $effect->effectId = ++$state->effectSequence;
         $state->effects[$effect->effectId] = $effect;
         $this->trackSignalDispatch($effect);
-        return $effect;
     }
 
     /**
@@ -767,7 +809,7 @@ class SignalDispatcher
             $this->advanceOwnedSignal($state->effects[$id]);
         } finally {
             if ($state->effects[$id] === null) {
-                unset($state->effects[$id]);
+                unset($state->effects[$id], $state->causalEffects[$id]);
                 if ($cohortId !== null && --$state->effectCohortCounts[$cohortId] === 0) {
                     unset($state->effectCohortCounts[$cohortId]);
                     $state->effectCohorts->remove($cohortId);
@@ -841,11 +883,18 @@ class SignalDispatcher
         $before = $intake?->getWatermark();
         $hold = $dispatch->heldId === null ? null : $this->agentSignalHolds()->get($dispatch->heldId);
         $canceledHold = $hold !== null && $this->agentSignalHolds()->isCanceled($hold);
+        if (!$canceledHold && $hold !== null && $this->agentSignalHolds()->awaitsWorkerLoss($hold)) {
+            // A release may already be executing when its worker closes. The loss effect
+            // owns its refusal and the transfer of its original stop and browser prefix debt.
+            return;
+        }
         $stop = $this->signalDispatchState?->stop;
         $stopOwned = $stop !== null && ($dispatch->stopPrefixId === $stop->id || ($hold !== null && $stop->includesHold($hold)));
         $browsers = $this->signalDispatchState?->browsers;
         $browserOwned = $browsers !== null && ($dispatch->browserPrefixId === $browsers->id || ($hold !== null && $browsers->includesHold($hold)));
         unset($hold);
+        $previous = $this->runningPortion;
+        $this->runningPortion = $dispatch;
         try {
             if ($canceledHold) {
                 $dispatch->cancel();
@@ -870,6 +919,7 @@ class SignalDispatcher
             }
             throw $failure;
         } finally {
+            $this->runningPortion = $previous;
             if ($intake !== null && $before !== null && $intake->router === Hilos::$sr) {
                 $last = $intake->getWatermark();
                 if ($stopOwned || ($stop !== null && $dispatch->stopPrefixId === $stop->id)) {
@@ -1353,6 +1403,13 @@ class SignalDispatcher
     private function walkReleasedAgentSignal(SignalDispatch $dispatch, WorkerServer $workerServer, ?AgentSignalMesh $mesh): Generator
     {
         yield;
+        $decision = $this->agentSignalHolds()->get($dispatch->heldId)?->presence->direct;
+        if ($decision !== null) {
+            yield from $decision->resolve();
+            if ($decision->held === false) {
+                return;
+            }
+        }
         $now = microtime(true);
         $signal = $dispatch->getSignal();
         if ($signal === null || $dispatch->release === null) {
@@ -1390,6 +1447,7 @@ class SignalDispatcher
                 return;
             }
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination($agent->type, $agent->index));
+            $destination = $workerServer->confirmedSignalDestination($destination, $signal);
             if ($destination instanceof RemoteAgentDestination) {
                 $this->logPeerHoldOnOtherNode($parked, $destination);
                 return;
@@ -1414,7 +1472,10 @@ class SignalDispatcher
                 // could. Answering here was the leftover of the six-second clock (HIL-1041).
                 // Held before the ask, as in the walk: the leader's verdict answers in place.
                 $this->parkSignalAgent($dispatch, $signal, $parked->agentId, $workerServer, true, $parked->localOnly);
-                $this->host->requireSignalPlacement($dispatch, $agent->type, $agent->index);
+                if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL
+                    || !$workerServer->signalPlacementAskWaits($parked->agentId)) {
+                    $this->host->requireSignalPlacement($dispatch, $agent->type, $agent->index);
+                }
                 break;
             case AgentDeliveryOutcome::StartRefused:
                 $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome);
@@ -1661,6 +1722,12 @@ class SignalDispatcher
      */
     private function queueAgentDiscovery(?string $agentId = null, bool $placementFact = false): void
     {
+        if ($agentId !== null && !$this->agentSignalHolds()->hasAgentSignals($agentId)) {
+            $this->signalHoldWorkerServer?->retireSignalPlacementOrder($agentId);
+            if (!$this->agentSignalHolds()->hasAgentCandidates($agentId)) {
+                return;
+            }
+        }
         $key = ($placementFact ? 'placement:' : 'progress:') . ($agentId ?? 'all');
         if ($placementFact && $agentId === null) {
             $this->queueAgentCandidates('placement:replays', $this->agentSignalHolds()->resumeCandidates(), $this->signalHoldWorkerServer);
@@ -1755,13 +1822,17 @@ class SignalDispatcher
         ?SignalDispatch $preempted = null, bool $placementFact = false): Generator
     {
         yield;
-        /** @var array<string, AgentId> One ask per unresolved agent after all waits are registered */
+        /** @var array<string, array{AgentId, bool}> One ask per unresolved address and whether to invalidate its old basis */
         $placementAsks = [];
         foreach ($candidates as $holdId) {
             $hold = $this->agentSignalHolds()->get($holdId);
             if ($hold !== null && $this->agentSignalHolds()->isCanceled($hold)) {
                 $this->agentSignalHolds()->settle($holdId);
                 unset($hold);
+                yield;
+                continue;
+            }
+            if ($hold !== null && $this->agentSignalHolds()->awaitsWorkerLoss($hold)) {
                 yield;
                 continue;
             }
@@ -1794,6 +1865,7 @@ class SignalDispatcher
             }
 
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination($agent->type, $agent->index));
+            $destination = $workerServer->confirmedSignalDestination($destination, $parked->signal);
             if ($destination instanceof RemoteAgentDestination) {
                 if ($parked->localOnly) {
                     // A frame that already crossed the mesh does not cross it again: the sender
@@ -1814,6 +1886,27 @@ class SignalDispatcher
                 unset($parked, $hold);
                 yield;
                 continue;
+            }
+
+            if ($parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL
+                && $workerServer->waitsForSignalWorker($parked->agentId)) {
+                yield;
+                continue;
+            }
+
+            if ($hold->awaitingLocalStop) {
+                if ($workerServer->signalPlacementWaitsForStop($parked->agentId)) {
+                    yield;
+                    continue;
+                }
+                $hold->awaitingLocalStop = false;
+                if ($this->signalHoldPlacement?->localPlacementId($parked->agentId) === null) {
+                    // A retained Here can still name the worker that just stopped. Ask once
+                    // behind its stop, sharing any ask already issued by the IPC recovery.
+                    $placementAsks[$parked->agentId] = [$agent, false];
+                    yield;
+                    continue;
+                }
             }
 
             if ($parked->awaitingPlacementOrder) {
@@ -1879,7 +1972,7 @@ class SignalDispatcher
             }
 
             if ($parked->awaitingPlacement) {
-                $placementAsks[$parked->agentId] = $agent;
+                $placementAsks[$parked->agentId] ??= [$agent, $placementFact];
             }
 
             $this->agentSignalHolds()->park($holdId, $parked);
@@ -1887,13 +1980,15 @@ class SignalDispatcher
             yield;
         }
 
-        foreach ($placementAsks as $agentId => $agent) {
-            if (!$this->agentSignalHolds()->awaitsPlacement($agentId)) {
+        foreach ($placementAsks as $agentId => [$agent, $invalidate]) {
+            $agentId = (string)$agentId;
+            if (!$this->agentSignalHolds()->awaitsPlacement($agentId, !$workerServer->signalPlacementAskWaits($agentId))) {
                 yield;
                 continue;
             }
-            if ($placementFact) {
-                $this->signalHoldPlacement?->invalidateOnDemandAsk($agentId);
+            if ($invalidate && $this->signalHoldPlacement?->invalidateOnDemandAsk($agentId, placementFact: true) === false) {
+                yield;
+                continue;
             }
             $this->host->requireSignalPlacement($preempted, $agent->type, $agent->index);
             yield;
@@ -2020,6 +2115,9 @@ class SignalDispatcher
             if ($nextRecoveryId !== null && $this->agentSignalHolds()->get($nextRecoveryId)?->isParked()) {
                 $this->queueAgentCandidate($nextRecoveryId, $this->signalHoldWorkerServer);
             }
+            if (!$this->agentSignalHolds->hasAgentSignals($hold->agentId)) {
+                $this->signalHoldWorkerServer?->retireSignalPlacementOrder($hold->agentId);
+            }
             $this->rearmPlacementSignalTimer($hold->agentId);
             $this->signalDispatchWake?->markReady();
         });
@@ -2074,6 +2172,8 @@ class SignalDispatcher
      * @param bool $awaitingResume Whether the frame is a connection's close waiting for the lift to bring its agent back
      * @param bool $awaitingPlacementOrder Whether the leader's order to start the agent here has not arrived
      * @param ?PlacementRecovery $recovery Recovery proof already selected by the shared admission door
+     * @param bool $ready Whether the start is reported and this admission only waits for predecessors
+     * @param ?DirectSignalDecision $direct Original predecessor decision shared with a reserved IPC position
      * @throws LogicException When a retained obligation changes its addressed agent
      * @throws EnvException When held-agent discovery reads invalid placement configuration
      * @throws EventLoopException When a placement retry deadline cannot be armed
@@ -2088,6 +2188,8 @@ class SignalDispatcher
         bool $awaitingResume = false,
         bool $awaitingPlacementOrder = false,
         ?PlacementRecovery $recovery = null,
+        bool $ready = false,
+        ?DirectSignalDecision $direct = null,
     ): void {
         $payload = $signal->data;
         if ($dispatch !== null && !$dispatch->hasWork()
@@ -2112,15 +2214,26 @@ class SignalDispatcher
             actionClientTarget: !$localOnly && $payload instanceof WebSocketActionSignalDTO && $payload->pageSubscriptionProof !== null
                 ? $dispatch?->clientTarget : null,
         );
+        if ($ready && $dispatch !== null && $this->runningPortion !== null) {
+            $this->inheritEffectPrefixes($this->signalDispatchState(), $dispatch, $this->runningPortion);
+        }
+        if ($signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
+            $workers?->retainSignalPlacementOrder($agentId);
+        }
         $existing = $dispatch?->heldId;
         if ($existing !== null && $this->agentSignalHolds()->get($existing)?->agentId === $agentId) {
             $this->agentSignalHolds()->park($existing, $parked);
             $holdId = $existing;
         } else {
             $holdId = $this->agentSignalHolds()->add($parked, $dispatch?->stopPrefixId,
-                $dispatch?->browserPrefixId)->id;
+                $dispatch?->browserPrefixId, $direct)->id;
         }
-        if (!$parked->awaitingPlacement) {
+        $this->agentSignalHolds()->get($holdId)->awaitingLocalStop = $parked->awaitingPlacement
+            && $signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL
+            && $workers?->signalPlacementWaitsForStop($agentId) === true;
+        if ($ready) {
+            $this->agentSignalHolds()->release($holdId);
+        } elseif (!$parked->awaitingPlacement) {
             $this->queueAgentCandidate($holdId, $workers);
         }
     }
@@ -2166,23 +2279,43 @@ class SignalDispatcher
     /** @return DeliveryCleanup Existing guarded effects, without a strong callback retaining this manager */
     public function deliveryCleanup(): DeliveryCleanup
     {
-        if ($this->deliveryCleanup === null) {
-            $manager = WeakReference::create($this);
-            $this->deliveryCleanup = new DeliveryCleanup(static function (Generator $cleanup, ?SignalDispatch $origin = null) use ($manager): void {
-                $owner = $manager->get();
-                if ($owner !== null) {
-                    $effect = $owner->queueSignalEffect(static fn(SignalDispatch $dispatch): Generator => $cleanup, $origin);
-                    if ($origin === null || $origin->isDirect()) {
-                        $owner->advanceInitialSignalEffect($effect);
-                    }
-                    $owner->markReady();
-                } else {
-                    foreach ($cleanup as $_) {
-                    }
+        return $this->deliveryCleanup ??= $this->createDeliveryCleanup(false);
+    }
+
+    /** @return DeliveryCleanup Worker IPC bookkeeping advanced only by guarded dispatch */
+    public function workerDeliveryCleanup(): DeliveryCleanup
+    {
+        return $this->workerDeliveryCleanup ??= $this->createDeliveryCleanup(true);
+    }
+
+    /**
+     * @param bool $workerDelivery Whether the worker's address index owns ordering for this work
+     * @return DeliveryCleanup Scheduler tied to this master's lifetime
+     */
+    private function createDeliveryCleanup(bool $workerDelivery): DeliveryCleanup
+    {
+        $manager = WeakReference::create($this);
+        return new DeliveryCleanup(static function (Generator $cleanup, ?SignalDispatch $origin = null) use ($manager, $workerDelivery): void {
+            $owner = $manager->get();
+            if ($owner === null) {
+                foreach ($cleanup as $_) {
                 }
-            });
-        }
-        return $this->deliveryCleanup;
+                return;
+            }
+            $work = static fn (): Generator => $cleanup;
+            if ($workerDelivery) {
+                $effect = new SignalDispatch(null, $work, cleanup: $owner->signalDeliveryCleanup());
+                $state = $owner->signalDispatchState();
+                $owner->inheritEffectPrefixes($state, $effect, $origin ?? $owner->runningPortion);
+                $owner->registerSignalEffect($state, $effect);
+            } else {
+                $effect = $owner->queueSignalEffect($work, $origin);
+                if ($origin === null || $origin->isDirect()) {
+                    $owner->advanceInitialSignalEffect($effect);
+                }
+            }
+            $owner->markReady();
+        });
     }
 
     /** @return ?DeliveryCleanup Cleanup scheduler only while native dispatch is attached */
@@ -2269,7 +2402,7 @@ class SignalDispatcher
         $wake = WeakReference::create($this->signalDispatchWake);
         $incarnation = WeakReference::create($source);
         $binding = null;
-        $callback = static function (Closure $delivery) use ($owner, $wake, $incarnation, &$binding): void {
+        $callback = static function (Closure $delivery, bool $workerLost = false) use ($owner, $wake, $incarnation, &$binding): void {
             $dispatcher = $owner->get();
             $source = $incarnation->get();
             if ($dispatcher === null || $source === null || $wake->get() === null
@@ -2280,8 +2413,10 @@ class SignalDispatcher
                     && $dispatcher->readerInterestDeliveryBinding === $binding?->get())
                 || ($source instanceof PeerServer && $dispatcher->signalDispatchPeerServer?->get() === $source
                     && $dispatcher->sourceInterestDeliveryBinding === $binding?->get())) {
-                $effect = $dispatcher->queueSignalEffect($delivery, null);
-                $dispatcher->advanceInitialSignalEffect($effect);
+                $effect = $dispatcher->queueSignalEffect($delivery, null, workerLifecycle: $workerLost);
+                if (!$workerLost) {
+                    $dispatcher->advanceInitialSignalEffect($effect);
+                }
                 $dispatcher->markReady();
             }
         };
@@ -2384,6 +2519,7 @@ class SignalDispatcher
     public function discard(): void
     {
         $this->deliveryCleanup?->detach();
+        $this->workerDeliveryCleanup?->detach();
         $failure = null;
         try {
             $this->detachEventLoop();

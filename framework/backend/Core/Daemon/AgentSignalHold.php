@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
@@ -16,9 +17,15 @@ final class AgentSignalHold
 {
     public ?ParkedAgentSignal $parked;
 
+    /** Original membership retained by an overlapping direct send after physical settlement. */
+    public readonly SignalHoldPresence $presence;
+
     public ?SignalDispatch $dispatch = null;
 
     public bool $released = false;
+
+    /** This placement ask must follow the departing local worker's stop fact. */
+    public bool $awaitingLocalStop = false;
 
     /** Captured originating stop-prefix identity. */
     public ?int $stopPrefixId = null;
@@ -27,6 +34,8 @@ final class AgentSignalHold
     public ?int $browserPrefixId = null;
 
     public readonly string $agentId;
+
+    public readonly bool $agentSignal;
 
     public readonly ?string $correlationId;
 
@@ -41,11 +50,14 @@ final class AgentSignalHold
     /**
      * @param int $id Monotonic owner-local identity, never reused
      * @param ParkedAgentSignal $parked Newly blocked envelope
+     * @param ?DirectSignalDecision $direct Original observation for a conditional startup hold
      */
-    public function __construct(public readonly int $id, ParkedAgentSignal $parked)
+    public function __construct(public readonly int $id, ParkedAgentSignal $parked, ?DirectSignalDecision $direct = null)
     {
+        $this->presence = new SignalHoldPresence($direct);
         $this->parked = $parked;
         $this->agentId = $parked->agentId;
+        $this->agentSignal = $parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
         $payload = $parked->signal->data;
         $this->correlationId = $payload instanceof CommandRequestDTO || $payload instanceof HttpRequestDTO ? $payload->correlationId : null;
         $pageDelivery = $payload instanceof WebSocketPageSubscribeSignalDTO || $payload instanceof WebSocketPageUpdateSubscriptionSignalDTO;

@@ -189,6 +189,10 @@ final class DaemonManagerPeerInboundOrderTest extends TestCase
         $classes = [];
         foreach ($daemon->workerServer->writtenFrames() as $frame) {
             $dto = WorkerDTO::factoryWorkerDTO($frame);
+            if ($dto instanceof DaemonAgentMessageDTO) {
+                self::assertGreaterThan(0, $dto->deliveryId);
+                self::assertGreaterThan(0, $dto->deadlineAtMs);
+            }
             if ($dto instanceof WorkerDbSyncUpdatedMessageDTO
                 || $dto instanceof DaemonAgentMessageDTO
                 || $dto instanceof WorkerPageAccessReassessMessageDTO
@@ -364,6 +368,7 @@ final class PeerInboundOrderTestWorkerServer extends WorkerServer
     public function __construct()
     {
         $this->worker = new PeerInboundOrderTestWorkerClient();
+        new ReflectionProperty(WorkerClient::class, 'workerServer')->setValue($this->worker, $this);
         $this->addClient($this->worker);
     }
 
@@ -399,11 +404,7 @@ final class PeerInboundOrderTestWorkerClient extends WorkerClient
     public function __construct()
     {
         $this->setWorkerIndex(self::WORKER_INDEX);
-    }
-
-    public function isRegistered(): bool
-    {
-        return true;
+        new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($this, true);
     }
 
     /**

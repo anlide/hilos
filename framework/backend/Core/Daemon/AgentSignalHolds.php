@@ -7,8 +7,11 @@ namespace Hilos\Core\Daemon;
 use Closure;
 use Generator;
 use Hilos\Cluster\Placement\PlacementRecovery;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Throwable;
+use WeakMap;
 
 /**
  * Private master payload owner. Ready queues and retained scans carry scalar identities only,
@@ -20,6 +23,17 @@ final class AgentSignalHolds
 
     private int $parkedCount = 0;
 
+    private int $directObservation = 0;
+
+    /** @var WeakMap<SignalHoldIndex, SignalHoldCancellation> Open generation of each indexed cancel key */
+    private readonly WeakMap $cancellations;
+
+    /** @var array<string, SignalHoldIndex> Unconditionally live identities without a caller cancel key */
+    private array $uncancelable = [];
+
+    /** @var array<string, SignalPredecessorWindow> Address history only while a direct decision needs it */
+    private array $predecessorWindows = [];
+
     /** @var array<int, AgentSignalHold> All pending obligations, including executing releases */
     private array $entries = [];
 
@@ -28,6 +42,9 @@ final class AgentSignalHolds
 
     /** @var array<int, SignalHoldIndex> Original stop/browser child debt by its captured prefix identity */
     private array $byPrefix = [];
+
+    /** @var array<string, int> AGENT_SIGNAL holds that can still consult their address's placement history */
+    private array $signalCounts = [];
 
     /** @var array<string, SignalHoldIndex> Pending identities by addressed agent */
     private array $byAgent = [];
@@ -63,11 +80,14 @@ final class AgentSignalHolds
 
     private SignalHoldIndex $resume;
 
-    /** @var array<int, string> Parked placement identities, without payload references */
+    /** @var array<int, bool> Parked placement identities and whether they carry an AGENT_SIGNAL */
     private array $placementWaits = [];
 
-    /** @var array<string, int> Number of parked placement obligations per addressed agent */
-    private array $placementCounts = [];
+    /** @var array<string, array<int, SignalHoldIndex>> Placement waits by address and AGENT_SIGNAL flag */
+    private array $placementByAgent = [];
+
+    /** @var array<string, int> Original holds owed the worker-loss refusal at each affected address */
+    private array $workerLossThrough = [];
 
     /** @var array<int, true> Parked protected-resume identities */
     private array $resumeWaits = [];
@@ -75,6 +95,7 @@ final class AgentSignalHolds
     /** @param ?Closure(AgentSignalHold, ?int): void $changed Obligation mutation and successor of a settled recovery head */
     public function __construct(private readonly ?Closure $changed = null)
     {
+        $this->cancellations = new WeakMap();
         $this->pending = new SignalHoldIndex();
         $this->placement = new SignalHoldIndex();
         $this->resume = new SignalHoldIndex();
@@ -84,11 +105,13 @@ final class AgentSignalHolds
      * @param ParkedAgentSignal $parked Newly blocked destination
      * @param ?int $stopPrefixId Captured originating stop prefix
      * @param ?int $browserPrefixId Captured originating browser prefix
+     * @param ?DirectSignalDecision $direct Predecessor decision for a conditionally held direct send
      * @return AgentSignalHold Exact pending obligation
      */
-    public function add(ParkedAgentSignal $parked, ?int $stopPrefixId = null, ?int $browserPrefixId = null): AgentSignalHold
-    {
-        $hold = new AgentSignalHold(++$this->sequence, $parked);
+    public function add(
+        ParkedAgentSignal $parked, ?int $stopPrefixId = null, ?int $browserPrefixId = null, ?DirectSignalDecision $direct = null,
+    ): AgentSignalHold {
+        $hold = new AgentSignalHold(++$this->sequence, $parked, $direct);
         $hold->stopPrefixId = $stopPrefixId;
         $hold->browserPrefixId = $browserPrefixId;
         $this->entries[$hold->id] = $hold;
@@ -99,15 +122,24 @@ final class AgentSignalHolds
             }
         }
         ($this->byAgent[$hold->agentId] ??= new SignalHoldIndex())->add($hold->id);
+        if ($hold->agentSignal) {
+            $this->signalCounts[$hold->agentId] = ($this->signalCounts[$hold->agentId] ?? 0) + 1;
+        }
         if ($parked->recovery !== null) {
             ($this->byRecoveryAgent[$hold->agentId] ??= new SignalHoldIndex())->add($hold->id);
         }
         if ($hold->correlationId !== null) {
             ($this->byCorrelation[$hold->correlationId] ??= new SignalHoldIndex())->add($hold->id);
+            $hold->presence->caller = $this->cancellations[$this->byCorrelation[$hold->correlationId]] ??= new SignalHoldCancellation();
         }
         if ($hold->acceptKey !== null) {
             ($this->byAcceptKey[$hold->acceptKey] ??= new SignalHoldIndex())->add($hold->id);
             ($this->byPage[$hold->acceptKey][$hold->page] ??= new SignalHoldIndex())->add($hold->id);
+            $hold->presence->caller = $this->cancellations[$this->byAcceptKey[$hold->acceptKey]] ??= new SignalHoldCancellation();
+            $hold->presence->page = $this->cancellations[$this->byPage[$hold->acceptKey][$hold->page]] ??= new SignalHoldCancellation();
+        }
+        if ($hold->presence->caller === null && $direct === null) {
+            ($this->uncancelable[$hold->agentId] ??= new SignalHoldIndex())->add($hold->id);
         }
         if ($hold->acceptKey !== null && $hold->deliveryId !== null) {
             $this->byPageDelivery[$hold->acceptKey][$hold->deliveryId][$hold->agentId] = $hold->id;
@@ -161,9 +193,9 @@ final class AgentSignalHolds
     {
         $cutoff = $this->sequence;
         $this->canceledCorrelations[$correlationId] = $cutoff;
-        return $this->walkCorrelationCancellation(
-            ($this->byCorrelation[$correlationId] ?? new SignalHoldIndex())->candidates($cutoff), $correlationId, $cutoff,
-        );
+        $index = $this->byCorrelation[$correlationId] ?? new SignalHoldIndex();
+        $this->closeGeneration($index);
+        return $this->walkCorrelationCancellation($index->candidates($cutoff), $correlationId, $cutoff);
     }
 
     /**
@@ -185,7 +217,18 @@ final class AgentSignalHolds
             $this->canceledPages[$acceptKey][$page] = $cutoff;
             $index = $this->byPage[$acceptKey][$page] ?? new SignalHoldIndex();
         }
+        $this->closeGeneration($index);
         return $this->connectionCancellation($index->candidates($cutoff), $acceptKey, $page, $cutoff, $settling);
+    }
+
+    /** @param SignalHoldIndex $index Exact original cancellation cohort */
+    private function closeGeneration(SignalHoldIndex $index): void
+    {
+        $generation = $this->cancellations[$index] ?? null;
+        if ($generation !== null) {
+            $generation->close($this->directObservation + 1);
+            unset($this->cancellations[$index]);
+        }
     }
 
     /** @return int Stored parked destinations, including canceled debt not yet physically settled */
@@ -198,6 +241,29 @@ final class AgentSignalHolds
     public function getWatermark(): int
     {
         return $this->sequence;
+    }
+
+    /**
+     * @param list<string> $agentIds Addresses in one worker loss report
+     * @return int Original watermark shared with the deferred refusal walk
+     */
+    public function captureWorkerLoss(array $agentIds): int
+    {
+        foreach ($agentIds as $agentId) {
+            if (isset($this->byAgent[$agentId])) {
+                $this->workerLossThrough[$agentId] = $this->sequence;
+            }
+        }
+        return $this->sequence;
+    }
+
+    /**
+     * @param AgentSignalHold $hold Candidate for discovery or release
+     * @return bool Whether its original worker loss still owes this hold an answer
+     */
+    public function awaitsWorkerLoss(AgentSignalHold $hold): bool
+    {
+        return $hold->id <= ($this->workerLossThrough[$hold->agentId] ?? 0);
     }
 
     /** @return bool Whether a released destination is ready for admission */
@@ -219,7 +285,7 @@ final class AgentSignalHolds
     public function release(int $id): void
     {
         $hold = $this->entries[$id] ?? null;
-        if ($hold === null || !$hold->isParked()) {
+        if ($hold === null || !$hold->isParked() || $this->awaitsWorkerLoss($hold)) {
             return;
         }
         if ($this->isCanceled($hold)) {
@@ -328,6 +394,9 @@ final class AgentSignalHolds
         if ($hold->isParked()) {
             $this->parkedCount--;
         }
+        if ($hold->agentSignal && --$this->signalCounts[$hold->agentId] === 0) {
+            unset($this->signalCounts[$hold->agentId]);
+        }
         $failure = null;
         try {
             $hold->cancel();
@@ -344,9 +413,18 @@ final class AgentSignalHolds
                 }
             }
         }
+        $hold->presence->settledAt = $this->directObservation + 1;
+        ($this->predecessorWindows[$hold->agentId] ?? null)?->remember($id, $hold->presence);
+        $ordinary = $this->uncancelable[$hold->agentId] ?? null;
+        if ($ordinary !== null && $hold->presence->caller === null && $hold->presence->direct === null) {
+            $ordinary->remove($id);
+            if ($ordinary->isEmpty()) {
+                unset($this->uncancelable[$hold->agentId]);
+            }
+        }
         $this->byAgent[$hold->agentId]->remove($id);
         if ($this->byAgent[$hold->agentId]->isEmpty()) {
-            unset($this->byAgent[$hold->agentId]);
+            unset($this->byAgent[$hold->agentId], $this->workerLossThrough[$hold->agentId]);
         }
         $nextRecoveryId = null;
         $recoveryOrder = $this->byRecoveryAgent[$hold->agentId] ?? null;
@@ -399,6 +477,96 @@ final class AgentSignalHolds
     }
 
     /**
+     * @param string $agentId Address from a worker lifecycle report
+     * @return bool Whether the report has any original holds to visit
+     */
+    public function hasAgentCandidates(string $agentId): bool
+    {
+        return isset($this->byAgent[$agentId]);
+    }
+
+    /**
+     * @param string $agentId Address whose historical local worker order may be retired
+     * @return bool Whether a pending signal can still depend on that comparison
+     */
+    public function hasAgentSignals(string $agentId): bool
+    {
+        return isset($this->signalCounts[$agentId]);
+    }
+
+    /**
+     * @param string $agentId Address of a direct send to a confirmed worker
+     * @param DeliveryCleanup $cleanup Guarded owner of retired scalar history
+     * @return bool|DirectSignalDecision Original predecessor verdict or its bounded observation
+     */
+    public function directPredecessor(string $agentId, DeliveryCleanup $cleanup): bool|DirectSignalDecision
+    {
+        $index = $this->byAgent[$agentId] ?? null;
+        $after = $this->workerLossThrough[$agentId] ?? 0;
+        $first = $index?->successor($after);
+        if ($first === null) {
+            return false;
+        }
+        if (($this->uncancelable[$agentId] ?? null)?->lastIdentity() > $after) {
+            return true;
+        }
+
+        $observation = ++$this->directObservation;
+        $last = $index->lastIdentity();
+        $live = $this->entries[$first]->presence->liveAt($observation);
+        if ($live === true || ($last === $first && $live !== null)) {
+            return $live;
+        }
+        if ($this->entries[$last]->presence->liveAt($observation) === true) {
+            return true;
+        }
+        $window = $this->predecessorWindows[$agentId] ??= new SignalPredecessorWindow(function (SignalPredecessorWindow $window) use (
+            $agentId, $cleanup,
+        ): void {
+            if (($this->predecessorWindows[$agentId] ?? null) === $window) {
+                unset($this->predecessorWindows[$agentId]);
+            }
+            if ($window->removed !== []) {
+                $cleanup->schedule($window->release());
+            }
+        });
+        $decision = new DirectSignalDecision($window);
+        $window->append($observation, $last, $this->observePredecessors($index, $window, $after, $last, $observation, $decision));
+        return $decision;
+    }
+
+    /**
+     * @param SignalHoldIndex $index Live membership captured by reference, with a fixed tail
+     * @param SignalPredecessorWindow $window Scalar lifetimes of members removed during observation
+     * @param int $after Original worker-loss watermark
+     * @param int $last Last identity at the direct call
+     * @param int $observation Direct call's position relative to cancellation and settlement
+     * @param DirectSignalDecision $decision Shared result for startup and IPC
+     * @return Generator<int, void> One original member tested per step
+     */
+    private function observePredecessors(
+        SignalHoldIndex $index, SignalPredecessorWindow $window, int $after, int $last, int $observation, DirectSignalDecision $decision,
+    ): Generator {
+        yield;
+        while ($after < $last) {
+            $live = $index->successor($after);
+            $removed = $window->retired->successor($after);
+            $id = $live === null || ($removed !== null && $removed < $live) ? $removed : $live;
+            if ($id === null || $id > $last) {
+                break;
+            }
+            $presence = $window->removed[$id] ?? $this->entries[$id]->presence;
+            if ($presence->liveAt($observation)) {
+                $decision->finish(true);
+                return;
+            }
+            $after = $id;
+            yield;
+        }
+        $decision->finish(false);
+    }
+
+    /**
      * @param string $agentId Addressed agent
      * @param ?int $watermark Last predecessor, absent for the whole original cohort
      * @return Generator<int, int> Captured scalar identities, excluding future holds
@@ -432,11 +600,18 @@ final class AgentSignalHolds
 
     /**
      * @param string $agentId Address whose retry remains relevant
-     * @return bool Whether at least one parked obligation still needs placement
+     * @param bool $includeAgentSignals Whether the local stop and start order permit an AGENT_SIGNAL ask
+     * @return bool Whether any eligible hold still needs placement after the last worker loss
      */
-    public function awaitsPlacement(string $agentId): bool
+    public function awaitsPlacement(string $agentId, bool $includeAgentSignals = true): bool
     {
-        return isset($this->placementCounts[$agentId]);
+        $through = $this->workerLossThrough[$agentId] ?? 0;
+        $waits = $this->placementByAgent[$agentId] ?? [];
+        if ($through === 0) {
+            return isset($waits[false]) || ($includeAgentSignals && isset($waits[true]));
+        }
+        return ($waits[false] ?? null)?->lastIdentity() > $through
+            || ($includeAgentSignals && ($waits[true] ?? null)?->lastIdentity() > $through);
     }
 
     /**
@@ -507,6 +682,8 @@ final class AgentSignalHolds
     {
         $failure = null;
         foreach ($this->entries as $hold) {
+            $hold->presence->settledAt = $this->directObservation + 1;
+            ($this->predecessorWindows[$hold->agentId] ?? null)?->remember($hold->id, $hold->presence);
             try {
                 $hold->cancel();
             } catch (Throwable $disposalFailure) {
@@ -517,6 +694,9 @@ final class AgentSignalHolds
         $this->pending = new SignalHoldIndex();
         $this->byPrefix = [];
         $this->byAgent = [];
+        $this->signalCounts = [];
+        $this->uncancelable = [];
+        $this->predecessorWindows = [];
         $this->byRecoveryAgent = [];
         $this->byCorrelation = [];
         $this->canceledCorrelations = [];
@@ -529,7 +709,8 @@ final class AgentSignalHolds
         $this->placement = new SignalHoldIndex();
         $this->resume = new SignalHoldIndex();
         $this->placementWaits = [];
-        $this->placementCounts = [];
+        $this->placementByAgent = [];
+        $this->workerLossThrough = [];
         $this->resumeWaits = [];
         $this->parkedCount = 0;
         if ($failure !== null) {
@@ -545,13 +726,20 @@ final class AgentSignalHolds
     {
         $placement = $hold->isParked() && $hold->parked->awaitingPlacement;
         if ($placement && !isset($this->placementWaits[$hold->id])) {
-            $this->placementWaits[$hold->id] = $hold->agentId;
-            $this->placementCounts[$hold->agentId] = ($this->placementCounts[$hold->agentId] ?? 0) + 1;
+            $agentSignal = $hold->parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
+            $this->placementWaits[$hold->id] = $agentSignal;
+            ($this->placementByAgent[$hold->agentId][$agentSignal] ??= new SignalHoldIndex())->add($hold->id);
             $this->placement->add($hold->id);
         } elseif (!$placement && isset($this->placementWaits[$hold->id])) {
+            $agentSignal = $this->placementWaits[$hold->id];
             unset($this->placementWaits[$hold->id]);
-            if (--$this->placementCounts[$hold->agentId] === 0) {
-                unset($this->placementCounts[$hold->agentId]);
+            $index = $this->placementByAgent[$hold->agentId][$agentSignal];
+            $index->remove($hold->id);
+            if ($index->isEmpty()) {
+                unset($this->placementByAgent[$hold->agentId][$agentSignal]);
+                if ($this->placementByAgent[$hold->agentId] === []) {
+                    unset($this->placementByAgent[$hold->agentId]);
+                }
             }
             $this->placement->remove($hold->id);
         }

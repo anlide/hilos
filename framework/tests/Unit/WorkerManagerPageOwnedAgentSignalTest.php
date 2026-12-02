@@ -5,18 +5,22 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Daemon\WorkerManager;
+use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\AbstractPageFactory;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\Exception\PageNotFoundException;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Page\SignalRouteConfig;
+use Hilos\Core\Router\ActionErrorSignalDataInterface;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -26,7 +30,12 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
+use ReflectionMethod;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -35,6 +44,9 @@ use PHPUnit\Framework\TestCase;
 final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
 {
     private string $logDirectory;
+    private PageOwnedSignalTestWorkerManager $manager;
+    /** @var list<WorkerDTO> Frames sent through the worker's daemon connection */
+    private array $sent = [];
 
     /** Creates a separate directory for the main log and the agent's error stream. */
     protected function setUp(): void
@@ -44,11 +56,18 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
         $this->logDirectory = sys_get_temp_dir() . '/hilos-page-owned-signal-' . bin2hex(random_bytes(8));
         mkdir($this->logDirectory, 0777, true);
         Logger::setLogFile($this->logDirectory . '/daemon.log');
+        $client = $this->createStub(WorkerDaemonClient::class);
+        $client->method('isConnected')->willReturn(true);
+        $client->method('send')->willReturnCallback(function (WorkerDTO $frame): void {
+            $this->sent[] = $frame;
+        });
+        $this->manager = new PageOwnedSignalTestWorkerManager($client);
     }
 
     /** Releases process-global routing and logging state after each delivery. */
     protected function tearDown(): void
     {
+        ExecutionContext::clear();
         Hilos::$sr = null;
         Logger::resetLogFile();
         foreach (glob($this->logDirectory . '/*') as $file) {
@@ -61,12 +80,11 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
 
     public function testPageOwnedSignalReachesOnlyThePageWithoutAnAgentError(): void
     {
-        $manager = new PageOwnedSignalTestWorkerManager();
         $data = new AgentSignalData(new SignalData(['message' => 'page answer']));
 
-        $this->deliver($manager, PageOwnedSignalTestPage::SIGNAL, $data);
+        $this->deliver(PageOwnedSignalTestPage::SIGNAL, $data);
 
-        $page = $manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
+        $page = $this->manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
         $this->assertInstanceOf(PageOwnedSignalTestPage::class, $page);
         $this->assertSame(1, $page->signalCalls);
         $this->assertSame($data, $page->signalData);
@@ -75,17 +93,15 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
             $content = file_get_contents($errorLog);
             $this->assertSame('', $content, "Agent error log {$errorLog}:\n{$content}");
         }
-        $this->assertSame(0, $manager->agent->signalCalls);
+        $this->assertSame(0, $this->manager->agent->signalCalls);
     }
 
     public function testUnknownSignalStillLogsTheAgentRefusal(): void
     {
-        $manager = new PageOwnedSignalTestWorkerManager();
+        $this->deliver('unknown_signal', new AgentSignalData(new SignalData()));
 
-        $this->deliver($manager, 'unknown_signal', new AgentSignalData(new SignalData()));
-
-        $this->assertSame(1, $manager->agent->signalCalls);
-        $page = $manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
+        $this->assertSame(1, $this->manager->agent->signalCalls);
+        $page = $this->manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
         $this->assertInstanceOf(PageOwnedSignalTestPage::class, $page);
         $this->assertSame(0, $page->signalCalls);
         $errorLog = $this->logDirectory . '/agent-' . PageOwnedSignalTestAgent::AGENT_TYPE . '.error.log';
@@ -97,38 +113,118 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
 
     public function testAgentOwnedSignalStillReachesTheAgentOnce(): void
     {
-        $manager = new PageOwnedSignalTestWorkerManager();
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()));
 
-        $this->deliver($manager, PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()));
-
-        $this->assertSame(1, $manager->agent->signalCalls);
-        $this->assertSame([PageOwnedSignalTestAgent::SIGNAL], $manager->agent->handledNames);
-        $page = $manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
+        $this->assertSame(1, $this->manager->agent->signalCalls);
+        $this->assertSame([PageOwnedSignalTestAgent::SIGNAL], $this->manager->agent->handledNames);
+        $page = $this->manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE);
         $this->assertInstanceOf(PageOwnedSignalTestPage::class, $page);
         $this->assertSame(0, $page->signalCalls);
     }
 
+    public function testAgentAndPageEachReportDoneEvenWhenTheHandlerFinishesAfterItsDeadline(): void
+    {
+        $this->manager->agent->onHandled = function (): void {
+            $this->manager->nowMs = 1200;
+        };
+        $payload = new AgentSignalData(new SignalData());
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, $payload, 11, 1100);
+        $this->deliver(PageOwnedSignalTestPage::SIGNAL, $payload, 12, 1300);
+        $this->deliver(PageOwnedSignalTestPage::SIGNAL, $payload);
+        self::assertSame([], $this->sent);
+        $this->dispatch();
+
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(11, 'done'), new WorkerAgentSignalOutcomeDTO(12, 'done')], $this->sent);
+        self::assertSame(1, $this->manager->agent->signalCalls);
+        self::assertSame(2, $this->manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE)->signalCalls);
+    }
+
+    public function testAgentWithoutAPageRouterReportsItsActualHandlerOutcome(): void
+    {
+        $this->manager->servesPages = false;
+        $payload = new AgentSignalData(new SignalData());
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, $payload, 15, 1100);
+        $this->deliver('unknown_signal', $payload, 16, 1100);
+        $this->dispatch();
+
+        self::assertSame(2, $this->manager->agent->signalCalls);
+        self::assertEquals([
+            new WorkerAgentSignalOutcomeDTO(15, 'done'),
+            new WorkerAgentSignalOutcomeDTO(16, 'refused', 'handler_failed'),
+        ], $this->sent);
+        $log = file_get_contents($this->logDirectory . '/agent-' . PageOwnedSignalTestAgent::AGENT_TYPE . '.error.log');
+        self::assertStringContainsString('Unknown agent signal: unknown_signal', $log);
+    }
+
+    public function testAnExceptionLoggedByTheAgentRouteRefusesTheDelivery(): void
+    {
+        $this->deliver('unknown_signal', new AgentSignalData(new SignalData()), 21, 1100);
+        $this->dispatch();
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(21, 'refused', 'handler_failed')], $this->sent);
+    }
+
+    public function testAnAnsweredPageExceptionRefusesTheDeliveryAndKeepsTheActionReply(): void
+    {
+        $action = $this->createStub(ActionErrorSignalDataInterface::class);
+        $action->method('getAcceptKey')->willReturn('page-tab');
+        $action->method('getActionErrorName')->willReturn('edit');
+        $this->deliver(PageOwnedSignalTestPage::SIGNAL, new AgentSignalData($action), 31, 1100);
+        $this->dispatch();
+
+        self::assertCount(2, $this->sent);
+        self::assertInstanceOf(WorkerAgentMessageDTO::class, $this->sent[0]);
+        $reply = $this->sent[0]->signal;
+        self::assertSame(SignalConstants::ACTION_ERROR, $reply->signalName->getName());
+        self::assertSame('page-tab', $reply->data->targetAcceptKey);
+        self::assertSame('edit', $reply->data->data->action);
+        self::assertSame('The edit was declined', $reply->data->data->reason);
+        self::assertEquals(new WorkerAgentSignalOutcomeDTO(31, 'refused', 'handler_failed'), $this->sent[1]);
+        self::assertSame(0, $this->manager->agent->signalCalls);
+    }
+
+    public function testAStoppedAgentRefusesTheDelivery(): void
+    {
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()), 41, 1100, 'former-agent');
+        $this->dispatch();
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(41, 'refused', 'agent_stopped')], $this->sent);
+    }
+
+    public function testAnExpiredFrameSkipsItsHandler(): void
+    {
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()), 51, 999);
+        $this->dispatch();
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(51, 'expired')], $this->sent);
+        self::assertSame(0, $this->manager->agent->signalCalls);
+    }
+
+    /** Dispatch twice so an outcome left in the queue would be observed twice. */
+    private function dispatch(): void
+    {
+        $dispatch = new ReflectionMethod(WorkerManager::class, 'dispatchSignals');
+        $dispatch->invoke($this->manager);
+        $dispatch->invoke($this->manager);
+    }
+
     /**
-     * @param WorkerManager $manager Worker receiving the daemon frame
      * @param string $name Agent-signal name
      * @param AgentSignalData $data Wrapped payload as delivered by the daemon
+     * @param ?int $deliveryId Identifier when the daemon expects an outcome
+     * @param ?int $deadlineAtMs Deadline on the fixture clock
+     * @param string $agentId Addressed agent
      */
-    private function deliver(WorkerManager $manager, string $name, AgentSignalData $data): void
-    {
-        $handle = Closure::bind(
-            static function (WorkerManager $manager, SignalDTO $signal): void {
-                $manager->handleAgentMessage(new DaemonAgentMessageDTO(PageOwnedSignalTestAgent::AGENT_TYPE, $signal));
-            },
-            null,
-            WorkerManager::class,
-        );
-
-        $handle($manager, new SignalDTO(
+    private function deliver(
+        string $name,
+        AgentSignalData $data,
+        ?int $deliveryId = null,
+        ?int $deadlineAtMs = null,
+        string $agentId = PageOwnedSignalTestAgent::AGENT_TYPE,
+    ): void {
+        $this->manager->handleDaemonMessage(new DaemonAgentMessageDTO($agentId, new SignalDTO(
             new SignalSource(SignalSource::AGENT, 'unit_sender'),
             new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName($name),
             $data,
-        ));
+        ), deliveryId: $deliveryId, deadlineAtMs: $deadlineAtMs));
     }
 }
 
@@ -137,13 +233,22 @@ final class PageOwnedSignalTestWorkerManager extends WorkerManager
     public readonly PageOwnedSignalTestAgent $agent;
     public readonly PageOwnedSignalTestPageFactory $pageFactory;
 
-    /** Installs a strict agent and its page factory in the real worker dispatcher. */
-    public function __construct()
+    public int $nowMs = 1000;
+    public bool $servesPages = true;
+
+    /** @param WorkerDaemonClient $client Daemon link recording the worker's frames */
+    public function __construct(WorkerDaemonClient $client)
     {
         parent::__construct(1);
+        $this->daemonClient = $client;
         $this->agent = new PageOwnedSignalTestAgent();
         $this->pageFactory = new PageOwnedSignalTestPageFactory($this->agent);
         $this->agentManager->addAgent(PageOwnedSignalTestAgent::AGENT_TYPE, $this->agent);
+    }
+
+    protected function agentSignalTimeMs(): int
+    {
+        return $this->nowMs;
     }
 
     /** @return SignalRouter Router with no agent payload DTO declarations */
@@ -164,6 +269,9 @@ final class PageOwnedSignalTestWorkerManager extends WorkerManager
      */
     protected function createPageSignalRouter(AgentInterface $agent): PageSignalRouter
     {
+        if (!$this->servesPages) {
+            return parent::createPageSignalRouter($agent);
+        }
         return new PageSignalRouter(
             $this->pageFactory,
             new ActionRouteConfig(),
@@ -196,6 +304,9 @@ final class PageOwnedSignalTestAgent extends AbstractAgent
 
     public int $signalCalls = 0;
 
+    /** @var ?Closure(): void Work performed before the handler returns */
+    public ?Closure $onHandled = null;
+
     /** @var list<string> Names accepted by this agent */
     public array $handledNames = [];
 
@@ -218,6 +329,9 @@ final class PageOwnedSignalTestAgent extends AbstractAgent
         switch ($name) {
             case self::SIGNAL:
                 $this->handledNames[] = $name;
+                if ($this->onHandled !== null) {
+                    ($this->onHandled)();
+                }
                 return;
 
             default:
@@ -246,6 +360,9 @@ final class PageOwnedSignalTestPage extends AbstractPage
             case self::SIGNAL:
                 $this->signalCalls++;
                 $this->signalData = $data;
+                if ($data->data instanceof ActionErrorSignalDataInterface) {
+                    throw new ValidationException('The edit was declined');
+                }
                 return;
 
             default:

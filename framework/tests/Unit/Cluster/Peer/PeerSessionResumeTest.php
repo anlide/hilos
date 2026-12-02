@@ -1362,6 +1362,7 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->registerMaster('a', $master);
         $server = $this->network->server('a');
         $workers = $this->createStub(WorkerServer::class);
+        $workers->method('confirmedSignalDestination')->willReturnArgument(0);
         $firstDelivery = $this->createMock(AgentSignalSink::class);
         $firstDelivery->expects(self::once())->method('deliverSignalToAgent');
         $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($firstDelivery));

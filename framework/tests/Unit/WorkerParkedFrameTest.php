@@ -66,6 +66,7 @@ use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
@@ -412,6 +413,36 @@ final class WorkerParkedFrameTest extends TestCase
         $this->manager->pass(microtime(true) + self::DATA_WAIT_SECONDS + self::DATA_WAIT_MARGIN_SECONDS);
 
         $this->assertSame([], $agent?->subscribedPages, 'A dropped subscription is never run at a closed socket.');
+    }
+
+    public function testPageCloseReportsEachRemovedConfirmedSignalOnceBeforeLateReadiness(): void
+    {
+        $agentId = WorkerParkedFrameTestAgent::AGENT_TYPE;
+        $this->manager->handleDaemonMessage(new AgentStartDTO($agentId));
+        $this->manager->handleDaemonMessage($this->pageSubscribe(WorkerParkedFrameTestReadingPage::PAGE));
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::AGENT, WorkerParkedFrameTestReader::AGENT_TYPE),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('page-note'),
+            new AgentSignalData(new WebSocketCloseSignalDTO(self::ACCEPT_KEY)),
+        );
+        foreach ([1 => 101, 2 => 100, 3 => 99] as $id => $deadline) {
+            $this->manager->handleDaemonMessage(new DaemonAgentMessageDTO($agentId, $signal, deliveryId: $id, deadlineAtMs: $deadline));
+        }
+        $this->manager->handleDaemonMessage(new DaemonAgentMessageDTO($agentId, $signal));
+        $this->manager->handleDaemonMessage($this->connectionClose());
+        $dispatch = new ReflectionMethod(WorkerManager::class, 'dispatchSignals');
+        $dispatch->invoke($this->manager);
+        $this->manager->handleDaemonMessage($this->connectionClose());
+        SourceInterestRegistry::markReady(SourceChange::KIND_RT, WorkerParkedFrameTestReader::COLLECTION);
+        $this->manager->pass(microtime(true));
+        $dispatch->invoke($this->manager);
+
+        self::assertEquals([
+            new WorkerAgentSignalOutcomeDTO(1, 'refused', 'page_connection_closed'),
+            new WorkerAgentSignalOutcomeDTO(2, 'expired'), new WorkerAgentSignalOutcomeDTO(3, 'expired'),
+        ], $this->manager->client->sentOf(WorkerAgentSignalOutcomeDTO::class));
+        self::assertSame([], $this->manager->agent($agentId)?->agentSignals);
+        self::assertFalse(SourceInterestRegistry::isDeclared(SourceChange::KIND_RT, WorkerParkedFrameTestReader::COLLECTION));
     }
 
     /**
@@ -790,6 +821,11 @@ final class WorkerParkedFrameTestManager extends WorkerManager
         parent::__construct(1);
         $this->client = new WorkerParkedFrameTestClient();
         $this->daemonClient = $this->client;
+    }
+
+    protected function agentSignalTimeMs(): int
+    {
+        return 100;
     }
 
     /**

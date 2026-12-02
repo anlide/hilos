@@ -154,6 +154,7 @@ use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydrateMessageDTO;
@@ -209,6 +210,7 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Utils\Helpers\ArgumentHelper;
 use Hilos\Utils\Helpers\HttpHeaderHelper;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Hilos\WiringRefusal;
 use Hilos\Utils\WorkerTickFailureLog;
@@ -392,6 +394,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
     /** @var list<WorkerTestCronFiredDTO> Outcomes of rules fired in this pass, sent after its signals */
     private array $cronFiredAcks = [];
+
+    /** @var array<int, WorkerAgentSignalOutcomeDTO> Reports by delivery ID for this IPC connection awaiting both dispatch phases */
+    private array $agentSignalOutcomes = [];
 
     /** One bounded capture, private to this worker and lost with it. */
     private readonly AccountOperationProbe $accountOperationProbe;
@@ -810,6 +815,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             || $this->pendingUploadReceiptIds !== []
             || $this->cronFireWaits !== []
             || $this->cronFiredAcks !== []
+            || $this->agentSignalOutcomes !== []
             || (Hilos::$sr?->hasQueuedSignals() ?? false)
             || (Hilos::$ac?->hasPendingData() ?? false)
             || WorkerTickFailureLog::hasPendingWindows()
@@ -978,6 +984,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->rtSnapshotsContested = [];
         $this->heldForRtSyncStream = [];
         $this->waitingInTurn = [];
+        $this->agentSignalOutcomes = [];
 
         // Send worker registration message (will be sent when connection is established)
         $this->sendToDaemon(new WorkerRegisterDTO(
@@ -1001,6 +1008,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @throws HilosException When a collection refuses to be re-read - after the database was
      *     replaced, or when this worker is first told it may read that collection
      * @throws RandomException When the worker cannot mint a handoff challenge
+     * @throws Throwable When an agent delivery raises a failure contained by the worker unit
      */
     public function handleDaemonMessage(WorkerDTO $data): void
     {
@@ -1074,15 +1082,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     Logger::error("handleAgentMessage - unexpected type: " . get_class($data));
                     break;
                 }
-                $this->setCurrentAgentId($data->agentId);
-                if ($data->signal->data instanceof WebSocketAcceptKeySignalDTO) {
-                    ExecutionContext::setCurrentAcceptKey($data->signal->data->getAcceptKey());
-                }
-                try {
-                    $this->handleAgentMessage($data);
-                } finally {
-                    $this->collectUploadReceipt($data);
-                }
+                $this->handleAgentDelivery($data);
                 break;
 
             case WorkerConstants::MESSAGE_DAEMON_WORKER_SIGNAL:
@@ -2212,7 +2212,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Behind a tail of one agent's writes they waited for seconds, and a node's protected-mode entry
      * with them (HIL-2056). The stream's own frames do not come here. A worker leaving writes the
      * frames still waiting behind a stream operation before it writes its buffer out
-     * ({@see self::cleanup()}): nothing runs after that to let them go.
+     * ({@see self::cleanup()}). Only handler outcomes require the preceding writes to have actually left.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
      */
@@ -2230,6 +2230,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         $client = $this->daemonClient;
         $this->rtSyncStream->writeInTurn(function () use ($client, $message, $orderKey): void {
+            if ($message instanceof WorkerAgentSignalOutcomeDTO && $this->rtSyncStream === null) {
+                return; // Cleanup detached the stream with unwritten parts ahead of this report.
+            }
             if ($orderKey !== null && isset($this->waitingInTurn[$orderKey]) && --$this->waitingInTurn[$orderKey] === 0) {
                 unset($this->waitingInTurn[$orderKey]);
             }
@@ -2276,7 +2279,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
 
         return $message instanceof WorkerRtSourceReleasedDTO || $message instanceof WorkerPageAccessReassessMessageDTO
-            || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof WorkerTestCronFiredDTO;
+            || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof WorkerTestCronFiredDTO
+            || $message instanceof WorkerAgentSignalOutcomeDTO;
     }
 
     /**
@@ -3105,9 +3109,49 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
+     * Handles a delivery after the RT and source waits, retaining its report until the handler's writes are dispatched.
+     *
+     * @param DaemonAgentMessageDTO $data Released or immediately runnable envelope
+     * @throws Throwable When the handler failure must also reach the worker unit's containment
+     */
+    private function handleAgentDelivery(DaemonAgentMessageDTO $data): void
+    {
+        $outcome = WorkerAgentSignalOutcomeDTO::OUTCOME_DONE;
+        $reason = null;
+        try {
+            $this->setCurrentAgentId($data->agentId);
+            if ($data->signal->data instanceof WebSocketAcceptKeySignalDTO) {
+                ExecutionContext::setCurrentAcceptKey($data->signal->data->getAcceptKey());
+            }
+            if ($data->deadlineAtMs !== null && $this->agentSignalTimeMs() >= $data->deadlineAtMs) {
+                $outcome = WorkerAgentSignalOutcomeDTO::OUTCOME_EXPIRED;
+                return;
+            }
+            $reason = $this->handleAgentMessage($data);
+        } catch (Throwable $failure) {
+            $reason = WorkerAgentSignalOutcomeDTO::REASON_HANDLER_FAILED;
+            throw $failure;
+        } finally {
+            $this->collectUploadReceipt($data);
+            if ($data->deliveryId !== null) {
+                $this->agentSignalOutcomes[$data->deliveryId] = new WorkerAgentSignalOutcomeDTO(
+                    $data->deliveryId, $reason === null ? $outcome : WorkerAgentSignalOutcomeDTO::OUTCOME_REFUSED, $reason,
+                );
+            }
+        }
+    }
+
+    /** @return int Current Unix epoch milliseconds at the handler's deadline check */
+    protected function agentSignalTimeMs(): int
+    {
+        return TimeHelper::nowMs();
+    }
+
+    /**
      * Routes one daemon-delivered agent signal to agent and page handlers.
      *
      * @param DaemonAgentMessageDTO $data Daemon-to-worker agent signal
+     * @return ?string Transport refusal reason, or null when the route returned normally
      * @throws PageSignalRouterNotFoundException When page routing is requested for an unsupported agent
      * @throws TableRowKeyMissingException When a windowed table row is a placeholder and carries no key
      * @throws InvalidArgumentException When a command handler cannot name its reply
@@ -3116,7 +3160,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @throws HilosException Whatever the applied write emptying a dropped collection raises
      * @throws RandomException When the worker cannot mint a handoff challenge
      */
-    private function handleAgentMessage(DaemonAgentMessageDTO $data): void
+    private function handleAgentMessage(DaemonAgentMessageDTO $data): ?string
     {
         $agentId = $data->agentId;
         $signalType = $data->signal->signalType->getType();
@@ -3140,7 +3184,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $index->noteIntegrationsReleaseApplied($this->integrationsReleaseSequence);
                 }
             }
-            return;
+            return null;
         }
         if ($signalType === SignalTypeConstants::CONNECTION_CLOSE && $signalData instanceof WebSocketCloseSignalDTO) {
             $this->releaseDisconnectedRestartPageMirror($signalData->acceptKey);
@@ -3148,13 +3192,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         if (!$this->agentManager->hasAgent($agentId)) {
             Logger::error("handleAgentMessage - agent not found: {$agentId}");
-            return;
+            return WorkerAgentSignalOutcomeDTO::REASON_AGENT_STOPPED;
         }
 
         $agent = $this->agentManager->getAgent($agentId);
         if ($agent === null) {
             Logger::error("handleAgentMessage - agent is null: {$agentId}");
-            return;
+            return WorkerAgentSignalOutcomeDTO::REASON_AGENT_STOPPED;
         }
 
         // The one door every addressed frame comes through - action, page subscribe, handshake,
@@ -3620,11 +3664,17 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         Hilos::$ac?->logApiAgentAction($apiRequestKey, $agent->getType(), $agent->getIndex(), $name, $signalData->toArray());
                     }
                     $this->onAgentSignalHandled($name, $signalData);
-                    $dispatch = function () use ($signalData, $name, $agent, $sender, $agentId): void {
+                    $dispatch = function () use ($data, $signalData, $name, $agent, $sender, $agentId): ?Throwable {
+                        $agentFailure = null;
                         $parsedAgentSignalData = $signalData;
+                        try {
+                            $pageRouter = $this->getPageSignalRouter($agentId, $agent);
+                        } catch (PageSignalRouterNotFoundException $missingRouter) {
+                            $pageRouter = null;
+                        }
                         // A page-declared name is its own answer; the agent merely serves that page
                         // and cannot know the name, so its handler is not asked (HIL-1541).
-                        if (!$this->pageOwnsAgentSignal($agentId, $agent, $name)) {
+                        if (!$pageRouter?->ownsAgentSignal($name)) {
                             try {
                                 $parsedAgentSignalData = Hilos::$sr?->createAgentSignalPayloadDTO($name, $signalData) ?? $signalData;
                                 $ask = $parsedAgentSignalData->data;
@@ -3643,23 +3693,34 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                                 }
                             } catch (InvalidAgentSignalPayloadException $e) {
                                 Logger::logAgentError($agent->getId(), "Agent signal payload validation failed: {$e->getMessage()}");
+                                $agentFailure = $e;
                             } catch (AgentException $e) {
                                 Logger::logAgentError($agent->getId(), "Agent signal handler failed: {$e->getMessage()}");
+                                $agentFailure = $e;
                             }
                         }
+                        if ($pageRouter === null) {
+                            // Ordinary frames retain their existing missing-router diagnostic at the worker unit.
+                            if ($data->deliveryId === null) {
+                                throw $missingRouter;
+                            }
+                            return $agentFailure;
+                        }
                         try {
-                            $this->getPageSignalRouter($agentId, $agent)->dispatchAgentSignal($parsedAgentSignalData, $sender, $name);
+                            $pageFailure = $pageRouter->dispatchAgentSignal($parsedAgentSignalData, $sender, $name);
+                            return $pageFailure ?? $agentFailure;
                         } catch (ValidationException $e) {
                             Logger::logAgentError($agent->getId(), "Page signal validation failed: {$e->getMessage()}");
+                            return $e;
                         } catch (AgentException $e) {
                             Logger::logAgentError($agent->getId(), "Page signal handler failed: {$e->getMessage()}");
+                            return $e;
                         }
                     };
-                    if ($signalData->receiptId !== null) {
-                        JournalReceiptScope::join($signalData->receiptId, $agent->getId(), $dispatch);
-                    } else {
-                        $dispatch();
-                    }
+                    $failure = $signalData->receiptId !== null
+                        ? JournalReceiptScope::join($signalData->receiptId, $agent->getId(), $dispatch)
+                        : $dispatch();
+                    return $failure === null ? null : WorkerAgentSignalOutcomeDTO::REASON_HANDLER_FAILED;
                 } else {
                     Logger::error("onSignalAgent - invalid signal data type: " . get_class($signalData));
                 }
@@ -3717,6 +3778,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 // Unknown signal type - ignore
                 break;
         }
+        return null;
     }
 
     /**
@@ -4165,24 +4227,6 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         $this->pageSignalRouters[$agentId] = $this->createPageSignalRouter($agent);
         return $this->pageSignalRouters[$agentId];
-    }
-
-    /**
-     * An agent without a page router still receives its signals as before; the subsequent page
-     * dispatch raises the same missing-router exception it did before this ownership check.
-     *
-     * @param string $agentId Serving agent id
-     * @param AgentInterface $agent Serving agent instance
-     * @param string $name Agent-signal name
-     * @return bool Whether a page owns the name, or false when the agent has no page router
-     */
-    private function pageOwnsAgentSignal(string $agentId, AgentInterface $agent, string $name): bool
-    {
-        try {
-            return $this->getPageSignalRouter($agentId, $agent)->ownsAgentSignal($name);
-        } catch (PageSignalRouterNotFoundException) {
-            return false;
-        }
     }
 
     /**
@@ -4814,6 +4858,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * asked for.
      *
      * @param string $consumerId Consumer that has gone, named by {@see SourceConsumer}
+     * @throws InvalidFormatException When a removed delivery cannot be reported
      */
     private function dropParkedFrames(string $consumerId): void
     {
@@ -4826,6 +4871,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         foreach ($frames as $message) {
             if ($message instanceof DaemonAgentMessageDTO) {
                 $this->collectUploadReceipt($message);
+                if ($message->deliveryId !== null && $message->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
+                    $expired = $this->agentSignalTimeMs() >= $message->deadlineAtMs;
+                    $this->agentSignalOutcomes[$message->deliveryId] = new WorkerAgentSignalOutcomeDTO(
+                        $message->deliveryId,
+                        $expired ? WorkerAgentSignalOutcomeDTO::OUTCOME_EXPIRED : WorkerAgentSignalOutcomeDTO::OUTCOME_REFUSED,
+                        $expired ? null : WorkerAgentSignalOutcomeDTO::REASON_PAGE_CONNECTION_CLOSED,
+                    );
+                }
             }
         }
         $this->releaseSourceInterest($consumerId);
@@ -5375,7 +5428,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // a streamed write would never get its turn: it goes into the buffer now, in the order it
             // was written, and the part of the write that is not out stays unwritten - so a stop
             // report let go here still has no write of its agent behind it on the link.
-            $this->rtSyncStream?->releaseWaiting();
+            $stream = $this->rtSyncStream;
+            $this->rtSyncStream = null;
+            $stream?->releaseWaiting();
             try {
                 $this->flushDaemonClient();
             } catch (SocketException $e) {
@@ -5397,6 +5452,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->daemonClient = null;
         }
         $this->pendingUploadReceiptIds = [];
+        $this->agentSignalOutcomes = [];
     }
 
     /**
@@ -5569,7 +5625,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
     }
 
-    /** @param string $acceptKey Socket that closed, including while its original agent is absent */
+    /**
+     * @param string $acceptKey Socket that closed, including while its original agent is absent
+     * @throws InvalidFormatException When a parked delivery removed on close cannot be reported
+     */
     private function releaseDisconnectedRestartPageMirror(string $acceptKey): void
     {
         $subscription = Hilos::$sr?->pageSubscription($acceptKey);
@@ -6001,6 +6060,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         $containedByFanout = Hilos::$browser?->flushToSignalRouter() ?? [];
         $this->dispatchQueuedSignalsToDaemon();
+
+        foreach ($this->agentSignalOutcomes as $deliveryId => $report) {
+            $this->sendToDaemon($report);
+            unset($this->agentSignalOutcomes[$deliveryId]);
+        }
 
         // Written after both phases, not between them: a subscription that failed must
         // not delay what the subscriptions around it collected for this same tick.

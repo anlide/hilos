@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -13,6 +14,7 @@ use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementAsks;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -200,6 +202,9 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertFalse($this->manager->heldFrames()[0]->awaitingPlacement);
         self::assertSame([], $this->timers());
         self::assertFalse($this->loop->hasReadyWork());
+        $order = new PlacementId('leader', 0, 1);
+        $this->placement->onPlaceAgent('leader', new PeerPlaceAgentDTO(HeldAgentSignalTestRouter::COLD_AGENT, null, $order));
+        $this->manager->workerServer->reportPlacementWorkerStarted(HeldAgentSignalTestRouter::COLD_AGENT, $order);
         $this->manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
         $this->settle();
         self::assertSame([HeldAgentSignalTestRouter::COLD_PUSH . '@' . HeldAgentSignalTestRouter::COLD_AGENT],

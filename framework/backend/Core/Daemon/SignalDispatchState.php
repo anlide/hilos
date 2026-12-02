@@ -60,7 +60,10 @@ final class SignalDispatchState
     /** @var array<int, SignalDispatch> Received local-only peer lifetimes, captured on arrival */
     public array $peers = [];
 
-    /** @var array<int, SignalDispatch> Finite lifecycle cohorts, ahead of destination delivery */
+    /** @var array<int, true> Ordered subset of effects that ordinary deliveries can depend on */
+    public array $causalEffects = [];
+
+    /** @var array<int, SignalDispatch> Guarded work in admission order, including local worker bookkeeping */
     public array $effects = [];
 
     /** @var array<int, CommandSignalCancellation> Finite cancellation debt, ordered by captured input tail */
@@ -118,7 +121,8 @@ final class SignalDispatchState
                 $failure ??= $disposalFailure;
             }
         }
-        foreach (['peers', 'effects', 'effectCohortCounts', 'identities', 'identityDiscoveries', 'agentDiscoveries', 'retired', 'suspendedReleases',
+        foreach (['peers', 'effects', 'causalEffects', 'effectCohortCounts', 'identities', 'identityDiscoveries', 'agentDiscoveries', 'retired',
+            'suspendedReleases',
             'commandCancellations', 'abandonedCommands'] as $field) {
             try {
                 $this->$field = [];

@@ -1153,8 +1153,10 @@ abstract class DaemonManager extends BaseManager implements
     {
         $this->noteSignalWorkerFact($agentId);
         if ($agentId === null) {
+            $this->findWorkerServer()?->wakePlacementWaits();
             $this->noteSlaveSyncAuthorityChanged();
         } else {
+            $this->findWorkerServer()?->wakeAgentRecovery($agentId);
             $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->handoffCandidates($agentId));
         }
     }
@@ -1259,6 +1261,10 @@ abstract class DaemonManager extends BaseManager implements
      */
     public function requireSignalPlacement(?SignalDispatch $origin, string $agentType, ?string $agentIndex): void
     {
+        if ($origin?->getSignal()?->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL
+            && $this->findWorkerServer()?->signalPlacementAskWaits($this->agentManagerDaemon->buildAgentId($agentType, $agentIndex))) {
+            return;
+        }
         $this->requireOnDemandPlacement($agentType, $agentIndex, $origin === null ? null : $this->signalLifecycleSink($origin));
     }
 
@@ -3438,17 +3444,19 @@ abstract class DaemonManager extends BaseManager implements
         // Legacy explicit fixtures may supply an epoch basis before the driver starts.
         $this->shutdownDeadline ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND
             + max(0.0, $this->shutdownTimeout - (microtime(true) - $this->shutdownStartTime));
+        // The last worker EOF can leave several dispatch portions of local delivery outcomes.
+        $stillDraining = static fn (ServerInterface $server): bool => !$server->isReadyToShutdown()
+            || ($server instanceof WorkerServer && $server->hasPendingAgentOutcomes());
         if (hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND >= $this->shutdownDeadline) {
             $notReady = array_map(
                 static fn(ServerInterface $server): string => $server->getServerName(),
-                array_filter($this->servers, static fn(ServerInterface $server): bool => !$server->isReadyToShutdown()),
+                array_filter($this->servers, $stillDraining),
             );
             Logger::info('Shutdown timeout expired, forcing exit; not ready: ' . implode(', ', $notReady));
             return false;
         }
 
-        // Continue running while any server is not yet ready to shut down
-        return array_any($this->servers, fn(ServerInterface $server) => !$server->isReadyToShutdown());
+        return array_any($this->servers, $stillDraining);
     }
 
     /**
@@ -3677,6 +3685,7 @@ abstract class DaemonManager extends BaseManager implements
         // The same shape once more, for the server that starts agents: an agent coming up has
         // to be told which sockets are still on the wire (HIL-664), and only the master knows.
         if ($server instanceof WorkerServer) {
+            $server->setDeliveryCleanup($this->signalDispatcher()->workerDeliveryCleanup());
             $server->setLiveConnectionRoster($this);
             $server->setTestOrmForgetDoor($this);
             $server->setCronFireTestDoor($this);
@@ -3746,7 +3755,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->policyDeclarations->noteChanged($agentId);
         }
         $recovery = $this->pendingPageIndex()->recoveryCandidates($agentIds);
-        $watermark = $this->agentSignalHolds()->getWatermark();
+        $watermark = $this->agentSignalHolds()->captureWorkerLoss($agentIds);
         $restartLosses = array_map($this->agentRestarts->captureAgentLoss(...), $agentIds);
         $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
             $workerIndex, $isMonopolistic, $agentIds, $recovery, $watermark, $restartLosses,
@@ -3773,7 +3782,7 @@ abstract class DaemonManager extends BaseManager implements
                     $hookFailure->getMessage()
                 ));
             }
-        }, null);
+        }, null, workerLifecycle: true);
     }
 
     /**
@@ -3810,6 +3819,9 @@ abstract class DaemonManager extends BaseManager implements
         if ($agentId === HilosAgentType::HILOS_DAEMON_NODE) {
             $this->forceDaemonNodeFrames();
         }
+        if (!$this->agentSignalHolds()->hasAgentCandidates($agentId)) {
+            return;
+        }
         $candidates = $this->agentSignalHolds()->agentCandidates($agentId);
         $this->queueSignalEffectInDispatch(function () use ($candidates): Generator {
             yield;
@@ -3817,7 +3829,7 @@ abstract class DaemonManager extends BaseManager implements
                 $this->agentSignalHolds()->release($holdId);
                 yield;
             }
-        }, $origin);
+        }, $origin, workerLifecycle: true);
     }
 
     /**
@@ -3860,7 +3872,7 @@ abstract class DaemonManager extends BaseManager implements
                 $this->agentSignalHolds()->release($holdId);
                 yield;
             }
-        }, $origin);
+        }, $origin, workerLifecycle: true);
     }
 
     /**
@@ -3909,7 +3921,7 @@ abstract class DaemonManager extends BaseManager implements
                 " the start of agent {$agentId} failed - {$reason}", self::COMMAND_START_REFUSED_MESSAGE,
                 preservePlacementRecovery: true, recovery: $recovery);
             yield from $this->agentsGoneAnnouncement([$agentId], AgentsGoneSignalData::REASON_START_FAILED);
-        }, $origin);
+        }, $origin, workerLifecycle: true);
     }
 
     /**
@@ -3961,15 +3973,30 @@ abstract class DaemonManager extends BaseManager implements
         ?Closure $current,
     ): void {
         $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
+        $signalCurrent = null;
+        if ($current !== null && ($placement = Hilos::$cluster?->placement()) !== null) {
+            $signalCurrent = $placement->signalRecoveryVerdict($current);
+            $basis = $current;
+            $owner = WeakReference::create($placement);
+            $current = static function () use ($basis, $owner, $agentId): bool {
+                $placement = $owner->get();
+                $order = $placement?->localPlacementId($agentId);
+                return $basis() && ($order === null || !$placement->isLocalPlacementCurrent($agentId, $order));
+            };
+        }
+        $ipcCurrent = $signalCurrent ?? $current;
+        if ($ipcCurrent === null || $ipcCurrent()) {
+            $this->findWorkerServer()?->refuseAgentRecovery($agentId, $ipcCurrent, $origin);
+        }
         $candidates = $this->agentSignalHolds()->agentCandidates($agentId);
         $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
-            $agentId, $reason, $candidates, $recovery, $current,
+            $agentId, $reason, $candidates, $recovery, $current, $signalCurrent,
         ): Generator {
             yield from $this->refuseHeldSignalCandidates($dispatch, $candidates,
                 " agent {$agentId} was not placed - {$reason}", self::COMMAND_UNPLACED_MESSAGE,
-                unreachable: true, preservePlacementRecovery: true, recovery: $recovery, current: $current);
+                unreachable: true, preservePlacementRecovery: true, recovery: $recovery, current: $current, signalCurrent: $signalCurrent);
             yield from $this->agentsGoneAnnouncement([$agentId], AgentsGoneSignalData::REASON_NOT_PLACED, $current);
-        }, $origin);
+        }, $origin, workerLifecycle: true);
     }
 
     /**
@@ -4309,6 +4336,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $preservePlacementRecovery Whether existing replay obligations can outlast this refusal
      * @param ?PlacementRecovery $recovery Live replay obligation that outlasts this refusal
      * @param ?Closure(): bool $current Whether the admitted verdict still applies
+     * @param ?Closure(): bool $signalCurrent Exact recovery verdict for held agent signals
      * @return Generator<int, void> Bounded visits, client lookups and once-only refusals
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws InvalidFormatException When a page completion address is malformed
@@ -4323,14 +4351,32 @@ abstract class DaemonManager extends BaseManager implements
         bool $preservePlacementRecovery = false,
         ?PlacementRecovery $recovery = null,
         ?Closure $current = null,
+        ?Closure $signalCurrent = null,
     ): Generator {
         yield;
         foreach ($candidates as $holdId) {
-            if ($current !== null && !$current()) {
+            $hold = $this->agentSignalHolds()->get($holdId);
+            $decision = $hold?->presence->direct;
+            if ($decision !== null) {
+                unset($hold);
+                yield from $decision->resolve();
+                if ($decision->held === false) {
+                    $this->agentSignalHolds()->settle($holdId);
+                    yield;
+                    continue;
+                }
+                $hold = $this->agentSignalHolds()->get($holdId);
+            }
+            $guard = $current;
+            if ($signalCurrent !== null && $hold?->getSignal()?->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
+                $guard = $signalCurrent;
+            }
+            $permitted = $guard === null || $guard();
+            if (!$permitted && $signalCurrent === null) {
                 return;
             }
-            $hold = $this->agentSignalHolds()->get($holdId);
-            if ($hold === null) {
+            if ($hold === null || !$permitted) {
+                unset($hold);
                 yield;
                 continue;
             }
@@ -4349,8 +4395,12 @@ abstract class DaemonManager extends BaseManager implements
             $acceptKey = $hold->acceptKey;
             unset($hold);
             yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
-            if ($current !== null && !$current()) {
-                return;
+            if ($guard !== null && !$guard()) {
+                if ($signalCurrent === null) {
+                    return;
+                }
+                yield;
+                continue;
             }
             $hold = $this->agentSignalHolds()->get($holdId);
             if ($hold !== null && $this->agentSignalHolds()->isCanceled($hold)) {
@@ -4609,9 +4659,25 @@ abstract class DaemonManager extends BaseManager implements
             }
 
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination($agentType, $agentIndex));
-            switch ($this->deliverToAgentDestination(
-                $this->directSignalDispatch($signal), $workerServer, $this->findPeerServer(), $destination, $signal,
-            )) {
+            $dispatch = $this->directSignalDispatch($signal);
+            $predecessor = false;
+            if ($this->agentManagerDaemon->isAgentStarted($agentId) && !$workerServer->waitsForSignalWorker($agentId)
+                && $workerServer->confirmedSignalDestination($destination, $signal) instanceof AgentDestination) {
+                $predecessor = $this->agentSignalHolds()->directPredecessor($agentId, $this->signalDispatcher()->workerDeliveryCleanup());
+            }
+            if ($predecessor !== false) {
+                // A worker report queues the older holds for release. Join their address order
+                // before assigning an IPC identity, even when a release is already executing.
+                $decision = $predecessor instanceof DirectSignalDecision ? $predecessor : null;
+                $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workerServer, ready: true, direct: $decision);
+                if ($decision !== null) {
+                    $workerServer->reserveDirectSignal($agentId, $signal, $decision);
+                }
+                $outcome = AgentDeliveryOutcome::Held;
+            } else {
+                $outcome = $this->deliverToAgentDestination($dispatch, $workerServer, $this->findPeerServer(), $destination, $signal);
+            }
+            switch ($outcome) {
                 case AgentDeliveryOutcome::AddressUnknown:
                     $this->reportMasterSignalDropped($signalName, $agentLabel, self::AGENT_NO_KNOWN_NODE_REASON);
                     // This signal stays dropped, but an agent that starts by being addressed is
@@ -6199,14 +6265,16 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?SignalDispatch $origin Exact causal owner; null starts an independent root
      * @param ?string $peerApplyContext Original peer warning context
      * @param ?RtReplicaConfirmation $rtConfirmation Original receipt interval
+     * @param bool $workerLifecycle Whether a live master queues this worker or placement fact for dispatch
      */
     private function queueSignalEffectInDispatch(
         Closure $work, ?SignalDispatch $origin, ?string $peerApplyContext = null, ?RtReplicaConfirmation $rtConfirmation = null,
+        bool $workerLifecycle = false,
     ): void {
         $effect = $this->signalDispatcher()->queueSignalEffect(
-            $work, $origin, $peerApplyContext, $rtConfirmation,
+            $work, $origin, $peerApplyContext, $rtConfirmation, $workerLifecycle,
         );
-        if ($origin === null || $origin->isDirect()) {
+        if (($origin === null || $origin->isDirect()) && (!$workerLifecycle || !$this->signalDispatcher()->isAttached())) {
             $this->signalDispatcher()->advanceInitialSignalEffect($effect);
         }
         $this->signalDispatcher?->markReady();
@@ -10290,6 +10358,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param Generator<int, ?WorkerClientInterface> $candidates IPC links captured at acceptance
      * @return Generator<int, void> Bounded visits in existing IPC order
      * @throws InvalidArgumentException When the release cannot name its signal
+     * @throws InvalidFormatException When the release cannot form a worker delivery envelope
      */
     private function releaseIntegrationsPageLocally(
         SignalDTO $signal, int $sequence, WorkerServer $workers, Generator $candidates,
@@ -10534,10 +10603,11 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
+        $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
         Hilos::$cluster?->placement()?->requirePlacement(
             $agentType, $agentIndex, $immediateVerdict, $immediateVerdict instanceof AgentStartSink ? $immediateVerdict : null,
         );
-        $this->signalDispatcher?->rearmPlacementSignalTimer($this->agentManagerDaemon->buildAgentId($agentType, $agentIndex));
+        $this->signalDispatcher?->rearmPlacementSignalTimer($agentId);
     }
 
     /**
@@ -12341,7 +12411,7 @@ abstract class DaemonManager extends BaseManager implements
                     yield from $this->recoverRefusedPageHandoff($dispatch, $pending);
                 }
             }
-        }, $origin);
+        }, $origin, workerLifecycle: true);
     }
 
     /**
@@ -13968,6 +14038,13 @@ abstract class DaemonManager extends BaseManager implements
             if ($recoveryOutcome !== null) {
                 return $recoveryOutcome;
             }
+            $destination = $workerServer->confirmedSignalDestination($destination, $signal);
+            if ($destination instanceof UnknownAgentDestination && $signalType === SignalTypeConstants::AGENT_SIGNAL) {
+                $agentId = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
+                if ($workerServer->awaitsSignalPlacement($agentId, agentSignal: true)) {
+                    $destination = new AgentDestination($destination->agentType, $destination->agentIndex);
+                }
+            }
         }
 
         if ($destination instanceof RemoteAgentDestination) {
@@ -14070,14 +14147,14 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Keeps exact subscribe authority and the positive watch admission through the IPC write turn.
      *
-     * @param DaemonAgentMessageDTO $message Envelope selected for the local holder
+     * @param string $agentId Selected local holder
+     * @param SignalDTO $signal Original routed signal
      * @param ?PendingPageDelivery $pending Ledger entry of the original subscribe
      * @return ?Closure(): bool Admission for the first byte, absent for other signals
      */
-    private function integrationsWritePermission(DaemonAgentMessageDTO $message, ?PendingPageDelivery $pending): ?Closure
+    private function integrationsWritePermission(string $agentId, SignalDTO $signal, ?PendingPageDelivery $pending): ?Closure
     {
-        $signal = $message->signal;
-        if ($message->agentId === HilosAgentType::HILOS_INDEX && $pending !== null && self::isIntegrationsPage($pending->page)
+        if ($agentId === HilosAgentType::HILOS_INDEX && $pending !== null && self::isIntegrationsPage($pending->page)
             && $signal->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE) {
             $ledger = WeakReference::create($this->pendingPageIndex());
             return static function () use ($ledger, $pending): bool {
@@ -14085,7 +14162,7 @@ abstract class DaemonManager extends BaseManager implements
                 return $current?->nodeId === null && $current?->agentId === $pending->agentId && $current?->page === $pending->page;
             };
         }
-        return $this->integrationsWatchPermission($message->agentId, $signal);
+        return $this->integrationsWatchPermission($agentId, $signal);
     }
 
     /**
@@ -14161,6 +14238,14 @@ abstract class DaemonManager extends BaseManager implements
             if ($recoveryOutcome !== null) {
                 return $recoveryOutcome;
             }
+            if ($signalType === SignalTypeConstants::AGENT_SIGNAL && $workerServer->waitsForSignalWorker($agentId)) {
+                if ($localOnly && $workerServer->confirmedSignalDestination(Hilos::$sr->placeAgentDestination($destination), $signal)
+                    instanceof RemoteAgentDestination) {
+                    return AgentDeliveryOutcome::StartRefused;
+                }
+                $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
+                return AgentDeliveryOutcome::Held;
+            }
             $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
             if (!$localOnly) {
                 $this->rememberIntegrationsServingAgent($signal, $destination);
@@ -14191,6 +14276,15 @@ abstract class DaemonManager extends BaseManager implements
                     return AgentDeliveryOutcome::Held;
                 }
 
+                if ($workerServer->awaitsSignalPlacement($agentId, $signalType === SignalTypeConstants::AGENT_SIGNAL)
+                    && !$this->isAgentStartUnderWay($workerServer, $agentId)
+                    && $workerServer->allowsPlacementRecovery($agentType, $agentIndex)) {
+                    $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
+                    if ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId)) {
+                        $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
+                    }
+                    return AgentDeliveryOutcome::Held;
+                }
                 $workerServer->ensureAgentUp($agentType, $agentIndex, $this->signalLifecycleSink($dispatch));
                 if ($this->isAgentStartUnderWay($workerServer, $agentId)) {
                     $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly);
@@ -14240,14 +14334,10 @@ abstract class DaemonManager extends BaseManager implements
             if ($prepared === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
-            $message = new DaemonAgentMessageDTO(agentId: $agentId, signal: $prepared);
-            $permission = $this->integrationsWritePermission($message, $pending);
-            $agent = $permission === null ? null : $this->agentManagerDaemon->getAgent($agentId);
-            if ($agent?->hasWorkerClient() === true) {
-                $agent->getWorkerClient()->sendInTurn($message->toJson(), $agentId, $permission);
-            } else {
-                $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
-            }
+            $message = new DaemonAgentMessageDTO(
+                $agentId, $prepared, writePermitted: $this->integrationsWritePermission($agentId, $signal, $pending),
+            );
+            $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
         } catch (HilosException $failure) {
             $report = $signal->data;
             if (!$localOnly

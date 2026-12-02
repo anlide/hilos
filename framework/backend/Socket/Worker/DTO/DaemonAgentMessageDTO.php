@@ -25,6 +25,7 @@ class DaemonAgentMessageDTO extends WorkerDTO
 {
     public const string SIGNAL = 'signal';
     public const string UPLOAD_RECEIPT_ID = 'uploadReceiptId';
+    public const string DEADLINE_AT_MS = 'deadlineAtMs';
 
     // Message type (daemon -> worker; distinct from WorkerAgentMessageDTO for worker -> daemon)
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_DAEMON_AGENT_MESSAGE;
@@ -36,13 +37,24 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param SignalDTO $signal Signal payload
      * @param ?string $uploadReceiptId Raw-byte receipt completed only after binary processing or final drop
      * @param ?Closure(): bool $writePermitted Master-local admission, consumed by the IPC writer and omitted from the wire
+     * @param ?int $deliveryId Master-assigned identifier for a delivery that needs a worker report
+     * @param ?int $deadlineAtMs Original delivery deadline in Unix epoch milliseconds
+     * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
         public readonly string $agentId,
         public readonly SignalDTO $signal,
         public readonly ?string $uploadReceiptId = null,
         public readonly ?Closure $writePermitted = null,
+        public readonly ?int $deliveryId = null,
+        public readonly ?int $deadlineAtMs = null,
     ) {
+        if ($deliveryId === null && $deadlineAtMs === null) {
+            return;
+        }
+        if ($deliveryId === null || $deliveryId <= 0 || $deadlineAtMs === null || $deadlineAtMs <= 0) {
+            throw new InvalidFormatException('Agent signal delivery requires a positive deliveryId and deadlineAtMs');
+        }
     }
 
     /**
@@ -80,6 +92,10 @@ class DaemonAgentMessageDTO extends WorkerDTO
         if ($this->uploadReceiptId !== null) {
             $data[self::UPLOAD_RECEIPT_ID] = $this->uploadReceiptId;
         }
+        if ($this->deliveryId !== null) {
+            $data[WorkerConstants::FIELD_DELIVERY_ID] = $this->deliveryId;
+            $data[self::DEADLINE_AT_MS] = $this->deadlineAtMs;
+        }
 
         return $data;
     }
@@ -94,10 +110,10 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * process, without a serialization round trip, arrives as the object and is
      * taken as it is.
      *
-     * @param array<string, mixed> $data Source data (agentId, signal, optional uploadReceiptId)
+     * @param array<string, mixed> $data Agent envelope with optional upload receipt and delivery metadata
      * @return static DTO instance
      * @throws InvalidArgumentException When the signal names an empty signal
-     * @throws InvalidFormatException When required fields or the optional receipt have invalid types
+     * @throws InvalidFormatException When an envelope field is malformed or the delivery pair is incomplete
      * @throws HilosException When the inner signal payload refuses to be restored
      */
     public static function fromArray(array $data): static
@@ -106,11 +122,14 @@ class DaemonAgentMessageDTO extends WorkerDTO
         $signal = $signalData instanceof SignalDTO
             ? $signalData
             : SignalDTO::fromArray(self::requireArray($data, self::SIGNAL));
+        $hasDelivery = array_key_exists(WorkerConstants::FIELD_DELIVERY_ID, $data) || array_key_exists(self::DEADLINE_AT_MS, $data);
 
         return new static(
             agentId: self::requireString($data, AgentConstants::FIELD_AGENT_ID),
             signal: $signal,
             uploadReceiptId: self::optionalString($data, self::UPLOAD_RECEIPT_ID),
+            deliveryId: $hasDelivery ? self::requireInt($data, WorkerConstants::FIELD_DELIVERY_ID) : null,
+            deadlineAtMs: $hasDelivery ? self::requireInt($data, self::DEADLINE_AT_MS) : null,
         );
     }
 

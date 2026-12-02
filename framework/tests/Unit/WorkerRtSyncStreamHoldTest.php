@@ -75,6 +75,7 @@ use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
@@ -176,6 +177,88 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         $this->assertGreaterThan(1, $manager->iterations, 'The write was not applied on the pass that took it');
         $this->assertSame([RtSyncStreamStatus::Applied], $manager->client->answers());
         $this->assertSame([], $manager->failures);
+    }
+
+    public function testDeliveryExpiresWhileTheIncomingRtWriteIsWaitingToApply(): void
+    {
+        $agent = new WorkerRtSyncStreamHoldTestAgent();
+        $manager = new WorkerRtSyncStreamHoldTestManager($agent, [
+            new WorkerRtSyncStreamDTO($this->createPart()),
+            $this->agentDelivery($agent, 1001),
+        ]);
+        new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(1, 0));
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        self::assertSame([self::COLLECTION], $agent->heard);
+        self::assertSame([RtSyncStreamStatus::Applied], $manager->client->answers());
+        self::assertSame([WorkerAgentSignalOutcomeDTO::class], $manager->client->written());
+        self::assertEquals(new WorkerAgentSignalOutcomeDTO(7, 'expired'), $manager->client->sentFrames()[1]);
+        self::assertSame([], $manager->failures);
+    }
+
+    /** @param bool $stopBeforeLastPart Whether the worker exits while the master still owes the next part */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testHandlerOutcomeWaitsForARetriedDispatchAndTheLastRtPart(bool $stopBeforeLastPart): void
+    {
+        $agent = new class extends AbstractAgent {
+            public const string AGENT_TYPE = 'writing-handler';
+
+            public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+            {
+                Hilos::$sr->queueSignal($this->getAgentSignalSource(), new SignalType(SignalTypeConstants::RT_SYNC_CREATED),
+                    new SignalName(SignalTypeConstants::RT_SYNC_CREATED), new RtSyncCreatedSignalData(WorkerRtSyncStreamHoldTest::COLLECTION,
+                        'row-1', ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]));
+                throw new LogicException('Failed after writing the row');
+            }
+
+            public function onStop(): void
+            {
+            }
+        };
+        $worker = new WorkerRtSyncStreamHoldTestReader([$agent]);
+        Hilos::initSignalRouter(new class extends SignalRouter {
+            private bool $firstDrain = true;
+
+            public function getNextQueuedSignal(): ?SignalDTO
+            {
+                if ($this->firstDrain) {
+                    $this->firstDrain = false;
+                    throw new LogicException('First dispatch interrupted');
+                }
+                return parent::getNextQueuedSignal();
+            }
+        });
+        new ReflectionMethod(WorkerManager::class, 'handleReleasedFrame')->invoke($worker, $this->agentDelivery($agent, PHP_INT_MAX));
+        self::assertCount(1, $worker->failures);
+        self::assertSame('Failed after writing the row', $worker->failures[0]->failure->getMessage());
+
+        $dispatch = new ReflectionMethod(WorkerManager::class, 'dispatchSignals');
+        try {
+            $dispatch->invoke($worker);
+            self::fail('The first dispatch must be interrupted while the write is still queued');
+        } catch (LogicException $failure) {
+            self::assertSame('First dispatch interrupted', $failure->getMessage());
+        }
+        self::assertSame([], $worker->client->written());
+        $dispatch->invoke($worker);
+        self::assertSame(['part 0'], $worker->client->written());
+        if ($stopBeforeLastPart) {
+            $worker->handleShutdown();
+            new ReflectionMethod(WorkerManager::class, 'cleanup')->invoke($worker);
+            self::assertContains('agent_stopped ' . $agent->getId(), $worker->client->written());
+            self::assertNotContains(WorkerAgentSignalOutcomeDTO::class, $worker->client->written());
+            self::assertNotContains('final part 1', $worker->client->written());
+            return;
+        }
+
+        $worker->handleDaemonMessage($worker->client->getNextMessage());
+        self::assertSame(['part 0', 'final part 1', WorkerAgentSignalOutcomeDTO::class], $worker->client->written());
+        self::assertEquals(new WorkerAgentSignalOutcomeDTO(7, 'refused', 'handler_failed'), $worker->client->sentFrames()[2]);
     }
 
     /**
@@ -1227,6 +1310,19 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
     }
 
     /**
+     * @param AbstractAgent $agent Addressed agent
+     * @param int $deadlineAtMs Handler deadline in epoch milliseconds
+     * @return DaemonAgentMessageDTO Agent signal for which the master expects a report
+     */
+    private function agentDelivery(AbstractAgent $agent, int $deadlineAtMs): DaemonAgentMessageDTO
+    {
+        return new DaemonAgentMessageDTO($agent->getId(), new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(self::SIGNAL), new AgentSignalData(new SystemSignalDTO(self::SIGNAL)),
+        ), deliveryId: 7, deadlineAtMs: $deadlineAtMs);
+    }
+
+    /**
      * @return RtSyncStreamFrame The one part of a small streamed create, as the master's end of the stream cuts it
      */
     private function createPart(): RtSyncStreamFrame
@@ -1505,6 +1601,12 @@ final class WorkerRtSyncStreamHoldTestManager extends WorkerRtSyncStreamHoldTest
         }
         // The agent reads the collection it hears the writes of: a worker applies the writes of what it reads.
         SourceInterestRegistry::register(SourceChange::KIND_RT, WorkerRtSyncStreamHoldTest::COLLECTION, SourceConsumer::agent($agent->getId()));
+    }
+
+    /** @return int Local clock advances one millisecond per loop pass */
+    protected function agentSignalTimeMs(): int
+    {
+        return 1000 + $this->iterations;
     }
 
     protected function onTick(): void

@@ -61,6 +61,7 @@ use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeReadyDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeRefusedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
@@ -227,7 +228,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var ?SplQueue<WorkerWritePermission> Unstarted IPC lines that still need admission at write */
     private ?SplQueue $writePermissions = null;
 
-    /** Bytes acknowledged or discarded since the first outstanding guarded line was queued. */
+    /** Framework-first: only this master and this physical link observe the transport's first byte. */
+    private ?WorkerAgentDeliveries $agentDeliveries = null;
+
+    /** Bytes written or logically discarded since the buffer last emptied. */
     private int $writePosition = 0;
 
     /**
@@ -487,6 +491,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $workerDTO instanceof WorkerAgentStartFailedDTO => $this->handleAgentStartFailedMessage($workerDTO),
             $workerDTO instanceof WorkerAgentStoppedDTO => $this->handleAgentStoppedMessage($workerDTO),
             $workerDTO instanceof WorkerAgentMessageDTO => $this->handleAgentMessageMessage($workerDTO),
+            $workerDTO instanceof WorkerAgentSignalOutcomeDTO && $this->isRegistered => $this->acceptAgentDeliveryReport($workerDTO),
             $workerDTO instanceof WorkerDbSyncCreatedMessageDTO => $this->handleWorkerDbSyncCreatedMessage($workerDTO),
             $workerDTO instanceof WorkerDbSyncUpdatedMessageDTO => $this->handleWorkerDbSyncUpdatedMessage($workerDTO),
             $workerDTO instanceof WorkerDbSyncDeletedMessageDTO => $this->handleWorkerDbSyncDeletedMessage($workerDTO),
@@ -792,6 +797,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $this->sendAgentStop($orphan->type, $orphan->index);
         }
 
+        if ($this->agentManager->isAgentStarted($agentId)) {
+            $this->workerServer->wakeAgentRecovery($agentId);
+        }
+
         // Consume this actual roster fact inside the client guard, before the next frame of
         // a burst. Waiting for an outer pass once stretched a five-second hold to sixteen.
         Hilos::$cluster?->protectedModeEntryGate()?->dispatchReady();
@@ -826,6 +835,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return;
         }
 
+        $this->workerServer->refuseAgentRecovery($agentId);
         $recovery = $this->workerServer->reportPlacementStartFailure($agentId, $placementId, $dto->reason);
         if ($this->agentManager->getAgent($agentId) === $agent) {
             $this->agentManager->handleAgentStartFailed($dto, $recovery);
@@ -848,6 +858,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $agent = $this->agentManager->getAgent($dto->agentId);
         $awaited = $this->awaitsStopReport($dto->agentId);
         unset($this->stopsAwaitingReport[$dto->agentId], $this->startsAwaitingReport[$dto->agentId]);
+        $this->agentDeliveries?->refuseRecovery($dto->agentId);
+        if ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this) {
+            $this->workerServer->refuseAgentRecovery($dto->agentId);
+        }
         $this->workerServer->noteWorkerStopReport($this, $dto->agentId);
         // A completion may seat the replacement synchronously, even on this connection.
         if ($this->agentManager->getAgent($dto->agentId) !== $agent
@@ -1482,7 +1496,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         $this->writeBuffer = substr($this->writeBuffer, $line->length);
-        $this->writePosition += $line->length;
+        $this->writePosition = $this->writeBuffer === '' ? 0 : $this->writePosition + $line->length;
         $this->forgetWritePermission();
         if ($this->writePermissions !== null) {
             // Discard at most one whole line per ready portion.
@@ -1499,14 +1513,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     protected function onTransportWrite(int $written, int $retained): void
     {
-        if ($this->writePermissions === null) {
-            return;
+        $end = $this->writePosition + $written;
+        if ($written > 0) {
+            $this->agentDeliveries?->startBefore($end);
         }
         $startedThrough = $this->writePosition + max($written, $retained);
-        $this->writePosition += $written;
-        if ($this->writePermissions->bottom()->offset < $startedThrough) {
+        if ($this->writePermissions !== null && $this->writePermissions->bottom()->offset < $startedThrough) {
             $this->forgetWritePermission();
         }
+        $this->writePosition = $written === strlen($this->writeBuffer) ? 0 : $end;
     }
 
     /** Retires admission once the line is discarded or its first byte is accepted. */
@@ -1515,7 +1530,52 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->writePermissions->dequeue();
         if ($this->writePermissions->isEmpty()) {
             $this->writePermissions = null;
-            $this->writePosition = 0;
+        }
+    }
+
+    /**
+     * @param WorkerAgentDeliveries $cohort Writer of an earlier signal at this address
+     * @return bool Whether this live IPC already orders later lines behind it
+     */
+    public function ownsAgentDeliveries(WorkerAgentDeliveries $cohort): bool
+    {
+        return $this->agentDeliveries === $cohort;
+    }
+
+    /**
+     * @internal The master supplies the original pair when confirmed delivery is activated at worker selection.
+     * @param DaemonAgentMessageDTO $message Addressed local signal with its delivery ID and deadline
+     * @param ?Closure(): bool $permitted Recovery admission through the first transport byte
+     * @throws LogicException When the link is unavailable, the delivery pair or its required write guard is missing, or the ID is in use
+     * @throws WorkerDeliveryPackingException When the frame could not be packed before admission
+     */
+    public function sendAgentDelivery(DaemonAgentMessageDTO $message, ?Closure $permitted = null): void
+    {
+        if (!$this->isRegistered || $this->isDeparting()) {
+            throw new LogicException('A tracked agent signal needs a live registered worker connection.');
+        }
+        if ($message->writePermitted !== null && $permitted === null) {
+            throw new LogicException('A guarded agent signal needs its recovery write admission.');
+        }
+        $this->agentDeliveries ??= new WorkerAgentDeliveries($this->workerServer);
+        $id = $this->agentDeliveries->admit($message);
+        $this->writeInAgentTurn($message->agentId, static function (self $client) use ($id, $permitted): void {
+            if ($permitted !== null && !$permitted()) {
+                return;
+            }
+            $line = $client->agentDeliveries?->lineAt($id, $client->writePosition + strlen($client->writeBuffer));
+            if ($line !== null) {
+                $client->queueInTurnWrite($line, $permitted);
+            }
+        });
+    }
+
+    /** @param WorkerAgentSignalOutcomeDTO $report Complete transport fact, accepted even while this link's RT reader is busy */
+    private function acceptAgentDeliveryReport(WorkerAgentSignalOutcomeDTO $report): void
+    {
+        $delivery = $this->agentDeliveries?->takeReported($report->deliveryId);
+        if ($delivery !== null) {
+            $this->workerServer->finishAgentDelivery($delivery, $report->outcome, $report->reason);
         }
     }
 
@@ -1539,15 +1599,24 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     public function sendInTurn(string $message, ?string $agentId = null, ?Closure $permitted = null): void
     {
+        $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted));
+    }
+
+    /**
+     * @param ?string $agentId Address whose subsequent named frames must follow this one
+     * @param Closure(self): void $write Append the line to this exact link at its RT turn
+     */
+    private function writeInAgentTurn(?string $agentId, Closure $write): void
+    {
         if ($this->rtSyncStream === null) {
-            $this->queueInTurnWrite($message, $permitted);
+            $write($this);
             return;
         }
         if ($agentId !== null) {
             $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
         }
         $link = WeakReference::create($this);
-        $this->rtSyncStream->writeInTurn(static function () use ($link, $message, $agentId, $permitted): void {
+        $this->rtSyncStream->writeInTurn(static function () use ($link, $agentId, $write): void {
             $client = $link->get();
             if ($client === null) {
                 return;
@@ -1555,7 +1624,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             if ($agentId !== null && --$client->waitingInTurn[$agentId] === 0) {
                 unset($client->waitingInTurn[$agentId]);
             }
-            $client->queueInTurnWrite($message, $permitted);
+            $write($client);
         });
     }
 
@@ -1576,6 +1645,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param SignalDTO $signal Original release with the historical subscription token
      * @param int $accepted Master sequence of the accepted release
      * @throws InvalidArgumentException When the release cannot name its signal
+     * @throws InvalidFormatException When the release cannot form a worker delivery envelope
      */
     public function sendIntegrationsRelease(string $agentId, SignalDTO $signal, int $accepted): void
     {
@@ -1716,6 +1786,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         // external-boundary: the neutral element of the agent id — a singleton is the bare type
         $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
+        $this->agentDeliveries?->refuseRecovery($agentId);
         $this->stopsAwaitingReport[$agentId] = true;
         if ($keepPageMirrors) {
             $this->restartPageMirrors[$agentId] = true;
@@ -2008,6 +2079,27 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     protected function onClose(): void
     {
         $this->linkClosed = true;
+        $releaseLosses = null;
+        if ($this->agentDeliveries !== null) {
+            $lost = $this->agentDeliveries;
+            $this->agentDeliveries = null;
+            $releaseLosses = $this->workerServer->takeLostAgentDeliveries($lost);
+        }
+        try {
+            $this->closeWorkerRoster();
+        } finally {
+            $releaseLosses?->__invoke();
+        }
+    }
+
+    /**
+     * @throws InvalidArgumentException When a refusal owed to a frame held for a lost agent cannot be named
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     * @throws LogicException When an internal reader-union comparison precedes complete preparation
+     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     */
+    private function closeWorkerRoster(): void
+    {
         $wasBusy = $this->busy() !== null;
         $this->silence->closed();
         if ($wasBusy) {
@@ -2037,6 +2129,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->agentManager->releaseReaderInterestOfWorker($this->workerIndex);
 
         if ($this->workerIndex > 0) {
+            foreach ($this->unansweredStarts() as $agentId) {
+                $agent = $this->agentManager->getAgent((string)$agentId);
+                if ($agent?->hasWorkerClient() === true && $agent->getWorkerClient() === $this) {
+                    $this->workerServer->refuseAgentRecovery((string)$agentId);
+                }
+            }
             $lost = $this->agentManager->forgetAgentsOfWorker($this->workerIndex, $this->isMonopolistic);
             if ($lost !== []) {
                 $this->workerServer->holdStartsOfLostAgents($this, $lost);
