@@ -6,6 +6,7 @@ namespace Hilos\Database\ChangeLog;
 
 use Closure;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
@@ -44,7 +45,8 @@ final class JournalTriggerGenerator
      * Calculates placements and reads the custom files before rendering the service plan.
      *
      * @internal
-     * @param Closure(int, array<string, true>): list<CustomTriggerFile> $readCustomFiles Reader given the applied level and exact primary table names
+     * @param Closure(int, array<string, true>, array<string, LiveTableSchema>): list<CustomTriggerFile> $readCustomFiles
+     *     Reader given the applied level, exact primary base-table names and live schemas
      * @param bool $readOnly Whether to plan against successful migration history without the rollout check
      * @return array{list<JournalTriggerFile>, list<CustomTriggerFile>, int} Service plan, checked custom files and applied migration level
      * @throws HilosException When migration, schema, placement, or file preflight fails
@@ -78,7 +80,7 @@ final class JournalTriggerGenerator
             foreach ($entities as $table => $entityClass) {
                 $placements[$table] = JournalColumnPolicy::forTable($entityClass, $schemas[$table], $pii);
             }
-            $customFiles = $readCustomFiles($migrationIndex, $liveTables);
+            $customFiles = $readCustomFiles($migrationIndex, $liveTables, $schemas);
             $placements = CustomTriggerJournal::place($customFiles, $placements, $liveTables, $entities);
 
             $files = [];

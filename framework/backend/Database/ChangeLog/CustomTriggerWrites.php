@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Backup\Anonymization\LiveTableSchema;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\DatabaseConnectionException;
+use Hilos\Database\Exception\DatabaseParamsException;
+use Hilos\Database\Exception\DatabaseRuntimeException;
 
 /**
  * Reads the permitted SQL subset for one custom trigger and checks its direct writes.
@@ -51,6 +56,7 @@ final class CustomTriggerWrites
     private const array ORACLE_IMPLICIT_FUNCTIONS = ['SYSDATE', 'ROWNUM'];
     private const array ORACLE_SEQUENCE_FIELDS = ['NEXTVAL', 'CURRVAL'];
     private const string UNSUPPORTED = 'unsupported custom trigger body at body line %d, column %d: %s';
+    private const int LOCAL_NAME_COMPARISON_BATCH = 128;
 
     private int $index = 0;
     /** @var array<array-key, array<array-key, true>> Directly updated columns by table */
@@ -59,6 +65,10 @@ final class CustomTriggerWrites
     private array $inserts = [];
     /** @var array<array-key, true> Delete targets */
     private array $deletes = [];
+    /** @var array<string, true> Columns assigned through NEW */
+    private array $substitutions = [];
+    /** @var list<array{int, int, string, list<string>}> Byte spans, physical tables and assignments of admitted UPDATEs */
+    private array $updates = [];
 
     /**
      * @param string $body Verbatim source beginning at BEGIN
@@ -87,8 +97,7 @@ final class CustomTriggerWrites
     }
 
     /**
-     * Use after source preflight and successful MariaDB PREPARE. An empty list
-     * means the whole body was admitted and all three declared sets are exact.
+     * Use after source preflight and successful MariaDB PREPARE.
      *
      * @param string $body Verbatim compound body from BEGIN through the final END;
      * @param CustomTriggerHeader $header Declarations for the active file
@@ -100,9 +109,9 @@ final class CustomTriggerWrites
      * @param bool $foldTableNames Whether the PREPARE session folds schema and table names for lookup
      * @param string $sqlMode Comma-separated modes of the PREPARE session
      * @param string $clientCharset Client character set of the PREPARE session
-     * @return list<string> First positional refusal, or all differences in writes, inserts, deletes and name order
+     * @return self|list<string> Admitted body, first positional refusal, or all declaration differences
      */
-    public static function problems(
+    public static function check(
         string $body,
         CustomTriggerHeader $header,
         string $onTable,
@@ -113,7 +122,7 @@ final class CustomTriggerWrites
         bool $foldTableNames,
         string $sqlMode,
         string $clientCharset,
-    ): array {
+    ): self|array {
         $tokens = CustomTriggerBody::tokens($body, $sqlMode, $clientCharset);
         if ($tokens === null) {
             return [sprintf(self::UNSUPPORTED, 1, 1, 'tokenization failed')];
@@ -141,7 +150,85 @@ final class CustomTriggerWrites
             return [$exception->getMessage()];
         }
 
-        return $reader->compare($header);
+        $problems = $reader->compare($header);
+        return $problems === [] ? $reader : $problems;
+    }
+
+    /**
+     * Instruments existing statements at their checked byte spans, leaving each original branch intact.
+     *
+     * @param string $name Exact trigger name shared by the checked CREATE and its file
+     * @param LiveTableSchema|null $schema The live subject of the admitted trigger
+     * @return string Effective compound body including its terminator
+     * @throws DatabaseConnectionException When the pinned primary session is unavailable
+     * @throws DatabaseParamsException When the identifier comparison cannot be prepared
+     * @throws DatabaseRuntimeException When MariaDB cannot compare the identifiers
+     */
+    public function installedBody(string $name, ?LiveTableSchema $schema): string
+    {
+        $body = $this->body;
+        $beforeUpdate = $this->timing === 'BEFORE' && $this->event === self::UPDATE;
+        if ($this->updates === [] && !$beforeUpdate) {
+            return $body;
+        }
+
+        $prefix = $this->unusedLocalPrefix();
+        $oracle = in_array(self::ORACLE_MODE, $this->modes, true);
+        foreach (array_reverse($this->updates) as [$start, $end, $table, $columns]) {
+            $update = substr($body, $start, $end - $start);
+            $replacement = JournalTriggerAttribution::scopeUpdate($update, $name, $table, $columns, $prefix . 'saved', $oracle);
+            $body = substr_replace($body, $replacement, $start, $end - $start);
+        }
+        if ($beforeUpdate) {
+            $body = JournalTriggerAttribution::captureSubstitutions(
+                $body,
+                $name,
+                $this->onTable,
+                $this->primarySchema,
+                array_keys($this->substitutions),
+                $schema,
+                $prefix,
+                $oracle,
+            );
+        }
+        return $body;
+    }
+
+    /**
+     * MariaDB resolves local names after converting them from the client charset to its system charset.
+     * Reserve a whole prefix so every generated local is outside the source's identifier namespace.
+     *
+     * @return string First available prefix under MariaDB's local-name comparison
+     * @throws DatabaseConnectionException When the pinned primary session is unavailable
+     * @throws DatabaseParamsException When the identifier comparison cannot be prepared
+     * @throws DatabaseRuntimeException When MariaDB cannot compare the identifiers
+     */
+    private function unusedLocalPrefix(): string
+    {
+        $identifiers = [];
+        foreach ($this->tokens as $token) {
+            $identifier = CustomTriggerBody::identifierName($token, $this->clientCharset);
+            if ($identifier !== null) {
+                $identifiers[$identifier] = "CONVERT(_{$this->clientCharset} X'" . bin2hex($identifier) . "' USING utf8mb3)";
+            }
+        }
+
+        $batches = array_chunk($identifiers, self::LOCAL_NAME_COMPARISON_BATCH);
+        for ($suffix = 0; ; ++$suffix) {
+            $prefix = "hilos_cl_local_{$suffix}_";
+            $length = strlen($prefix);
+            foreach ($batches as $batch) {
+                $sourcePrefixes = array_map(static fn (string $identifier): string => "LEFT({$identifier}, {$length})", $batch);
+                $inUse = Database::sql(
+                    "SELECT _utf8mb3'{$prefix}' COLLATE utf8mb3_general_ci IN (" . implode(', ', $sourcePrefixes) . ') AS in_use',
+                    tryReconnect: false,
+                )->field('in_use');
+                if ((int)$inUse !== 0) {
+                    continue 2;
+                }
+            }
+            return $prefix;
+        }
     }
 
     /**
@@ -232,7 +319,9 @@ final class CustomTriggerWrites
                     $this->reject('SET NEW is only supported in BEFORE INSERT or BEFORE UPDATE', $start);
                 }
                 ++$this->index;
-                $this->writes[$this->onTable][$this->readIdentifier()] = true;
+                $column = $this->readIdentifier();
+                $this->writes[$this->onTable][$column] = true;
+                $this->substitutions[$column] = true;
             } elseif (!isset($locals[strtolower($name)])) {
                 $this->reject('SET requires NEW or a declared local variable', $start);
             }
@@ -247,11 +336,15 @@ final class CustomTriggerWrites
      */
     private function readUpdate(array $locals): void
     {
+        $start = $this->tokens[$this->index]->start;
         ++$this->index;
         $table = $this->readTargetTable();
+        $columns = [];
         $this->expect(self::SET);
         while (true) {
-            $this->writes[$table][$this->readColumn($this->readIdentifier(), $table)] = true;
+            $column = $this->readColumn($this->readIdentifier(), $table);
+            $this->writes[$table][$column] = true;
+            $columns[$column] = true;
             $this->expect(self::ASSIGN);
             $this->readExpression($locals, $table);
             if ($this->lexeme() !== self::COMMA) {
@@ -260,6 +353,10 @@ final class CustomTriggerWrites
             ++$this->index;
         }
         $this->readWhere($locals, $table);
+        $terminator = $this->tokens[$this->index] ?? null;
+        if ($terminator?->text === self::TERMINATOR) {
+            $this->updates[] = [$start, $terminator->start, $table, array_keys($columns)];
+        }
     }
 
     /**

@@ -16,6 +16,8 @@ use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnChunk;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnManifest;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnSnapshotException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
@@ -97,7 +99,8 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
     public function testRestoresTheWholeOperationAndProtectsTheMonthUntilSentBack(): void
     {
         $month = ChangeLogMonth::fromString(self::MONTH);
-        [$receipt, $crossMonth, $bare] = $this->createOperation($month);
+        $triggerName = 'TrackBodyChange';
+        [$receipt, $crossMonth, $bare] = $this->createOperation($month, $triggerName);
         $return = new ChangeLogBatchReturn(portionRows: 4);
         $this->assertRefusal(
             static fn () => self::underOwner(fn () => $return->returnMonth($month)),
@@ -128,6 +131,10 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         foreach (ChangeLogBatchFile::read(self::archivePath()) as $item) {
             $table = $item[ChangeLogBatchFile::TABLE_KEY];
             $row = $item[ChangeLogBatchFile::ROW_KEY];
+            if ($table === ChangeLogChange::_table) {
+                self::assertSame($triggerName, $row[ChangeLogChange::custom_trigger_name]);
+                self::assertSame($triggerName, Hilos::$db->changeLogChanges[(int)$row[ChangeLogChange::id]]->custom_trigger_name);
+            }
             $live = self::sql(
                 'SELECT * FROM ' . self::table($table) . ' WHERE id = ? AND created_at = ?',
                 [$row[ChangeLogEntry::id], $row[ChangeLogEntry::created_at]],
@@ -292,6 +299,42 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         self::assertSame(0, self::chunkCount());
     }
 
+    public function testResumesPublishedReturnOfAnArchiveWithoutTriggerNames(): void
+    {
+        $month = ChangeLogMonth::fromString(self::MONTH);
+        $this->createOperation($month);
+        $archive = $this->archive($month);
+        $path = self::archivePath();
+        $rows = self::rewriteArchiveWithoutColumn($month, $archive->fileVersion, ChangeLogChange::_table, ChangeLogChange::custom_trigger_name);
+        $fileDigest = FsPath::hash('sha256', $path);
+        self::interruptReturnAfter($month, static fn (string $label): bool => $label === self::INSERT);
+
+        $this->assertBatch(ChangeLogBatchState::Returning, published: true);
+        $this->assertJournalKeys([1, 1, 0, 1, 1]);
+        $manifestDigest = self::storedBatch()[ChangeLogBatch::return_manifest_sha256];
+        $manifest = ChangeLogBatchReturnManifest::forJournal($month, $archive->fileVersion, $fileDigest);
+        self::assertSame(2, $manifest->verifyPublished($manifestDigest));
+        self::assertSame(ChangeLogBatchReturnChunk::fromRows(1, array_slice($rows, 0, 4))->rowsSha256, $manifest->read(1)->rowsSha256);
+
+        $executor = static function (string $label, int $seconds, Closure $work) use ($manifestDigest): mixed {
+            if ($label === self::INSERT) {
+                self::assertSame($manifestDigest, self::storedBatch()[ChangeLogBatch::return_manifest_sha256]);
+            }
+            return $work();
+        };
+        $replay = new ChangeLogBatchReturn($executor, 1);
+        self::assertSame([self::MONTH], self::underOwner($replay->resumeInterrupted(...)));
+        $this->assertBatch(ChangeLogBatchState::Returned, protected: true);
+        $this->assertJournalKeys([1, 1, 1, 1, 1]);
+        $row = self::sql(
+            'SELECT * FROM ' . self::table(ChangeLogChange::_table) . ' WHERE id = ? AND created_at = ?',
+            $this->keys[ChangeLogChange::_table][0],
+        )->rows()[0];
+        self::assertNull($row[ChangeLogChange::custom_trigger_name]);
+        self::assertSame($fileDigest, FsPath::hash('sha256', $path));
+        self::assertSame(0, self::chunkCount());
+    }
+
     public function testDatabaseRefusalAfterOneCommitUndoesEveryArchiveKey(): void
     {
         $month = ChangeLogMonth::fromString(self::MONTH);
@@ -379,24 +422,14 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         $this->assertFileRepairAllowsReturn($month);
     }
 
-    public function testFirstCheckRefusesAnIntactFileWithOlderColumns(): void
+    public function testFirstCheckRefusesAnIntactFileMissingAnotherColumn(): void
     {
         $month = ChangeLogMonth::fromString(self::MONTH);
         $this->createOperation($month);
         $archive = $this->archive($month);
         $path = self::archivePath();
         $original = FsPath::read($path);
-        $olderRows = [];
-        foreach (ChangeLogBatchFile::read($path) as $item) {
-            if ($item[ChangeLogBatchFile::TABLE_KEY] === ChangeLogValue::_table) {
-                unset($item[ChangeLogBatchFile::ROW_KEY][ChangeLogValue::old_value]);
-            }
-            $olderRows[] = $item;
-        }
-        ChangeLogBatchFile::write(
-            $path, ['month' => self::MONTH, 'fileVersion' => $archive->fileVersion, 'writtenAt' => $month->endMs()], $olderRows,
-        );
-        self::setFixtureFileMetadata($path);
+        self::rewriteArchiveWithoutColumn($month, $archive->fileVersion, ChangeLogValue::_table, ChangeLogValue::old_value);
 
         $this->assertFileRefusedBeforeInsert(
             $month, 'file_schema', 'Month ' . self::MONTH . ' stays in the archive: its file was written for another form of the journal tables',
@@ -564,8 +597,12 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         self::assertSame(0, self::chunkCount());
     }
 
-    /** @return array{int, int, int} Receipt, cross-month entry and bare entry IDs */
-    private function createOperation(ChangeLogMonth $month): array
+    /**
+     * @param ChangeLogMonth $month Receipt month
+     * @param ?string $triggerName Custom trigger name carried by the field change
+     * @return array{int, int, int} Receipt, cross-month entry and bare entry IDs
+     */
+    private function createOperation(ChangeLogMonth $month, ?string $triggerName = null): array
     {
         self::sql('INSERT INTO ' . self::table(ChangeLogTable::_table) . ' (name) VALUES (?)', [self::OWNER]);
         $this->tableId = Database::lastInsertId(ChangeLogDatabase::CONNECTION_INDEX);
@@ -573,7 +610,7 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         $this->fieldId = Database::lastInsertId(ChangeLogDatabase::CONNECTION_INDEX);
         $when = $month->startMs();
         $receipt = $this->receipt($when, openHandovers: 2);
-        $entry = $this->entryWithChange($month->endMs(), $receipt);
+        $entry = $this->entryWithChange($month->endMs(), $receipt, $triggerName);
         return [$receipt, $entry, $this->entry($when, null)];
     }
 
@@ -585,11 +622,14 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         );
     }
 
-    private function entryWithChange(int $when, int $receipt): int
+    private function entryWithChange(int $when, int $receipt, ?string $triggerName = null): int
     {
         $entry = $this->entry($when, $receipt);
         $change = $this->insertAt(
-            ChangeLogChange::_table, $when, 'log_id, field_id, kind, old_present, new_present', [$entry, $this->fieldId, 'long', 1, 1],
+            ChangeLogChange::_table,
+            $when,
+            'log_id, field_id, kind, old_present, new_present, custom_trigger_name',
+            [$entry, $this->fieldId, 'long', 1, 1, $triggerName],
         );
         $this->insertAt(ChangeLogValue::_table, $when, 'change_id, old_value, new_value', [$change, 'before', "after\nŁódź"]);
         return $entry;
@@ -679,6 +719,28 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
             FsPath::entries(sys_get_temp_dir()),
             static fn (string $name): bool => str_starts_with($name, 'hilos-change-log-return-'),
         ));
+    }
+
+    /**
+     * @param ChangeLogMonth $month Month of the archived batch
+     * @param int $version Active file version
+     * @param string $table Journal table whose archived shape differs
+     * @param string $column Column absent from that shape
+     * @return list<array{table: string, row: array<string, int|string|null>}> Rows written in file order
+     */
+    private static function rewriteArchiveWithoutColumn(ChangeLogMonth $month, int $version, string $table, string $column): array
+    {
+        $path = self::archivePath($version);
+        $rows = [];
+        foreach (ChangeLogBatchFile::read($path) as $item) {
+            if ($item[ChangeLogBatchFile::TABLE_KEY] === $table) {
+                unset($item[ChangeLogBatchFile::ROW_KEY][$column]);
+            }
+            $rows[] = $item;
+        }
+        ChangeLogBatchFile::write($path, ['month' => self::MONTH, 'fileVersion' => $version, 'writtenAt' => $month->endMs()], $rows);
+        self::setFixtureFileMetadata($path);
+        return $rows;
     }
 
     private static function setFixtureFileMetadata(string $path): void

@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS {{change_log_database}}.`hilos_change_log_change` (
     `new_present` TINYINT(1) NOT NULL,
     `old_value` TEXT NULL,
     `new_value` TEXT NULL,
+    `custom_trigger_name` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL,
     PRIMARY KEY (`id`, `created_at`),
     KEY `idx_hcl_change_log` (`log_id`, `created_at`, `id`),
     KEY `idx_hcl_change_field` (`field_id`, `created_at`, `log_id`)

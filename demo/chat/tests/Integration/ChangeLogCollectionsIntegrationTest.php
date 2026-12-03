@@ -1072,25 +1072,26 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         $oldLong = str_repeat('Before Я ', 1000);
         $newLong = str_repeat('After Ж ', 1000);
         $expected = [
-            ['section_null_empty', 'inline', true, true, null, '', false],
-            ['section_absent_null', 'inline', false, true, null, null, false],
-            ['section_deleted_empty', 'inline', true, false, '', null, false],
-            ['section_fact', 'fact', true, true, null, null, false],
-            ['section_long', 'long', true, true, $oldLong, $newLong, false],
-            ['section_long_null_empty', 'long', true, true, null, '', false],
-            ['section_long_absent', 'long', false, true, null, null, false],
+            ['section_null_empty', 'inline', true, true, null, '', false, 'Inline-MiXeD'],
+            ['section_absent_null', 'inline', false, true, null, null, false, null],
+            ['section_deleted_empty', 'inline', true, false, '', null, false, null],
+            ['section_fact', 'fact', true, true, null, null, false, 'FaCt-MiXeD'],
+            ['section_long', 'long', true, true, $oldLong, $newLong, false, 'LONG-MiXeD'],
+            ['section_long_null_empty', 'long', true, true, null, '', false, null],
+            ['section_long_absent', 'long', false, true, null, null, false, null],
         ];
         for ($i = 0; $i < 60; $i++) {
-            $expected[] = ['section_extra_' . $i, 'inline', true, true, 'old ' . $i, 'new ' . $i, false];
+            $expected[] = ['section_extra_' . $i, 'inline', true, true, 'old ' . $i, 'new ' . $i, false, null];
         }
-        foreach ($expected as [$name, $kind, $oldPresent, $newPresent, $oldValue, $newValue]) {
+        foreach ($expected as [$name, $kind, $oldPresent, $newPresent, $oldValue, $newValue, , $customTriggerName]) {
             Database::sql("INSERT INTO {$journal}.`hilos_change_log_field` (`table_id`, `name`) VALUES (?, ?)", [$tableId, $name], index: 0);
             $fieldId = Database::lastInsertId(0);
             Database::sql("INSERT INTO {$journal}.`hilos_change_log_change`"
-                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)'
-                . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)'
+                . ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 [$at, $entryId, $fieldId, $kind, (int)$oldPresent, (int)$newPresent,
-                    $kind === 'long' ? 'inline decoy old' : $oldValue, $kind === 'long' ? 'inline decoy new' : $newValue], index: 0);
+                    $kind === 'long' ? 'inline decoy old' : $oldValue, $kind === 'long' ? 'inline decoy new' : $newValue,
+                    $customTriggerName], index: 0);
             $changeId = Database::lastInsertId(0);
             if ($kind === 'long') {
                 Database::sql("INSERT INTO {$journal}.`hilos_change_log_value` (`created_at`, `change_id`, `old_value`, `new_value`)"
@@ -1167,13 +1168,13 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         $this->assertSame([], $entries->first()->changes);
         $update = $entries->get(1);
         $this->assertCount(1, $update->changes);
-        $this->assertSame(['rule', 'long', true, true, $old, $new, false], array_values(get_object_vars($update->changes[0])));
+        $this->assertSame(['rule', 'long', true, true, $old, $new, false, null], array_values(get_object_vars($update->changes[0])));
         $omitted = Hilos::$db->changeLogEntries->sectionEntriesByIds([$update->id], false)->get($update->id);
-        $this->assertSame(['rule', 'long', true, true, null, null, true], array_values(get_object_vars($omitted->changes[0])));
+        $this->assertSame(['rule', 'long', true, true, null, null, true, null], array_values(get_object_vars($omitted->changes[0])));
         $deleted = array_column($entries->last()->changes, null, 'field');
         $this->assertSame(['kind', 'rule'], array_keys($deleted));
-        $this->assertSame(['rule', 'long', true, false, $new, null, false], array_values(get_object_vars($deleted['rule'])));
-        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false],
+        $this->assertSame(['rule', 'long', true, false, $new, null, false, null], array_values(get_object_vars($deleted['rule'])));
+        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false, null],
             array_values(get_object_vars($deleted['kind'])));
         $this->assertSame(0, (int)Database::sql('SELECT COUNT(*) AS `n` FROM `hilos_moderation_rule` WHERE `id` = ?',
             [$ruleId], index: 0)->field('n'));
@@ -1656,16 +1657,16 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             $this->assertEquals($row->createdAt, $row->entry->createdAt);
         }
         $update = $feed->get(1)->entry;
-        $this->assertSame(['rule', 'long', true, true, null, null, true],
+        $this->assertSame(['rule', 'long', true, true, null, null, true, null],
             array_values(get_object_vars($update->changes[0])));
-        $this->assertSame(['rule', 'long', true, true, $old, $new, false], array_values(get_object_vars(
+        $this->assertSame(['rule', 'long', true, true, $old, $new, false, null], array_values(get_object_vars(
             Hilos::$db->changeLogEntries->sectionEntry($update->id)->changes[0],
         )));
         $deletedFields = array_column($feed->first()->entry->changes, null, 'field');
         $this->assertSame(['kind', 'rule'], array_keys($deletedFields));
-        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false],
+        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false, null],
             array_values(get_object_vars($deletedFields['kind'])));
-        $this->assertSame(['rule', 'long', true, false, null, null, true],
+        $this->assertSame(['rule', 'long', true, false, null, null, true, null],
             array_values(get_object_vars($deletedFields['rule'])));
         $this->assertSame([], $feed->last()->entry->changes);
         $this->assertSame(3, Hilos::$db->changeLogReceipts->feedCount($filter));
@@ -1996,24 +1997,24 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
         $fieldId = Database::lastInsertId(0);
         foreach ($ids as $i => $id) {
             Database::sql("INSERT INTO {$journal}.`hilos_change_log_change`"
-                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)'
-                . " VALUES (?, ?, ?, 'inline', 1, 1, NULL, '')",
-                [$i === 3 ? 1896307200122 : 1896307200123, $id, $fieldId], index: 0);
+                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)'
+                . " VALUES (?, ?, ?, 'inline', 1, 1, NULL, '', ?)",
+                [$i === 3 ? 1896307200122 : 1896307200123, $id, $fieldId, 'history-InLine'], index: 0);
         }
         $expected = [
-            [$field, 'inline', true, true, null, '', false],
-            ['absent_null', 'inline', false, true, null, null, false],
-            ['empty_absent', 'inline', true, false, '', null, false],
-            ['personal_fact', 'fact', true, true, null, null, false],
-            ['omitted_long', 'long', true, true, null, null, true],
+            [$field, 'inline', true, true, null, '', false, 'history-InLine'],
+            ['absent_null', 'inline', false, true, null, null, false, null],
+            ['empty_absent', 'inline', true, false, '', null, false, null],
+            ['personal_fact', 'fact', true, true, null, null, false, null],
+            ['omitted_long', 'long', true, true, null, null, true, 'history-LONG'],
         ];
-        foreach (array_slice($expected, 1) as [$name, $kind, $oldPresent, $newPresent, $old, $new]) {
+        foreach (array_slice($expected, 1) as [$name, $kind, $oldPresent, $newPresent, $old, $new, , $customTriggerName]) {
             Database::sql("INSERT INTO {$journal}.`hilos_change_log_field` (`table_id`, `name`) VALUES (?, ?)", [$tableId, $name], index: 0);
             $nextField = Database::lastInsertId(0);
             Database::sql("INSERT INTO {$journal}.`hilos_change_log_change`"
-                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)'
-                . " VALUES (1896307200123, ?, ?, ?, ?, ?, ?, ?)",
-                [$ids[1], $nextField, $kind, (int)$oldPresent, (int)$newPresent, $old, $new], index: 0);
+                . ' (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)'
+                . " VALUES (1896307200123, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [$ids[1], $nextField, $kind, (int)$oldPresent, (int)$newPresent, $old, $new, $customTriggerName], index: 0);
             if ($kind === 'long') {
                 $change = Database::lastInsertId(0);
                 Database::sql("INSERT INTO {$journal}.`hilos_change_log_value` (`created_at`, `change_id`, `old_value`, `new_value`)"
@@ -2131,14 +2132,14 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             static fn(ChangeLogHistoryRow $row): string => $row->entry->mutation, $window->toArray(),
         ));
         $this->assertSame([], $window->first()->entry->changes);
-        $this->assertSame(['rule', 'long', true, true, null, null, true], array_values(get_object_vars($window->get(1)->entry->changes[0])));
-        $this->assertSame(['rule', 'long', true, true, $old, $new, false], array_values(get_object_vars(
+        $this->assertSame(['rule', 'long', true, true, null, null, true, null], array_values(get_object_vars($window->get(1)->entry->changes[0])));
+        $this->assertSame(['rule', 'long', true, true, $old, $new, false, null], array_values(get_object_vars(
             Hilos::$db->changeLogEntries->sectionEntry($window->get(1)->entry->id)->changes[0],
         )));
         $fields = array_column($window->last()->entry->changes, null, 'field');
-        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false],
+        $this->assertSame(['kind', 'inline', true, false, ChatModerationKindKey::MESSAGE, null, false, null],
             array_values(get_object_vars($fields['kind'])));
-        $this->assertSame(['rule', 'long', true, false, null, null, true], array_values(get_object_vars($fields['rule'])));
+        $this->assertSame(['rule', 'long', true, false, null, null, true, null], array_values(get_object_vars($fields['rule'])));
         foreach ($window as $row) {
             $this->assertSame($receipt, $row->receipt->id);
             $this->assertSame('history.long', $row->receipt->action);

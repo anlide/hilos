@@ -49,7 +49,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
         ],
         'hilos_change_log_change' => [
             'id', 'created_at', 'log_id', 'field_id', 'kind',
-            'old_present', 'new_present', 'old_value', 'new_value',
+            'old_present', 'new_present', 'old_value', 'new_value', 'custom_trigger_name',
         ],
         'hilos_change_log_value' => ['id', 'created_at', 'change_id', 'old_value', 'new_value'],
         'hilos_change_log_batch' => [
@@ -135,6 +135,18 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             foreach (self::COLUMNS as $table => $expectedColumns) {
                 $this->assertSame($expectedColumns, $columns[$table] ?? null, "Columns of {$table}");
             }
+
+            Database::sql(
+                'SELECT COLUMN_TYPE, CHARACTER_SET_NAME, COLLATION_NAME, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS '
+                . 'WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+                [$database, ChangeLogChange::_table, ChangeLogChange::custom_trigger_name],
+            );
+            $this->assertSame([
+                'COLUMN_TYPE' => 'varchar(64)',
+                'CHARACTER_SET_NAME' => 'ascii',
+                'COLLATION_NAME' => 'ascii_bin',
+                'IS_NULLABLE' => 'YES',
+            ], Database::row());
 
             Database::sql(
                 'SELECT TABLE_NAME AS `table_name`, INDEX_NAME AS `name`, '

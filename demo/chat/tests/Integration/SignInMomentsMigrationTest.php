@@ -213,13 +213,7 @@ final class SignInMomentsMigrationTest extends ChatMigrationTestCase
     {
         self::assertCount(3, $triggers);
         foreach ($triggers as $trigger) {
-            // The field policies work on both identity schemas; only the journal's historical stamp differs.
-            $body = str_replace([
-                'DECLARE v_created_at BIGINT;',
-                "SET v_created_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000;",
-            ], ['DECLARE v_created_at DATETIME(6);', 'SET v_created_at = UTC_TIMESTAMP(6);'],
-                $trigger['ACTION_STATEMENT'], $replacements);
-            self::assertSame(2, $replacements, 'Both timestamp statements must be adapted to the legacy journal');
+            $body = self::legacyJournalTrigger($trigger['ACTION_STATEMENT'], 'hilos_identity', $trigger['EVENT_MANIPULATION'] === 'UPDATE');
             Database::sql('CREATE TRIGGER `' . $trigger['TRIGGER_NAME'] . '` ' . $trigger['ACTION_TIMING']
                 . ' ' . $trigger['EVENT_MANIPULATION'] . ' ON `hilos_identity` FOR EACH ROW ' . $body);
         }

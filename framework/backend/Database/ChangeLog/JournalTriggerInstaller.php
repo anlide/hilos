@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
@@ -45,7 +46,7 @@ final class JournalTriggerInstaller
                         Database::sql('DROP TRIGGER `' . $name . '`', tryReconnect: $tryReconnect);
                     }
                     Database::sql(
-                        $file instanceof JournalTriggerFile ? $file->sql($database) : $file->statement,
+                        $file instanceof JournalTriggerFile ? $file->sql($database) : $file->sql(),
                         tryReconnect: $tryReconnect,
                     );
                 } catch (DatabaseException $e) {
@@ -131,12 +132,16 @@ final class JournalTriggerInstaller
         try {
             $session = null;
             [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
-                static function (int $migrationIndex, array $liveTables) use (&$session, $readOnly): array {
+                static function (int $migrationIndex, array $liveTables, array $schemas) use (&$session, $readOnly): array {
                     $tableNames = array_keys($liveTables);
                     $baseTables = array_combine($tableNames, $tableNames);
                     return CustomTriggerFiles::readForInstallation(
                         $migrationIndex,
-                        static function (CustomTriggerFile $file, string $body) use (&$session, &$baseTables): ?string {
+                        static function (CustomTriggerFile $file, string $body) use (
+                            &$session,
+                            &$baseTables,
+                            $schemas,
+                        ): CustomTriggerFile|string {
                             if ($session === null) {
                                 // The schema has been read. Pin the session before the first body check.
                                 $session = self::customTriggerSession(tryReconnect: true);
@@ -146,7 +151,7 @@ final class JournalTriggerInstaller
                             }
                             [, $sqlMode, $clientCharset] = $session;
                             return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
-                                ?? self::checkCustomCreate($file, $body, $baseTables, $session);
+                                ?? self::checkCustomCreate($file, $body, $baseTables, $schemas, $session);
                         },
                         allowAbsent: $readOnly,
                     );
@@ -218,18 +223,20 @@ final class JournalTriggerInstaller
 
     /**
      * @param CustomTriggerFile $file Active custom trigger from the file reader
-     * @param string $body Verbatim compound body from BEGIN through END;
+     * @param string $body Verbatim compound body including its terminator
      * @param array<array-key, string> $baseTables Exact base table names keyed for case-aware ON lookup
+     * @param array<string, LiveTableSchema> $schemas Live schemas from the service trigger plan
      * @param array{int, string, string, bool, string} $session Primary installation session
-     * @return ?string File problem or null when the source is ready for installation
+     * @return CustomTriggerFile|string Checked file with effective SQL, or its preflight problem
      * @throws DatabaseException When the server cannot complete the prepare check
      */
     private static function checkCustomCreate(
         CustomTriggerFile $file,
         string $body,
         array $baseTables,
+        array $schemas,
         array $session,
-    ): ?string {
+    ): CustomTriggerFile|string {
         [, $sqlMode, $clientCharset, $foldTableNames, $primarySchema] = $session;
         $table = (string)$file->table;
         $onTable = $baseTables[$foldTableNames ? strtolower($table) : $table] ?? null;
@@ -240,7 +247,7 @@ final class JournalTriggerInstaller
         if ($problem !== null) {
             return $problem;
         }
-        $problems = CustomTriggerWrites::problems(
+        $checked = CustomTriggerWrites::check(
             $body,
             $file->header,
             $onTable,
@@ -252,14 +259,24 @@ final class JournalTriggerInstaller
             $sqlMode,
             $clientCharset,
         );
-        return $problems === [] ? null : implode(', ', $problems);
+        if (is_array($checked)) {
+            return implode(', ', $checked);
+        }
+
+        $installedBody = $checked->installedBody($file->name, $schemas[$onTable] ?? null);
+        if ($installedBody === $body) {
+            return $file;
+        }
+        $effective = $file->withInstalledBody($body, $installedBody);
+        $problem = self::prepareCustomTrigger($effective->sql());
+        return $problem === null ? $effective : 'effective CREATE: ' . $problem;
     }
 
     /**
      * The hex literal gives MariaDB the source bytes without session-dependent string escaping.
      * PREPARE checks one statement in the session's parser. It is released without execution.
      *
-     * @param string $statement Original CREATE TRIGGER from the file
+     * @param string $statement Source or effective CREATE TRIGGER
      * @return ?string MariaDB's refusal of the statement in its own words with the error code, or null when PREPARE succeeds
      * @throws DatabaseException When the client loses the session during prepare or cannot release the prepared statement
      */

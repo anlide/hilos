@@ -92,13 +92,13 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         'hilos_change_log_value' => ['old_value' => AnonymizationStrategy::MASK, 'new_value' => AnonymizationStrategy::MASK],
     ];
 
-    /** Frozen non-personal columns from the same pre-transfer provider. */
-    private const array LEGACY_NOT_PERSONAL = [
+    /** Non-personal columns from the pre-transfer provider, plus the custom trigger name. */
+    private const array EXPECTED_NOT_PERSONAL = [
         'hilos_change_log_table' => ['id', 'name'],
         'hilos_change_log_field' => ['id', 'table_id', 'name'],
         'hilos_change_log_receipt' => ['id', 'created_at', 'channel', 'action', 'open_handovers'],
         'hilos_change_log' => ['id', 'created_at', 'receipt_id', 'table_id', 'mutation_type'],
-        'hilos_change_log_change' => ['id', 'created_at', 'log_id', 'field_id', 'kind', 'old_present', 'new_present'],
+        'hilos_change_log_change' => ['id', 'created_at', 'log_id', 'field_id', 'kind', 'old_present', 'new_present', 'custom_trigger_name'],
         'hilos_change_log_value' => ['id', 'created_at', 'change_id'],
     ];
 
@@ -180,7 +180,10 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $registry = PiiRegistry::collect();
             foreach (self::LEGACY_PII as $table => $strategies) {
                 $this->assertSame($strategies, $registry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table), $table);
-                $this->assertSame(self::LEGACY_NOT_PERSONAL[$table], $registry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table));
+                $this->assertSame(
+                    self::EXPECTED_NOT_PERSONAL[$table],
+                    $registry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table),
+                );
                 $this->assertNull($registry->strategiesFor(DatabaseConnectionDefaults::PRIMARY_INDEX, $table), $table);
             }
             $archivedRows = $this->journalRows();
@@ -229,7 +232,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             foreach (self::LEGACY_PII as $table => $strategies) {
                 $this->assertSame($strategies, $restoredRegistry->strategiesFor(ChangeLogDatabase::CONNECTION_INDEX, $table));
                 $this->assertSame(
-                    self::LEGACY_NOT_PERSONAL[$table],
+                    self::EXPECTED_NOT_PERSONAL[$table],
                     $restoredRegistry->notPersonalColumns(ChangeLogDatabase::CONNECTION_INDEX, $table),
                 );
             }
@@ -296,8 +299,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** Rewinds, archives and restores only the disposable pair mounted by the case. */
     private function restoreHistoricalArchive(): void
     {
-        $this->assertSame(181, Migration::getCurrentIndex());
-        $this->assertSame(72, Migration::migrateDown(109));
+        $this->assertSame(182, Migration::getCurrentIndex());
+        $this->assertSame(73, Migration::migrateDown(109));
         Schema::reset();
         Database::sql('INSERT INTO `moderator_prompt_piece` (`section`, `prompt_piece`) VALUES (?, ?)',
             ['message_rule', 'Historical non-personal moderation rule']);
@@ -328,14 +331,14 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 file_get_contents($this->storeRoot . '/unpacked/db-1.sql'));
         }
 
-        $this->assertSame(72, Migration::migrateUp());
+        $this->assertSame(73, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
         $decision = RestoreEnvGuard::decide(AppEnv::fromString($archive->env), AppEnv::TEST, false)->decision;
         $this->assertSame(RestoreEnvDecision::REQUIRE_ANONYMIZATION, $decision);
         new BackupRestorer()->restore(self::ARCHIVE_ID, BackupScope::FULL, $decision);
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
 
-        $this->assertSame(181, Migration::getCurrentIndex());
+        $this->assertSame(182, Migration::getCurrentIndex());
         $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->assertArrayNotHasKey('moderator_prompt_piece', $schema);
         $this->assertArrayHasKey('hilos_account_operation', $schema);
@@ -1074,7 +1077,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $this->assertFileExists($path);
             $sql = file_get_contents($path);
             $this->assertIsString($sql);
-            $this->assertStringNotContainsString('TRIGGER', strtoupper($sql), $path);
+            $this->assertDoesNotMatchRegularExpression('/\bTRIGGER\b/i', $sql, $path);
         }
     }
 

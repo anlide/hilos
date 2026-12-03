@@ -151,6 +151,7 @@ final class PiiRegistryTest extends TestCase
             'kind',
             'old_present',
             'new_present',
+            'custom_trigger_name',
         ]];
         yield 'Value' => [ChangeLogValue::class, [
             'old_value' => AnonymizationStrategy::MASK,

@@ -20,6 +20,7 @@ use Hilos\HilosException;
  * @property-read bool $new_present
  * @property-read ?string $old_value
  * @property-read ?string $new_value
+ * @property-read ?string $custom_trigger_name
  */
 class ChangeLogChange extends DbItem
 {
@@ -40,6 +41,7 @@ class ChangeLogChange extends DbItem
             ObjectChangeLogChange::new_present => $this->_object->new_present,
             ObjectChangeLogChange::old_value => $this->_object->old_value,
             ObjectChangeLogChange::new_value => $this->_object->new_value,
+            ObjectChangeLogChange::custom_trigger_name => $this->_object->custom_trigger_name,
             default => parent::__get($name),
         };
     }

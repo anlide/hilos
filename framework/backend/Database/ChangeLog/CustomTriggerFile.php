@@ -18,6 +18,7 @@ final readonly class CustomTriggerFile
      * @param string|null $timing BEFORE or AFTER, null for a tombstone
      * @param string|null $event INSERT, UPDATE or DELETE, null for a tombstone
      * @param CustomTriggerHeader $header Declared writes, empty for a tombstone
+     * @param string|null $installedStatement Effective CREATE after installation preflight
      */
     public function __construct(
         public string $name,
@@ -28,11 +29,38 @@ final readonly class CustomTriggerFile
         public ?string $timing,
         public ?string $event,
         public CustomTriggerHeader $header,
+        private ?string $installedStatement = null,
     ) {
     }
 
     /**
-     * Compares the catalog coordinates and the verbatim compound body.
+     * @param string $sourceBody Original body from the checked file
+     * @param string $installedBody Effective body after attribution is added
+     * @return self File with the CREATE to install
+     */
+    public function withInstalledBody(string $sourceBody, string $installedBody): self
+    {
+        return new self(
+            $this->name,
+            $this->migrationIndex,
+            $this->tombstone,
+            $this->statement,
+            $this->table,
+            $this->timing,
+            $this->event,
+            $this->header,
+            substr($this->statement, 0, -strlen($sourceBody)) . $installedBody,
+        );
+    }
+
+    /** @return string Effective statement for a checked CREATE, or the original file statement */
+    public function sql(): string
+    {
+        return $this->installedStatement ?? $this->statement;
+    }
+
+    /**
+     * Compares the catalog coordinates and the effective compound body.
      *
      * @param array<string, mixed> $row Raw INFORMATION_SCHEMA.TRIGGERS row
      * @return bool Whether this active file is already installed exactly
@@ -43,7 +71,7 @@ final readonly class CustomTriggerFile
             return false;
         }
 
-        $body = strstr($this->statement, self::BODY_PREFIX);
+        $body = strstr($this->sql(), self::BODY_PREFIX);
         return $body !== false
             && $row['TRIGGER_NAME'] === $this->name
             && $row['EVENT_MANIPULATION'] === $this->event

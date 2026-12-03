@@ -34,7 +34,7 @@ final class CustomTriggerFiles
      * @internal
      *
      * @param int $migrationIndex Highest applied migration
-     * @param Closure(CustomTriggerFile, string): ?string $checkCreate File problem from checking the parsed CREATE on the installation session
+     * @param Closure(CustomTriggerFile, string): (CustomTriggerFile|string) $checkCreate Checked file or installation-session problem
      * @param bool $allowAbsent Whether verification may treat a missing directory as empty
      * @return list<CustomTriggerFile> Validated custom files in filename order
      * @throws DatabaseException When the directory, a file or the session fails preflight
@@ -76,7 +76,7 @@ final class CustomTriggerFiles
 
     /**
      * @param int $migrationIndex Highest applied migration
-     * @param (Closure(CustomTriggerFile, string): ?string)|null $checkCreate Optional installation-session check for a CREATE
+     * @param (Closure(CustomTriggerFile, string): (CustomTriggerFile|string))|null $checkCreate Optional installation-session check
      * @param bool $forGeneration Whether to check for misnamed custom files during generation
      * @param bool $allowAbsent Whether a missing directory may be treated as empty
      * @return list<CustomTriggerFile> Validated custom files in filename order
@@ -115,8 +115,13 @@ final class CustomTriggerFiles
                 $files[] = $file;
                 continue;
             }
-            if ($checkCreate !== null && ($problem = $checkCreate($file, $body)) !== null) {
-                $problems[] = "{$entry}: {$problem}";
+            if ($checkCreate !== null) {
+                $checked = $checkCreate($file, $body);
+                if (is_string($checked)) {
+                    $problems[] = "{$entry}: {$checked}";
+                } else {
+                    $file = $checked;
+                }
             }
             $group = strtolower((string)$file->table) . ':' . $file->timing . ':' . $file->event;
             if (isset($groups[$group])) {

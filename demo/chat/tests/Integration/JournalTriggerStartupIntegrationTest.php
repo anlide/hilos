@@ -8,6 +8,7 @@ use Closure;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Error;
+use Hilos\Backup\Anonymization\AnonymizationStrategy;
 use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\SignalConstants;
@@ -70,6 +71,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 {
     private const string PROBE_TABLE = 'hilos_trigger_startup_probe';
     private const string WRITE_TARGET = 'hilos_trigger_startup_target';
+    private const string NESTED_TARGET = JournalStartupNestedTargetEntity::_table;
     private const string PROBE_OWNER = 'journal-startup-probe';
 
     private const array JOURNAL_CLEANUP_ORDER = [
@@ -318,7 +320,11 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertCount(count($this->plan) + 1, $rows);
         $this->assertSame('hilos_setting', $rows['custom_probe']['EVENT_OBJECT_TABLE']);
         $this->assertSame('BEFORE', $rows['custom_probe']['ACTION_TIMING']);
-        $this->assertSame($body, $rows['custom_probe']['ACTION_STATEMENT']);
+        $update = "UPDATE `{$schema}`.`bot` SET name = NEW.value WHERE id = NEW.id;";
+        $this->assertSame(
+            str_replace($update, self::expectedScopedUpdate($update, 'custom_probe', 'bot', 'name'), $body),
+            $rows['custom_probe']['ACTION_STATEMENT'],
+        );
 
         file_put_contents($this->path . '/retired_probe.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `retired_probe`;\n");
         $before = self::ddlCounts();
@@ -337,6 +343,184 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
             $this->assertSame($snapshot, CustomTriggerWriteColumnSource::forWrite($binding));
         }, DatabaseConnectionDefaults::PRIMARY_INDEX);
+    }
+
+    /** Records the UPDATE writer and the BEFORE substitution on the existing field facts. */
+    public function testJournalAttributesOnlyTheFieldsChangedByEachCustomWriter(): void
+    {
+        $table = self::PROBE_TABLE;
+        $source = self::WRITE_TARGET;
+        $this->createProbeObject(
+            $table,
+            "CREATE TABLE `{$table}` (id INT PRIMARY KEY, value INT NOT NULL, note INT) ENGINE=InnoDB",
+            "DROP TABLE `{$table}`",
+        );
+        $this->createProbeObject(
+            $source,
+            "CREATE TABLE `{$source}` (id INT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB",
+            "DROP TABLE `{$source}`",
+        );
+        $this->mountProbe(JournalStartupAttributionEntity::class);
+        $callerBody = <<<SQL
+            BEGIN
+                DECLARE valeur_calculée INT DEFAULT NEW.value;
+                UPDATE `{$table}` SET value = valeur_calculée WHERE id = NEW.id;
+            END
+            SQL;
+        $this->writeCustomTrigger(
+            'CallerWrite',
+            'AFTER',
+            $callerBody,
+            $source,
+            ["-- writes {$table}: value"],
+        );
+        $this->writeCustomTrigger('BeforeWrite', 'BEFORE', <<<'SQL'
+            BEGIN
+                IF NEW.value = 20 THEN
+                    SET NEW.value = 30;
+                    SET NEW.note = 80;
+                ELSEIF NEW.value = 15 THEN
+                    SET NEW.value = 40;
+                    SET NEW.value = 15;
+                END IF;
+            END
+            SQL, $table, ["-- writes {$table}: value, note"], event: 'UPDATE');
+
+        JournalTriggerFiles::write(JournalTriggerGenerator::plan());
+        JournalTriggerInstaller::apply();
+        $before = self::ddlCounts();
+        $this->assertSame(['BeforeWrite', 'CallerWrite'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        JournalTriggerInstaller::apply();
+        $this->assertSame($before, self::ddlCounts());
+        Database::sql("INSERT INTO `{$table}` (id, value, note) VALUES (1, 0, 10)");
+        Database::sql("UPDATE `{$table}` SET value = 15 WHERE id = 1");
+        Database::sql("UPDATE `{$table}` SET value = 0 WHERE id = 1");
+        Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 15)");
+        $this->assertSame('15', Database::sql("SELECT value FROM `{$table}` WHERE id = 1")->field('value'));
+        Database::sql("DELETE FROM `{$source}` WHERE id = 1");
+        Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 20)");
+        $primary = ChangeLogDatabase::identifier(Database::sql('SELECT DATABASE() AS schema_name')->field('schema_name'));
+        TriggerFixtureState::cleanUp(
+            static function () use ($primary, $table): void {
+                Database::sql('USE information_schema');
+                Database::sql("UPDATE {$primary}.`{$table}` SET value = 31, note = NULL WHERE id = 1");
+            },
+            static fn () => Database::sql("USE {$primary}"),
+        );
+
+        file_put_contents($this->path . '/CallerWrite.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `CallerWrite`;\n");
+        $this->writeCustomTrigger('RenamedWrite', 'AFTER', $callerBody, $source, ["-- writes {$table}: value"]);
+        JournalTriggerInstaller::apply();
+        $this->assertSame(['BeforeWrite', 'RenamedWrite'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        Database::sql("UPDATE `{$table}` SET value = 0 WHERE id = 1");
+        Database::sql("DELETE FROM `{$source}` WHERE id = 1");
+        Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 15)");
+
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $facts = Database::sql(
+            "SELECT f.name, c.kind, c.old_value, c.new_value, c.custom_trigger_name FROM {$journal}.`hilos_change_log_change` c"
+            . " JOIN {$journal}.`hilos_change_log_field` f ON f.id = c.field_id"
+            . " JOIN {$journal}.`hilos_change_log_table` t ON t.id = f.table_id WHERE t.name = ? ORDER BY c.id",
+            [$table],
+        )->rows();
+        $this->assertSame([
+            ['value', 'inline', '0', '15', null],
+            ['value', 'inline', '15', '0', null],
+            ['value', 'inline', '0', '15', 'CallerWrite'],
+            ['value', 'inline', '15', '30', 'BeforeWrite'],
+            ['note', 'fact', null, null, 'BeforeWrite'],
+            ['value', 'inline', '30', '31', null],
+            ['note', 'fact', null, null, null],
+            ['value', 'inline', '31', '0', null],
+            ['value', 'inline', '0', '15', 'RenamedWrite'],
+        ], array_map(array_values(...), $facts));
+    }
+
+    /** Preserves the same field facts in both AFTER orders and rolls the first run back. */
+    public function testNestedMultirowUpdatesKeepTheirWritersWhenAfterTriggersSwapOrder(): void
+    {
+        $this->installNestedAttributionFixture();
+        $table = self::PROBE_TABLE;
+        $source = self::WRITE_TARGET;
+        $leaf = self::NESTED_TARGET;
+        $expected = [
+            [$leaf, '[1]', 'value', '0', '11', 'AfterNest'],
+            [$leaf, '[2]', 'value', '0', '10', 'AfterNest'],
+            [$table, '[1]', 'note', '0', '21', 'BeforePatch'],
+            [$table, '[1]', 'value', '0', '11', 'BeforePatch'],
+            [$table, '[2]', 'note', '0', '110', 'SourceTouch'],
+            [$table, '[2]', 'value', '0', '10', 'SourceTouch'],
+        ];
+        $afterOrderSql = "SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()"
+            . " AND EVENT_OBJECT_TABLE = ? AND ACTION_TIMING = 'AFTER' AND EVENT_MANIPULATION = 'UPDATE' ORDER BY ACTION_ORDER";
+        $afterOrder = array_column(Database::sql($afterOrderSql, [$table])->rows(), 'TRIGGER_NAME');
+        $this->assertCount(2, $afterOrder);
+        [$service, $custom] = $afterOrder;
+        $this->assertSame('AfterNest', $custom);
+
+        Database::transactionStart();
+        try {
+            Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 10)");
+            $this->assertSame($expected, self::nestedAttributionFacts());
+        } finally {
+            Database::transactionRollback();
+        }
+        $this->assertNestedAttributionRows(['3', '10', '0'], '0');
+        $this->assertSame([], self::nestedAttributionFacts());
+        Database::sql("UPDATE `{$table}` SET note = 5 WHERE id = 3");
+        $directFact = [$table, '[3]', 'note', '0', '5', null];
+        $this->assertSame([$directFact], self::nestedAttributionFacts());
+
+        Database::sql("DROP TRIGGER `{$service}`");
+        JournalTriggerInstaller::apply();
+        $this->assertSame(['AfterNest', $service], array_column(Database::sql($afterOrderSql, [$table])->rows(), 'TRIGGER_NAME'));
+        Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 10)");
+        $this->assertSame([...$expected, $directFact], self::nestedAttributionFacts());
+    }
+
+    /** Exercises statement rollback and leaves the stale BEFORE marker for the next direct UPDATE after a tombstone. */
+    public function testNestedUpdateFailureAndBeforeRemovalLeaveNoAttributionOnDirectWrites(): void
+    {
+        $this->installNestedAttributionFixture();
+        $table = self::PROBE_TABLE;
+        $source = self::WRITE_TARGET;
+        $leaf = self::NESTED_TARGET;
+        $connectionId = Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+
+        Database::sql("INSERT INTO `{$source}` (id, value) VALUES (4, 10)");
+        Database::sql("UPDATE `{$table}` SET value = 9, note = 5 WHERE id = 3");
+        $beforeFailure = [
+            [$leaf, '[3]', 'value', '0', '9', 'AfterNest'],
+            [$table, '[3]', 'note', '0', '5', null],
+            [$table, '[3]', 'value', '10', '9', null],
+        ];
+        $this->assertSame($beforeFailure, self::nestedAttributionFacts());
+        Database::sql("DELETE FROM `{$source}` WHERE id = 4");
+
+        try {
+            Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 20)");
+            $this->fail('The second target row must fail its CHECK constraint');
+        } catch (DatabaseException $e) {
+            $this->assertSame(4025, $e->getMysqlErrorCode());
+            $this->assertStringContainsString('probe_value_limit', $e->getMessage());
+        }
+        $this->assertNestedAttributionRows(['3', '9', '5'], '9');
+        $this->assertSame($beforeFailure, self::nestedAttributionFacts());
+
+        file_put_contents($this->path . '/BeforePatch.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `BeforePatch`;\n");
+        JournalTriggerInstaller::apply();
+        $this->assertSame(['AfterNest', 'SourceTouch'], array_column(JournalTriggerInstaller::verify(), 'name'));
+
+        Database::sql("UPDATE `{$table}` SET value = 5, note = 6 WHERE id = 2");
+        $this->assertSame($connectionId, Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
+        $this->assertSame([
+            [$leaf, '[2]', 'value', '0', '5', 'AfterNest'],
+            [$leaf, '[3]', 'value', '0', '9', 'AfterNest'],
+            [$table, '[2]', 'note', '0', '6', null],
+            [$table, '[2]', 'value', '0', '5', null],
+            [$table, '[3]', 'note', '0', '5', null],
+            [$table, '[3]', 'value', '10', '9', null],
+        ], self::nestedAttributionFacts());
     }
 
     /** Reads the default for the exact composite key before announcing the full inserted row. */
@@ -816,16 +1000,10 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 
     public function testCustomWritesKeepTheEntireServicePlanByteIdentical(): void
     {
-        $beforeBody = <<<'SQL'
-            BEGIN
-                UPDATE `bot` SET `name` = 'Fixture bot' WHERE `id` = 0;
-            END
-            SQL;
-        $afterBody = <<<'SQL'
-            BEGIN
-                UPDATE `hilos_user` SET `name` = 'Fixture user' WHERE `id` = 0;
-            END
-            SQL;
+        $beforeUpdate = "UPDATE `bot` SET `name` = 'Fixture bot' WHERE `id` = 0;";
+        $afterUpdate = "UPDATE `hilos_user` SET `name` = 'Fixture user' WHERE `id` = 0;";
+        $beforeBody = "BEGIN\n    {$beforeUpdate}\nEND";
+        $afterBody = "BEGIN\n    {$afterUpdate}\nEND";
         $this->writeCustomTrigger('name_bot', 'BEFORE', $beforeBody, declarations: ['-- writes bot: name']);
         $this->writeCustomTrigger('name_user', 'AFTER', $afterBody, declarations: ['-- writes hilos_user: name']);
 
@@ -839,8 +1017,16 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
         $this->assertCanonical([
-            'name_bot' => ['timing' => 'BEFORE', 'body' => $beforeBody],
-            'name_user' => ['timing' => 'AFTER', 'body' => $afterBody],
+            'name_bot' => ['timing' => 'BEFORE', 'body' => str_replace(
+                $beforeUpdate,
+                self::expectedScopedUpdate($beforeUpdate, 'name_bot', 'bot', 'name'),
+                $beforeBody,
+            )],
+            'name_user' => ['timing' => 'AFTER', 'body' => str_replace(
+                $afterUpdate,
+                self::expectedScopedUpdate($afterUpdate, 'name_user', 'hilos_user', 'name'),
+                $afterBody,
+            )],
         ]);
     }
 
@@ -2049,13 +2235,17 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         Database::sql('INSERT INTO `' . self::PROBE_TABLE . '` (`id`, `value`, `obsolete`) VALUES (1, 10, 20)');
     }
 
-    /** @param class-string<Entity> $entityClass Fixture Entity matching the schema after migration */
-    private function mountProbe(string $entityClass): void
+    /**
+     * @param class-string<Entity> $entityClass Fixture Entity matching the schema
+     * @return JournalStartupDbContext Fixture context for mounting additional tables
+     */
+    private function mountProbe(string $entityClass): JournalStartupDbContext
     {
         $context = new JournalStartupDbContext();
         $context->entities = $this->originalContext->getMountedEntities();
         $context->entities[JournalStartupObjects::COLLECTION_KEY] = $entityClass;
         HilosFacade::$db = $context;
+        return $context;
     }
 
     /** @param string $sql Fixture migration SQL */
@@ -2073,6 +2263,93 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             'DROP TABLE `' . self::PROBE_TABLE . '`');
         $this->createProbeObject(self::WRITE_TARGET, 'CREATE TABLE `' . self::WRITE_TARGET . '` (`id` INT PRIMARY KEY, `value` INT)',
             'DROP TABLE `' . self::WRITE_TARGET . '`');
+    }
+
+    /** Installs a source UPDATE, a BEFORE patch and an AFTER writer on its target. */
+    private function installNestedAttributionFixture(): void
+    {
+        $table = self::PROBE_TABLE;
+        $source = self::WRITE_TARGET;
+        $leaf = self::NESTED_TARGET;
+        $this->createProbeObject(
+            $table,
+            "CREATE TABLE `{$table}` (id INT PRIMARY KEY, value INT NOT NULL, note INT,"
+                . ' CONSTRAINT probe_value_limit CHECK (id <> 2 OR value < 20)) ENGINE=InnoDB',
+            "DROP TABLE `{$table}`",
+        );
+        foreach ([$source, $leaf] as $probe) {
+            $this->createProbeObject(
+                $probe,
+                "CREATE TABLE `{$probe}` (id INT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB",
+                "DROP TABLE `{$probe}`",
+            );
+        }
+        $this->mountProbe(JournalStartupEditableEntity::class)->entities[$leaf] = JournalStartupNestedTargetEntity::class;
+        $this->writeCustomTrigger('SourceTouch', 'AFTER', <<<SQL
+            BEGIN
+                UPDATE `{$table}` SET value = NEW.value WHERE id BETWEEN NEW.id AND NEW.id + 2;
+                UPDATE `{$table}` SET note = NEW.value + 100 WHERE id = NEW.id + 1;
+            END
+            SQL, $source, ["-- writes {$table}: value, note"]);
+        $this->writeCustomTrigger('BeforePatch', 'BEFORE', <<<'SQL'
+            BEGIN
+                IF NEW.id = 1 AND NEW.value <> OLD.value THEN
+                    SET NEW.value = NEW.value + 1;
+                    SET NEW.note = NEW.value + 10;
+                ELSEIF NEW.id = 2 AND NEW.value = 20 THEN
+                    SET NEW.note = 99;
+                END IF;
+            END
+            SQL, $table, ["-- writes {$table}: value, note"], event: 'UPDATE');
+        $this->writeCustomTrigger('AfterNest', 'AFTER', <<<SQL
+            BEGIN
+                IF NEW.value <> OLD.value THEN
+                    UPDATE `{$leaf}` SET value = NEW.value WHERE id = NEW.id;
+                END IF;
+            END
+            SQL, $table, ["-- writes {$leaf}: value"], event: 'UPDATE');
+        JournalTriggerFiles::write(JournalTriggerGenerator::plan());
+        JournalTriggerInstaller::apply();
+        Database::sql("INSERT INTO `{$table}` (id, value, note) VALUES (1, 0, 0), (2, 0, 0), (3, 10, 0)");
+        Database::sql("INSERT INTO `{$leaf}` (id, value) VALUES (1, 0), (2, 0), (3, 0)");
+    }
+
+    /**
+     * @param array{string, string, string} $thirdRow Expected id, value and note of the third row
+     * @param string $thirdLeafValue Expected value of the third leaf
+     */
+    private function assertNestedAttributionRows(array $thirdRow, string $thirdLeafValue): void
+    {
+        $table = self::PROBE_TABLE;
+        $source = self::WRITE_TARGET;
+        $leaf = self::NESTED_TARGET;
+        $this->assertSame([], Database::sql("SELECT id FROM `{$source}`")->rows());
+        $this->assertSame(
+            [['1', '0', '0'], ['2', '0', '0'], $thirdRow],
+            array_map(array_values(...), Database::sql("SELECT id, value, note FROM `{$table}` ORDER BY id")->rows()),
+        );
+        $this->assertSame(
+            [['1', '0'], ['2', '0'], ['3', $thirdLeafValue]],
+            array_map(array_values(...), Database::sql("SELECT id, value FROM `{$leaf}` ORDER BY id")->rows()),
+        );
+    }
+
+    /**
+     * Reads the physical keys and includes any unexpected update entry with no field fact.
+     *
+     * @return list<array> Table, record key, field, previous value, stored value and writer
+     */
+    private static function nestedAttributionFacts(): array
+    {
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        return array_map(array_values(...), Database::sql(
+            "SELECT t.name, e.record_key, f.name AS field, c.old_value, c.new_value, c.custom_trigger_name"
+            . " FROM {$journal}.`hilos_change_log` e JOIN {$journal}.`hilos_change_log_table` t ON t.id = e.table_id"
+            . " LEFT JOIN {$journal}.`hilos_change_log_change` c ON c.log_id = e.id"
+            . " LEFT JOIN {$journal}.`hilos_change_log_field` f ON f.id = c.field_id"
+            . " WHERE t.name IN (?, ?) AND e.mutation_type = 'update' ORDER BY t.name, e.record_key, f.name, e.id, c.id",
+            [self::PROBE_TABLE, self::NESTED_TARGET],
+        )->rows());
     }
 
     /**
@@ -2102,6 +2379,29 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                 "FOR EACH ROW {$body};\n",
             ]),
         );
+    }
+
+    /**
+     * @param string $update Fixture UPDATE including its terminator
+     * @param string $trigger Exact fixture writer name
+     * @param string $table Exact target table
+     * @param string $columns Comma-separated field names from the statement
+     * @return string Expected effective compound statement in the catalog
+     */
+    private static function expectedScopedUpdate(string $update, string $trigger, string $table, string $columns): string
+    {
+        return <<<SQL
+            BEGIN
+                    DECLARE hilos_cl_local_0_saved LONGTEXT DEFAULT @hilos_cl_custom_update;
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        SET @hilos_cl_custom_update = hilos_cl_local_0_saved;
+                        RESIGNAL;
+                    END;
+                    SET @hilos_cl_custom_update = JSON_OBJECT('schema', DATABASE(), 'table', '{$table}', 'name', '{$trigger}', 'columns', '{$columns}');
+                    {$update}
+                    SET @hilos_cl_custom_update = hilos_cl_local_0_saved;
+                END;
+            SQL;
     }
 
     /** @param array<string, array{timing: string, body: string}> $customTriggers Expected custom triggers by name */
@@ -2201,6 +2501,11 @@ class JournalStartupEntity extends Entity
     public int $value;
 }
 
+final class JournalStartupNestedTargetEntity extends JournalStartupEntity
+{
+    public const string _table = 'hilos_trigger_startup_nested_target';
+}
+
 class JournalStartupEditableEntity extends JournalStartupEntity
 {
     public const array _columns = ['id', 'value', 'note'];
@@ -2208,6 +2513,12 @@ class JournalStartupEditableEntity extends JournalStartupEntity
     public const array _piiNotPersonal = ['id', 'value', 'note'];
 
     public ?int $note;
+}
+
+final class JournalStartupAttributionEntity extends JournalStartupEditableEntity
+{
+    public const array _pii = ['note' => AnonymizationStrategy::NULLIFY];
+    public const array _piiNotPersonal = ['id', 'value'];
 }
 
 final class JournalStartupRankedEntity extends JournalStartupEditableEntity

@@ -101,6 +101,7 @@ final class FrameworkMigrationSourcesTest extends TestCase
             '20261129233819038309_HIL-2390_change_log_batches/change_log',
             '20261201063247873277_HIL-2391_change_log_batch_files/change_log',
             '20261202094421928427_HIL-2392_change_log_batch_return_manifest/change_log',
+            '20261202201247499197_HIL-2473_change_log_custom_trigger_name/change_log',
         ], array_map(static fn (FrameworkMigrationPart $part): string => $part->key(), $journalParts));
         $manifest = $journalParts[array_key_last($journalParts)];
         $this->assertSame(FrameworkMigrationOrigin::bodyHash(FsPath::read($journal->upPath)), $manifest->afterStubUpSha256);

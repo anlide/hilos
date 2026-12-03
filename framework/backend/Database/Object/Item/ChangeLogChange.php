@@ -21,6 +21,7 @@ use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
  * @property bool $new_present
  * @property ?string $old_value
  * @property ?string $new_value
+ * @property ?string $custom_trigger_name
  */
 class ChangeLogChange extends Object_
 {
@@ -36,6 +37,7 @@ class ChangeLogChange extends Object_
     public const string new_present = EntityChangeLogChange::new_present;
     public const string old_value = EntityChangeLogChange::old_value;
     public const string new_value = EntityChangeLogChange::new_value;
+    public const string custom_trigger_name = EntityChangeLogChange::custom_trigger_name;
 
     /**
      * @return string Global auto-increment id, independent of the physical partition key
@@ -64,6 +66,7 @@ class ChangeLogChange extends Object_
             self::new_present => $this->entity->new_present,
             self::old_value => $this->entity->old_value,
             self::new_value => $this->entity->new_value,
+            self::custom_trigger_name => $this->entity->custom_trigger_name,
             default => parent::__get($property),
         };
     }
@@ -84,6 +87,7 @@ class ChangeLogChange extends Object_
             self::new_present => $this->entity->new_present = (bool)$value,
             self::old_value => $this->entity->old_value = $value === null ? null : (string)$value,
             self::new_value => $this->entity->new_value = $value === null ? null : (string)$value,
+            self::custom_trigger_name => $this->entity->custom_trigger_name = $value === null ? null : (string)$value,
             default => parent::__set($property, $value),
         };
     }

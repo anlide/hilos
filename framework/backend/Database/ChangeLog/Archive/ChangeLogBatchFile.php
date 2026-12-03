@@ -292,7 +292,7 @@ final class ChangeLogBatchFile
         ?Closure $withinPortion = null,
         int $portionRows = self::STREAM_BUFFER_ROWS,
     ): void {
-        $counts = self::verifyColumns($path, $liveColumns, $withinPortion, $portionRows);
+        $counts = self::verifyColumns($path, $liveColumns, $withinPortion, $portionRows, allowPreviousColumns: true);
         if ($counts[ChangeLogEntry::_table] !== $expectedEntries) {
             throw self::readFailure($path, 'entry count differs from batch metadata');
         }
@@ -531,12 +531,18 @@ final class ChangeLogBatchFile
      * @param array<string, list<string>> $liveColumns Live journal columns by physical table
      * @param ?Closure(Closure): mixed $withinPortion Synchronous executor for reading and validation
      * @param int $portionRows Positive maximum rows per portion
+     * @param bool $allowPreviousColumns Whether to accept a batch written before trigger names were stored
      * @return array<string, int> Verified counts by physical table
      * @throws FileReadException When any row, column set or the stream trailer is invalid
      */
-    private static function verifyColumns(string $path, array $liveColumns, ?Closure $withinPortion, int $portionRows): array
-    {
-        $portions = self::streamPortions(self::scan($path, $liveColumns), $portionRows, $withinPortion);
+    private static function verifyColumns(
+        string $path,
+        array $liveColumns,
+        ?Closure $withinPortion,
+        int $portionRows,
+        bool $allowPreviousColumns = false,
+    ): array {
+        $portions = self::streamPortions(self::scan($path, $liveColumns, $allowPreviousColumns), $portionRows, $withinPortion);
         foreach ($portions as $portion) {
             // The verification executor checks each portion before advancing.
         }
@@ -565,6 +571,7 @@ final class ChangeLogBatchFile
         bool $published,
     ): array {
         $differentTable = null;
+        $fileColumns = [];
         $receiptId = null;
         $pending = [];
         $operation = [];
@@ -572,7 +579,7 @@ final class ChangeLogBatchFile
             foreach ($portion as $item) {
                 $table = $item[self::TABLE_KEY];
                 $row = $item[self::ROW_KEY];
-                $columns = $liveColumns[$table] ?? null;
+                $columns = $fileColumns[$table] ??= self::expectedColumns($table, $row, $liveColumns, allowPreviousColumns: true);
                 if ($columns === null || !self::columnsMatch($row, $columns)) {
                     $differentTable ??= $table;
                 }
@@ -759,11 +766,12 @@ final class ChangeLogBatchFile
     /**
      * @param string $path Absolute batch path
      * @param ?array<string, list<string>> $liveColumns When set, verify columns and yield one empty step per row
+     * @param bool $allowPreviousColumns Whether to accept a batch written before trigger names were stored
      * @return Generator<int, array{table: string, row: array<string, int|string|null>}|null, mixed, array<string, int>> Scan steps and counts
      *
      * @throws FileReadException When the batch cannot be read to a valid end
      */
-    private static function scan(string $path, ?array $liveColumns = null): Generator
+    private static function scan(string $path, ?array $liveColumns = null, bool $allowPreviousColumns = false): Generator
     {
         $gzipTrailer = self::readGzipTrailer($path);
         // warning-suppressed: false becomes FileReadException below
@@ -774,7 +782,7 @@ final class ChangeLogBatchFile
 
         $finished = false;
         try {
-            $counts = yield from self::scanStream($gzip, $path, $gzipTrailer, $liveColumns);
+            $counts = yield from self::scanStream($gzip, $path, $gzipTrailer, $liveColumns, allowPreviousColumns: $allowPreviousColumns);
             $finished = true;
             return $counts;
         } finally {
@@ -792,6 +800,7 @@ final class ChangeLogBatchFile
      * @param ?array<string, list<string>> $liveColumns When set, verify columns and yield one empty step per row
      * @param ?Closure(array<string, mixed>): void $verifyHeader Optional check of the validated header against the batch
      * @param bool $privateSnapshot Whether system read failures came from the private return snapshot
+     * @param bool $allowPreviousColumns Whether to accept a batch written before trigger names were stored
      * @return Generator<int, array{table: string, row: array<string, int|string|null>}|null, mixed, array<string, int>> Scan steps and counts
      *
      * @throws FileReadException When the batch cannot be read to a valid end
@@ -803,8 +812,10 @@ final class ChangeLogBatchFile
         ?array $liveColumns = null,
         ?Closure $verifyHeader = null,
         bool $privateSnapshot = false,
+        bool $allowPreviousColumns = false,
     ): Generator {
         $counts = self::emptyCounts();
+        $fileColumns = [];
         $crc = hash_init('crc32b');
         $decodedBytes = 0;
         $header = self::readLine($gzip, $path, $privateSnapshot);
@@ -840,7 +851,7 @@ final class ChangeLogBatchFile
                 yield $item;
                 continue;
             }
-            $columns = $liveColumns[$table] ?? null;
+            $columns = $fileColumns[$table] ??= self::expectedColumns($table, $item[self::ROW_KEY], $liveColumns, $allowPreviousColumns);
             if ($columns === null || !self::columnsMatch($item[self::ROW_KEY], $columns)) {
                 throw self::readFailure($path, "column set differs for {$table}");
             }
@@ -851,8 +862,31 @@ final class ChangeLogBatchFile
     }
 
     /**
+     * Choose the expected column set from the first row of a table.
+     *
+     * @param string $table Physical journal table name
+     * @param array<string, int|string|null> $row First SQL row for the table in the archive
+     * @param array<string, list<string>> $liveColumns Live journal column names by table
+     * @param bool $allowPreviousColumns Whether to accept a batch written before trigger names were stored
+     * @return ?list<string> Expected columns, or null if the table has no live schema
+     */
+    private static function expectedColumns(
+        string $table,
+        array $row,
+        array $liveColumns,
+        bool $allowPreviousColumns,
+    ): ?array {
+        $columns = $liveColumns[$table] ?? null;
+        if ($columns !== null && $allowPreviousColumns && $table === ChangeLogChange::_table
+            && !array_key_exists(ChangeLogChange::custom_trigger_name, $row)) {
+            return array_values(array_diff($columns, [ChangeLogChange::custom_trigger_name]));
+        }
+        return $columns;
+    }
+
+    /**
      * @param array<string, int|string|null> $row SQL row from the archive
-     * @param list<string> $columns Live column names for its table
+     * @param list<string> $columns Expected column names for its table
      * @return bool Whether both sets name the same columns
      */
     private static function columnsMatch(array $row, array $columns): bool

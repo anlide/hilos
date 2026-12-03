@@ -365,7 +365,7 @@ class ChangeLogEntries extends Objects
         $placeholders = implode(', ', array_fill(0, count($ids), '?'));
         $rows = Database::sql(
             'SELECT ch.`log_id`, f.`name`, ch.`kind`, ch.`old_present`, ch.`new_present`,'
-            . " {$oldValue} AS old_value, {$newValue} AS new_value FROM {$table} l"
+            . " {$oldValue} AS old_value, {$newValue} AS new_value, ch.`custom_trigger_name` FROM {$table} l"
             . " JOIN {$changesTable} ch ON ch.`log_id` = l.`id` AND ch.`created_at` = l.`created_at`"
             . " JOIN {$fields} f ON f.`id` = ch.`field_id`{$valueJoin}"
             . " WHERE l.`id` IN ({$placeholders}) ORDER BY ch.`log_id`, ch.`id`",
@@ -383,6 +383,7 @@ class ChangeLogEntries extends Objects
                 $longOmitted || $row['old_value'] === null ? null : (string)$row['old_value'],
                 $longOmitted || $row['new_value'] === null ? null : (string)$row['new_value'],
                 $longOmitted,
+                $row['custom_trigger_name'] === null ? null : (string)$row['custom_trigger_name'],
             );
         }
         $groups = [];

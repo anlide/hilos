@@ -119,6 +119,8 @@ and the batch table in the derived database.
 - Values follow the real column type in the live database — the ORM does not
   know lengths: numbers, short strings and dates fit in the journal row; long
   text and JSON go into a neighboring journal table.
+- A field-change row can carry the exact, case-sensitive name of a custom
+  trigger in `custom_trigger_name`. A missing name is stored as `NULL`.
 - A bridge insert or delete is a create or delete in the bridge table's own
   history. Showing a link in the history of both ends is deferred until the
   first leaf that introduces a real journaled bridge table (owner, 2026-10-13;
@@ -760,7 +762,8 @@ gate. Batch metadata uses ordinary ORM actions and DB sync.
 
 Until the first deletion commit, the month remains whole in the database. After
 a deletion commit, the `transferring` row and verified file support recovery.
-A retry verifies structure and digest and reapplies the same keys safely. If
+A retry verifies structure and digest and reapplies the same keys safely. It
+accepts the same previous column set as a return. If
 recovery finds the file absent or damaged, deletion for that month does not
 proceed: the batch stays `transferring`, and the archive owner logs the month
 and reason before continuing with the remaining batches. The owner's first tick
@@ -799,12 +802,16 @@ is in the archive.
 
 - Verify the active compressed file against the batch digest, month, version,
   entry count and live columns. The scan verifies the gzip trailer and all four
-  table counts. It saves the ordered keys and content digest of each portion.
+  table counts. Each table uses one column set throughout the file. Field change
+  rows may use the previous set without `custom_trigger_name`. The scan saves
+  each portion's ordered keys and content digest from the fields in the file.
   Once the entire scan succeeds, mark the batch returning, publish the manifest
   digest and clear any previous refusal in one write.
 - Compare each file portion with its published keys and content digest before
   inserting its missing keys in one transaction. Each row keeps its original
   timestamp and partition placement, including changes in the following month.
+  A field change from the previous column set gets the SQL default of `NULL` for
+  `custom_trigger_name`. The original file and its published hashes stay valid.
   One transaction covers each operation that fits in a portion. Feed and history
   read the rows again as they return, and the archive file stays in place.
 - Once the number of present rows matches the file count for each table, mark
@@ -1267,8 +1274,7 @@ The installer reports any error MariaDB returns for that `PREPARE` as a problem
 of the file, in MariaDB's own message with its error code, beside the file's
 other problems. Only a client-side failure of the session during prepare or
 release aborts preflight.
-The installer releases each prepared statement without executing it and sends the
-original statement with zero parameters.
+The installer releases each prepared statement without executing it.
 After reading the initial trigger catalog, confirm that session and keep it
 through all trigger DDL and the final catalog read. A new installation attempt
 preflights the files and reads the actual catalog again.
@@ -1277,23 +1283,28 @@ resolve the `ON` table and require a successful primary-session `PREPARE` before
 checking the body against the header under
 [The Header Is Checked Against The Body](#the-header-is-checked-against-the-body).
 The body check runs even when the live definition and its saved creation context
-already match the file. A malformed statement keeps MariaDB's `PREPARE` refusal;
-a failure of the primary session during prepare or release remains a session error.
+already match the file. A malformed statement keeps MariaDB's `PREPARE` refusal.
+A failure of the primary session during prepare or release remains a session error.
+After the source checks, preflight derives the effective `CREATE TRIGGER` and
+prepares it on the same session if the body changed. Installation executes this
+effective statement with zero parameters.
 
 A matching live trigger stays untouched. An absent trigger is created, a changed
 one is dropped and recreated, and a tombstone removes its old trigger if present.
 The comparison reads the name, table, event, timing and verbatim `BEGIN` … `END`
-body from `INFORMATION_SCHEMA.TRIGGERS`. Service triggers use AFTER timing.
-Custom triggers use BEFORE or AFTER timing. The comparison ignores server-added
-DEFINER and SHOW CREATE formatting. For custom triggers it also compares the
-saved `SQL_MODE` as a set of flags and `CHARACTER_SET_CLIENT` exactly. A difference
-in either context value recreates the trigger; the same comparison applies to the
-final catalog read after installation. The file's new body is parsed under the
-current primary session's context; the saved context is used to decide whether a
-live trigger still matches.
-A final catalog read must match the active files exactly and contain none of the
-tombstones. MariaDB does not roll back trigger DDL: a failure names the trigger
-and refuses startup; the next start safely completes the set.
+body from `INFORMATION_SCHEMA.TRIGGERS`. For custom triggers, installation and
+verification compare that body with the same canonical effective body.
+Service triggers use AFTER timing. Custom triggers use BEFORE or AFTER timing.
+The comparison ignores server-added DEFINER and SHOW CREATE formatting.
+For custom triggers it compares the saved `SQL_MODE` as a set of flags and
+`CHARACTER_SET_CLIENT` exactly. A difference in either context value recreates
+the trigger. The same comparison applies to the final catalog read after
+installation. The installer parses the source body under the current primary
+session's context and uses the saved context to decide whether a live trigger
+still matches.
+A final catalog read must match the active definitions exactly and contain none of
+the tombstones. MariaDB does not roll back trigger DDL. A failure names the trigger
+and refuses startup. The next start safely completes the set.
 The unused `Migration::applyRoutines()` and its path configuration are removed;
 existing Routines files are not executed by this mechanism.
 
@@ -1388,6 +1399,11 @@ END;
   [`installing-triggers` step](#backup-and-restore), keeping an unchanged trigger,
   recreating a changed one and dropping one with a tombstone. The installer
   applies service triggers in generator order, then custom triggers in filename order.
+- Keep the source body and declarations in the custom file. The installer checks
+  that source before adding the SQL that carries field attribution. The effective
+  definition is canonical and shared by preflight, installation and catalog
+  verification. A repeat with matching definitions completes through preflight
+  and catalog verification alone.
 - MariaDB fires triggers of one table, timing and event in creation order and
   moves a recreated trigger to the end. With one custom trigger per group, a
   custom AFTER trigger beside the service trigger can neither change the row
@@ -1529,8 +1545,19 @@ END;
   trigger writes and journal only the fact of its change.
 - Use the same journal rule for generation, startup, and restore. Installation
   reports file and statement errors before checking the journal targets.
-- Store a column in the mode *written by a custom trigger* as its Entity would
-  without the trigger, so the service trigger files do not change.
+- Store the exact ASCII trigger name in `hilos_change_log_change.custom_trigger_name`
+  on the existing fact for a changed UPDATE field. The name preserves case and
+  stays with that fact when a trigger is renamed or dropped. A personal field
+  carries the name on its fact with `NULL` for both values.
+- Scope the source of a custom UPDATE to that statement's physical schema,
+  table and assigned columns on its SQL session. Restore the outer context
+  after a nested UPDATE and on a statement error. A BEFORE UPDATE substitution
+  takes precedence for a field when the final NEW differs from the NEW that
+  entered the trigger. The service AFTER consumes the row marker and
+  disregards a marker whose BEFORE trigger has been removed. The field stores
+  `NULL` for the name when neither source applies. An unchanged field produces no fact.
+- Store the field in its Entity's usual journal mode. Generate service trigger
+  files independently of the names in the active custom files.
 - The custom trigger's write fires the target table's service trigger inside
   the same statement, so the journal row carries the receipt of the write that
   fired the custom trigger (not in the code yet — HIL-2422).

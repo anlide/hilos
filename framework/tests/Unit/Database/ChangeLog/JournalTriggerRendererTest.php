@@ -126,6 +126,29 @@ final class JournalTriggerRendererTest extends TestCase
         $this->assertStringNotContainsString('LAST_INSERT_ID(`id`)', $update);
     }
 
+    public function testUpdateAddsAttributionToTheExistingInlineLongAndFactRows(): void
+    {
+        [$insert, $update, $delete] = self::render();
+        $this->assertStringNotContainsString('`custom_trigger_name`', $insert->body);
+        $this->assertStringNotContainsString('`custom_trigger_name`', $delete->body);
+        $this->assertSame(4, substr_count($update->body, '`custom_trigger_name`'));
+        foreach ([
+            'short' => "'inline', 1, 1, CAST(OLD.`short` AS CHAR), CAST(NEW.`short` AS CHAR)",
+            'long_text' => "'long', 1, 1, NULL, NULL",
+            'personal' => "'fact', 1, 1, NULL, NULL",
+            'binary_data' => "'fact', 1, 1, NULL, NULL",
+        ] as $column => $values) {
+            $this->assertStringContainsString(
+                "VALUES (v_created_at, v_log_id, v_field_id, {$values}, COALESCE(IF(FIND_IN_SET(BINARY '{$column}'",
+                $update->body,
+            );
+        }
+        $this->assertStringContainsString(
+            'VALUES (v_created_at, v_change_id, CAST(OLD.`long_text` AS CHAR), CAST(NEW.`long_text` AS CHAR));',
+            $update->body,
+        );
+    }
+
     public function testDeleteSnapshotsAllowedColumnsWithoutSecretValues(): void
     {
         $delete = self::render()[2]->body;

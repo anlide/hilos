@@ -24,6 +24,7 @@ class ChangeLogChange extends Entity
     public const string new_present = 'new_present';
     public const string old_value = 'old_value';
     public const string new_value = 'new_value';
+    public const string custom_trigger_name = 'custom_trigger_name';
 
     public const string _table = 'hilos_change_log_change';
     public const string _database = DatabaseNames::CHANGE_LOG;
@@ -38,6 +39,7 @@ class ChangeLogChange extends Entity
         self::new_present,
         self::old_value,
         self::new_value,
+        self::custom_trigger_name,
     ];
 
     public const array _moments = [self::created_at];
@@ -52,6 +54,7 @@ class ChangeLogChange extends Entity
         self::new_present => PhpType::BOOLEAN->value,
         self::old_value => PhpType::TEXT->value,
         self::new_value => PhpType::TEXT->value,
+        self::custom_trigger_name => PhpType::STRING->value,
     ];
 
     public const array _indexes = [
@@ -81,6 +84,7 @@ class ChangeLogChange extends Entity
         self::kind,
         self::old_present,
         self::new_present,
+        self::custom_trigger_name,
     ];
 
     public ?int $id = null;
@@ -92,4 +96,5 @@ class ChangeLogChange extends Entity
     public bool $new_present;
     public ?string $old_value = null;
     public ?string $new_value = null;
+    public ?string $custom_trigger_name = null;
 }

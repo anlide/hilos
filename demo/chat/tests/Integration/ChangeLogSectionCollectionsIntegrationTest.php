@@ -272,13 +272,14 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
             $this->assertGreaterThan(0, $trigger->validFromMigration);
         }
 
-        foreach (['bot' => 174, 'hilos_moderation_rule' => 174] as $table => $validFrom) {
+        foreach (['bot', 'hilos_moderation_rule'] as $table) {
             $project = Hilos::$db->changeLogTables->sectionTable($table);
             $this->assertNotNull($project);
             $this->assertCount(3, $project->triggers);
-            foreach ($project->triggers as $trigger) {
-                $this->assertSame($validFrom, $trigger->validFromMigration);
-            }
+            $this->assertSame(
+                ['INSERT' => 174, 'UPDATE' => 182, 'DELETE' => 174],
+                array_column($project->triggers, 'validFromMigration', 'event'),
+            );
             $this->assertSame(JournalColumnMode::RECORD_KEY, $project->columns[0]->mode);
             foreach (array_slice($project->columns, 1) as $column) {
                 $this->assertSame(JournalColumnMode::VALUE, $column->mode);

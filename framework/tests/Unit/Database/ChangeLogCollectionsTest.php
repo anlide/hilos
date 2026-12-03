@@ -172,6 +172,7 @@ final class ChangeLogCollectionsTest extends TestCase
             'new_present' => true,
             'old_value' => '',
             'new_value' => 'changed ☃',
+            'custom_trigger_name' => 'CallerWrite',
         ]];
         yield 'Change nulls' => [ChangeLogChanges::class, [
             'id' => 73,
@@ -183,6 +184,7 @@ final class ChangeLogCollectionsTest extends TestCase
             'new_present' => true,
             'old_value' => null,
             'new_value' => null,
+            'custom_trigger_name' => null,
         ]];
         yield 'Value values' => [ChangeLogValues::class, [
             'id' => 73,

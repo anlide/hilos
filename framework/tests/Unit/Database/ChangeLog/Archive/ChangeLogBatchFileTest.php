@@ -151,6 +151,61 @@ final class ChangeLogBatchFileTest extends TestCase
         yield 'missing nullable column' => [$row];
     }
 
+    public function testResumedDeletionAcceptsThePreviousColumnsAndNewPublicationRequiresTheCurrentColumns(): void
+    {
+        $path = $this->directory . '/previous-columns.jsonl.gz';
+        $rows = self::rows();
+        unset($rows[2]['row'][ChangeLogChange::custom_trigger_name]);
+        $rows[2]['row'] = array_reverse($rows[2]['row'], preserve_keys: true);
+        $counts = ChangeLogBatchFile::write($path, self::header(), $rows);
+        $digest = FsPath::hash('sha256', $path);
+        $withinPortion = static fn (Closure $work): mixed => $work();
+
+        ChangeLogBatchFile::verifyForDeletion($path, $digest, $counts[ChangeLogEntry::_table], self::liveColumns(), $withinPortion, 1);
+        self::assertSame($rows, iterator_to_array(ChangeLogBatchFile::read($path)));
+
+        $this->expectException(FileReadException::class);
+        $this->expectExceptionMessage('column set differs for ' . ChangeLogChange::_table);
+        ChangeLogBatchFile::verifyAndDigest($path, $counts, self::liveColumns(), $withinPortion, 1);
+    }
+
+    #[DataProvider('mixedChangeColumnSets')]
+    public function testReturnRefusesDifferentColumnSetsForTheSameTableAcrossPortions(bool $previousFirst): void
+    {
+        $path = $this->directory . '/mixed-columns.jsonl.gz';
+        $rows = self::rows();
+        $current = $rows[2];
+        $previous = $current;
+        unset($previous['row'][ChangeLogChange::custom_trigger_name]);
+        $previous['row'][ChangeLogChange::id]++;
+        $changes = $previousFirst ? [$previous, $current] : [$current, $previous];
+        array_splice($rows, 2, 1, $changes);
+        ChangeLogBatchFile::write($path, self::header(), $rows);
+
+        try {
+            ChangeLogBatchFile::returnPortions(
+                $path,
+                ChangeLogMonth::fromString('2026-08'),
+                1,
+                FsPath::hash('sha256', $path),
+                1,
+                self::liveColumns(),
+                static function (): void {
+                },
+                portionRows: 1,
+            );
+            self::fail('Return accepted two column sets for one table');
+        } catch (ChangeLogBatchReturnFileException $failure) {
+            self::assertSame(ChangeLogBatchReturnRefusal::FileSchema, $failure->refusal);
+        }
+    }
+
+    public static function mixedChangeColumnSets(): iterable
+    {
+        yield 'previous columns first' => [true];
+        yield 'current columns first' => [false];
+    }
+
     public function testVerifyRefusesAnExpectedCountFromAnotherBatch(): void
     {
         $path = $this->directory . '/expected-count.jsonl.gz.part';
@@ -590,6 +645,7 @@ final class ChangeLogBatchFileTest extends TestCase
                 ChangeLogChange::new_present => 1,
                 ChangeLogChange::old_value => null,
                 ChangeLogChange::new_value => null,
+                ChangeLogChange::custom_trigger_name => null,
             ]],
             ['table' => ChangeLogValue::_table, 'row' => [
                 ChangeLogValue::id => 31,

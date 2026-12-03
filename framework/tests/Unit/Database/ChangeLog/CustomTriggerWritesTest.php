@@ -271,7 +271,7 @@ SQL;
     ): array {
         $tableNames = ['message', 'chat', 'audit', 'queue', 'stock', 'StockRollup'];
         $baseTables = array_combine($tableNames, $tableNames);
-        return CustomTriggerWrites::problems(
+        $checked = CustomTriggerWrites::check(
             $body,
             $header,
             'message',
@@ -283,5 +283,6 @@ SQL;
             $sqlMode,
             'utf8mb4',
         );
+        return is_array($checked) ? $checked : [];
     }
 }

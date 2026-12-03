@@ -94,8 +94,12 @@ final class ChatModerationRetirementMigrationTest extends ChatMigrationTestCase
         ]);
         self::assertCount(5, array_filter($history['hilos_change_log'],
             static fn (array $row): bool => (int)$row['receipt_id'] === $legacyReceipt));
-        $milliseconds = self::convertedJournalHistory($history, milliseconds: true);
-        self::assertSame('1767323045123', array_column($milliseconds['hilos_change_log_receipt'], 'created_at', 'id')[$legacyReceipt]);
+        $currentHistory = self::convertedJournalHistory($history, milliseconds: true);
+        foreach ($currentHistory['hilos_change_log_change'] as &$row) {
+            $row['custom_trigger_name'] = null;
+        }
+        unset($row);
+        self::assertSame('1767323045123', array_column($currentHistory['hilos_change_log_receipt'], 'created_at', 'id')[$legacyReceipt]);
 
         self::assertSame(1, Migration::migrateUp(self::MIGRATION_INDEX));
         $this->assertRetired();
@@ -104,7 +108,7 @@ final class ChatModerationRetirementMigrationTest extends ChatMigrationTestCase
         $this->assertHistoryPreserved($history);
         self::assertSame($latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($latestMigrationIndex));
         self::assertSame($latestMigrationIndex, Migration::getCurrentIndex());
-        $this->assertHistoryPreserved($milliseconds);
+        $this->assertHistoryPreserved($currentHistory);
         JournalTriggerInstaller::apply();
 
         self::assertSame($latestMigrationIndex - self::BEFORE_RETIREMENT, Migration::migrateDown(self::BEFORE_RETIREMENT));
@@ -118,7 +122,7 @@ final class ChatModerationRetirementMigrationTest extends ChatMigrationTestCase
         $this->assertHistoryPreserved(self::convertedJournalHistory($history, milliseconds: false));
         self::assertSame($latestMigrationIndex - self::MIGRATION_INDEX, Migration::migrateUp($latestMigrationIndex));
         self::assertSame($latestMigrationIndex, Migration::getCurrentIndex());
-        $this->assertHistoryPreserved($milliseconds);
+        $this->assertHistoryPreserved($currentHistory);
         JournalTriggerInstaller::apply();
     }
 
@@ -133,14 +137,11 @@ final class ChatModerationRetirementMigrationTest extends ChatMigrationTestCase
             'prompt_piece' => new JournalColumnPlacement(JournalColumnMode::VALUE),
         ], JournalTriggerColumnTypes::read(DatabaseConnectionDefaults::PRIMARY_INDEX), self::BEFORE_RETIREMENT);
         foreach ($files as $file) {
-            // Retain the generated field semantics, but explicitly restore the historical DATETIME writer.
-            $sql = str_replace([
-                'DECLARE v_created_at BIGINT;',
-                "SET v_created_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000;",
-            ], ['DECLARE v_created_at DATETIME(6);', 'SET v_created_at = UTC_TIMESTAMP(6);'],
-                $file->sql(ChangeLogDatabase::configuredName()), $replacements);
-            self::assertSame(2, $replacements, 'Both timestamp statements must be adapted to the legacy journal');
-            Database::sql($sql);
+            Database::sql(self::legacyJournalTrigger(
+                $file->sql(ChangeLogDatabase::configuredName()),
+                self::LEGACY_TABLE,
+                str_ends_with($file->name, '_after_update'),
+            ));
         }
         self::assertSame([
             'hilos_cl_moderator_prompt_piece_after_delete',

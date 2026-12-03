@@ -111,8 +111,11 @@ final class JournalTriggerRenderer
             '    DECLARE v_field_id INT UNSIGNED;',
             '    DECLARE v_change_id BIGINT UNSIGNED;',
             '    DECLARE v_record_key TEXT;',
-            "    SET v_created_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000;",
         ];
+        if ($event === 'update') {
+            array_push($lines, ...JournalTriggerAttribution::declarations(), ...JournalTriggerAttribution::consumeBefore($schema->table));
+        }
+        $lines[] = "    SET v_created_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000;";
 
         if ($event === 'insert') {
             array_push($lines, ...self::logStatements($schema, 'NEW', 'create'));
@@ -136,6 +139,7 @@ final class JournalTriggerRenderer
             array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', 'create')));
             if ($valueChanges !== []) {
                 $lines[] = '    ELSEIF ' . implode(' OR ', $valueChanges) . ' THEN';
+                array_push($lines, ...self::indent(JournalTriggerAttribution::readContexts($schema->table)));
                 array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', 'update')));
                 array_push($lines, ...self::indent(self::fieldStatements($schema, $kinds, 'update')));
             }
@@ -197,13 +201,18 @@ final class JournalTriggerRenderer
                 "    SET v_field_id = (SELECT df_lookup.`id` FROM {$db}.`hilos_change_log_field` AS df_lookup"
                     . ' WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = ' . self::literal($column) . ');',
                 "    INSERT INTO {$db}.`hilos_change_log_change`",
-                '        (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)',
             ];
+            $columns = '`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`';
             $oldValue = $kind === 'inline' ? "CAST({$old} AS CHAR)" : 'NULL';
             $newValue = $event === 'update' && $kind === 'inline' ? "CAST({$new} AS CHAR)" : 'NULL';
             $newPresent = $event === 'update' ? '1' : '0';
-            $row[] = "        VALUES (v_created_at, v_log_id, v_field_id, '{$kind}', 1, {$newPresent},"
-                . " {$oldValue}, {$newValue});";
+            $values = "v_created_at, v_log_id, v_field_id, '{$kind}', 1, {$newPresent}, {$oldValue}, {$newValue}";
+            if ($event === 'update') {
+                $columns .= ', `custom_trigger_name`';
+                $values .= ', ' . JournalTriggerAttribution::nameFor($column);
+            }
+            $row[] = "        ({$columns})";
+            $row[] = "        VALUES ({$values});";
             if ($kind === 'long') {
                 $row[] = '    SET v_change_id = LAST_INSERT_ID();';
                 $row[] = "    INSERT INTO {$db}.`hilos_change_log_value`"
@@ -228,8 +237,7 @@ final class JournalTriggerRenderer
     {
         $old = 'OLD.' . self::identifier($column);
         $new = 'NEW.' . self::identifier($column);
-        $textual = in_array($type, ['char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext', 'json', 'enum', 'set'], true);
-        return $textual ? "NOT (BINARY {$old} <=> BINARY {$new})" : "NOT ({$old} <=> {$new})";
+        return JournalTriggerAttribution::changed($old, $new, $type);
     }
 
     /**

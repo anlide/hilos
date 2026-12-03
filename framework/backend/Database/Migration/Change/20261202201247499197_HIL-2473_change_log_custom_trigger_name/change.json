@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20261202201247499197_HIL-2473_change_log_custom_trigger_name",
+    "parts": [
+        {
+            "unit": "change_log",
+            "up": "change_log.sql",
+            "down": "change_log_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261202094421928427_HIL-2392_change_log_batch_return_manifest",
+                    "unit": "change_log"
+                }
+            ],
+            "afterStubUpSha256": "57d69fb0bd1852b39f34e17cef249169ae5dc1190dfc597277fde8a76ec14877",
+            "afterStubDownSha256": "04d84f34c614ad4505f3ae3713b5b28d67d064b04f61a66ea0fc67e3bff250e2"
+        }
+    ]
+}

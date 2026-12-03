@@ -283,6 +283,7 @@ final class JournalMomentStorageIntegrationTest extends FrameworkIntegrationTest
         $sql = file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql');
         if ($legacy) {
             $sql = str_replace('`created_at` BIGINT NOT NULL', '`created_at` DATETIME(6) NOT NULL', $sql);
+            $sql = str_replace("    `custom_trigger_name` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL,\n", '', $sql);
             $sql = str_replace('    PARTITION `p_future`',
                 "    PARTITION `p202601` VALUES LESS THAN ('2026-02-01'),\n    PARTITION `p_future`", $sql);
         }
