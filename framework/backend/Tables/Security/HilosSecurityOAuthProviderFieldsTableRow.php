@@ -13,7 +13,7 @@ use Hilos\Core\Table\Row\AbstractTableRow;
  * One row per {@see OAuthConfigField} of every declared provider; the provider screen
  * shows the rows of its own provider. A row carries the field's effective value and the
  * layer it came from; {@see value} is always null for the {@see secret} field, whose
- * {@see setState} says whether one is in force - the secret is replaced from the admin,
+ * {@see setState} says whether one is in force - the secret is replaced in Integrations,
  * never read back. The identity rides {@see rowKey}, never a field named `id`.
  *
  * {@see resetDisabledReason} is the full sentence the screen shows when it explains why a

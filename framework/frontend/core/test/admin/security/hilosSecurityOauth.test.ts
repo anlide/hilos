@@ -548,8 +548,8 @@ describe('createHilosSecurityOauthActions', () => {
     const { context, calls } = recordingContext()
     createHilosSecurityOauthActions(context).sendProviderSet(
       hilosOAuthProviderKey('google'),
-      'client_secret',
-      'new-secret',
+      'client_id',
+      'new-client',
     )
 
     expect(calls).toEqual([
@@ -557,8 +557,8 @@ describe('createHilosSecurityOauthActions', () => {
         action: 'security_oauth_provider_set',
         payload: {
           providerKey: 'oauth:google',
-          field: 'client_secret',
-          value: 'new-secret',
+          field: 'client_id',
+          value: 'new-client',
         },
       },
     ])

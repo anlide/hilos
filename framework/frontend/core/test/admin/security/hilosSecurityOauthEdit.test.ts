@@ -1,7 +1,7 @@
 // Covers what is the OAuth windows' own over the row-edit session (HIL-1279):
 // the return address kept as typed and sent trimmed, the dash for an empty
-// address elsewhere; the provider field's secret forgotten on close and the
-// dash for an empty value elsewhere.
+// address elsewhere; the provider field opened with its current value and sent
+// as typed, and the dash for an empty value elsewhere.
 import { describe, expect, it, vi } from 'vitest'
 import {
   createHilosOauthProviderFieldEdit,
@@ -81,64 +81,46 @@ describe('OAuth return-address window', () => {
   })
 })
 
-const secret: HilosOAuthFieldRow = {
-  key: 'google.client_secret',
+const clientId: HilosOAuthFieldRow = {
+  key: 'google.client_id',
   providerKey: 'google',
-  field: 'client_secret',
-  label: 'Client secret',
+  field: 'client_id',
+  label: 'Client ID',
   type: 'string',
-  secret: true,
-  value: null,
+  secret: false,
+  value: 'id-a',
   source: 'db',
   setState: true,
-  defaultValue: null,
+  defaultValue: '',
   defaultSource: 'default',
   defaultSetState: false,
   resetDisabledReason: null,
 }
 
 describe('OAuth provider field window', () => {
-  it('opens the secret empty, sends what was typed, and forgets it on close', async () => {
-    const { controller } = controllerOf([secret])
+  it('opens with the current value and sends what was typed', async () => {
+    const { controller } = controllerOf([clientId])
     const { sent, actions } = actionsSpy()
     const edit = createHilosOauthProviderFieldEdit(controller, actions)
     edit.start()
-    edit.open(secret.key)
-    expect(edit.form.get()).toEqual({ value: '' })
+    edit.open(clientId.key)
+    expect(edit.form.get()).toEqual({ value: 'id-a' })
     expect(edit.canSave.get()).toBe(false)
-    edit.setForm({ value: 'shh' })
-    await edit.save(vi.fn(() => Promise.resolve(false)))
-    expect(sent).toEqual([['provider', 'google', 'client_secret', 'shh']])
-    expect(edit.opened.get()).toBe(true)
-    edit.close()
-    expect(edit.form.get()).toEqual({ value: '' })
+    edit.setForm({ value: 'id-b' })
+    await edit.save(vi.fn(() => Promise.resolve(true)))
+    expect(sent).toEqual([['provider', 'google', 'client_id', 'id-b']])
   })
 
   it('says a dash for a value emptied elsewhere', () => {
-    const field: HilosOAuthFieldRow = {
-      key: 'google.client_id',
-      providerKey: 'google',
-      field: 'client_id',
-      label: 'Client ID',
-      type: 'string',
-      secret: false,
-      value: 'id-a',
-      source: 'db',
-      setState: true,
-      defaultValue: '',
-      defaultSource: 'default',
-      defaultSetState: false,
-      resetDisabledReason: null,
-    }
-    const { controller, focused } = controllerOf([field])
+    const { controller, focused } = controllerOf([clientId])
     const edit = createHilosOauthProviderFieldEdit(
       controller,
       actionsSpy().actions,
     )
     edit.start()
-    edit.open(field.key)
+    edit.open(clientId.key)
     edit.setForm({ value: 'id-mine' })
-    focused.set({ ...field, value: '', source: 'default', setState: false })
+    focused.set({ ...clientId, value: '', source: 'default', setState: false })
     expect(edit.noticeText.get()).toBe('Changed elsewhere to "—".')
   })
 })

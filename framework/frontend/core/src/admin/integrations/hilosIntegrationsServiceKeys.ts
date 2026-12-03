@@ -23,7 +23,6 @@ export const INTEGRATIONS_SERVICE_KEYS_TABLE = 'hilosIntegrationsServiceKeys'
 export const INTEGRATIONS_SERVICE_KEY_SLOT = 'key'
 export const SERVICE_KEY_FILTER_SOURCE = 'source'
 export const SERVICE_KEY_FILTER_SECTION = 'section'
-export const SERVICE_KEY_SECTION_NONE = 'none'
 const SERVICE_KEY_SET_ACTION = 'integrations_service_key_set'
 const SERVICE_KEY_RESET_INFO_ACTION = 'integrations_service_key_reset_info'
 const SERVICE_KEY_RESET_ACTION = 'integrations_service_key_reset'
@@ -178,7 +177,6 @@ export function createHilosIntegrationsServiceKeyActions(
 
 /**
  * Bind the service keys viewport, leaving the opening order to the server.
- * The SDK view will mount this controller when the Service keys tab is built.
  *
  * @param context The connection, scopes and actions for this view.
  * @param onViewportSent Invalidates the reset preview on handoff and opts into

@@ -139,8 +139,7 @@ const SOURCE_LABEL: Record<string, string> = {
 }
 
 // Edit dialog: one field of the provider, as the core window has it; this view
-// binds the input. The secret's dialog always opens empty and forgets what was
-// typed when it closes.
+// binds the input.
 const editor = createHilosOauthProviderFieldEdit(fields.controller, actions)
 const opened = useSignal(editor.opened)
 const editOpen = computed({
@@ -170,9 +169,7 @@ const {
 } = editAction
 const editNotice = computed(() => live.value.notice?.kind ?? null)
 const editTitle = computed(() =>
-  editRow.value
-    ? `${editRow.value.secret ? 'Replace' : 'Edit'} · ${editRow.value.label}`
-    : 'Edit field',
+  editRow.value ? `Edit · ${editRow.value.label}` : 'Edit field',
 )
 // The live row the open reset dialog is about: the row the table holds in
 // focus, which the server follows wherever it goes; undefined once the row is
@@ -199,17 +196,12 @@ const resetStopsSignIn = computed(
   () =>
     !resetGone.value &&
     provider.value?.configured === true &&
-    (resetShown.value?.field === 'client_id' ||
-      resetShown.value?.field === 'client_secret') &&
+    resetShown.value?.field === 'client_id' &&
     !resetShown.value.defaultSetState,
 )
 
-/** What the reset dialog shows as the value now; the secret never reads back. */
+/** What the reset dialog shows as the value now. */
 function resetNowText(row: HilosOAuthFieldRow): string {
-  if (row.secret) {
-    return row.setState ? 'Set' : 'Not set'
-  }
-
   return hilosOauthFieldDisplayValue(row.value)
 }
 
@@ -233,8 +225,8 @@ function acceptTheirs(): void {
 }
 
 // Save and Enter go through the window's one door: it refuses, closes an
-// unchanged draft (for the secret: nothing typed), or dispatches the tracked
-// action and closes on its `::success` reply; a refusal stays in the dialog.
+// unchanged draft, or dispatches the tracked action and closes on its
+// `::success` reply; a refusal stays in the dialog.
 function submitEdit(): void {
   void editor.save(runEditAction)
 }
@@ -465,15 +457,12 @@ async function submitReset(): Promise<void> {
         <input
           id="hilos-oauth-field-input"
           v-model="editValue"
-          :type="editRow.secret ? 'password' : 'text'"
-          :autocomplete="editRow.secret ? 'new-password' : 'off'"
+          type="text"
+          autocomplete="off"
           class="form-control"
           data-id="hilos-oauth-field-input"
           data-autofocus
         />
-        <p v-if="editRow.secret" class="form-text mb-0">
-          The current secret is never shown. What you enter replaces it.
-        </p>
         <HilosEditNotice
           :kind="editNotice"
           :text="editNoticeText"
@@ -532,10 +521,7 @@ async function submitReset(): Promise<void> {
         </dd>
         <dt class="col-4">Back to</dt>
         <dd class="col-8 text-break" data-id="hilos-oauth-field-reset-default">
-          <template v-if="resetShown.secret">
-            {{ resetShown.defaultSetState ? 'Set' : 'Not set' }}
-          </template>
-          <HilosHideable v-else :value="resetShown.defaultValue">
+          <HilosHideable :value="resetShown.defaultValue">
             <template #default="{ value }">
               {{ hilosOauthFieldDisplayValue(value) }}
             </template>

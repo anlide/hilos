@@ -173,13 +173,10 @@ When a write changes a consumer's readiness, the owner broadcasts its new
 state. For OAuth, the owner compares the offered sign-in methods before
 and after the write and sends the changed set to all connections.
 
-Administrators set or replace a key only in Integrations after Security
-retires the old write path (not in the code yet — HIL-2451). The Integrations
+Administrators set or replace a key only in Integrations. The Integrations
 dialog in Vue, React and Angular is write-only: it offers “Set” for an unset
 key and “Replace” for a configured key. It names the consumer and opens with
 an empty password field. The dialog closes on the write acknowledgement.
-Security's client secret write remains available to frontends that still use
-it during the move to Integrations.
 
 For “Set here”, ↺ opens the Integrations reset dialog in all three SDKs.
 It shows “Current” and “After reset”, each with its source. The owner resolves the
@@ -194,9 +191,7 @@ reason for that source.
 
 In [admin view mode](admin-view-mode.md), the viewer can read reset details.
 The set, replace and reset controls are disabled and the server refuses
-those writes. The Security client secret reset remains available to
-frontends that still use it until the server retires that path
-(not in the code yet — HIL-2451).
+those writes.
 
 ## A Section That Uses A Key
 
@@ -204,10 +199,9 @@ Once its frontend moves to Integrations, a section that uses a key shows
 its state, links to the Service keys tab in Integrations
 (`/hilos/integrations/secrets`) as a whole without a row address or search
 state, and removes its set, replace and reset dialogs. Administrators find
-the key using the tab's search. Vue, React and Angular have moved their OAuth
-client secret controls. The move landed in HIL-2446 for Vue and HIL-2448 for
-React. The Security server still accepts the old client secret writes and
-resets. Close both paths after frontend parity (not in the code yet — HIL-2451).
+the key using the tab's search. Vue, React and Angular show the OAuth client
+secret's state in Security and link to Integrations; the Security server
+refuses its write and reset.
 
 - In Security, the provider's Client secret row shows “Set / Not set · kept
   in Integrations” with a link to the Service keys tab in Integrations. The
@@ -229,7 +223,8 @@ There is no `Hilos::FEATURES` line. The dashboard card comes from the page
 catalog, and Overview shows the Service keys tile.
 
 OAuth client secrets are the only settable keys today. A secret saved in
-Integrations or through Security during the move has the **Set here** source.
+Integrations, or saved through Security before the move, has the **Set here**
+source.
 When an administrator sets, replaces or resets a secret on any node, the
 provider row change refreshes its Service keys row. The future **Changed**
 column will show when and by whom a key changed using the R5 change log.
@@ -243,8 +238,7 @@ environment of each node, including the masked entries for service keys.
 - Do not leave a key's env variable unmarked. Declare it `sensitive`.
 - Do not put a key editor in a section that uses the key once its frontend
   has moved to Integrations. Link to Service keys in Integrations. The Security
-  server refuses the old writes and resets after frontend parity
-  (not in the code yet — HIL-2451).
+  server refuses the old writes and resets.
 - Do not put a client secret into a hand-built recipe. Declare its env
   variable or let the administrator set it in Integrations.
 - Do not list an internal secret in Integrations. Keep its environment entry in Daemon.

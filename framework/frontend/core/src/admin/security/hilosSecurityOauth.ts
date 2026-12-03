@@ -175,12 +175,13 @@ export interface HilosSecurityOauthContext {
 /** The OAuth mutation surface the two views bind to. */
 export interface HilosSecurityOauthActions {
   /**
-   * Store one field of one provider, as a tracked action. A secret sent here is
-   * replaced, never echoed back. An empty or over-long value, an unknown provider
-   * or field returns on the action's `::fail` with the backend's phrase.
+   * Store one field of one provider, as a tracked action. An empty or over-long
+   * value, an unknown provider or field returns on the action's `::fail` with the
+   * backend's phrase.
    *
    * @param providerKey The provider key.
-   * @param field `client_id`, `scope`, or `client_secret`.
+   * @param field `client_id` or `scope`; the server refuses the client secret,
+   * which is kept in Integrations.
    * @param value The new value.
    */
   sendProviderSet(
@@ -192,7 +193,8 @@ export interface HilosSecurityOauthActions {
    * Take one field of one provider back to its env / recipe value, as a tracked action.
    *
    * @param providerKey The provider key.
-   * @param field `client_id`, `scope`, or `client_secret`.
+   * @param field `client_id` or `scope`; the server refuses the client secret,
+   * which is kept in Integrations.
    */
   sendProviderReset(providerKey: string, field: string): ActionHandle
   /**

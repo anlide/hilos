@@ -22,7 +22,9 @@ retain their legacy user card until their own redraws. Status is also opted in,
 with all five tabs served by Vue Chat and Binance, React Tasks and Ecommerce
 Shop, and Angular Polls and OnlineTesting. The context-bound Angular pages mount
 through project wrappers. Integrations uses the shared section head in Vue
-(`binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`) through the
+(`binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`), React (`tasks`,
+`solar-system-model`, `ecommerce-shop` and `file-gallery-manager`) and Angular
+(`polls`, `online-testing`, `concert-tickets` and `preferans`) through the
 framework catalog's opt-in, with Overview and Service keys both served in the
 tab row. Other unadopted owners move in their own redraws after HIL-1606 has
 merged. Analytics Person is also opted into the shared head by Chat

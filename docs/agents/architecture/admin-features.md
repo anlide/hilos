@@ -144,10 +144,8 @@ Integrations is a Mode-1 section that the project activates. The framework owns
 the catalog to which the project contributes its service keys.
 It provides the Service keys table, the Vue, React and Angular dialogs, and
 the actions to set or replace a key, read reset details and confirm a reset.
-Security and Communications point to Service keys in all three SDKs. The OAuth
-move landed in HIL-2446 for Vue and HIL-2448 for React. Security still accepts
-the old client secret writes and resets until the server closes those paths
-(not in the code yet — HIL-2451).
+Security and Communications point to Service keys in all three SDKs, and the
+Security server refuses the client secret's write and reset.
 See [service-keys.md](service-keys.md).
 
 The project must NOT copy the table query, the catalog-merge, the value-source

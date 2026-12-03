@@ -31,8 +31,9 @@ use Hilos\Pages\Security\DTO\HilosOAuthProviderSetActionDTO;
  *
  * A write that completes or breaks a provider's client pair moves its readiness, and with it
  * the entry every sign-in surface reads; the provider page sends the new set to every
- * connection itself. GitHub's pair is emptied in the process env for the case, so the pair is
- * whatever the page writes.
+ * connection itself. The client secret is kept in Integrations and the page refuses it, so
+ * GitHub's secret is set in the process env for the case and its client id emptied there:
+ * the pair is completed or broken by the client id the page writes.
  */
 final class SecurityOAuthProviderPageActionTest extends IntegrationTestCase
 {
@@ -47,28 +48,29 @@ final class SecurityOAuthProviderPageActionTest extends IntegrationTestCase
     }
 
     /**
-     * A write that leaves readiness alone sends nothing; completing and breaking the pair each send the set.
+     * A scope write leaves readiness alone and sends nothing; setting the client id beside the
+     * environment's secret completes the pair, and resetting it breaks the pair - each sends the set.
      */
     public function testAWriteThatMovedReadinessSendsTheMethodSet(): void
     {
         $this->withoutGitHubPair(function (): void {
             $this->page()->onAction('provider-ak', HilosSignalConstants::SECURITY_OAUTH_PROVIDER_SET, new HilosOAuthProviderSetActionDTO(
                 OAuthProviderPreset::GITHUB->value,
-                OAuthConfigField::CLIENT_ID->value,
-                'admin-client',
+                OAuthConfigField::SCOPE->value,
+                'read:user',
             ));
             $this->assertSame([], $this->methodSetFrames());
 
             $this->page()->onAction('provider-ak', HilosSignalConstants::SECURITY_OAUTH_PROVIDER_SET, new HilosOAuthProviderSetActionDTO(
                 OAuthProviderPreset::GITHUB->value,
-                OAuthConfigField::CLIENT_SECRET->value,
-                'admin-secret',
+                OAuthConfigField::CLIENT_ID->value,
+                'admin-client',
             ));
             $this->assertTrue($this->gitHubReadyIn($this->methodSetFrames()));
 
             $this->page()->onAction('provider-ak', HilosSignalConstants::SECURITY_OAUTH_PROVIDER_RESET, new HilosOAuthProviderResetActionDTO(
                 OAuthProviderPreset::GITHUB->value,
-                OAuthConfigField::CLIENT_SECRET->value,
+                OAuthConfigField::CLIENT_ID->value,
             ));
             $this->assertFalse($this->gitHubReadyIn($this->methodSetFrames()));
         });
@@ -119,16 +121,17 @@ final class SecurityOAuthProviderPageActionTest extends IntegrationTestCase
     }
 
     /**
-     * Runs a body with GitHub's env pair emptied and the provider writer held, and takes GitHub's row away afterwards.
+     * Runs a body with GitHub's env client id emptied, its env secret set and the provider writer held,
+     * and takes GitHub's row away afterwards.
      *
-     * @param callable():void $body Test body run while GitHub's pair is whatever the page writes
+     * @param callable():void $body Test body run while GitHub's pair is completed by the client id the page writes
      */
     private function withoutGitHubPair(callable $body): void
     {
         $previous = [];
-        foreach ([ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID, ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET] as $key) {
+        foreach ([ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID => '', ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET => 'env-secret'] as $key => $value) {
             $previous[$key] = getenv($key);
-            putenv($key . '=');
+            putenv($key . '=' . $value);
         }
         TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), self::PROVIDERS_AGENT_ID);
 

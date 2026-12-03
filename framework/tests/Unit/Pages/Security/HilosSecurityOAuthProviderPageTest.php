@@ -22,6 +22,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Exception\TableActionException;
+use Hilos\Database\Actions\Item\OAuthProviderActions;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\View\Collection\OAuthProviders;
@@ -40,7 +41,8 @@ use PHPUnit\Framework\TestCase;
  *
  * Every refusal here is a domain phrase the screen shows in a toast, and every one of them
  * is decided without a database: a provider the project does not declare, a field that is
- * not a provider field, an empty value, and a value wider than its column.
+ * not a provider field, the client secret kept in Integrations, an empty value, and a value
+ * wider than its column.
  */
 final class HilosSecurityOAuthProviderPageTest extends TestCase
 {
@@ -208,9 +210,35 @@ final class HilosSecurityOAuthProviderPageTest extends TestCase
     public function testAnEmptyValueIsRefusedWithTheWayBack(): void
     {
         $this->expectException(TableActionException::class);
-        $this->expectExceptionMessage('Client secret cannot be empty. Reset it to fall back to the environment value.');
+        $this->expectExceptionMessage('Client ID cannot be empty. Reset it to fall back to the environment value.');
 
-        $this->set(OAuthProviderPreset::GITHUB->value, 'client_secret', "  \n");
+        $this->set(OAuthProviderPreset::GITHUB->value, 'client_id', "  \n");
+    }
+
+    public function testTheClientSecretIsRefusedForSetAndReset(): void
+    {
+        $actions = $this->createMock(OAuthProviderActions::class);
+        $actions->expects(self::never())->method('writeClientSecret');
+        $row = $this->createStub(OAuthProvider::class);
+        $row->method('__get')->willReturnMap([[OAuthProvider::actions, $actions]]);
+        $this->providerRows[OAuthProviderPreset::GITHUB->value] = $row;
+        $sends = [
+            fn() => $this->set(OAuthProviderPreset::GITHUB->value, 'client_secret', 'x'),
+            fn() => new ProviderPageTestPage(new ProviderPageTestAgent())->onAction(
+                self::ACCEPT_KEY,
+                HilosSignalConstants::SECURITY_OAUTH_PROVIDER_RESET,
+                new HilosOAuthProviderResetActionDTO(OAuthProviderPreset::GITHUB->value, 'client_secret'),
+            ),
+        ];
+
+        foreach ($sends as $send) {
+            try {
+                $send();
+                self::fail('The client secret must be refused on the Security page.');
+            } catch (TableActionException $e) {
+                self::assertSame('Client secret is kept in Integrations. Change it on the Service keys tab.', $e->getMessage());
+            }
+        }
     }
 
     public function testAValueWiderThanItsColumnIsRefused(): void

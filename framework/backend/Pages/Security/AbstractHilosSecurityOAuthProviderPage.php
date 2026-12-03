@@ -41,15 +41,15 @@ use Hilos\Tables\Security\HilosSecurityOAuthProviderFieldsTable;
 /**
  * AbstractHilosSecurityOAuthProviderPage - one OAuth provider's configuration (HIL-286).
  *
- * Owns the two writes of a provider's fields: set one (client id, scope, secret) and take
+ * Owns the two writes of a provider's fields: set one (client id, scope) and take
  * one back to its env/recipe value. The fields are this framework's own collection,
  * hilos_oauth_provider, and the agent serving the page holds it
  * ({@see AbstractHilosIndexAgent::OWNS_DB}), so the page writes the row itself - there is
  * no other owner to ask. What the provider runs on is shown by the tables bound to the page
  * ({@see HilosSecurityOAuthProviderFieldsTable}), which redraw off the same write.
  *
- * The secret is write-only: it is accepted here and replaced, and nothing on the way back
- * carries it - the reply and the table row say only whether one is in force.
+ * The client secret is kept in Integrations (OAuthServiceKeys): the page refuses its write and
+ * reset and shows only whether one is in force.
  *
  * A write can move the provider's readiness - completing or breaking its client pair - and
  * with it the sign-in method set every sign-in surface offers from ({@see EnabledAuthMethods}).
@@ -94,7 +94,8 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
      * @return ?ActionReplyDTO Where the written field stands now
      * @throws AgentUnknownActionException When the action is not supported by this page
      * @throws InvalidActionPayloadException When the action payload does not match the action name
-     * @throws TableActionException When the provider or field is unknown, or the value is refused
+     * @throws TableActionException When the provider or field is unknown, the field is the client secret
+     *     kept in Integrations, or the value is refused
      * @throws HilosException Whatever reading or writing the provider's row raises
      */
     public function onAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
@@ -151,7 +152,8 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
      *
      * @param HilosOAuthProviderSetActionDTO $dto Set action payload
      * @return HilosOAuthProviderFieldReplyDTO Where the field stands now
-     * @throws TableActionException When the provider or field is unknown, or the value is empty or too long
+     * @throws TableActionException When the provider or field is unknown, the field is the client secret
+     *     kept in Integrations, or the value is empty or too long
      * @throws HilosException Whatever reading or writing the provider's row raises
      */
     private function handleSet(HilosOAuthProviderSetActionDTO $dto): HilosOAuthProviderFieldReplyDTO
@@ -182,7 +184,8 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
      *
      * @param HilosOAuthProviderResetActionDTO $dto Reset action payload
      * @return HilosOAuthProviderFieldReplyDTO Where the field stands now
-     * @throws TableActionException When the provider or field is unknown
+     * @throws TableActionException When the provider or field is unknown, or the field is the client secret
+     *     kept in Integrations
      * @throws HilosException Whatever reading or writing the provider's row raises
      */
     private function handleReset(HilosOAuthProviderResetActionDTO $dto): HilosOAuthProviderFieldReplyDTO
@@ -204,6 +207,8 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
     /**
      * Writes one field of a provider's row, or clears it with null.
      *
+     * The secret never reaches here: requireField refused it.
+     *
      * @param OAuthProvider $row Provider row
      * @param OAuthConfigField $field Field to write
      * @param ?string $value New value, or null to clear it
@@ -214,7 +219,6 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
         match ($field) {
             OAuthConfigField::CLIENT_ID => $row->actions->updateClientId($value),
             OAuthConfigField::SCOPE => $row->actions->updateScope($value),
-            OAuthConfigField::CLIENT_SECRET => $row->actions->writeClientSecret($value),
         };
     }
 
@@ -267,7 +271,7 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
      *
      * @param OAuthProviderDescriptor $descriptor Provider the field belongs to
      * @param OAuthConfigField $field Field that was written
-     * @return HilosOAuthProviderFieldReplyDTO Where the field stands now (value null for the secret)
+     * @return HilosOAuthProviderFieldReplyDTO Where the field stands now
      * @throws HilosException Whatever resolving the field raises
      */
     private function reply(OAuthProviderDescriptor $descriptor, OAuthConfigField $field): HilosOAuthProviderFieldReplyDTO
@@ -309,15 +313,23 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
     }
 
     /**
-     * Resolves a provider field by name.
+     * Resolves a provider field this page writes, by name.
+     *
+     * The client secret is refused before any write and before the method set is read: it is
+     * kept in Integrations, for set and reset alike.
      *
      * @param string $field Field name
      * @return OAuthConfigField Field
-     * @throws TableActionException When no provider field carries the name
+     * @throws TableActionException When no provider field carries the name, or it is the client secret
      */
     private function requireField(string $field): OAuthConfigField
     {
-        return OAuthConfigField::tryFrom($field) ?? throw new TableActionException("Unknown field: {$field}");
+        $resolved = OAuthConfigField::tryFrom($field) ?? throw new TableActionException("Unknown field: {$field}");
+        if ($resolved->isSecret()) {
+            throw new TableActionException('Client secret is kept in Integrations. Change it on the Service keys tab.');
+        }
+
+        return $resolved;
     }
 
     /**

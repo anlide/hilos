@@ -3,8 +3,7 @@
 // (HilosSecurityOauthPage) and one field of one provider on its configuration
 // page (HilosSecurityOauthProviderPage), in the three view layers. What is each
 // window's own and the same in every view layer lives here: the address kept as
-// typed and sent trimmed, the secret forgotten when its window closes, the words
-// about the other side, and the sends.
+// typed and sent trimmed, the words about the other side, and the sends.
 import {
   createHilosRowEdit,
   hilosTableRowEditSource,
@@ -36,7 +35,7 @@ export interface HilosOauthRedirectEditForm {
   text: string
 }
 
-/** The one field a provider field's window edits; the secret reads as empty. */
+/** The one field a provider field's window edits. */
 export interface HilosOauthProviderFieldEditFields {
   value: string
 }
@@ -109,9 +108,7 @@ export function hilosOauthFieldDisplayValue(value: string | null): string {
 }
 
 /**
- * Create a provider field's edit window over the provider fields table. The
- * secret never reads back: its window opens empty and forgets what was typed
- * when it closes.
+ * Create a provider field's edit window over the provider fields table.
  *
  * @param controller The provider fields table whose row the window edits.
  * @param actions The OAuth writes.
@@ -128,7 +125,6 @@ export function createHilosOauthProviderFieldEdit(
     {
       initial: { value: '' },
       fields: (row) => ({ value: row.value ?? '' }),
-      forget: () => ({ value: '' }),
       notice: {
         conflict: (_state, live) =>
           live === undefined

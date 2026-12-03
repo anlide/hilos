@@ -2,7 +2,6 @@ import {
   INTEGRATIONS_SERVICE_KEY_SLOT,
   INTEGRATIONS_SERVICE_KEYS_TABLE,
   SERVICE_KEY_LABEL_FIELD,
-  SERVICE_KEY_SECTION_NONE,
   type HilosServiceKeyRow,
 } from '@hilos/core/admin/integrations'
 import {
@@ -71,7 +70,7 @@ const outsideKey = {
   sectionPage: null,
   sectionParams: {},
   sectionLabel: null,
-  section: SERVICE_KEY_SECTION_NONE,
+  section: 'none',
   source: 'none',
   settable: false,
 } satisfies HilosServiceKeyRow

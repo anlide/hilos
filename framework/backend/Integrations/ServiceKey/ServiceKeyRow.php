@@ -28,12 +28,4 @@ final readonly class ServiceKeyRow
         public bool $settable = false,
     ) {
     }
-
-    /**
-     * @return bool Whether the key has a configured value
-     */
-    public function isSet(): bool
-    {
-        return $this->source !== ServiceKeySource::NONE;
-    }
 }

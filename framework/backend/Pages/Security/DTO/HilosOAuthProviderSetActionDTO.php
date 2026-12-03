@@ -12,9 +12,9 @@ use Hilos\Core\Router\DTO\ActionPayloadDTO;
 /**
  * DTO for the security_oauth_provider_set action payload (HIL-286).
  *
- * Names one provider, one of its fields (`client_id`, `scope`, `client_secret`) and the
- * value to store. The value is carried as sent; the handler trims and judges it. A secret
- * rides this payload in and is never echoed back out.
+ * Names one provider, one of its fields (`client_id`, `scope`) and the value to store. The
+ * value is carried as sent; the handler trims and judges it. A client secret sent here is
+ * refused (it is kept in Integrations).
  */
 final class HilosOAuthProviderSetActionDTO extends ActionPayloadDTO
 {
@@ -27,7 +27,7 @@ final class HilosOAuthProviderSetActionDTO extends ActionPayloadDTO
     /** Payload key: the new value. */
     public const string value = 'value';
 
-    /** Payload keys analytics masks: the client secret rides in value, so every field's value is masked. */
+    /** Payload keys analytics masks: a refused client secret still rides in value, so every field's value is masked. */
     public const array SECRET_FIELDS = [self::value];
 
     /**

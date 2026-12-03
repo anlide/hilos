@@ -114,7 +114,6 @@ final class ServiceKeyCatalogTest extends TestCase
         foreach ($rows as $row) {
             self::assertSame($row->code, $row->envKey);
             self::assertSame(ServiceKeySource::NONE, $row->source);
-            self::assertFalse($row->isSet());
         }
     }
 
@@ -178,7 +177,6 @@ final class ServiceKeyCatalogTest extends TestCase
             $row = $catalog->row($code);
             self::assertNotNull($row);
             self::assertSame(ServiceKeySource::NONE, $row->source);
-            self::assertFalse($row->isSet());
         }
     }
 
@@ -218,7 +216,6 @@ final class ServiceKeyCatalogTest extends TestCase
             EnvConstants::MAIL_SMTP_PASSWORD->name,
             settable: true,
         ), $github);
-        self::assertTrue($github?->isSet());
     }
 
     public function testFrameworkInternalSecretsAreAbsent(): void
@@ -246,13 +243,11 @@ final class ServiceKeyCatalogTest extends TestCase
         $row = $catalog->row($code);
         self::assertNotNull($row);
         self::assertSame(ServiceKeySource::ENV, $row->source);
-        self::assertTrue($row->isSet());
 
         Hilos::$env = new ServiceKeyTestEnv($code, '');
         $row = $catalog->row($code);
         self::assertNotNull($row);
         self::assertSame(ServiceKeySource::NONE, $row->source);
-        self::assertFalse($row->isSet());
     }
 
     public function testUnservedPagesAreOmittedFromEveryRowFamily(): void

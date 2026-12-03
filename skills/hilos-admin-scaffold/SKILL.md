@@ -48,8 +48,9 @@ the recipe before generating code.
    comes from), or a framework section with no feature switch (the maintenance
    section — activation is registering its thin page and the verifier circle
    table in the topology and mounting its SDK view, with no line in `FEATURES`;
-   Integrations is another section with no feature switch — a thin page and a
-   view mount, with no line in `FEATURES`),
+   Integrations is another section with no feature switch — two thin pages
+   (Overview and Service keys), the Service keys table and the view mounts —
+   follow its recipe, with no line in `FEATURES`),
    or Analytics (the feature, journal directory, catalog, three agent pairs and
    thin backend page; its browser tables and SDK views are in the same recipe).
    Moderation has a kind directory, framework rules and a moderator agent pair;

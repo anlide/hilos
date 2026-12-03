@@ -67,7 +67,6 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
 
         self::assertInstanceOf(ServiceKeyRow::class, $row);
         self::assertSame(ServiceKeySource::HERE, $row->source);
-        self::assertTrue($row->isSet());
         $this->assertNoSecretValuesInRows($catalog);
 
         $provider->actions->writeClientSecret(null);
@@ -75,7 +74,6 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
 
         self::assertInstanceOf(ServiceKeyRow::class, $row);
         self::assertSame(ServiceKeySource::ENV, $row->source);
-        self::assertTrue($row->isSet());
         $this->assertNoSecretValuesInRows($catalog);
 
         putenv(EnvConstants::MAIL_SMTP_PASSWORD->name);
@@ -83,7 +81,6 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
 
         self::assertInstanceOf(ServiceKeyRow::class, $row);
         self::assertSame(ServiceKeySource::NONE, $row->source);
-        self::assertFalse($row->isSet());
         $this->assertNoSecretValuesInRows($catalog);
     }
 

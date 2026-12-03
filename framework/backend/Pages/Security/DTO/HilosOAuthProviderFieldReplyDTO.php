@@ -11,9 +11,9 @@ use Hilos\Core\Router\DTO\ActionReplyDTO;
  * Reply to a write of one OAuth provider field: where the field stands now (HIL-286).
  *
  * The effective value and its layer after the write, so the modal that sent it can close on
- * a settled answer. For the client secret the value is always null and only {@see setState}
- * says anything - the reply to a secret write carries no value, exactly as its table row
- * carries none. The row on screen is repainted by the table, not by this ack.
+ * a settled answer. The reply answers only the client id and the scope, and its value is never
+ * null for them: a field set nowhere answers its recipe value, empty when the recipe has none,
+ * with the default source. The row on screen is repainted by the table, not by this ack.
  */
 final class HilosOAuthProviderFieldReplyDTO extends ActionReplyDTO
 {
@@ -26,7 +26,7 @@ final class HilosOAuthProviderFieldReplyDTO extends ActionReplyDTO
     /** Reply key: the layer the effective value comes from. */
     public const string source = 'source';
 
-    /** Reply key: the effective value, null for the secret. */
+    /** Reply key: the effective value; a field set nowhere carries its recipe value. */
     public const string value = 'value';
 
     /** Reply key: whether the effective value is non-empty. */
@@ -36,7 +36,7 @@ final class HilosOAuthProviderFieldReplyDTO extends ActionReplyDTO
      * @param string $providerKey Provider key
      * @param string $field Field name
      * @param string $source Layer the effective value comes from (db|env|default)
-     * @param ?string $value Effective value, or null for the secret
+     * @param ?string $value Effective value; a field set nowhere carries its recipe value
      * @param bool $setState Whether the effective value is non-empty
      */
     public function __construct(
