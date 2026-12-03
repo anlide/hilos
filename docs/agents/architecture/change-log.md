@@ -1269,14 +1269,18 @@ section is schema metadata, declared `WireField::notPersonal()`, so an admin and
 a view-mode viewer receive the same one. An unknown name is refused as not
 found; an untracked table answers with `journaled` false, no modes and no service
 triggers. It carries any custom triggers declared on it.
-Overview draws the table details without a list window. The Vue, React and
-Angular table shells supply the shared entity head and its row: journaled tables
-show Overview, Columns, Triggers and History; untracked tables show Overview
-and Triggers. The Tracked tables list opens a journaled table at its Overview
-address. Angular's internal `HilosChangeLogTableShell` renders `#pageBody` via
-`NgTemplateOutlet` with the `Injector` of its real `HilosAdminPage`, so body
-controls retain admin view mode and tables receive the h1 for their accessible
-name.
+Overview draws the table details without a list window. The Triggers tile
+counts service and custom triggers, and when custom triggers on other tables
+write into this table, a note names each trigger and explains why the table
+stays journaled and how the rows they touch reach the table's owner.
+
+The Vue, React and Angular table shells supply the shared entity head and its
+row: journaled tables show Overview, Columns, Triggers and History; untracked
+tables show Overview and Triggers. The Tracked tables list opens a journaled
+table at its Overview address. Angular's internal `HilosChangeLogTableShell`
+renders `#pageBody` via `NgTemplateOutlet` with the `Injector` of its real
+`HilosAdminPage`, so body controls retain admin view mode and tables receive
+the h1 for their accessible name.
 
 Columns and Triggers read their standard server windows only for the matching
 permitted page, scope, context and table address; cleanup clears their current
@@ -1771,7 +1775,7 @@ and announcement timing.
 - In the Tables tab, count custom triggers on each table and into it, and open
   a table without the journal label when a custom trigger hangs on it (not in the code yet — HIL-2428).
 - In a table's Triggers tab, list custom triggers on the table and into it, and
-  in Overview show when a custom trigger writes into the table (not in the code yet — HIL-2429).
+  in Overview show when a custom trigger writes into the table.
 - Show the mode of a column a custom trigger writes, and mark the field the
   trigger changed in the receipt and history (not in the code yet — HIL-2430).
 - Match Vue in React (not in the code yet — HIL-2431).

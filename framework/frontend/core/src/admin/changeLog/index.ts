@@ -125,6 +125,9 @@ export {
   formatChangeLogColumnStorage,
   changeLogColumnModeCard,
   formatChangeLogTrigger,
+  changeLogTableTriggerCounts,
+  formatChangeLogTriggerCounts,
+  changeLogIncomingTriggers,
   formatChangeLogHistoryChanges,
   changeLogHistoryChangeLines,
   type HilosChangeLogHistoryChangeLine,
@@ -133,6 +136,7 @@ export {
   type HilosChangeLogTableTrigger,
   type HilosChangeLogTriggerTarget,
   type HilosChangeLogTriggerText,
+  type HilosChangeLogIncomingTrigger,
 } from './hilosChangeLogTable.js'
 export {
   CHANGE_LOG_OVERVIEW_SECTION,

@@ -136,6 +136,19 @@ describe('table triggers viewport', () => {
     },
   )
 
+  it('displays an unknown trigger owner as a service trigger firing AFTER', () => {
+    const row = resolveHilosChangeLogTableTriggersRow(
+      rawRow('first', { ...slot, owner: 'unknown', timing: 'BEFORE' }),
+    )
+
+    expect(row.owner).toBe('service')
+    expect(formatChangeLogTrigger(row)).toEqual({
+      fires: 'AFTER INSERT on bot',
+      writesTo: 'Journal',
+      validFrom: 'from migration 071',
+    })
+  })
+
   it('keeps a custom trigger and its ordered write targets', () => {
     const trigger = {
       ...slot,

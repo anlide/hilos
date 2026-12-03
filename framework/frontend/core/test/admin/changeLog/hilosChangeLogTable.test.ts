@@ -21,6 +21,9 @@ import {
 import { formatChangeLogColumnCounts } from '../../../src/admin/changeLog/hilosChangeLogTables.js'
 import {
   changeLogHistoryChangeLines,
+  changeLogIncomingTriggers,
+  changeLogTableTriggerCounts,
+  formatChangeLogTriggerCounts,
   type HilosChangeLogHistoryChangeLine,
   type HilosChangeLogTriggerTarget,
 } from '../../../src/admin/changeLog/index.js'
@@ -410,6 +413,129 @@ describe('change-log trigger formatting', () => {
       writesTo: 'Journal',
       validFrom: 'from migration 1204',
     })
+  })
+
+  it('describes a custom BEFORE trigger by its interface', () => {
+    expect(formatChangeLogTrigger(customTrigger)).toEqual({
+      fires: 'BEFORE INSERT on event_message',
+      writesTo: 'bot.message_count',
+      validFrom: 'from migration 002',
+    })
+  })
+
+  it('describes a custom AFTER trigger with its targets in header order', () => {
+    expect(
+      formatChangeLogTrigger({
+        ...customTrigger,
+        timing: 'AFTER',
+        event: 'DELETE',
+        writesTo: [
+          { ...counterUpdate, columns: ['message_count', 'last_activity'] },
+          { table: 'audit_record', statement: 'INSERT', columns: [] },
+          { table: 'delivery', statement: 'DELETE', columns: [] },
+        ],
+        validFromMigration: 183,
+      }),
+    ).toEqual({
+      fires: 'AFTER DELETE on event_message',
+      writesTo:
+        'bot.message_count, bot.last_activity, INSERT into audit_record, DELETE from delivery',
+      validFrom: 'from migration 183',
+    })
+  })
+
+  it('counts service and custom triggers in the snapshot', () => {
+    expect(
+      changeLogTableTriggerCounts({
+        ...journaled,
+        triggers: [
+          insertTrigger,
+          {
+            ...insertTrigger,
+            name: 'hilos_cl_bot_after_update',
+            event: 'UPDATE',
+          },
+          {
+            ...insertTrigger,
+            name: 'hilos_cl_bot_after_delete',
+            event: 'DELETE',
+          },
+          customTrigger,
+        ],
+      }),
+    ).toEqual({ service: 3, custom: 1 })
+    expect(changeLogTableTriggerCounts(untracked)).toEqual({
+      service: 0,
+      custom: 0,
+    })
+  })
+
+  it('summarizes the trigger owners with nonzero counts', () => {
+    expect(formatChangeLogTriggerCounts({ service: 3, custom: 1 })).toBe(
+      'Service 3 · Custom 1',
+    )
+    expect(formatChangeLogTriggerCounts({ service: 3, custom: 0 })).toBe(
+      'Service 3',
+    )
+    expect(formatChangeLogTriggerCounts({ service: 0, custom: 1 })).toBe(
+      'Custom 1',
+    )
+    expect(formatChangeLogTriggerCounts({ service: 0, custom: 0 })).toBe('—')
+  })
+})
+
+describe('incoming change-log triggers', () => {
+  it('lists only custom triggers from other tables that write into the overview table', () => {
+    const auditUpdate: HilosChangeLogTriggerTarget = {
+      table: 'audit_record',
+      statement: 'UPDATE',
+      columns: ['logged_at'],
+    }
+
+    expect(
+      changeLogIncomingTriggers({
+        ...journaled,
+        triggers: [
+          insertTrigger,
+          { ...customTrigger, name: 'update_own_counter', table: 'bot' },
+          {
+            ...customTrigger,
+            name: 'write_audit_record',
+            writesTo: [auditUpdate],
+          },
+          {
+            ...customTrigger,
+            writesTo: [
+              auditUpdate,
+              { ...counterUpdate, columns: ['message_count', 'last_activity'] },
+              { table: 'bot', statement: 'INSERT', columns: [] },
+              { table: 'audit_record', statement: 'DELETE', columns: [] },
+            ],
+          },
+          {
+            ...customTrigger,
+            name: 'delete_bot',
+            table: 'queue',
+            writesTo: [{ table: 'bot', statement: 'DELETE', columns: [] }],
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        name: 'update_counter',
+        source: 'event_message',
+        columns: ['message_count', 'last_activity'],
+        inserts: true,
+        deletes: false,
+      },
+      {
+        name: 'delete_bot',
+        source: 'queue',
+        columns: [],
+        inserts: false,
+        deletes: true,
+      },
+    ])
   })
 })
 

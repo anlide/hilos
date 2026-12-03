@@ -10,6 +10,16 @@ import {
   mountOverview,
 } from '../../../test/helpers/changeLogTable.js'
 
+const customTrigger = {
+  name: 'chat_bot_message_count',
+  owner: 'custom',
+  timing: 'AFTER',
+  event: 'INSERT',
+  table: 'event_message',
+  writesTo: [{ table: 'bot', statement: 'UPDATE', columns: ['message_count'] }],
+  validFromMigration: 183,
+}
+
 describe('HilosChangeLogTablePage', () => {
   it('draws Overview without any history bindings', async () => {
     const { wrapper } = await mountOverview()
@@ -47,6 +57,11 @@ describe('HilosChangeLogTablePage', () => {
       'Service 3',
     ])
     expect(
+      wrapper
+        .find('[data-id="hilos-change-log-table-custom-writers"]')
+        .exists(),
+    ).toBe(false)
+    expect(
       wrapper.find('[data-id="hilos-change-log-table-header"]').exists(),
     ).toBe(false)
 
@@ -62,8 +77,72 @@ describe('HilosChangeLogTablePage', () => {
     expect(document.querySelector('[data-id="modal"]')).toBeNull()
   })
 
+  it('counts both trigger owners and describes incoming custom writes', async () => {
+    const h = harness({ ...BOT, triggers: [...BOT.triggers, customTrigger] })
+    const { wrapper } = await mountOverview(h)
+    const tile = wrapper.get('[data-id="hilos-change-log-table-link-triggers"]')
+    expect(tile.text()).toMatch(/^Triggers\s*4\s*Service 3 · Custom 1$/)
+    const note = wrapper.get(
+      '[data-id="hilos-change-log-table-custom-writers"]',
+    )
+    expect(note.get('h2').text()).toBe(CHANGE_LOG_TABLE_COPY.customWritersTitle)
+    expect(note.get('h2 i').attributes('aria-hidden')).toBe('true')
+    expect(note.attributes('role')).toBeUndefined()
+    expect(note.attributes('aria-live')).toBeUndefined()
+    const writer = note.get('[data-id="hilos-change-log-table-custom-writer"]')
+    expect(writer.text()).toBe(
+      'chat_bot_message_count on event_message writes message_count',
+    )
+    expect(writer.findAll('code').map((part) => part.text())).toEqual([
+      'chat_bot_message_count',
+      'event_message',
+      'message_count',
+    ])
+    expect(note.get('p:last-child').text()).toBe(
+      `${CHANGE_LOG_TABLE_COPY.customWritersRule} ${CHANGE_LOG_TABLE_COPY.customWritersDelivery}`,
+    )
+    expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
+  })
+
+  it('describes each incoming trigger using only its declared writes', async () => {
+    const h = harness({
+      ...BOT,
+      triggers: [
+        {
+          ...customTrigger,
+          writesTo: [
+            {
+              table: 'bot',
+              statement: 'UPDATE',
+              columns: ['message_count', 'seen_at'],
+            },
+            { table: 'bot', statement: 'INSERT', columns: [] },
+            { table: 'bot', statement: 'DELETE', columns: [] },
+          ],
+        },
+        {
+          ...customTrigger,
+          name: 'project_cleanup',
+          writesTo: [{ table: 'bot', statement: 'DELETE', columns: [] }],
+        },
+      ],
+    })
+    const { wrapper } = await mountOverview(h)
+    expect(
+      wrapper
+        .findAll('[data-id="hilos-change-log-table-custom-writer"]')
+        .map((writer) => writer.text()),
+    ).toEqual([
+      'chat_bot_message_count on event_message writes message_count, seen_at; inserts rows; deletes rows',
+      'project_cleanup on event_message deletes rows',
+    ])
+  })
+
   it('draws an untracked table with two tabs and only the triggers tile', async () => {
-    const h = harness(SESSION)
+    const h = harness({
+      ...SESSION,
+      triggers: [{ ...customTrigger, table: SESSION.name }],
+    })
     const { wrapper } = await mountOverview(
       h,
       router({ tableId: 'hilos_session' }),
@@ -83,6 +162,13 @@ describe('HilosChangeLogTablePage', () => {
         .findAll('[data-id^="hilos-page-tab-"]')
         .map((link) => link.text()),
     ).toEqual(['Overview', 'Triggers'])
+    const tile = wrapper.get('[data-id="hilos-change-log-table-link-triggers"]')
+    expect(tile.text()).toMatch(/^Triggers\s*1\s*Custom 1$/)
+    expect(
+      wrapper
+        .find('[data-id="hilos-change-log-table-custom-writers"]')
+        .exists(),
+    ).toBe(false)
     expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
   })
 

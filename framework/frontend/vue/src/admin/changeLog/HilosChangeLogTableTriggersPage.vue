@@ -93,8 +93,13 @@ onUnmounted(() => viewport.value?.dispose())
         <template #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD}`]="{ row }">
           <code class="text-break">{{ row.name }}</code>
         </template>
-        <template #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD}`]>
-          <span class="badge bg-body-secondary text-body border">{{
+        <template #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD}`]="{ row }">
+          <span
+            v-if="row.owner === 'custom'"
+            class="badge bg-info-subtle text-info-emphasis border border-info-subtle"
+            >{{ copy.custom }}</span
+          >
+          <span v-else class="badge bg-body-secondary text-body border">{{
             copy.service
           }}</span>
         </template>
@@ -106,7 +111,12 @@ onUnmounted(() => viewport.value?.dispose())
         <template
           #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_WRITES_TO_FIELD}`]="{ row }"
         >
-          <span class="small">{{ formatChangeLogTrigger(row).writesTo }}</span>
+          <code v-if="row.owner === 'custom'" class="text-break">{{
+            formatChangeLogTrigger(row).writesTo
+          }}</code>
+          <span v-else class="small">{{
+            formatChangeLogTrigger(row).writesTo
+          }}</span>
         </template>
         <template
           #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_MIGRATION_FIELD}`]="{ row }"

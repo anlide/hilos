@@ -78,7 +78,19 @@ export type HilosChangeLogTableTrigger =
 export type HilosChangeLogTriggerTarget =
   HilosChangeLogTableTrigger['writesTo'][number]
 
-/** Texts of one service trigger's row, without its body. */
+/** Writes to the overview table by a custom trigger on another table. */
+export interface HilosChangeLogIncomingTrigger {
+  readonly name: string
+  readonly source: string
+  readonly columns: readonly string[]
+  readonly inserts: boolean
+  readonly deletes: boolean
+}
+
+/** Counts of the triggers in a table snapshot by owner. */
+type ChangeLogTableTriggerCounts = { service: number; custom: number }
+
+/** Texts of one trigger's row, without its body. */
 export interface HilosChangeLogTriggerText {
   readonly fires: string
   readonly writesTo: string
@@ -97,15 +109,21 @@ export const CHANGE_LOG_TABLE_COPY = {
   noisyNote: 'An update touching only noisy columns is not journaled.',
   triggers: 'Journal service triggers',
   triggersLead:
-    "The generator builds three per table from the entity's journal label. They only write the journal and never change the table's data.",
+    "Service triggers are built by the generator from the entity's journal label, three per table; they only write the journal and never change the table's data. Custom triggers are the project's own logic and are not part of the journal: the journal only knows of them to reread the rows they touch and to show their interface here.",
   trigger: 'Trigger',
   owner: 'Owner',
   service: 'Service',
+  custom: 'Custom',
   fires: 'Fires',
   writesTo: 'Writes to',
   validFrom: 'In effect',
   triggersFootnote:
-    'A trigger is shown by its interface, without its body. Each has its own file with the latest version, laid out by the generator. After the migrations a node recreates every trigger from its file, so a database copy carries none. A trigger in the database without a file stops the node from starting.',
+    'A trigger is shown by its interface, without its body. Each trigger, service or custom, has its own file with the latest version; the generator lays out the service ones. After the migrations a node recreates every trigger from its file, so a database copy carries none. A trigger in the database without a file stops the node from starting.',
+  customWritersTitle: 'A custom project trigger writes into this table',
+  customWritersRule:
+    'So the table must stay under the journal, a column a custom trigger writes cannot be excluded from it, and the code only reads it.',
+  customWritersDelivery:
+    "After each write the application makes to the trigger's table, the framework finds the rows it touched here by that write's receipt and hands them to this table's owner, which rereads them so every screen learns of the change.",
   onlyRecord: 'Only record',
   showAllRecords: 'Show all records',
   historyNote:
@@ -255,18 +273,97 @@ export function changeLogColumnModeCard(
 }
 
 /**
- * Describe a service trigger by its interface.
+ * Describe a service or custom trigger by its interface.
  *
- * @param trigger Service trigger of the table section.
+ * @param trigger Trigger of the table section.
  */
 export function formatChangeLogTrigger(
   trigger: HilosChangeLogTableTrigger,
 ): HilosChangeLogTriggerText {
+  const writesTo =
+    trigger.owner === 'service'
+      ? 'Journal'
+      : trigger.writesTo
+          .flatMap(({ table, statement, columns }) => {
+            switch (statement) {
+              case 'UPDATE':
+                return columns.map((column) => `${table}.${column}`)
+              case 'INSERT':
+                return [`INSERT into ${table}`]
+              case 'DELETE':
+                return [`DELETE from ${table}`]
+            }
+          })
+          .join(', ')
+
+  const timing = trigger.owner === 'service' ? 'AFTER' : trigger.timing
   return {
-    fires: `AFTER ${trigger.event} on ${trigger.table}`,
-    writesTo: 'Journal',
+    fires: `${timing} ${trigger.event} on ${trigger.table}`,
+    writesTo,
     validFrom: `from migration ${String(trigger.validFromMigration).padStart(3, '0')}`,
   }
+}
+
+/**
+ * Count service and custom triggers in the table snapshot.
+ *
+ * @param detail Validated table declaration.
+ */
+export function changeLogTableTriggerCounts(
+  detail: HilosChangeLogTableDetail,
+): ChangeLogTableTriggerCounts {
+  const counts = { service: 0, custom: 0 }
+  for (const { owner } of detail.triggers) counts[owner]++
+  return counts
+}
+
+/**
+ * Summarize the owners with triggers in the table snapshot.
+ *
+ * @param counts Trigger counts by owner.
+ */
+export function formatChangeLogTriggerCounts(
+  counts: ChangeLogTableTriggerCounts,
+): string {
+  const parts: string[] = []
+  if (counts.service > 0) {
+    parts.push(`${CHANGE_LOG_TABLE_COPY.service} ${counts.service}`)
+  }
+  if (counts.custom > 0) {
+    parts.push(`${CHANGE_LOG_TABLE_COPY.custom} ${counts.custom}`)
+  }
+  return parts.length === 0 ? '—' : parts.join(' · ')
+}
+
+/**
+ * List custom triggers on other tables that write to this table in snapshot
+ * order, preserving the declared order of the updated columns.
+ *
+ * @param detail Validated table declaration.
+ */
+export function changeLogIncomingTriggers(
+  detail: HilosChangeLogTableDetail,
+): readonly HilosChangeLogIncomingTrigger[] {
+  const incoming: HilosChangeLogIncomingTrigger[] = []
+  for (const trigger of detail.triggers) {
+    if (trigger.owner !== 'custom' || trigger.table === detail.name) continue
+
+    const targets = trigger.writesTo.filter(
+      ({ table }) => table === detail.name,
+    )
+    if (targets.length === 0) continue
+
+    incoming.push({
+      name: trigger.name,
+      source: trigger.table,
+      columns: targets.flatMap(({ statement, columns }) =>
+        statement === 'UPDATE' ? columns : [],
+      ),
+      inserts: targets.some(({ statement }) => statement === 'INSERT'),
+      deletes: targets.some(({ statement }) => statement === 'DELETE'),
+    })
+  }
+  return incoming
 }
 
 /**

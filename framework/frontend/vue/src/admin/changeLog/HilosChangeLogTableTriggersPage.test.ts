@@ -146,6 +146,54 @@ describe('HilosChangeLogTableTriggersPage', () => {
     expect(table.find('th button').exists()).toBe(false)
   })
 
+  it('draws custom trigger metadata alongside the service rows in the window', async () => {
+    const h = harness()
+    const { wrapper } = await mountTriggers(h)
+    const trigger = {
+      name: 'chat_bot_message_count',
+      owner: 'custom',
+      timing: 'AFTER',
+      event: 'INSERT',
+      table: 'event_message',
+      writesTo: [
+        { table: 'bot', statement: 'UPDATE', columns: ['message_count'] },
+      ],
+      validFromMigration: 183,
+    }
+    h.pushMetadataWindow(PAGE, TABLE, [
+      ...rows,
+      { rowKey: trigger.name, slots: { trigger } },
+    ])
+    await settle()
+    const table = wrapper.get('table')
+    const customRow = table.get(
+      '[data-id="hilos-table-row-chat_bot_message_count"]',
+    )
+    expect(
+      customRow
+        .findAll('td')
+        .slice(0, 5)
+        .map((cell) => cell.text()),
+    ).toEqual([
+      'chat_bot_message_count',
+      'Custom',
+      'AFTER INSERT on event_message',
+      'bot.message_count',
+      'from migration 183',
+    ])
+    expect(customRow.findAll('code').map((code) => code.text())).toEqual([
+      'chat_bot_message_count',
+      'bot.message_count',
+    ])
+    for (const { rowKey } of rows) {
+      const cells = table
+        .get(`[data-id="hilos-table-row-${rowKey}"]`)
+        .findAll('td')
+      expect(cells[1]!.text()).toBe('Service')
+      expect(cells[3]!.text()).toBe('Journal')
+    }
+  })
+
   it('requests only its table preset and draws a trigger from the reply slot rather than the snapshot', async () => {
     const h = harness()
     const { wrapper } = await mountTriggers(h)

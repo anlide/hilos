@@ -7,6 +7,9 @@ import {
   formatChangeLogColumnCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
+  changeLogTableTriggerCounts,
+  formatChangeLogTriggerCounts,
+  changeLogIncomingTriggers,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
 import { HilosPages, hilosTabLinks, hilosReaderDisplay } from '@hilos/core/base'
@@ -22,6 +25,9 @@ const pageTable = useSignal(
   props.context.scopes.pageDataSignal(CHANGE_LOG_TABLE_SECTION),
 )
 const table = computed(() => readHilosChangeLogTable(pageTable.value))
+const incoming = computed(() =>
+  table.value ? changeLogIncomingTriggers(table.value) : [],
+)
 const router = inject(hilosRouterKey)!
 const readerDisplay = useSignal(hilosReaderDisplay)
 function lastChange(at: string | null): string {
@@ -120,11 +126,48 @@ const pagePath = (page: string): string | undefined =>
               </h2>
               <div class="fs-4 lh-1 mb-1">{{ table.triggers.length }}</div>
               <div class="small text-body-secondary">
-                Service {{ table.triggers.length }}
+                {{
+                  formatChangeLogTriggerCounts(
+                    changeLogTableTriggerCounts(table),
+                  )
+                }}
               </div>
             </div>
           </HilosLink>
         </div>
+      </div>
+      <div
+        v-if="incoming.length"
+        class="alert alert-info small py-3 mb-0"
+        data-id="hilos-change-log-table-custom-writers"
+      >
+        <h2 class="small fw-semibold mb-1">
+          <i class="bi bi-lightning-charge me-1" aria-hidden="true"></i
+          >{{ copy.customWritersTitle }}
+        </h2>
+        <p
+          v-for="writer in incoming"
+          :key="writer.name"
+          class="mb-1"
+          data-id="hilos-change-log-table-custom-writer"
+        >
+          <code>{{ writer.name }}</code> on <code>{{ writer.source }}</code>
+          <template v-for="(column, index) in writer.columns" :key="index">
+            {{ index === 0 ? ' writes ' : ', ' }}<code>{{ column }}</code>
+          </template>
+          <template v-if="writer.inserts">
+            {{ (writer.columns.length ? '; ' : ' ') + 'inserts rows' }}
+          </template>
+          <template v-if="writer.deletes">
+            {{
+              (writer.columns.length || writer.inserts ? '; ' : ' ') +
+              'deletes rows'
+            }}
+          </template>
+        </p>
+        <p class="mb-0">
+          {{ copy.customWritersRule }} {{ copy.customWritersDelivery }}
+        </p>
       </div>
     </template>
   </HilosChangeLogTableShell>
