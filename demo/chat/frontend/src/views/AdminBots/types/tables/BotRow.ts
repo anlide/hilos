@@ -21,6 +21,8 @@ export interface BotRow {
   readonly personality: string | null
   /** Whether the bot is active (its agent should run). */
   readonly active: boolean
+  /** Messages authored by the bot, or null until the count is loaded. */
+  readonly messageCount: number | null
   /** Live agent presence (from the inline `botAgentStatuses` slot). */
   readonly status: HilosPresence
 }

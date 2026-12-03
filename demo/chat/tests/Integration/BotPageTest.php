@@ -59,6 +59,7 @@ final class BotPageTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->installProjectTriggers();
         Hilos::initBrowser();
         Hilos::initSignalRouter(new SignalRouter());
         $this->library = new LibraryAgent();

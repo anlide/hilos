@@ -527,6 +527,9 @@ test('chat.bots-lifecycle: dashboard, cold entry and F5 lead into live create, e
       await expectTableTotal(expect, page, base + 1)
       expect((await tableRowKeys(page))[0]).toBe(key)
       await expect(page.getByTestId('hilos-table-apply')).toHaveCount(0)
+      await expect(
+        row().getByRole('cell', { name: '0', exact: true }),
+      ).toBeVisible()
     })
     await test.step('Edit and expand the live description', async () => {
       // Edit the description: the value lands in place, the row keeps its slot.

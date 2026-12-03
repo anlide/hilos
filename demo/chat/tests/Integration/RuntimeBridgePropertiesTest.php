@@ -16,6 +16,7 @@ final class RuntimeBridgePropertiesTest extends IntegrationTestCase
 {
     public function testBotAndAgentStatusExposeBridgeDirections(): void
     {
+        $this->installProjectTriggers();
         $bot = Hilos::$db->bots->actions->create('Bridge Bot ' . RandomHelper::hex(4), active: true);
         $this->assertIsInt($bot->id);
 

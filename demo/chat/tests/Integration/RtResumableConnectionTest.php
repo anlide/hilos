@@ -308,6 +308,7 @@ final class RtResumableConnectionTest extends IntegrationTestCase
 
     public function testNullEmptyOmittedAndAcceptedProjectReactions(): void
     {
+        $this->installProjectTriggers();
         $arena = new RtRowArena();
         $row = Connection::create('resumable-ak', null, 'token', 31)->toArray();
         $input = RtRowValues::fromNative($row, $arena);

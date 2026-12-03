@@ -146,7 +146,7 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         $this->assertGreaterThanOrEqual(1, $tables['hilos_setting']->changesLast24h);
         $this->assertNotNull($tables['hilos_setting']->lastChangeAt);
         $this->assertSame(1, $tables['hilos_setting']->modeCounts[JournalColumnMode::RECORD_KEY->value]);
-        foreach (['bot' => 12, 'hilos_moderation_rule' => 2] as $table => $valueColumns) {
+        foreach (['bot' => 13, 'hilos_moderation_rule' => 2] as $table => $valueColumns) {
             $this->assertSame($table === 'bot' ? 'project' : 'framework', $tables[$table]->owner->value);
             $this->assertTrue($tables[$table]->journaled);
             $this->assertSame(1, $tables[$table]->modeCounts[JournalColumnMode::RECORD_KEY->value]);
@@ -272,14 +272,14 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
             $this->assertGreaterThan(0, $trigger->validFromMigration);
         }
 
-        foreach (['bot', 'hilos_moderation_rule'] as $table) {
+        foreach ([
+            'bot' => ['INSERT' => 174, 'UPDATE' => 183, 'DELETE' => 183],
+            'hilos_moderation_rule' => ['INSERT' => 174, 'UPDATE' => 182, 'DELETE' => 174],
+        ] as $table => $versions) {
             $project = Hilos::$db->changeLogTables->sectionTable($table);
             $this->assertNotNull($project);
             $this->assertCount(3, $project->triggers);
-            $this->assertSame(
-                ['INSERT' => 174, 'UPDATE' => 182, 'DELETE' => 174],
-                array_column($project->triggers, 'validFromMigration', 'event'),
-            );
+            $this->assertSame($versions, array_column($project->triggers, 'validFromMigration', 'event'));
             $this->assertSame(JournalColumnMode::RECORD_KEY, $project->columns[0]->mode);
             foreach (array_slice($project->columns, 1) as $column) {
                 $this->assertSame(JournalColumnMode::VALUE, $column->mode);

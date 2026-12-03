@@ -38,6 +38,7 @@ final class BotAgentRefreshTest extends IntegrationTestCase
 {
     public function testChangedModelFailsThenRecoversOnLaterRequest(): void
     {
+        $this->installProjectTriggers();
         $setting = EntitySetting::get([EntitySetting::key => ChatSettingsConstants::DEFAULT_BOT_MODEL])->first();
         $this->assertNotNull($setting);
         $original = $setting->value;
@@ -93,6 +94,7 @@ final class BotAgentRefreshTest extends IntegrationTestCase
 
     public function testAnswerNowCommandSignalsAnActiveBotAndRefusesAStoppedOrUnknownOne(): void
     {
+        $this->installProjectTriggers();
         $bot = Hilos::$db->bots->actions->create('Answering Bot');
         $this->assertNotNull($bot->id);
         $botId = $bot->id;
@@ -123,6 +125,7 @@ final class BotAgentRefreshTest extends IntegrationTestCase
 
     public function testAnswerNowTakesAQuietBotToTheModelOnTheNextTickAndOnlyOnce(): void
     {
+        $this->installProjectTriggers();
         $bot = Hilos::$db->bots->actions->create('Quiet Bot');
         $this->assertNotNull($bot->id);
         $bot->getObject()->reactionDelayMin = 3600;

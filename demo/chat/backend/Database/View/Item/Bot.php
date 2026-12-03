@@ -32,6 +32,7 @@ use Hilos\HilosException;
  * @property-read bool $topicMatchRequired
  * @property-read int $cooldownAfterMessage
  * @property-read int $priority
+ * @property-read int $messageCount
  * @property-read ?RuntimeBotAgentStatus $agentStatus Runtime lifecycle row for this bot
  * @property-read BotActions $actions Item-level write operations
  */
@@ -64,6 +65,7 @@ final class Bot extends DbItem
             ObjectBot::topicMatchRequired => $this->_object->topicMatchRequired,
             ObjectBot::cooldownAfterMessage => $this->_object->cooldownAfterMessage,
             ObjectBot::priority => $this->_object->priority,
+            ObjectBot::messageCount => $this->_object->messageCount,
             self::agentStatus => Hilos::$rt->botAgentStatuses[$this->_object->id],
             default => parent::__get($name),
         };

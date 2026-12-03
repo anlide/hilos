@@ -257,11 +257,19 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             copy($file, $this->path . '/' . basename($file));
         }
         JournalTriggerInstaller::apply();
-        $this->assertCount(18, self::catalog());
+        $this->assertCount(18, $this->plan);
         $before = self::ddlCounts();
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
-        $this->assertCanonical();
+        $update = 'UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`author_bot_id`;';
+        $scopedUpdate = self::expectedScopedUpdate($update, 'chat_bot_message_count', 'bot', 'message_count');
+        $this->assertCanonical([
+            'chat_bot_message_count' => [
+                'table' => 'event_message',
+                'timing' => 'AFTER',
+                'body' => "BEGIN\n    {$scopedUpdate}\nEND",
+            ],
+        ]);
     }
 
     /** Installs both custom timings beside the service triggers and preserves the file body byte for byte. */
@@ -2404,7 +2412,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             SQL;
     }
 
-    /** @param array<string, array{timing: string, body: string}> $customTriggers Expected custom triggers by name */
+    /** @param array<string, array{table?: string, timing: string, body: string}> $customTriggers Expected custom triggers by name */
     private function assertCanonical(array $customTriggers = []): void
     {
         $rows = array_column(self::catalog(), null, 'TRIGGER_NAME');
@@ -2414,7 +2422,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         }
         foreach ($customTriggers as $name => $trigger) {
             $this->assertArrayHasKey($name, $rows);
-            $this->assertSame('hilos_setting', $rows[$name]['EVENT_OBJECT_TABLE']);
+            $this->assertSame($trigger['table'] ?? 'hilos_setting', $rows[$name]['EVENT_OBJECT_TABLE']);
             $this->assertSame('INSERT', $rows[$name]['EVENT_MANIPULATION']);
             $this->assertSame($trigger['timing'], $rows[$name]['ACTION_TIMING']);
             $this->assertSame($trigger['body'], $rows[$name]['ACTION_STATEMENT']);

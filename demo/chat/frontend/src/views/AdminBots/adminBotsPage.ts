@@ -58,6 +58,7 @@ export function resolveBotRow(row: TableRow): BotRow {
     topics: bot?.topics || null,
     personality: bot?.personality || null,
     active: bot?.active ?? false,
+    messageCount: bot?.messageCount ?? null,
     status: status?.[STATUS_FIELD] === STATUS_JOINED ? 'online' : 'offline',
   }
 }
@@ -89,6 +90,7 @@ const BOTS_COLUMNS: HilosTableColumnOf<BotRow>[] = [
   { key: 'description', label: 'Description', heightContent: 'text' },
   { key: 'status', label: 'Status', sortable: true, card: 'badge' },
   { key: 'active', label: 'Active', sortable: true },
+  { key: 'messageCount', label: 'Messages' },
   {
     key: HILOS_TABLE_ACTIONS_KEY,
     label: '',

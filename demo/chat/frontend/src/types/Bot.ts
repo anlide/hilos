@@ -5,6 +5,7 @@ import {
   entityCollection,
   readBoolean,
   readNumber,
+  readNumberOrNull,
   readString,
   readStringOrNull,
   type Entity,
@@ -24,6 +25,7 @@ export interface Bot extends Entity {
   readonly topics: string | null
   readonly personality: string | null
   readonly active: boolean
+  readonly messageCount: number | null
 }
 
 /**
@@ -40,6 +42,7 @@ export function botFromFields(fields: Readonly<Record<string, unknown>>): Bot {
     topics: readStringOrNull(fields, 'topics'),
     personality: readStringOrNull(fields, 'personality'),
     active: readBoolean(fields, 'active'),
+    messageCount: readNumberOrNull(fields, 'messageCount'),
   }
 }
 

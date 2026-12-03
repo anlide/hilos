@@ -1,4 +1,4 @@
--- valid from migration #182
+-- valid from migration #183
 CREATE TRIGGER `hilos_cl_bot_after_update` AFTER UPDATE ON `bot`
 FOR EACH ROW BEGIN
     DECLARE v_created_at BIGINT;
@@ -88,6 +88,11 @@ FOR EACH ROW BEGIN
         INSERT INTO {{change_log_database}}.`hilos_change_log_change`
             (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
             VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`priority` AS CHAR), NULL);
+        INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'message_count');
+        SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'message_count');
+        INSERT INTO {{change_log_database}}.`hilos_change_log_change`
+            (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
+            VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`message_count` AS CHAR), NULL);
         INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_table` (`name`) VALUES ('bot');
         SET v_table_id = (SELECT dt_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_table` AS dt_lookup WHERE dt_lookup.`name` = 'bot');
         SET v_record_key = JSON_ARRAY(NEW.`id`);
@@ -95,7 +100,7 @@ FOR EACH ROW BEGIN
             (`created_at`, `receipt_id`, `table_id`, `record_key`, `record_key_hash`, `mutation_type`)
             VALUES (v_created_at, @hilos_receipt, v_table_id, v_record_key, UNHEX(SHA2(v_record_key, 256)), 'create');
         SET v_log_id = LAST_INSERT_ID();
-    ELSEIF NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (BINARY OLD.`description` <=> BINARY NEW.`description`) OR NOT (BINARY OLD.`style` <=> BINARY NEW.`style`) OR NOT (BINARY OLD.`topics` <=> BINARY NEW.`topics`) OR NOT (BINARY OLD.`personality` <=> BINARY NEW.`personality`) OR NOT (OLD.`active` <=> NEW.`active`) OR NOT (OLD.`reaction_delay_min` <=> NEW.`reaction_delay_min`) OR NOT (OLD.`reaction_delay_max` <=> NEW.`reaction_delay_max`) OR NOT (OLD.`reaction_chance` <=> NEW.`reaction_chance`) OR NOT (OLD.`topic_match_required` <=> NEW.`topic_match_required`) OR NOT (OLD.`cooldown_after_message` <=> NEW.`cooldown_after_message`) OR NOT (OLD.`priority` <=> NEW.`priority`) THEN
+    ELSEIF NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (BINARY OLD.`description` <=> BINARY NEW.`description`) OR NOT (BINARY OLD.`style` <=> BINARY NEW.`style`) OR NOT (BINARY OLD.`topics` <=> BINARY NEW.`topics`) OR NOT (BINARY OLD.`personality` <=> BINARY NEW.`personality`) OR NOT (OLD.`active` <=> NEW.`active`) OR NOT (OLD.`reaction_delay_min` <=> NEW.`reaction_delay_min`) OR NOT (OLD.`reaction_delay_max` <=> NEW.`reaction_delay_max`) OR NOT (OLD.`reaction_chance` <=> NEW.`reaction_chance`) OR NOT (OLD.`topic_match_required` <=> NEW.`topic_match_required`) OR NOT (OLD.`cooldown_after_message` <=> NEW.`cooldown_after_message`) OR NOT (OLD.`priority` <=> NEW.`priority`) OR NOT (OLD.`message_count` <=> NEW.`message_count`) THEN
         IF BINARY JSON_VALUE(@hilos_cl_custom_update, '$.schema') = BINARY DATABASE() AND BINARY JSON_VALUE(@hilos_cl_custom_update, '$.table') = BINARY 'bot' THEN
             SET v_custom_update = @hilos_cl_custom_update;
         END IF;
@@ -207,6 +212,13 @@ FOR EACH ROW BEGIN
             INSERT INTO {{change_log_database}}.`hilos_change_log_change`
                 (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)
                 VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 1, CAST(OLD.`priority` AS CHAR), CAST(NEW.`priority` AS CHAR), COALESCE(IF(FIND_IN_SET(BINARY 'priority', BINARY JSON_VALUE(v_custom_before, '$.columns')), JSON_VALUE(v_custom_before, '$.name'), NULL), IF(FIND_IN_SET(BINARY 'priority', BINARY JSON_VALUE(v_custom_update, '$.columns')), JSON_VALUE(v_custom_update, '$.name'), NULL)));
+        END IF;
+        IF NOT (OLD.`message_count` <=> NEW.`message_count`) THEN
+            INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'message_count');
+            SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'message_count');
+            INSERT INTO {{change_log_database}}.`hilos_change_log_change`
+                (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)
+                VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 1, CAST(OLD.`message_count` AS CHAR), CAST(NEW.`message_count` AS CHAR), COALESCE(IF(FIND_IN_SET(BINARY 'message_count', BINARY JSON_VALUE(v_custom_before, '$.columns')), JSON_VALUE(v_custom_before, '$.name'), NULL), IF(FIND_IN_SET(BINARY 'message_count', BINARY JSON_VALUE(v_custom_update, '$.columns')), JSON_VALUE(v_custom_update, '$.name'), NULL)));
         END IF;
     END IF;
 END;

@@ -29,6 +29,7 @@ use Hilos\Database\Object\Item\Object_;
  * @property bool $topicMatchRequired
  * @property int $cooldownAfterMessage
  * @property int $priority
+ * @property-read int $messageCount
  */
 final class Bot extends Object_
 {
@@ -48,6 +49,7 @@ final class Bot extends Object_
     public const string topicMatchRequired = 'topicMatchRequired';
     public const string cooldownAfterMessage = 'cooldownAfterMessage';
     public const string priority = 'priority';
+    public const string messageCount = 'messageCount';
 
     /**
      * Returns the value of a bot object property by name.
@@ -72,6 +74,7 @@ final class Bot extends Object_
             self::topicMatchRequired => $this->entity->topic_match_required,
             self::cooldownAfterMessage => $this->entity->cooldown_after_message,
             self::priority => $this->entity->priority,
+            self::messageCount => $this->entity->message_count,
             default => parent::__get($property),
         };
     }
@@ -123,6 +126,7 @@ final class Bot extends Object_
             self::topicMatchRequired => $this->entity->topic_match_required,
             self::cooldownAfterMessage => $this->entity->cooldown_after_message,
             self::priority => $this->entity->priority,
+            self::messageCount => $this->entity->message_count,
         ];
     }
 }

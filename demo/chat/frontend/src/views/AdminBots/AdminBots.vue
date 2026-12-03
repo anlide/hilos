@@ -410,6 +410,9 @@ async function submitDelete(): Promise<void> {
             >off</span
           >
         </template>
+        <template #cell-messageCount="{ row }">
+          {{ row.messageCount ?? '—' }}
+        </template>
         <template #cell-actions="{ row }">
           <button
             type="button"

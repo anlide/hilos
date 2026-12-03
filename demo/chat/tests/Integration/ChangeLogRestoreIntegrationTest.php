@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Demo\Chat\Constants\ChatEventType;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Tests\Fixtures\FixtureCleanup;
@@ -27,7 +28,6 @@ use Hilos\Constants\AppEnv;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
-use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerFile;
@@ -299,13 +299,26 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** Rewinds, archives and restores only the disposable pair mounted by the case. */
     private function restoreHistoricalArchive(): void
     {
-        $this->assertSame(182, Migration::getCurrentIndex());
-        $this->assertSame(73, Migration::migrateDown(109));
+        $this->assertSame(183, Migration::getCurrentIndex());
+        $this->assertSame(74, Migration::migrateDown(109));
         Schema::reset();
+        // The current bot INSERT trigger writes epoch milliseconds to the pre-152 DATETIME journal.
+        TriggerFixtureState::replaceCatalog([], ['hilos_cl_bot_after_insert']);
         Database::sql('INSERT INTO `moderator_prompt_piece` (`section`, `prompt_piece`) VALUES (?, ?)',
             ['message_rule', 'Historical non-personal moderation rule']);
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Historical archive person']);
         $userId = Database::lastInsertId();
+        $botIds = [];
+        foreach (['First author', 'Second author', 'Silent bot'] as $name) {
+            Database::sql('INSERT INTO `bot` (`name`) VALUES (?)', [$name]);
+            $botIds[] = Database::lastInsertId();
+        }
+        foreach ([$botIds[0], $botIds[1], $botIds[0], null] as $author) {
+            Database::sql('INSERT INTO `event` (`type`, `timestamp`) VALUES (?, ?)',
+                [ChatEventType::MESSAGE_SENT->value, '2026-10-10 00:00:00']);
+            Database::sql('INSERT INTO `event_message` (`event_id`, `author_user_id`, `author_bot_id`, `message`) VALUES (?, ?, ?, ?)',
+                [Database::lastInsertId(), $author === null ? $userId : null, $author, 'Archived message']);
+        }
         $this->seedEveryJournalField(legacy: true);
         $historicalTables = array_values(array_diff(self::JOURNAL_TABLES, ['hilos_change_log_batch', 'hilos_change_log_batch_return_chunk']));
         $this->assertSame($historicalTables, $this->tableNames(ChangeLogDatabase::configuredName()));
@@ -331,14 +344,16 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 file_get_contents($this->storeRoot . '/unpacked/db-1.sql'));
         }
 
-        $this->assertSame(73, Migration::migrateUp());
+        $this->assertSame(74, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
         $decision = RestoreEnvGuard::decide(AppEnv::fromString($archive->env), AppEnv::TEST, false)->decision;
         $this->assertSame(RestoreEnvDecision::REQUIRE_ANONYMIZATION, $decision);
         new BackupRestorer()->restore(self::ARCHIVE_ID, BackupScope::FULL, $decision);
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
 
-        $this->assertSame(182, Migration::getCurrentIndex());
+        $this->assertSame(183, Migration::getCurrentIndex());
+        $botCounts = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` IN (?, ?, ?) ORDER BY `id`', $botIds)->rows();
+        $this->assertSame([2, 1, 0], array_map('intval', array_column($botCounts, 'message_count')));
         $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->assertArrayNotHasKey('moderator_prompt_piece', $schema);
         $this->assertArrayHasKey('hilos_account_operation', $schema);
@@ -1039,21 +1054,16 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $live = self::triggerCatalog();
         $names = array_map(static fn (JournalTriggerFile $file): string => $file->name, $files);
         $this->assertCount(18, $names);
-        $customFiles = [];
+        $customNames = ['chat_bot_message_count'];
         if ($customTriggerName !== null) {
-            $customFiles = CustomTriggerFiles::readAll($migrationIndex);
-            $this->assertSame([$customTriggerName], array_column($customFiles, 'name'));
-            $names[] = $customTriggerName;
+            $customNames[] = $customTriggerName;
         }
+        $customFiles = JournalTriggerInstaller::verify();
+        $this->assertSame($customNames, array_column($customFiles, 'name'));
+        array_push($names, ...$customNames);
 
         sort($names);
         $this->assertSame($names, array_keys($live));
-        foreach ($files as $file) {
-            $this->assertTrue($file->matches($live[$file->name], ChangeLogDatabase::configuredName()), $file->name);
-        }
-        foreach ($customFiles as $file) {
-            $this->assertTrue($file->matches($live[$file->name]), $file->name);
-        }
     }
 
     /** @return array<string, array<string, mixed>> Primary schema trigger definitions keyed by name */

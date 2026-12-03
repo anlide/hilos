@@ -15,12 +15,23 @@ use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 /**
  * Unit tests for the bots table viewport serialization.
  */
 final class BotsTableTest extends TestCase
 {
+    public function testSortableFieldsMatchTheBotsTableColumns(): void
+    {
+        $table = new BotsTable();
+        $this->assertSame([
+            BotTableRow::name => BotTableRow::name,
+            BotTableRow::status => BotTableRow::status,
+            BotTableRow::active => BotTableRow::active,
+        ], (new ReflectionMethod($table, 'sortableFields'))->invoke($table));
+    }
+
     public function testBrowserRowSplitsIntoBotAndStatusSlots(): void
     {
         $table = new BotsTable();
@@ -38,6 +49,7 @@ final class BotsTableTest extends TestCase
             topicMatchRequired: false,
             cooldownAfterMessage: 10,
             priority: 2,
+            messageCount: 7,
             status: StateBotAgentStatus::STATUS_JOINED,
         );
 
@@ -59,6 +71,7 @@ final class BotsTableTest extends TestCase
                         BotTableRow::topicMatchRequired => false,
                         BotTableRow::cooldownAfterMessage => 10,
                         BotTableRow::priority => 2,
+                        BotTableRow::messageCount => 7,
                     ],
                     ChatRtContext::botAgentStatuses => [
                         StateBotAgentStatus::status => StateBotAgentStatus::STATUS_JOINED,
@@ -67,6 +80,14 @@ final class BotsTableTest extends TestCase
             ],
             $table->browserRow($row),
         );
+
+        $fields = $row->toArray();
+        unset($fields[BotTableRow::messageCount]);
+        $this->assertSame($fields, BotTableRow::fromArray($fields)->toArray());
+        $fields[BotTableRow::messageCount] = null;
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage(BotTableRow::messageCount);
+        BotTableRow::fromArray($fields);
     }
 
     public function testBrowserRowRefusesAKeylessRowInsteadOfSendingAnEmptyKey(): void

@@ -173,11 +173,12 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                 self::column('topic_match_required', 'tinyint', 'value', 'inline'),
                 self::column('cooldown_after_message', 'int', 'value', 'inline'),
                 self::column('priority', 'int', 'value', 'inline'),
+                self::column('message_count', 'int', 'value', 'inline'),
             ],
             'triggers' => [
                 ['name' => 'hilos_cl_bot_after_insert', 'event' => 'INSERT', 'table' => 'bot', 'validFromMigration' => 174],
-                ['name' => 'hilos_cl_bot_after_update', 'event' => 'UPDATE', 'table' => 'bot', 'validFromMigration' => 182],
-                ['name' => 'hilos_cl_bot_after_delete', 'event' => 'DELETE', 'table' => 'bot', 'validFromMigration' => 174],
+                ['name' => 'hilos_cl_bot_after_update', 'event' => 'UPDATE', 'table' => 'bot', 'validFromMigration' => 183],
+                ['name' => 'hilos_cl_bot_after_delete', 'event' => 'DELETE', 'table' => 'bot', 'validFromMigration' => 183],
             ],
         ], $section);
     }

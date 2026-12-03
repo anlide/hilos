@@ -33,6 +33,7 @@ final class Bot extends Entity
     public const string topic_match_required = 'topic_match_required';
     public const string cooldown_after_message = 'cooldown_after_message';
     public const string priority = 'priority';
+    public const string message_count = 'message_count';
 
     // Table meta information
     public const string _table = 'bot';
@@ -52,6 +53,7 @@ final class Bot extends Entity
         self::topic_match_required,
         self::cooldown_after_message,
         self::priority,
+        self::message_count,
     ];
 
     // Column types
@@ -69,6 +71,7 @@ final class Bot extends Entity
         self::topic_match_required => PhpType::BOOLEAN->value,
         self::cooldown_after_message => PhpType::INTEGER->value,
         self::priority => PhpType::INTEGER->value,
+        self::message_count => PhpType::INTEGER->value,
     ];
 
     // Indexes
@@ -97,6 +100,7 @@ final class Bot extends Entity
         self::topic_match_required,
         self::cooldown_after_message,
         self::priority,
+        self::message_count,
     ];
 
     // Properties
@@ -113,4 +117,5 @@ final class Bot extends Entity
     public bool $topic_match_required = true;
     public int $cooldown_after_message = 60;
     public int $priority = 0;
+    public int $message_count;
 }

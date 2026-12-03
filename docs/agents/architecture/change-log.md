@@ -336,10 +336,10 @@ the initiating agent's id when work is handed over, while the agent becomes the
 writer reported by delivered journaled business-row facts. BotAgent opens its
 scope only for a ready, nonempty message sent to ChatAgent. The message stream
 stays outside the journal. When the recipient closes the handover, delete the
-receipt only if it is empty and all holds have been released. If a custom
-trigger on the message changes a journaled bot row, the journal entry for that
-change carries the same receipt as the original message and the receipt
-survives the handover (not in the code yet — HIL-2422).
+receipt only if it is empty and all holds have been released. When ChatAgent
+inserts the bot's message, the counter trigger increments `bot.message_count`.
+The journal records the increment under the original `bot_message` receipt,
+which survives the handover.
 
 ### One Scheduled Attempt Across Parts
 
@@ -1327,7 +1327,7 @@ in step with the owners of the rows they touch through five safeguards listed in
 [One Writer Per Column](#one-writer-per-column),
 [A Substituted Row Is Read Back](#a-substituted-row-is-read-back) and
 [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
-Chat uses one to count a bot's messages (not in the code yet — HIL-2422).
+Chat installs `chat_bot_message_count` to count each bot's messages.
 The ecommerce-shop demo uses one to keep a product's stock across its
 warehouses (not in the code yet — HIL-2423).
 
@@ -1501,8 +1501,8 @@ remain session errors. The comparison attributes only direct row operations
 expressed by this trigger body; journal-trigger records and other effects
 created by the database are outside its sets.
 
-These examples are illustrative and are not files to install in a project. In a
-`BEFORE INSERT`, assigning `NEW` declares a write to the `ON` table:
+In this illustrative `BEFORE INSERT`, assigning `NEW` declares a write to the
+`ON` table:
 
 ```sql
 -- writes purchase_line: line_total
@@ -1512,14 +1512,14 @@ FOR EACH ROW BEGIN
 END;
 ```
 
-An `UPDATE` in a chat counter trigger declares the column it assigns, not the
-table and columns of the triggering `INSERT` event:
+Chat's counter trigger declares the column its `UPDATE` assigns:
 
 ```sql
+-- valid from migration #182
 -- writes bot: message_count
 CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `event_message`
 FOR EACH ROW BEGIN
-    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`bot_id`;
+    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`author_bot_id`;
 END;
 ```
 
@@ -1560,7 +1560,7 @@ END;
   files independently of the names in the active custom files.
 - The custom trigger's write fires the target table's service trigger inside
   the same statement, so the journal row carries the receipt of the write that
-  fired the custom trigger (not in the code yet — HIL-2422).
+  fired the custom trigger.
 
 ### One Writer Per Column
 
@@ -1627,8 +1627,11 @@ and announcement timing.
 ### The Demo Triggers
 
 - Exercise the mechanism with the [chat and ecommerce-shop triggers](#custom-project-triggers).
-- In chat, backfill the column a custom trigger maintains in the migration that
-  adds it, then let the trigger maintain it (not in the code yet — HIL-2422).
+- Chat migration 183 initializes `bot.message_count` from stored
+  `event_message` rows grouped by `author_bot_id`, with zero for bots that
+  have no messages. This runs before the new trigger files are installed.
+  The Bots page shows that initial count. The first new message a bot sends
+  adds one and journals the increment under its `bot_message` receipt.
 - In ecommerce-shop, backfill the column a custom trigger maintains in the
   migration that adds it, then let the trigger maintain it (not in the code yet — HIL-2423).
 

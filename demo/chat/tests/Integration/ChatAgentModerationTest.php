@@ -1894,6 +1894,7 @@ final class ChatAgentModerationTest extends IntegrationTestCase
 
     public function testBotMessageSignalStillPublishes(): void
     {
+        $this->installProjectTriggers();
         $bot = Hilos::$db->bots->actions->create('Signal Bot', active: true);
         $this->deliverChatSignal($this->agent, ChatSignalConstants::BOT_MESSAGE, new BotMessageSignalData((int)$bot->id, 'bot says hi'));
         $this->assertMessages(['bot says hi']);

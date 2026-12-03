@@ -81,8 +81,11 @@
         ],
         "test:change-log:generate": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php backend/Bootstrap/cli.php db:change-log:generate",
         "test:db-wait": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php backend/Bootstrap/cli.php db:wait",
-        "test:e2e-seed-users": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php backend/Bootstrap/cli.php test:user:seed 25",
-        "test:db-prepare": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test sh -c \"php backend/Bootstrap/cli.php db:wait && php backend/Bootstrap/cli.php test:stand:reset && php backend/Bootstrap/cli.php test:user:seed 25\"",
+        "test:e2e-seed-users": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test sh -c 'php backend/Bootstrap/cli.php test:chat:install-triggers && php backend/Bootstrap/cli.php test:user:seed 25 \"$@\"' sh",
+        "test:db-prepare": [
+            "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test sh -c \"php backend/Bootstrap/cli.php db:wait && php backend/Bootstrap/cli.php test:stand:reset\"",
+            "@test:e2e-seed-users"
+        ],
         "test:unit": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php vendor/bin/phpunit -c tests/phpunit.xml --testsuite unit",
         "test:integration": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php vendor/bin/phpunit -c tests/phpunit.xml --testsuite integration",
         "test:phpunit": "docker compose -f docker/docker-compose.test.yml --profile cli run --build --rm chat-cli-test php -d memory_limit=192M vendor/bin/phpunit -c tests/phpunit.xml",

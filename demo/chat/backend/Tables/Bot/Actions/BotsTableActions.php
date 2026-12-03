@@ -40,6 +40,6 @@ final class BotsTableActions extends TableActions
             active: $dto->active,
         );
 
-        return $this->mutation(TableMutationType::Create, $dbBot->id, $this->definition->rowFromBot($dbBot));
+        return $this->mutation(TableMutationType::Create, $dbBot->id, $this->definition->rowFromBot($dbBot, $dbBot->messageCount));
     }
 }

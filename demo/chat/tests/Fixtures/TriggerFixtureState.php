@@ -64,6 +64,20 @@ final class TriggerFixtureState
         self::cleanUp(...$steps);
     }
 
+    /** @return array<string, int> Journal high water marks in child-before-parent cleanup order */
+    public static function journalBaseline(): array
+    {
+        $baseline = [];
+        foreach ([
+            'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
+            'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
+        ] as $table) {
+            $baseline[$table] = (int)Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM `{$table}`",
+                index: ChangeLogDatabase::CONNECTION_INDEX)->field('id');
+        }
+        return $baseline;
+    }
+
     /** @param array<string, int> Journal high water marks in child-before-parent order */
     public static function removeJournalRows(array $baseline): void
     {

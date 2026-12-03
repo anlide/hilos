@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tables\Bot;
 
+use Demo\Chat\Browser\ChatBrowserContext;
 use Demo\Chat\Browser\ChatBrowserSource;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Object\Item\Bot as ObjectBot;
@@ -24,17 +25,20 @@ use Hilos\Core\Table\Exception\TableSearchFieldUnknownException;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\Definition\TableDefinition;
 use Hilos\Core\Table\Definition\ViewportTable;
+use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableRowMutationDTO;
 use Hilos\Core\Table\DTO\TableSnapshotDTO;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
-use Hilos\Core\Table\TableConstants;
+use Hilos\Core\Table\TableSortWhitelist;
+use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
+use Hilos\HilosException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
-use Hilos\Core\Exception\ValidationException;
+use Throwable;
 
 /**
  * Table definition for bot administration rows and actions.
@@ -66,6 +70,7 @@ final class BotsTable extends TableDefinition implements ViewportTable
                     ObjectBot::topicMatchRequired => BotTableRow::topicMatchRequired,
                     ObjectBot::cooldownAfterMessage => BotTableRow::cooldownAfterMessage,
                     ObjectBot::priority => BotTableRow::priority,
+                    ObjectBot::messageCount => BotTableRow::messageCount,
                 ],
             ],
             [
@@ -105,6 +110,7 @@ final class BotsTable extends TableDefinition implements ViewportTable
      *
      * @param SourceChange $change Bot source change to project into the bots table
      * @return ?TableRowMutationDTO Bot row mutation, or null when the change does not affect this table
+     * @throws HilosException When the persisted bot row cannot be read
      * @throws DatabaseException When database access fails
      * @throws InvalidArgumentException When an argument is invalid
      * @throws LogicException When an internal invariant is violated
@@ -128,11 +134,12 @@ final class BotsTable extends TableDefinition implements ViewportTable
      *
      * @param AbstractTableRow $row Bot row from this table's window or mutation
      * @return array{rowKey: int|string, sources: array<string, mixed>} Internal browser-row envelope
+     * @throws HilosException When a full bot row could not confirm its persisted count
      * @throws TableRowKeyMissingException When the row is a placeholder and carries no key
      */
     public function browserRow(AbstractTableRow $row): array
     {
-        $fields = $row->toArray();
+        $fields = $row instanceof BotTableRow ? $row->browserFields() : $row->toArray();
         $status = $fields[BotTableRow::status] ?? null;
         unset($fields[BotTableRow::status]);
 
@@ -172,6 +179,7 @@ final class BotsTable extends TableDefinition implements ViewportTable
             BotTableRow::topicMatchRequired => WireField::column(ChatDbContext::bots, ObjectBot::topicMatchRequired),
             BotTableRow::cooldownAfterMessage => WireField::column(ChatDbContext::bots, ObjectBot::cooldownAfterMessage),
             BotTableRow::priority => WireField::column(ChatDbContext::bots, ObjectBot::priority),
+            BotTableRow::messageCount => WireField::column(ChatDbContext::bots, ObjectBot::messageCount),
             BotTableRow::status => WireField::notPersonal(),
         ];
     }
@@ -180,7 +188,8 @@ final class BotsTable extends TableDefinition implements ViewportTable
      * Builds a row mutation for a persisted bot create, update, or delete.
      *
      * @param SourceChange $change DB bot source change
-     * @return ?TableRowMutationDTO Bot row mutation, or null for an invalid source id
+     * @return ?TableRowMutationDTO Mutation when the bot can be projected
+     * @throws HilosException When the persisted bot row cannot be read
      */
     private function mutationForDbBot(SourceChange $change): ?TableRowMutationDTO
     {
@@ -193,16 +202,26 @@ final class BotsTable extends TableDefinition implements ViewportTable
             return $this->mutation(TableMutationType::Delete, $botId);
         }
 
+        $count = null;
+        if ($change->mutationType === TableMutationType::Create) {
+            $count = $change->row[ChatBrowserContext::BOT_CREATE_MESSAGE_COUNT] ?? null;
+            if ($count === null) {
+                return null;
+            }
+        }
+
         $dbBot = Hilos::$db->bots[$botId] ?? null;
         if ($dbBot === null) {
             return null;
         }
+        $row = $this->rowFromBot($dbBot);
+        if ($count instanceof Throwable) {
+            $row->refuseBrowserBody($count);
+        } else {
+            $row->messageCount = $count;
+        }
 
-        return $this->mutation(
-            $change->mutationType,
-            $botId,
-            $this->rowFromBot($dbBot),
-        );
+        return $this->mutation($change->mutationType, $botId, $row);
     }
 
     /**
@@ -210,6 +229,7 @@ final class BotsTable extends TableDefinition implements ViewportTable
      *
      * @param SourceChange $change Runtime bot status source change
      * @return ?TableRowMutationDTO Bot row update, or null when no bot can be resolved
+     * @throws HilosException When the persisted bot row cannot be read
      */
     private function mutationForBotAgentStatus(SourceChange $change): ?TableRowMutationDTO
     {
@@ -242,30 +262,38 @@ final class BotsTable extends TableDefinition implements ViewportTable
      * @throws DatabaseException When bot query execution fails
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
-     * @throws InvalidArgumentException When an argument is invalid
-     * @throws LogicException When an internal invariant is violated
-     * @throws ValidationException When a collection-specific window filter is malformed
+     * @throws InvalidArgumentException When the primary-key order is invalid
+     * @throws ObjectCollectionNullException When the backing bot collection is unavailable
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
-        $result = Hilos::$db->bots->queryPageItems(new TableQueryDTO());
+        $rows = [];
+        foreach (Hilos::$db->bots->storedProfiles() as $bot) {
+            $rows[] = $this->rowFromBot($bot, $bot->messageCount)->toArray();
+        }
 
-        return $this->filterInMemory(
-            rows: array_map(
-                fn(DbBot $bot): array => $this->rowFromBot($bot)->toArray(),
-                $result[TableConstants::RESULT_KEY_ROWS],
-            ),
-            query: $query,
-        );
+        return $this->filterInMemory(rows: $rows, query: $query);
     }
 
     /**
-     * Builds the bots table row from the bot DB item.
+     * Reads the current profile for a dialog following a bot outside its window.
      *
-     * @param DbBot $bot Bot DB item to project into the bots table
+     * @param string|int $rowKey Bot key held by the dialog
+     * @return ?BotTableRow Profile and runtime status when the bot still exists
+     * @throws HilosException When the bot cannot be read
+     */
+    public function findRow(string|int $rowKey): ?BotTableRow
+    {
+        $bot = Hilos::$db->bots[$rowKey] ?? null;
+        return $bot === null ? null : $this->rowFromBot($bot);
+    }
+
+    /**
+     * @param DbBot $bot Bot profile and runtime status
+     * @param ?int $messageCount Confirmed count when this reader has one
      * @return BotTableRow Bots table row payload
      */
-    public function rowFromBot(DbBot $bot): BotTableRow
+    public function rowFromBot(DbBot $bot, ?int $messageCount = null): BotTableRow
     {
         return new BotTableRow(
             id: (int) $bot->id,
@@ -281,8 +309,53 @@ final class BotsTable extends TableDefinition implements ViewportTable
             topicMatchRequired: $bot->topicMatchRequired,
             cooldownAfterMessage: $bot->cooldownAfterMessage,
             priority: $bot->priority,
+            messageCount: $messageCount,
             status: $bot->agentStatus?->status,
         );
+    }
+
+    /**
+     * @param AbstractTableRow $row Bot in the window
+     * @param TableQueryDTO $query Requested window
+     * @return ?TableAnchorDTO Anchor in the served order, or null for source order
+     */
+    public function anchorForRow(AbstractTableRow $row, TableQueryDTO $query): ?TableAnchorDTO
+    {
+        return parent::anchorForRow($row, new TableQueryDTO(sort: $this->windowSort($query->sort, $query->shownFields)));
+    }
+
+    /**
+     * @param AbstractTableRow $row Bot being placed
+     * @param TableAnchorDTO $anchor Window boundary
+     * @param TableQueryDTO $query Requested window
+     * @return ?int Comparison in the served order, or null for source order
+     */
+    public function placeRowAgainst(AbstractTableRow $row, TableAnchorDTO $anchor, TableQueryDTO $query): ?int
+    {
+        return parent::placeRowAgainst($row, $anchor, new TableQueryDTO(sort: $this->windowSort($query->sort, $query->shownFields)));
+    }
+
+    /**
+     * @param ?TableSortOrderDTO $order Order requested by the subscriber
+     * @param ?list<string> $shownFields Fields visible in the window
+     * @return ?TableSortOrderDTO Order used for the bots window and its subsequent updates
+     */
+    public function windowSort(?TableSortOrderDTO $order, ?array $shownFields): ?TableSortOrderDTO
+    {
+        $fields = $this->sortableFields();
+        $order = TableSortWhitelist::holdComposite($order, $this->sortOrders(), $fields, self::class);
+        $order = TableSortWhitelist::resolve($order, $fields, self::class);
+        return $shownFields === null ? $order : $order?->within($shownFields);
+    }
+
+    /** @return array<string, string> Fields the bots window can sort in memory */
+    protected function sortableFields(): array
+    {
+        return [
+            BotTableRow::name => BotTableRow::name,
+            BotTableRow::status => BotTableRow::status,
+            BotTableRow::active => BotTableRow::active,
+        ];
     }
 
     /**

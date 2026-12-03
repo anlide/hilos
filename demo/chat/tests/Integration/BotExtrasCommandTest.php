@@ -21,6 +21,7 @@ final class BotExtrasCommandTest extends IntegrationTestCase
     /** Marker cleanup preserves active, ordinary and neighboring-marker bots across repeated requests. */
     public function testCreatesInactiveExtrasAndDeletesOnlyItsOwnInactiveMarker(): void
     {
+        $this->installProjectTriggers();
         $sr = Hilos::$sr;
         Hilos::initSignalRouter(new ChatSignalRouter());
         $before = count(Hilos::$db->bots);

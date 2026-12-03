@@ -126,6 +126,7 @@ final class ChatMergePartTest extends IntegrationTestCase
     /** Only loser authorship moves, including a message never loaded through ORM before the step. */
     public function testThePartMovesEveryLoserMessageAndPreservesAllOtherContent(): void
     {
+        $this->installProjectTriggers();
         [$survivorId, $loserId] = $this->people();
         $thirdId = (int)Hilos::$db->users->actions->createWithName('Unrelated author')->id;
         $bot = Hilos::$db->bots->actions->create('Merge bystander bot', active: true);

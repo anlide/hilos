@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tests\Integration;
 
+use Closure;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\ChatAgent;
@@ -57,6 +58,9 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\ChangeLog\JournalTriggerInstaller;
+use Hilos\Database\Migration;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\View\Item\File;
 use Hilos\Database\View\Item\Session;
@@ -143,6 +147,9 @@ abstract class IntegrationTestCase extends TestCase
     /** @var bool Whether the database has been initialized for this test process */
     protected static bool $dbInitialized = false;
 
+    /** @var ?Closure(): void Restores a project trigger catalog acquired for this test */
+    private ?Closure $releaseProjectTriggers = null;
+
     /** @var ?UsersLibraryAgent Library the sign-in commands are dispatched on, built on first use */
     private ?UsersLibraryAgent $usersLibrary = null;
 
@@ -205,6 +212,23 @@ abstract class IntegrationTestCase extends TestCase
         // that drives a login, so the harness claims it once for everybody.
         RtTruthSourceRegistry::register(StateHilosSessionRotation::RT_COLLECTION, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
         Database::handlerStart();
+    }
+
+    /** Installs the real column owners for fixtures that create bots through the ORM. */
+    protected function installProjectTriggers(): void
+    {
+        $state = new TriggerFixtureState();
+        $original = TriggerFixtureState::catalog();
+        $baseline = TriggerFixtureState::journalBaseline();
+        $this->releaseProjectTriggers = static fn () => TriggerFixtureState::cleanUp(
+            static fn () => TriggerFixtureState::removeJournalRows($baseline),
+            static fn () => $state->restoreAfter(static fn () => TriggerFixtureState::replaceCatalog($original)),
+        );
+        $path = dirname(__DIR__, 2) . '/backend/Database/Migration';
+        Migration::setMigrationListPath($path);
+        Migration::setMigrationName('Schema');
+        JournalTriggerFiles::setPath($path . '/Triggers');
+        JournalTriggerInstaller::apply();
     }
 
     /**
@@ -932,6 +956,7 @@ abstract class IntegrationTestCase extends TestCase
             },
             static fn () => TruthSourceRegistry::unregisterAgent(self::INTEGRATION_WRITER),
             static fn () => RtTruthSourceRegistry::unregisterAgent(self::INTEGRATION_WRITER),
+            fn () => $this->releaseProjectTriggers?->__invoke(),
             fn () => parent::tearDown(),
         );
     }

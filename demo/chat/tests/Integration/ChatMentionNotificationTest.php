@@ -149,6 +149,7 @@ final class ChatMentionNotificationTest extends IntegrationTestCase
 
     public function testABotAuthorMentionsAUser(): void
     {
+        $this->installProjectTriggers();
         $bot = Hilos::$db->bots->actions->create('MentionBot557');
         $target = Hilos::$db->users->actions->createWithName(self::TARGET_NAME);
 

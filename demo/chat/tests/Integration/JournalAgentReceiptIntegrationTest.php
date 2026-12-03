@@ -10,18 +10,32 @@ use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Constants\ChatSignalConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
+use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Database\Settings\SettingsCatalog;
 use Demo\Chat\Hilos;
+use Demo\Chat\Pages\AdminBotsPage;
+use Demo\Chat\Runtime\State\Item\BotAgentStatus;
+use Demo\Chat\Runtime\View\Context\ChatRtContext;
+use Demo\Chat\Tables\Bot\BotTableRow;
+use Demo\Chat\Tables\ChatTableContext;
+use Hilos\Core\Browser\DTO\BrowserPageSignalData;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Core\Table\DTO\TableWindowSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
+use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
@@ -50,11 +64,6 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     private const string EMPTY_ACTION = 'journal.receipt.agent.empty';
 
     private const string HUMAN_ACTION = 'journal.receipt.web.setting';
-
-    private const array JOURNAL_CLEANUP_ORDER = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
-    ];
 
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
@@ -172,7 +181,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     }
 
     /** @throws HilosException When the bot handover, message write, or journal query fails */
-    public function testCompletedBotResultHandsReceiptToChatAndDeletesItAfterMessageWrite(): void
+    public function testCompletedBotResultHandsReceiptToChatAndKeepsItsCounterChange(): void
     {
         $humanId = $this->underAgent($this->writer, fn (): ?int => JournalReceiptScope::run(
             JournalReceiptData::web(101, 202, 303, self::HUMAN_ACTION, 'receipt-page-agent'),
@@ -187,6 +196,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertReceiptContextCleared();
 
         $bot = $this->botWithCompletedResult("  An autonomous bot reply\n");
+        $heldProfile = Hilos::$db->bots[$this->botId];
+        $this->assertFirstWindowCount('before-bot-reply', 0);
         $this->drainSignals();
         $before = microtime(true);
         $this->underAgent($bot, static fn () => $bot->onTick());
@@ -230,6 +241,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                 $this->recipient->onSignalAgent(
                     $frame->data, SignalSource::describe($frame->signalSource), $frame->signalName->getName(),
                 );
+                $this->assertSame(1, $this->storedBotCount());
+                $this->assertCounterIncrement($receiptId);
             },
         ));
 
@@ -237,9 +250,15 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $messages = Database::rows();
         $this->assertCount(1, $messages);
         $this->assertSame('An autonomous bot reply', Hilos::$db->eventMessages[(int) $messages[0]['event_id']]->message);
-        $this->assertNull($this->receipt($receiptId));
-        $this->assertSame(0, $this->logCount($receiptId));
-        $this->assertSame(1, $this->newReceiptCount());
+        $this->assertFirstWindowCount('after-bot-reply', 1);
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(0, $heldProfile->messageCount);
+        $this->assertEditsKeepPublishedCount($bot);
+        $closedReceipt = $this->receipt($receiptId);
+        $this->assertNotNull($closedReceipt);
+        $this->assertSame(0, (int) $closedReceipt['open_handovers']);
+        $this->assertSame(1, $this->logCount($receiptId));
+        $this->assertSame(2, $this->newReceiptCount());
         $this->assertSame($humanReceipt, $this->receipt($humanId));
         $this->assertReceiptContextCleared();
 
@@ -251,6 +270,43 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
             [$this->baseline['hilos_change_log']]);
         $this->assertNull(Database::field('receipt_id'));
         $this->assertSame($humanReceipt, $this->receipt($humanId));
+        $this->assertReceiptContextCleared();
+    }
+
+    /** Human messages leave the bot count alone, and a rolled-back bot message leaves no change. */
+    public function testHumanMessageAndRolledBackBotMessageLeaveNoCounterChange(): void
+    {
+        $this->botId = (int) Hilos::$db->bots->actions->create('Receipt Bot')->id;
+        $this->recipient = new ChatAgent();
+        OwnershipDeclaration::claimAll($this->recipient);
+        $this->underAgent($this->recipient, fn () => JournalReceiptScope::run(
+            JournalReceiptData::agent(ChatSignalConstants::BOT_MESSAGE, $this->recipient->getId()),
+            function (): void {
+                $receiptId = JournalReceiptScope::currentId();
+                $this->assertNotNull($receiptId);
+                Database::transactionStart();
+                try {
+                    Database::sql("INSERT INTO `hilos_user` (`name`) VALUES ('Human author')");
+                    $userId = Database::lastInsertId();
+                    $logsBefore = $this->logCount($receiptId);
+                    Hilos::$db->events->actions->addMessage('Human message', userId: $userId);
+                    $this->assertSame(0, $this->storedBotCount());
+                    $this->assertSame($logsBefore, $this->logCount($receiptId));
+
+                    $event = Hilos::$db->events->actions->addMessage('Bot message', botId: $this->botId);
+                    $eventId = $event->id;
+                    $this->assertNotNull($eventId);
+                    $this->assertSame(1, $this->storedBotCount());
+                    $this->assertCounterIncrement($receiptId);
+                } finally {
+                    Database::transactionRollback();
+                }
+                $this->assertSame([], Database::sql('SELECT `event_id` FROM `event_message` WHERE `event_id` = ?', [$eventId])->rows());
+                $this->assertSame(0, $this->storedBotCount());
+                $this->assertSame(0, $this->logCount($receiptId));
+            },
+        ));
+        $this->assertSame(0, $this->newReceiptCount());
         $this->assertReceiptContextCleared();
     }
 
@@ -295,11 +351,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->previousRouter = Hilos::$sr;
         $this->previousAgentId = ExecutionContext::currentAgentId();
         $this->originalTriggers = TriggerFixtureState::catalog();
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
-            $this->baseline[$table] = (int) Database::field('id');
-        }
+        $this->baseline = TriggerFixtureState::journalBaseline();
         $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
         Hilos::initSignalRouter(new ChatSignalRouter());
@@ -396,6 +448,54 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         return $bot;
     }
 
+    /**
+     * @param string $acceptKey Connection opening its first bots window
+     * @param int $expected Count the bot's entity slot should carry
+     * @throws HilosException When the subscription cannot build the window
+     */
+    private function assertFirstWindowCount(string $acceptKey, int $expected): void
+    {
+        $windows = [ChatTableContext::bots => new TableWindowDescriptorDTO()];
+        Hilos::$sr->subscribeToPage(
+            AdminBotsPage::PAGE,
+            new WebSocketPageSubscribeSignalDTO($acceptKey, AdminBotsPage::PAGE, [], $windows),
+        );
+        Hilos::$sr->reportTableWindows($acceptKey, $windows);
+        $payload = Hilos::$browser->buildSubscribeSnapshot(AdminBotsPage::PAGE, $acceptKey, new PageRouteParams([]));
+        $this->assertArrayHasKey(ChatTableContext::bots, $payload->windows);
+        $rows = $payload->windows[ChatTableContext::bots][TableWindowSignalData::rows];
+        $byId = array_column($rows, PagePayload::slots, BrowserPageSignalData::rowKey);
+        $this->assertArrayHasKey($this->botId, $byId);
+        $this->assertSame($expected, $byId[$this->botId][ChatDbContext::bots][BotTableRow::messageCount]);
+    }
+
+    /** Profile and status deltas preserve the committed count already delivered to the window. */
+    private function assertEditsKeepPublishedCount(BotAgent $bot): void
+    {
+        $id = (string) $this->botId;
+        $table = Hilos::$table->bots;
+        Hilos::$db->bots[$this->botId]->actions->update(description: 'Updated profile');
+        $profile = $table->buildMutationForSourceEvent(SourceChange::dbUpdated(
+            ChatDbContext::bots, $id, [BotTableRow::description => 'Updated profile'],
+        ));
+        self::assertInstanceOf(BotTableRow::class, $profile?->row);
+        self::assertSame('Updated profile', $profile->row->description);
+        self::assertArrayNotHasKey(BotTableRow::messageCount, $profile->row->toArray());
+
+        RtTruthSourceRegistry::register(ChatRtContext::botAgentStatuses, TruthSourceKeys::listed($id), $bot->getId());
+        try {
+            $this->underAgent($bot, fn () => Hilos::$rt->botAgentStatuses->actions->ensure($this->botId)->actions->markJoined());
+            $status = $table->buildMutationForSourceEvent(SourceChange::rtUpdated(
+                ChatRtContext::botAgentStatuses, $id, [BotAgentStatus::status => BotAgentStatus::STATUS_JOINED],
+            ));
+            self::assertInstanceOf(BotTableRow::class, $status?->row);
+            self::assertSame(BotAgentStatus::STATUS_JOINED, $status->row->status);
+            self::assertArrayNotHasKey(BotTableRow::messageCount, $status->row->toArray());
+        } finally {
+            RtTruthSourceRegistry::unregisterAgent($bot->getId());
+        }
+    }
+
     /** @return SignalDTO The real bot result's outgoing handover frame */
     private function nextBotMessage(): SignalDTO
     {
@@ -417,6 +517,31 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         Database::sql("SELECT * FROM {$database}.`hilos_change_log_receipt` WHERE `id` = ?", [$id]);
         return Database::row();
+    }
+
+    /** @return int Persisted counter of the fixture bot in the current transaction */
+    private function storedBotCount(): int
+    {
+        $value = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` = ?', [$this->botId])->field('message_count');
+        $this->assertNotNull($value);
+        return (int) $value;
+    }
+
+    /** @param int $receiptId Receipt expected to carry the bot's first increment */
+    private function assertCounterIncrement(int $receiptId): void
+    {
+        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $changes = Database::sql("SELECT l.record_key, f.name, c.old_value, c.new_value FROM {$database}.hilos_change_log l"
+            . " JOIN {$database}.hilos_change_log_table t ON t.id = l.table_id"
+            . " JOIN {$database}.hilos_change_log_change c ON c.log_id = l.id"
+            . " JOIN {$database}.hilos_change_log_field f ON f.id = c.field_id"
+            . " WHERE l.receipt_id = ? AND t.name = 'bot' AND l.mutation_type = 'update'", [$receiptId])->rows();
+        $this->assertSame([[
+            'record_key' => json_encode([$this->botId], JSON_THROW_ON_ERROR),
+            'name' => 'message_count',
+            'old_value' => '0',
+            'new_value' => '1',
+        ]], $changes);
     }
 
     /** @throws DatabaseException When the primary session's last allocated identifier cannot be read */

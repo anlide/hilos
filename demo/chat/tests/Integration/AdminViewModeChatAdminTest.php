@@ -30,6 +30,12 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Table\DTO\TableViewportAppendDTO;
+use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\DTO\TableSortDTO;
+use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\TableConstants;
@@ -63,6 +69,7 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->installProjectTriggers();
         Hilos::initBrowser();
         RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::TEST_AGENT);
         Hilos::$rt->connections->actions->clear();
@@ -111,7 +118,7 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
     }
 
     /**
-     * A viewer (anonymous or visitor) receives the bots table with all 13 bot fields and status shown.
+     * A viewer (anonymous or visitor) receives the bots table with all bot fields and status shown.
      */
     public function testAViewerSeesBotsWithAllFieldsShownAndStatusFromRuntime(): void
     {
@@ -146,13 +153,106 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
             self::assertTrue($botSlot[BotTableRow::topicMatchRequired]);
             self::assertSame(60, $botSlot[BotTableRow::cooldownAfterMessage]);
             self::assertSame(0, $botSlot[BotTableRow::priority]);
-            self::assertCount(13, $botSlot);
+            self::assertSame(0, $botSlot[BotTableRow::messageCount]);
+            self::assertCount(14, $botSlot);
             foreach ($botSlot as $field => $value) {
                 self::assertFalse(HiddenValue::isMark($value), "field {$field} is mark for {$acceptKey}");
             }
             $statusSlot = $slots[ChatRtContext::botAgentStatuses];
             self::assertArrayHasKey(BotTableRow::status, $statusSlot);
             self::assertFalse(HiddenValue::isMark($statusSlot[BotTableRow::status]), "status is mark for {$acceptKey}");
+        }
+    }
+
+    public function testAdminAndViewerAppendTheCountsStoredWhenCreatesReachTheirWindows(): void
+    {
+        $windows = [ChatTableContext::bots => new TableWindowDescriptorDTO(sort: Hilos::$table->bots->defaultSort())];
+        $readers = [self::ADMIN_KEY, self::VISITOR_KEY];
+        foreach ($readers as $reader) {
+            $this->subscribe(AdminBotsPage::class, [], $reader, $windows);
+        }
+
+        $first = Hilos::$db->bots->actions->create('ZZZ Tail A');
+        $second = Hilos::$db->bots->actions->create('ZZZ Tail B');
+        $event = Hilos::$db->events->actions->addMessage('Already published', botId: $second->id);
+        try {
+            foreach ([$first, $second] as $bot) {
+                Hilos::$browser->record(SourceChange::dbCreated(ChatDbContext::bots, (string) $bot->id, $bot->toArray()));
+            }
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $counts = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $envelope = $signal->data;
+                if ($envelope instanceof WebSocketSignalData && $envelope->data instanceof TableViewportAppendDTO) {
+                    $row = $envelope->data->row;
+                    $counts[$envelope->targetAcceptKey][$row[BrowserPageSignalData::rowKey]] =
+                        $row[PagePayload::slots][ChatDbContext::bots][BotTableRow::messageCount];
+                }
+            }
+            foreach ($readers as $reader) {
+                self::assertSame([$first->id => 0, $second->id => 1], $counts[$reader] ?? []);
+            }
+        } finally {
+            Hilos::$db->events->actions->deleteByIds([$event->id]);
+            $second->actions->delete();
+            $first->actions->delete();
+        }
+    }
+
+    public function testBotsWindowSortsByActiveBeforePaging(): void
+    {
+        $inactive = Hilos::$db->bots->actions->create(name: 'Inactive Helper Bot', active: false);
+        try {
+            $window = Hilos::$table->bots->getPage(new TableQueryDTO(
+                search: 'Helper Bot',
+                sort: TableSortOrderDTO::of(new TableSortDTO(BotTableRow::active)),
+                limit: 1,
+            ));
+            self::assertCount(1, $window->rows);
+            self::assertSame($inactive->id, $window->rows[0]->getRowKey());
+        } finally {
+            $inactive->actions->delete();
+        }
+    }
+
+    public function testHeldBotsWindowKeepsSourceOrderAfterAnEditWithAnObsoleteSort(): void
+    {
+        $later = Hilos::$db->bots->actions->create('Later Helper Bot');
+        $event = Hilos::$db->events->actions->addMessage('Helper reply', botId: $this->botId);
+        try {
+            $descriptor = new TableWindowDescriptorDTO(sort: TableSortOrderDTO::of(new TableSortDTO(BotTableRow::messageCount)));
+            $frames = $this->subscribe(AdminBotsPage::class, [], self::ADMIN_KEY, [ChatTableContext::bots => $descriptor]);
+            $rows = $this->window($frames, ChatTableContext::bots)[TableWindowSignalData::rows];
+            $ids = array_column($rows, BrowserPageSignalData::rowKey);
+            $byId = array_column($rows, PagePayload::slots, BrowserPageSignalData::rowKey);
+            self::assertSame(1, $byId[$this->botId][ChatDbContext::bots][BotTableRow::messageCount]);
+            self::assertSame(0, $byId[$later->id][ChatDbContext::bots][BotTableRow::messageCount]);
+            self::assertLessThan(array_search($later->id, $ids, true), array_search($this->botId, $ids, true));
+
+            $viewport = Hilos::$sr->getTableViewport(self::ADMIN_KEY, ChatTableContext::bots);
+            self::assertNotNull($viewport);
+            self::assertNull($viewport->rowAnchors()[$this->botId]);
+            $later->actions->update(description: 'Edited helper');
+            Hilos::$browser->record(SourceChange::dbUpdated(ChatDbContext::bots, (string) $later->id, [BotTableRow::description => 'Edited helper']));
+            self::assertSame([], Hilos::$browser->flushToSignalRouter());
+            $edits = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal->data instanceof WebSocketSignalData && $signal->data->targetAcceptKey === self::ADMIN_KEY) {
+                    $delta = $signal->data->data;
+                    if ($delta instanceof TableViewportDeltaDTO && (int) $delta->rowKey === $later->id) {
+                        $edits[] = $delta;
+                    }
+                }
+            }
+            self::assertCount(1, $edits);
+            self::assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $edits[0]->kind);
+            self::assertSame('Edited helper', $edits[0]->row[PagePayload::slots][ChatDbContext::bots][BotTableRow::description]);
+            self::assertArrayNotHasKey(BotTableRow::messageCount, $edits[0]->row[PagePayload::slots][ChatDbContext::bots]);
+            self::assertNull($edits[0]->position);
+            self::assertSame(array_map(strval(...), $ids), $viewport->rowIds());
+        } finally {
+            Hilos::$db->events->actions->deleteByIds([$event->id]);
+            $later->actions->delete();
         }
     }
 

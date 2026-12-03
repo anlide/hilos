@@ -14,6 +14,7 @@ final class EventBridgePropertiesTest extends IntegrationTestCase
 {
     public function testMessageEventExposesDetailAndAuthorBridges(): void
     {
+        $this->installProjectTriggers();
         Hilos::$db->events->actions->deleteAll();
         $bot = null;
 
