@@ -1371,8 +1371,10 @@ test('Change Log table owner names its navigation and viewport for tracked and u
     page.getByTestId('hilos-change-log-table-link-history'),
   ).toHaveCount(0)
   await expect(
-    page.getByTestId('hilos-change-log-table-head-badges'),
-  ).toHaveText('Framework')
+    page
+      .getByTestId('hilos-change-log-table-head-badges')
+      .locator(':scope > span'),
+  ).toHaveText(['Framework', 'No journal label — not written'])
   await expect(
     page.getByTestId('hilos-change-log-table-head-description'),
   ).toHaveText(

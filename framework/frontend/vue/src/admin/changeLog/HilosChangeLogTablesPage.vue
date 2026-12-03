@@ -2,11 +2,14 @@
 import {
   CHANGE_LOG_COLUMN_MODES,
   CHANGE_LOG_COLUMN_MODES_TITLE,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
   CHANGE_LOG_TABLES_NOTE,
   CHANGE_LOG_TABLES_OPEN_LABEL,
   CHANGE_LOG_TABLES_UNTRACKED_NOTE,
+  changeLogTableOpens,
   createHilosChangeLogTablesTable,
   formatChangeLogColumnCounts,
+  formatChangeLogCustomTriggers,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
   formatChangeLogTableOwner,
@@ -38,7 +41,7 @@ function lastChange(at: string | null): string {
 
 /** Resolve the optional detail link once for each drawn actions cell. */
 function tablePaths(row: HilosChangeLogTablesRow): string[] {
-  const path = row.journaled
+  const path = changeLogTableOpens(row)
     ? router?.resolvePath(HilosPages.CHANGE_LOG_TABLE, { tableId: row.name })
     : undefined
   return path === undefined ? [] : [path]
@@ -77,6 +80,11 @@ onUnmounted(() => tables.dispose())
           formatChangeLogColumnCounts(row.columns)
         }}</span>
       </template>
+      <template #cell-customTriggersOn="{ row }">
+        <span :class="{ 'text-body-secondary': !row.journaled }">{{
+          formatChangeLogCustomTriggers(row)
+        }}</span>
+      </template>
       <template #cell-changesLast24h="{ row }">
         <span :class="{ 'text-body-secondary': !row.journaled }">{{
           formatChangeLogTableChanges(row.changesLast24h)
@@ -99,6 +107,9 @@ onUnmounted(() => tables.dispose())
         >
       </template>
     </HilosViewportTable>
+    <p class="small text-body-secondary mt-2 mb-0">
+      {{ CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE }}
+    </p>
 
     <section class="mt-4" data-id="hilos-change-log-column-modes">
       <h2 class="h5">{{ CHANGE_LOG_COLUMN_MODES_TITLE }}</h2>

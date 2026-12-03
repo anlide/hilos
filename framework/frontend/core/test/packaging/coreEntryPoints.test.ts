@@ -15,6 +15,11 @@ import * as changeLogBatchReturn from '../../src/admin/changeLog/hilosChangeLogB
 import * as changeLogBatches from '../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { changeLogMutationBadge } from '../../src/admin/changeLog/hilosChangeLog.js'
 import { changeLogHistoryChangeLines } from '../../src/admin/changeLog/hilosChangeLogTable.js'
+import { CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE } from '../../src/admin/changeLog/hilosChangeLogTablePolicies.js'
+import {
+  changeLogTableOpens,
+  formatChangeLogCustomTriggers,
+} from '../../src/admin/changeLog/hilosChangeLogTables.js'
 import * as communications from '../../src/admin/communications/index.js'
 import * as channelSummary from '../../src/admin/communications/hilosCommunicationsChannel.js'
 import * as letterFrame from '../../src/admin/communications/hilosCommunicationsChannelFrame.js'
@@ -846,6 +851,9 @@ const changeLogPresentationValues = [
   'HILOS_CHANGE_LOG_BATCH_RETURN_ACTION',
   'HILOS_CHANGE_LOG_BATCH_RETURN_COPY',
   'createHilosChangeLogBatchReturn',
+  'formatChangeLogCustomTriggers',
+  'changeLogTableOpens',
+  'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE',
 ]
 const changeLogPresentationTypes = [
   'HilosChangeLogHistoryChangeLine',
@@ -860,6 +868,9 @@ const changeLogPresentation = {
   changeLogHistoryChangeLines,
   ...changeLogBatches,
   ...changeLogBatchReturn,
+  formatChangeLogCustomTriggers,
+  changeLogTableOpens,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
 }
 
 /**
@@ -1939,6 +1950,8 @@ describe('core public entries', () => {
       ...exportsOf('admin/changeLog/hilosChangeLogTable.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogBatches.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogBatchReturn.ts'),
+      ...exportsOf('admin/changeLog/hilosChangeLogTables.ts'),
+      ...exportsOf('admin/changeLog/hilosChangeLogTablePolicies.ts'),
     ])
     const changeLogPresentationNames = [
       ...changeLogPresentationValues,

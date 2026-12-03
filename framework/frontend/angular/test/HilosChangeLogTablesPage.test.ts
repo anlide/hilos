@@ -280,8 +280,9 @@ describe('HilosChangeLogTablesPage', () => {
       )
       expect(tracked.textContent).not.toContain('77')
       const trackedCells = tracked.querySelectorAll('td')
-      expect(text(trackedCells[3]!)).toBe('0')
-      expect(text(trackedCells[4]!)).toBe('—')
+      expect(text(trackedCells[3]!)).toBe('')
+      expect(text(trackedCells[4]!)).toBe('0')
+      expect(text(trackedCells[5]!)).toBe('—')
       const untracked = get('table [data-id="hilos-table-row-hilos_session"]')
       expect(untracked.textContent).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)
       expect(untracked.textContent).toContain('Framework')
@@ -290,9 +291,9 @@ describe('HilosChangeLogTablesPage', () => {
       ).toBe(true)
       expect(
         Array.from(untracked.querySelectorAll('td'))
-          .slice(2, 5)
+          .slice(2, 6)
           .map((cell) => text(cell)),
-      ).toEqual(['—', '—', '—'])
+      ).toEqual(['—', '', '—', '—'])
       expect(
         get('[data-id="hilos-table-card-hilos_session"]').textContent,
       ).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)

@@ -5,6 +5,7 @@ import { CHANGE_LOG_TABLE_COPY } from '@hilos/core/admin/change-log'
 import {
   BOT,
   SESSION,
+  EVENT_MESSAGE,
   harness,
   router,
   mountOverview,
@@ -149,8 +150,11 @@ describe('HilosChangeLogTablePage', () => {
     )
     expect(wrapper.get('h1').text()).toBe('hilos_session')
     expect(
-      wrapper.get('[data-id="hilos-change-log-table-head-badges"]').text(),
-    ).toBe('Framework')
+      wrapper
+        .get('[data-id="hilos-change-log-table-head-badges"]')
+        .findAll('span')
+        .map((badge) => badge.text()),
+    ).toEqual(['Framework', 'No journal label — not written'])
     expect(wrapper.text()).toContain(CHANGE_LOG_TABLE_COPY.untracked)
     expect(
       wrapper
@@ -170,6 +174,33 @@ describe('HilosChangeLogTablePage', () => {
         .exists(),
     ).toBe(false)
     expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
+  })
+
+  it('explains why an untracked custom trigger source still has a Triggers page', async () => {
+    const { wrapper } = await mountOverview(
+      harness(EVENT_MESSAGE),
+      router({ tableId: EVENT_MESSAGE.name }),
+    )
+    expect(wrapper.get('h1').text()).toBe(EVENT_MESSAGE.name)
+    expect(
+      wrapper
+        .get('[data-id="hilos-change-log-table-head-badges"]')
+        .findAll('span')
+        .map((badge) => badge.text()),
+    ).toEqual(['Project', 'No journal label — not written'])
+    expect(wrapper.findAll('p').map((paragraph) => paragraph.text())).toContain(
+      `${CHANGE_LOG_TABLE_COPY.untracked} ${CHANGE_LOG_TABLE_COPY.untrackedTriggers}`,
+    )
+    expect(
+      wrapper
+        .findAll('[data-id^="hilos-change-log-table-link-"]')
+        .map((link) => link.attributes('href')),
+    ).toEqual(['/hilos/change-log/table/event_message/triggers'])
+    expect(
+      wrapper
+        .findAll('[data-id^="hilos-page-tab-"]')
+        .map((link) => link.text()),
+    ).toEqual(['Overview', 'Triggers'])
   })
 
   it('draws no entity content when the section is damaged', async () => {

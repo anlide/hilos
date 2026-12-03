@@ -1201,11 +1201,15 @@ demo binds it through its own Change Log context on its own frontend. The page
 draws the viewport and the core's column-mode reference. Viewport filters do not narrow
 the reference list. An untracked table carries its explicit no-label note and
 dashes for journal facts.
-Show `Open` only when the table's detail route resolves through the router.
-Vue, React and Angular show it for a journaled table. For a table without the
-journal label, show `Open` only when a custom trigger hangs on it and its detail
-route resolves (not in the code yet — HIL-2428).
-Use the live table name in the address.
+Vue's **Custom triggers** column shows `on` for triggers that fire on writes to
+the table and `into` for triggers on other tables that write into it. Zero
+counts are omitted. An em dash marks a row with both counts at zero. The note
+under the table explains these counts and the exclusion of journal service
+triggers. `Open` links to the live table name when the detail route resolves.
+It is available for journaled tables and, in Vue, for untracked tables with a
+custom trigger on them. Rendering the counts and opening untracked trigger
+sources are pending in React (not in the code yet — HIL-2431) and Angular
+(not in the code yet — HIL-2432).
 
 The standalone Noisy columns page (`/hilos/change-log/noisy`) answers in its
 first `page_response` with the compatible snapshot in
@@ -1772,8 +1776,10 @@ and announcement timing.
   header order by statement kind: updates with their columns, then inserts
   and deletes with empty column lists. Service triggers have an empty target
   list. The Triggers window and Overview snapshot carry the same metadata.
-- In the Tables tab, count custom triggers on each table and into it, and open
-  a table without the journal label when a custom trigger hangs on it (not in the code yet — HIL-2428).
+- The Vue Tables tab counts custom triggers on each table and into it. A custom
+  trigger on an untracked table makes its detail link available when the route
+  resolves. The shared table head shows the missing journal label, and the
+  Overview explains that the project's triggers on the table are still visible.
 - In a table's Triggers tab, list custom triggers on the table and into it, and
   in Overview show when a custom trigger writes into the table.
 - Show the mode of a column a custom trigger writes, and mark the field the

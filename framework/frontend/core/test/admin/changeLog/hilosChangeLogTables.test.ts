@@ -6,8 +6,10 @@ import {
 } from '../../../src/admin/changeLog/hilosChangeLog.js'
 import {
   CHANGE_LOG_TABLES_UNTRACKED_NOTE,
+  changeLogTableOpens,
   createHilosChangeLogTablesTable,
   formatChangeLogColumnCounts,
+  formatChangeLogCustomTriggers,
   formatChangeLogTableActivity,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
@@ -227,6 +229,27 @@ describe('change-log tables row', () => {
       resolveHilosChangeLogTablesRow({ rowKey: 'bot', slots: {} }),
     ).toEqual(resolveHilosChangeLogTablesRow(rawRow('bot', {})))
   })
+
+  it.each([
+    0.5,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ])('defaults malformed custom trigger counts (%s) to zero', (count) => {
+    const row = resolveHilosChangeLogTablesRow(
+      rawRow('event', {
+        journaled: false,
+        customTriggersOn: count,
+        customTriggersInto: count,
+      }),
+    )
+
+    expect(row.customTriggersOn).toBe(0)
+    expect(row.customTriggersInto).toBe(0)
+    expect(formatChangeLogCustomTriggers(row)).toBe('—')
+    expect(changeLogTableOpens(row)).toBe(false)
+  })
 })
 
 describe('change-log table labels', () => {
@@ -302,6 +325,48 @@ describe('change-log table labels', () => {
     expect(formatChangeLogTableLastChange(null)).toBe('—')
   })
 
+  it('labels custom trigger counts in on-then-into order and omits zeros', () => {
+    expect(
+      formatChangeLogCustomTriggers({
+        customTriggersOn: 2,
+        customTriggersInto: 0,
+      }),
+    ).toBe('on 2')
+    expect(
+      formatChangeLogCustomTriggers({
+        customTriggersOn: 0,
+        customTriggersInto: 3,
+      }),
+    ).toBe('into 3')
+    expect(
+      formatChangeLogCustomTriggers({
+        customTriggersOn: 2,
+        customTriggersInto: 3,
+      }),
+    ).toBe('on 2 · into 3')
+    expect(
+      formatChangeLogCustomTriggers({
+        customTriggersOn: 0,
+        customTriggersInto: 0,
+      }),
+    ).toBe('—')
+  })
+
+  it('opens a journaled table or a table with a custom trigger on it', () => {
+    expect(changeLogTableOpens({ journaled: true, customTriggersOn: 0 })).toBe(
+      true,
+    )
+    expect(changeLogTableOpens({ journaled: false, customTriggersOn: 1 })).toBe(
+      true,
+    )
+    const intoOnly = {
+      journaled: false,
+      customTriggersOn: 0,
+      customTriggersInto: 1,
+    }
+    expect(changeLogTableOpens(intoOnly)).toBe(false)
+  })
+
   it('formats the last write in local date and time', () => {
     const at = '2026-10-09T10:11:12.123Z'
     expect(formatChangeLogTableLastChange(at)).toBe('09.10.2026 10:11:12')
@@ -333,6 +398,7 @@ describe('change-log tables viewport', () => {
       'name',
       'owner',
       'columns',
+      'customTriggersOn',
       'changesLast24h',
       'lastChangeAt',
       'actions',
@@ -341,6 +407,7 @@ describe('change-log tables viewport', () => {
       'Table',
       'Owner',
       'Journaled columns',
+      'Custom triggers',
       'Last 24 hours',
       'Last change',
       '',
@@ -351,10 +418,11 @@ describe('change-log tables viewport', () => {
     expect(columns[0]?.card).toBe('title')
     expect(columns[0]?.reads).toEqual(['journaled'])
     expect(columns[2]?.reads).toEqual(['journaled'])
-    expect(columns[3]?.headerClass).toBe('text-end')
-    expect(columns[3]?.cellClass).toBe('text-end')
-    expect(columns[4]?.cellClass).toBe('text-nowrap')
-    expect(columns[5]?.reads).toEqual(['journaled', 'name'])
+    expect(columns[3]?.reads).toEqual(['customTriggersInto'])
+    expect(columns[4]?.headerClass).toBe('text-end')
+    expect(columns[4]?.cellClass).toBe('text-end')
+    expect(columns[5]?.cellClass).toBe('text-nowrap')
+    expect(columns[6]?.reads).toEqual(['journaled', 'name', 'customTriggersOn'])
 
     const filters = frame.declaration?.filters
     const resolved = typeof filters === 'function' ? filters() : filters
@@ -395,6 +463,8 @@ describe('change-log tables viewport', () => {
           'journaled',
           'owner',
           'columns',
+          'customTriggersOn',
+          'customTriggersInto',
           'changesLast24h',
           'lastChangeAt',
         ],

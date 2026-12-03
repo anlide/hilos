@@ -21,6 +21,10 @@ export type HilosChangeLogNoisyColumn = z.infer<
 export const CHANGE_LOG_TABLES_NOTE =
   'The entity declares whether its table is journaled with a journal label and exceptions for individual columns. This screen shows those declarations; there is nothing to change here.'
 
+/** Explains which triggers the table counts and when an untracked table opens. */
+export const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE =
+  "Custom triggers are the project's own logic and have nothing to do with the journal: “on” — the trigger fires on writes to this table, “into” — a trigger on another table writes into this one. The journal's service triggers are not counted here: every table with the journal label has three. A table without the journal label opens only when a custom trigger hangs on it."
+
 /** Heading of the live noisy-column declarations. */
 export const CHANGE_LOG_NOISY_COLUMNS_TITLE = 'Noisy columns'
 /** Explains why automatic changes are omitted from the journal. */
@@ -33,7 +37,7 @@ export const CHANGE_LOG_NOISY_COLUMNS_EMPTY =
 export const CHANGE_LOG_NOISY_COLUMNS_COLUMN_LABEL = 'Column'
 /** Label of the reason declared by the entity. */
 export const CHANGE_LOG_NOISY_COLUMNS_REASON_LABEL = 'Why noisy'
-/** Link text for opening a tracked table. */
+/** Link text for opening a table's detail page. */
 export const CHANGE_LOG_TABLES_OPEN_LABEL = 'Open'
 
 /** Heading of the column-mode reference. */

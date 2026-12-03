@@ -821,9 +821,10 @@ Only chat carries `change-log-bot.spec.ts` (`spec-owner: demo`). A bot's
 description is the only long text under the journal. The spec also checks that
 a bot's new message raises `message_count` by one in the `bot_message` receipt,
 where the field's badge names `chat_bot_message_count`, the only live custom
-trigger covered by the journal in the Vue demos. binance-btc-tracker,
-ecommerce-shop and online-testing mount the section without the single-node
-specs (HIL-1464).
+trigger covered by the journal in the Vue demos. It also opens `event_message`
+from Tracked tables and checks the custom trigger attached to that table, which
+has no journal label. binance-btc-tracker, ecommerce-shop and online-testing
+mount the section without the single-node specs (HIL-1464).
 binance-btc-tracker additionally carries the separate cluster proof in
 `tests/e2e/cluster/live/change-log.spec.ts`: one remote writer's block receipt
 reads identically through every master (HIL-1465).

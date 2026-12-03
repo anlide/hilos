@@ -116,6 +116,35 @@ const SESSION = {
   ],
   triggers: [],
 }
+const EVENT_MESSAGE = {
+  name: 'event_message',
+  owner: 'project',
+  journaled: false,
+  changesLast24h: null,
+  lastChangeAt: null,
+  columns: [
+    {
+      name: 'id',
+      sqlType: 'int',
+      mode: null,
+      storage: null,
+      noiseReason: null,
+    },
+  ],
+  triggers: [
+    {
+      name: 'chat_bot_message_count',
+      owner: 'custom',
+      timing: 'AFTER',
+      event: 'INSERT',
+      table: 'event_message',
+      writesTo: [
+        { table: 'bot', statement: 'UPDATE', columns: ['message_count'] },
+      ],
+      validFromMigration: 183,
+    },
+  ],
+}
 
 function historySlot(overrides: Record<string, unknown> = {}) {
   return {
@@ -498,6 +527,7 @@ function mountTriggers(
 export {
   BOT,
   SESSION,
+  EVENT_MESSAGE,
   HISTORY,
   ROWS,
   historySlot,

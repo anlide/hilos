@@ -54,7 +54,7 @@ const pagePath = (page: string): string | undefined =>
   >
     <template v-if="table">
       <p v-if="!table.journaled" class="alert alert-secondary small py-2">
-        {{ copy.untracked }}
+        {{ copy.untracked }} {{ copy.untrackedTriggers }}
       </p>
       <div class="row row-cols-1 row-cols-sm-3 g-3 mb-3">
         <div

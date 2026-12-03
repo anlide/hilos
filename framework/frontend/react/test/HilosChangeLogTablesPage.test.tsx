@@ -277,15 +277,16 @@ describe('HilosChangeLogTablesPage', () => {
         'with value 4 · as fact 5 · noisy 2 · secret 1',
       )
       expect(tracked.textContent).not.toContain('77')
-      expect(cells(tracked)[3]).toBe('0')
-      expect(cells(tracked)[4]).toBe('—')
+      expect(cells(tracked)[3]).toBe('')
+      expect(cells(tracked)[4]).toBe('0')
+      expect(cells(tracked)[5]).toBe('—')
       const untracked = get(
         container,
         'table [data-id="hilos-table-row-hilos_session"]',
       )
       expect(untracked.textContent).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)
       expect(untracked.textContent).toContain('Framework')
-      expect(cells(untracked).slice(2, 5)).toEqual(['—', '—', '—'])
+      expect(cells(untracked).slice(2, 6)).toEqual(['—', '', '—', '—'])
       expect(
         get(container, '[data-id="hilos-table-card-hilos_session"]')
           .textContent,

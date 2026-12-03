@@ -2,6 +2,7 @@ import { expect, test as base } from '../test.js'
 
 import {
   CHANGE_LOG_FEED_PATH,
+  CHANGE_LOG_TABLES_PATH,
   chooseChangeLogFeedTable,
   cleanupFixtures,
   type TestCleanup,
@@ -23,7 +24,7 @@ import {
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
 import { answerBotNow, openBotEdit, watchBotSearch } from '../helpers/bots.js'
 
-// spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes
+// spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes; chat's bot message counter is the only custom trigger
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 
@@ -158,4 +159,39 @@ test("a bot's new message raises its message count under the message's receipt, 
   await expect(
     entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-message_count$/),
   ).toHaveText('Custom trigger chat_bot_message_count')
+})
+
+test('opens an untracked table from Tracked tables when a custom trigger hangs on it', async ({
+  page,
+}) => {
+  await createTestAdmin(expect, page)
+  await gotoPage(expect, page, CHANGE_LOG_TABLES_PATH)
+
+  const search = page.getByTestId('hilos-table-search')
+  await typeInto(search, 'event_message')
+  const messageRow = shownByTestId(page, 'hilos-table-row-event_message')
+  await expect(
+    messageRow.getByRole('cell', { name: 'on 1', exact: true }),
+  ).toBeVisible()
+
+  await typeInto(search, 'bot')
+  const botRow = shownByTestId(page, 'hilos-table-row-bot')
+  await expect(
+    botRow.getByRole('cell', { name: 'into 1', exact: true }),
+  ).toBeVisible()
+
+  await typeInto(search, 'event')
+  const eventRow = shownByTestId(page, 'hilos-table-row-event')
+  await expect(eventRow).toBeVisible()
+  await expect(
+    eventRow.getByTestId('hilos-change-log-open-table-event'),
+  ).toHaveCount(0)
+
+  await shownByTestId(page, 'hilos-change-log-open-table-event_message').click()
+  const heading = page.getByRole('heading', { level: 1 })
+  await expect(heading).toHaveText('event_message')
+  await shownByTestId(page, 'hilos-change-log-table-link-triggers').click()
+  await expect(
+    page.getByTestId('hilos-change-log-table-triggers').getByRole('table'),
+  ).toContainText('chat_bot_message_count')
 })

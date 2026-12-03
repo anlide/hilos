@@ -694,7 +694,9 @@ export async function expectChangeLogTableHead(
       .getByTestId('hilos-change-log-table-head-badges')
       .locator(':scope > span'),
   ).toHaveText(
-    journaled ? [declaration.owner, 'Journaled'] : [declaration.owner],
+    journaled
+      ? [declaration.owner, 'Journaled']
+      : [declaration.owner, 'No journal label — not written'],
   )
   await expect(
     page.getByTestId('hilos-change-log-table-head-description'),

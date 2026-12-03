@@ -128,6 +128,15 @@ function columnCounts(columns: unknown): HilosChangeLogColumnCounts | null {
     : { value, personal, binary, secret, noise, trig }
 }
 
+/** Read a custom trigger count as a nonnegative safe integer. */
+function readCustomTriggerCount(
+  slot: Readonly<Record<string, unknown>>,
+  key: string,
+): number {
+  const count = readNumber(slot, key)
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0
+}
+
 /**
  * Resolve one inline table slot; the row key belongs to the fragment.
  *
@@ -148,11 +157,11 @@ export function resolveHilosChangeLogTablesRow(
     columns: columnCounts(slot[CHANGE_LOG_TABLES_COLUMNS_FIELD]),
     changesLast24h: readNumberOrNull(slot, CHANGE_LOG_TABLES_CHANGES_FIELD),
     lastChangeAt: readStringOrNull(slot, CHANGE_LOG_TABLES_LAST_CHANGE_FIELD),
-    customTriggersOn: readNumber(
+    customTriggersOn: readCustomTriggerCount(
       slot,
       CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
     ),
-    customTriggersInto: readNumber(
+    customTriggersInto: readCustomTriggerCount(
       slot,
       CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_INTO_FIELD,
     ),
@@ -188,6 +197,31 @@ export function formatChangeLogColumnCounts(
   if (columns.noise > 0) parts.push(`noisy ${columns.noise}`)
   if (columns.secret > 0) parts.push(`secret ${columns.secret}`)
   return parts.length === 0 ? '—' : parts.join(' · ')
+}
+
+/**
+ * Summarize the custom triggers on the table and those writing into it.
+ *
+ * @param row The two custom trigger counts from the table row.
+ */
+export function formatChangeLogCustomTriggers(
+  row: Pick<HilosChangeLogTablesRow, 'customTriggersOn' | 'customTriggersInto'>,
+): string {
+  const parts: string[] = []
+  if (row.customTriggersOn > 0) parts.push(`on ${row.customTriggersOn}`)
+  if (row.customTriggersInto > 0) parts.push(`into ${row.customTriggersInto}`)
+  return parts.length === 0 ? '—' : parts.join(' · ')
+}
+
+/**
+ * Tell whether a table merits a detail link when its route is available.
+ *
+ * @param row The table's journal label and its count of attached custom triggers.
+ */
+export function changeLogTableOpens(
+  row: Pick<HilosChangeLogTablesRow, 'journaled' | 'customTriggersOn'>,
+): boolean {
+  return row.journaled || row.customTriggersOn > 0
 }
 
 /**
@@ -243,6 +277,11 @@ export function createHilosChangeLogTablesTable(
       reads: [CHANGE_LOG_TABLES_JOURNALED_FIELD],
     },
     {
+      key: CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
+      label: 'Custom triggers',
+      reads: [CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_INTO_FIELD],
+    },
+    {
       key: CHANGE_LOG_TABLES_CHANGES_FIELD,
       label: CHANGES_LABEL,
       sortable: true,
@@ -258,7 +297,11 @@ export function createHilosChangeLogTablesTable(
     {
       key: HILOS_TABLE_ACTIONS_KEY,
       label: '',
-      reads: [CHANGE_LOG_TABLES_JOURNALED_FIELD, CHANGE_LOG_TABLES_NAME_FIELD],
+      reads: [
+        CHANGE_LOG_TABLES_JOURNALED_FIELD,
+        CHANGE_LOG_TABLES_NAME_FIELD,
+        CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
+      ],
     },
   ]
   const frame: HilosTableFrame = {

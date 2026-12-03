@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CHANGE_LOG_COLUMN_MODES,
   CHANGE_LOG_NOISY_COLUMNS_SECTION,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
   CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   type HilosChangeLogContext,
 } from '@hilos/core/admin/change-log'
@@ -80,6 +81,21 @@ const ROWS = [
         changesLast24h: 0,
         lastChangeAt: null,
         customTriggersOn: 0,
+        customTriggersInto: 1,
+      },
+    },
+  },
+  {
+    rowKey: 'event_message',
+    slots: {
+      table: {
+        name: 'event_message',
+        owner: 'project',
+        journaled: false,
+        columns: null,
+        changesLast24h: null,
+        lastChangeAt: null,
+        customTriggersOn: 1,
         customTriggersInto: 0,
       },
     },
@@ -294,8 +310,13 @@ describe('HilosChangeLogTablesPage', () => {
         'with value 6 · as fact 5 · noisy 2 · secret 1',
       )
       expect(tracked.text()).not.toContain('77')
-      expect(tracked.findAll('td')[3]!.text()).toBe('0')
-      expect(tracked.findAll('td')[4]!.text()).toBe('—')
+      expect(tracked.findAll('td')[3]!.text()).toBe('into 1')
+      expect(tracked.findAll('td')[4]!.text()).toBe('0')
+      expect(tracked.findAll('td')[5]!.text()).toBe('—')
+      const source = wrapper.get(
+        'table [data-id="hilos-table-row-event_message"]',
+      )
+      expect(source.findAll('td')[3]!.text()).toBe('on 1')
       const untracked = wrapper.get(
         'table [data-id="hilos-table-row-hilos_session"]',
       )
@@ -305,13 +326,16 @@ describe('HilosChangeLogTablesPage', () => {
       expect(
         untracked
           .findAll('td')
-          .slice(2, 5)
+          .slice(2, 6)
           .map((cell) => cell.text()),
-      ).toEqual(['—', '—', '—'])
+      ).toEqual(['—', '—', '—', '—'])
       expect(
         wrapper.get('[data-id="hilos-table-card-hilos_session"]').text(),
       ).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)
       const modes = wrapper.get('[data-id="hilos-change-log-column-modes"]')
+      expect(modes.element.previousElementSibling?.textContent?.trim()).toBe(
+        CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
+      )
       expect(modes.get('h2').text()).toBe('How a column enters the journal')
       const triggerMode = modes
         .findAll('span')
@@ -334,19 +358,30 @@ describe('HilosChangeLogTablesPage', () => {
   )
 
   it.each([false, true])(
-    'offers Open only for a tracked table when detail is built: %s',
+    'offers Open for journaled tables or custom trigger sources when detail is built: %s',
     async (built) => {
       const { wrapper, r } = await mountPage(harness(), built)
       const links = wrapper.findAll(
         '[data-id="hilos-change-log-open-table-project_record"]',
       )
+      const sourceLinks = wrapper.findAll(
+        '[data-id="hilos-change-log-open-table-event_message"]',
+      )
       expect(links).toHaveLength(built ? 2 : 0)
+      expect(sourceLinks).toHaveLength(built ? 2 : 0)
       expect(
         wrapper
           .find('[data-id="hilos-change-log-open-table-hilos_session"]')
           .exists(),
       ).toBe(false)
       if (built) {
+        expect(sourceLinks[0]!.text()).toBe('Open')
+        expect(sourceLinks[0]!.attributes('aria-label')).toBe(
+          'Open event_message',
+        )
+        expect(sourceLinks[0]!.attributes('href')).toBe(
+          '/hilos/change-log/table/event_message',
+        )
         expect(links[0]!.text()).toBe('Open')
         expect(links[0]!.attributes('aria-label')).toBe('Open project_record')
         expect(links[0]!.attributes('href')).toBe(

@@ -102,6 +102,7 @@ export const CHANGE_LOG_TABLE_COPY = {
   journaled: 'Journaled',
   untracked:
     "The entity has no journal label — this table's history is not written.",
+  untrackedTriggers: "The project's triggers on it are shown all the same.",
   columns: 'Columns',
   column: 'Column',
   storedAs: 'Stored as',

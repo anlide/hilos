@@ -5,6 +5,7 @@ import {
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
+  CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   changeLogTableJournalSince,
   formatChangeLogTableOwner,
   readHilosChangeLogTable,
@@ -98,6 +99,9 @@ const since = computed(() =>
           <i class="bi bi-journal-check me-1" aria-hidden="true"></i>
           {{ copy.journaled }}
         </span>
+        <span v-else class="badge bg-body-secondary text-body border">{{
+          CHANGE_LOG_TABLES_UNTRACKED_NOTE
+        }}</span>
       </span>
     </template>
     <template v-if="table" #head-description>
