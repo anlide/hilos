@@ -6,10 +6,13 @@ namespace Hilos\Tables\ChangeLog;
 
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\Row\AbstractTableRow;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\View\Item\ChangeLogBatch;
 
-/** One archive batch, keyed by its UTC receipt month, with the section's return flags. */
+/** One archive batch, keyed by its UTC receipt month, with return availability and refusal words. */
 final class HilosChangeLogBatchesTableRow extends AbstractTableRow
 {
     public const string month = 'month';
@@ -20,6 +23,7 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
     public const string protectedFromNight = 'protectedFromNight';
     public const string canReturn = 'canReturn';
     public const string canSendBack = 'canSendBack';
+    public const string returnRefusal = 'returnRefusal';
 
     /**
      * @param string $month UTC receipt month, the row key
@@ -30,6 +34,7 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
      * @param bool $protectedFromNight Whether the nightly transfer skips this batch
      * @param bool $canReturn Whether an archived batch may be returned
      * @param bool $canSendBack Whether a protected returned batch may be sent back
+     * @param ?string $returnRefusal Refusal words from the last return attempt, when archived
      */
     public function __construct(
         public string $month,
@@ -40,6 +45,7 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
         public bool $protectedFromNight,
         public bool $canReturn,
         public bool $canSendBack,
+        public ?string $returnRefusal,
     ) {
     }
 
@@ -73,6 +79,7 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
             self::protectedFromNight => $this->protectedFromNight,
             self::canReturn => $this->canReturn,
             self::canSendBack => $this->canSendBack,
+            self::returnRefusal => $this->returnRefusal,
         ];
     }
 
@@ -81,9 +88,14 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
      *
      * @param ChangeLogBatch $batch View row of one receipt month
      * @return self Batch table row
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     public static function fromBatch(ChangeLogBatch $batch): self
     {
+        $archived = $batch->state === ChangeLogBatchState::Archived->value;
+        $refusalCode = $archived ? $batch->returnRefusal : null;
+        $refusal = $refusalCode === null ? null : ChangeLogBatchReturnRefusal::tryFrom($refusalCode);
+
         return new self(
             month: $batch->month,
             state: $batch->state,
@@ -91,8 +103,12 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
             databaseBytes: $batch->database_bytes,
             fileBytes: $batch->file_bytes,
             protectedFromNight: $batch->protected_from_night,
-            canReturn: $batch->state === ChangeLogBatchState::Archived->value,
+            canReturn: $archived,
             canSendBack: $batch->state === ChangeLogBatchState::Returned->value && $batch->protected_from_night,
+            returnRefusal: $refusal?->words(
+                $batch->month,
+                ChangeLogBatchFile::fileName(ChangeLogMonth::fromString($batch->month), $batch->fileVersion),
+            ),
         );
     }
 
@@ -112,6 +128,7 @@ final class HilosChangeLogBatchesTableRow extends AbstractTableRow
             protectedFromNight: self::requireBool($data, self::protectedFromNight),
             canReturn: self::requireBool($data, self::canReturn),
             canSendBack: self::requireBool($data, self::canSendBack),
+            returnRefusal: self::requireNullableString($data, self::returnRefusal),
         );
     }
 }

@@ -151,6 +151,9 @@ final class ChangeLogArchiveReturnInfrastructureIntegrationTest extends Integrat
             [ChangeLogBatchFile::TABLE_KEY => ChangeLogReceipt::_table, ChangeLogBatchFile::ROW_KEY => self::receipt(8, $month->startMs())],
         ];
 
+        $batch = Hilos::$db->changeLogBatches->readForTransfer(self::MONTH);
+        self::assertNotNull($batch);
+        self::underOwner($batch->actions->requestReturn(...));
         self::underOwner(fn () => $manifest->writeCandidate(1, $first));
         $this->assertManifestRefused(fn () => $manifest->candidateDigest(2), 'Incomplete');
         self::underOwner(fn () => $manifest->writeCandidate(3, $second));
@@ -162,7 +165,7 @@ final class ChangeLogArchiveReturnInfrastructureIntegrationTest extends Integrat
         self::underOwner(fn () => $manifest->writeCandidate(2, $second));
         self::underOwner(fn () => $manifest->writeCandidate(1, $first));
         $published = $manifest->candidateDigest(2);
-        self::setPublication(1, $published);
+        self::underOwner(fn () => $batch->actions->publishReturnManifest($published));
         self::assertSame(2, $manifest->verifyPublished($published));
         $this->assertManifestRefused(fn () => self::underOwner(fn () => $manifest->writeCandidate(3, $second)), 'no longer admits');
         self::assertSame([[self::WIDE_ENTRY, (string)$month->endMs()]], $manifest->read(1)->keysByTable()[ChangeLogEntry::_table]);
@@ -195,13 +198,8 @@ final class ChangeLogArchiveReturnInfrastructureIntegrationTest extends Integrat
     private static function setPublication(int $version, ?string $digest): void
     {
         Database::sql(
-            'UPDATE ' . self::table(ChangeLogBatch::_table) . ' SET `state` = ?, `file_version` = ?, `return_manifest_sha256` = ? WHERE `month` = ?',
-            [
-                $digest === null ? ChangeLogBatchState::Archived->value : ChangeLogBatchState::Returning->value,
-                $version,
-                $digest,
-                self::MONTH,
-            ],
+            'UPDATE ' . self::table(ChangeLogBatch::_table) . ' SET `file_version` = ?, `return_manifest_sha256` = ? WHERE `month` = ?',
+            [$version, $digest, self::MONTH],
             index: ChangeLogDatabase::CONNECTION_INDEX,
         );
     }

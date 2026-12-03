@@ -1,12 +1,15 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CHANGE_LOG_ARCHIVE_RETURNED_FILTER,
   CHANGE_LOG_BATCH_MONTH_FIELD,
-  type HilosChangeLogContext,
+  type HilosChangeLogBatchesRow,
+  type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
 import {
+  ActionLifecycle,
+  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
   SIGNAL_HANDSHAKE_RESPONSE,
   SIGNAL_TYPE_PAGE_RESPONSE,
@@ -16,7 +19,9 @@ import {
   createAppPageRouter,
   createSignal,
   hilosAdminAccess,
+  hilosToasts,
   resolveHilosPath,
+  type HilosConnection,
   type HilosPageIdentity,
   type HilosRouter,
   type PageRouteMatch,
@@ -27,7 +32,7 @@ import HilosChangeLogArchivePage from './HilosChangeLogArchivePage.vue'
 
 const PAGE = HilosPages.CHANGE_LOG_ARCHIVE
 const TABLE = 'hilosChangeLogBatches'
-const BATCH = {
+const BATCH: Omit<HilosChangeLogBatchesRow, 'rowKey'> = {
   month: '2025-09',
   state: 'transferring',
   entries: 1_234_000,
@@ -36,18 +41,28 @@ const BATCH = {
   protectedFromNight: false,
   canReturn: false,
   canSendBack: false,
+  returnRefusal: null,
 }
 const ROW = { rowKey: BATCH.month, slots: { batch: BATCH } }
+const ARCHIVED_BATCH = {
+  ...BATCH,
+  state: 'archived',
+  fileBytes: 512,
+  canReturn: true,
+}
+const ARCHIVED_ROW = { ...ROW, slots: { batch: ARCHIVED_BATCH } }
 const ROW_SELECTOR = `table [data-id="hilos-table-row-${ROW.rowKey}"]`
+const OPENER = `[data-id="hilos-change-log-batch-return-${BATCH.month}"]`
+const DIALOG_BODY = '[data-id="hilos-change-log-batch-return"]'
+const CONFIRM = '[data-id="hilos-change-log-batch-return-confirm"]'
+const CANCEL = '[data-id="hilos-change-log-batch-return-cancel"]'
 
-type Listener = (signal: {
-  type?: string
-  data: Record<string, unknown>
-}) => void
+type Listener = (signal: Record<string, unknown>) => void
 
 const releases: (() => void)[] = []
 afterEach(() => {
   for (const release of releases.splice(0)) release()
+  hilosToasts.clear()
 })
 
 function router(): HilosRouter {
@@ -91,7 +106,15 @@ function router(): HilosRouter {
   }
 }
 
-async function mountPage({ rows = [ROW], viewer = false } = {}) {
+async function mountPage({
+  rows = [ROW],
+  viewer = false,
+  adminViewMode = viewer,
+}: {
+  rows?: (typeof ROW)[]
+  viewer?: boolean
+  adminViewMode?: boolean
+} = {}) {
   const scopes = new ScopeManager()
   scopes.openPage(PAGE)
   const listeners = new Map<string, Set<Listener>>()
@@ -100,6 +123,8 @@ async function mountPage({ rows = [ROW], viewer = false } = {}) {
     unregisterTableWindow: vi.fn(),
     sendTableViewport: vi.fn(() => true),
     sendTableRendered: vi.fn(() => true),
+    sendTableRowFocus: vi.fn(() => true),
+    sendAction: vi.fn<HilosConnection['sendAction']>().mockReturnValue(true),
     on(event: string, listener: Listener) {
       const set = listeners.get(event) ?? new Set<Listener>()
       listeners.set(event, set)
@@ -110,20 +135,26 @@ async function mountPage({ rows = [ROW], viewer = false } = {}) {
   function emit(event: string, signal: Parameters<Listener>[0]): void {
     for (const listener of listeners.get(event) ?? []) listener(signal)
   }
-  const context = markRaw<HilosChangeLogContext>({
-    connection: connection as unknown as HilosChangeLogContext['connection'],
+  const actionConnection = connection as unknown as HilosConnection
+  const context = markRaw<HilosChangeLogReceiptContext>({
+    connection: actionConnection,
     scopes,
+    actions: new ActionLifecycle(actionConnection),
   })
   bindSessionScope(context.connection, scopes)
   const releaseAdminAccess = bindAdminAccess(scopes)
-  emit('projectSignal', {
-    type: SIGNAL_HANDSHAKE_RESPONSE,
-    data: {
-      entities: { currentUser: { id: 1, name: 'Kim', admin: !viewer } },
-      data: { adminViewMode: viewer },
-    },
-  })
+  function setSessionAdmin(admin: boolean): void {
+    emit('projectSignal', {
+      type: SIGNAL_HANDSHAKE_RESPONSE,
+      data: {
+        entities: { currentUser: { id: 1, name: 'Kim', admin } },
+        data: { adminViewMode },
+      },
+    })
+  }
+  setSessionAdmin(!viewer)
   const wrapper = mount(HilosChangeLogArchivePage, {
+    attachTo: document.body,
     props: { context },
     global: { provide: { [hilosRouterKey as symbol]: router() } },
   })
@@ -149,8 +180,19 @@ async function mountPage({ rows = [ROW], viewer = false } = {}) {
       },
     },
   })
+  function updateBatch(batch: typeof BATCH): void {
+    emit('tableViewportDelta', {
+      data: {
+        page: PAGE,
+        tableKey: TABLE,
+        kind: 'row_updated',
+        rowKey: ROW.rowKey,
+        row: { ...ROW, slots: { batch } },
+      },
+    })
+  }
   await nextTick()
-  return { wrapper, connection, emit }
+  return { wrapper, connection, emit, updateBatch, setSessionAdmin }
 }
 
 describe('HilosChangeLogArchivePage', () => {
@@ -187,6 +229,9 @@ describe('HilosChangeLogArchivePage', () => {
         'Moving to the archive',
       ])
       expect(row.get('i').attributes('aria-hidden')).toBe('true')
+      expect(row.findAll('td')[5]?.text()).toBe(
+        'Wait until the transfer finishes',
+      )
       expect(row.find('button, a, input').exists()).toBe(false)
       expect(wrapper.find('[data-id="hilos-table-main-action"]').exists()).toBe(
         false,
@@ -197,32 +242,234 @@ describe('HilosChangeLogArchivePage', () => {
   )
 
   it('updates the state and file size from a live row mutation', async () => {
-    const { wrapper, connection, emit } = await mountPage()
-    emit('tableViewportDelta', {
-      data: {
-        page: PAGE,
-        tableKey: TABLE,
-        kind: 'row_updated',
-        rowKey: ROW.rowKey,
-        row: {
-          ...ROW,
-          slots: {
-            batch: {
-              ...BATCH,
-              state: 'archived',
-              fileBytes: 512,
-              canReturn: true,
-            },
-          },
-        },
-      },
-    })
+    const { wrapper, connection, updateBatch } = await mountPage()
+    updateBatch(ARCHIVED_BATCH)
     await nextTick()
 
     const cells = wrapper.get(ROW_SELECTOR).findAll('td')
     expect(cells[3]?.text()).toBe('512 B')
     expect(cells[4]?.text()).toBe('In the archive')
+    expect(wrapper.get(`${ROW_SELECTOR} ${OPENER}`).text()).toBe(
+      'Return to the database',
+    )
     expect(connection.sendTableViewport).not.toHaveBeenCalled()
+  })
+
+  it.each(['archived', 'returned'])(
+    'leaves the action cell empty for an ineligible %s batch',
+    async (state) => {
+      const { wrapper } = await mountPage({
+        rows: [{ ...ROW, slots: { batch: { ...BATCH, state } } }],
+      })
+      const actions = wrapper.get(ROW_SELECTOR).findAll('td')[5]
+      expect(actions?.text()).toBe('')
+      expect(actions?.find('button').exists()).toBe(false)
+    },
+  )
+
+  it('updates the background refusal below the badge and keeps the return action', async () => {
+    const { wrapper, updateBatch } = await mountPage({ rows: [ARCHIVED_ROW] })
+    const refusal = 'Month 2025-09 could not be read from the archive.'
+    updateBatch({ ...ARCHIVED_BATCH, returnRefusal: refusal })
+    await nextTick()
+
+    const row = wrapper.get(ROW_SELECTOR)
+    const reason = row.get(
+      `[data-id="hilos-change-log-batch-refusal-${BATCH.month}"]`,
+    )
+    expect(reason.text()).toBe(refusal)
+    expect(reason.element.previousElementSibling?.textContent?.trim()).toBe(
+      'In the archive',
+    )
+    expect(row.get<HTMLButtonElement>(OPENER).element.disabled).toBe(false)
+  })
+
+  it('shows database figures, keeps a refused confirmation open, and toasts the accepted retry', async () => {
+    const { wrapper, connection, emit, updateBatch } = await mountPage({
+      rows: [ARCHIVED_ROW],
+    })
+    await wrapper.get(`${ROW_SELECTOR} ${OPENER}`).trigger('click')
+    const body = document.querySelector(DIALOG_BODY)!
+    expect(body.closest('[role="dialog"]')?.getAttribute('aria-label')).toBe(
+      'Return September 2025 to the database',
+    )
+    expect(body.textContent).toContain('1.2M records, 1.5 KB')
+    expect(body.textContent).not.toContain('512 B')
+    expect(connection.sendTableRowFocus).toHaveBeenLastCalledWith(
+      PAGE,
+      TABLE,
+      ROW.rowKey,
+    )
+
+    const confirm = document.querySelector<HTMLButtonElement>(CONFIRM)!
+    confirm.click()
+    await nextTick()
+    expect(confirm.getAttribute('aria-busy')).toBe('true')
+    expect(document.querySelector<HTMLButtonElement>(CANCEL)?.disabled).toBe(
+      true,
+    )
+    expect(connection.sendAction).toHaveBeenCalledExactlyOnceWith(
+      'hilos_change_log_batch_return',
+      { month: '2025-09' },
+      expect.any(String),
+    )
+    const reason =
+      'The archive is being backed up: return month 2025-09 when the backup is done'
+    emit('actionError', {
+      action: 'hilos_change_log_batch_return',
+      requestId: connection.sendAction.mock.lastCall?.[2],
+      reason,
+    })
+    await flushPromises()
+    expect(
+      body.querySelector('[data-id="hilos-change-log-batch-return-error"]')
+        ?.textContent,
+    ).toContain(reason)
+    expect(document.querySelector(DIALOG_BODY)).toBe(body)
+    expect(confirm.disabled).toBe(false)
+    expect(confirm.hasAttribute('aria-disabled')).toBe(false)
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    confirm.focus()
+    confirm.click()
+    await nextTick()
+    expect(document.activeElement).toBe(confirm)
+    updateBatch({ ...ARCHIVED_BATCH, state: 'returning', canReturn: false })
+    await nextTick()
+    expect(confirm.disabled).toBe(true)
+    expect(document.activeElement).toBe(body.closest('[role="dialog"]'))
+
+    const message = 'Month 2025-09 is returning to the database'
+    emit('actionSuccess', {
+      action: 'hilos_change_log_batch_return',
+      requestId: connection.sendAction.mock.lastCall?.[2],
+      message,
+    })
+    await flushPromises()
+    expect(connection.sendAction).toHaveBeenCalledTimes(2)
+    expect(document.querySelector(DIALOG_BODY)).toBeNull()
+    expect(connection.sendTableRowFocus).toHaveBeenLastCalledWith(
+      PAGE,
+      TABLE,
+      '',
+    )
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message, severity: 'success' },
+    ])
+    const row = wrapper.get(ROW_SELECTOR)
+    expect(row.text()).toContain('Returning to the database')
+    expect(row.text()).toContain('Wait until the transfer finishes')
+    expect(row.find(OPENER).exists()).toBe(false)
+  })
+
+  it('moves focus to Cancel when a live batch update disables confirmation', async () => {
+    const { wrapper, connection, updateBatch } = await mountPage({
+      rows: [ARCHIVED_ROW],
+    })
+    await wrapper.get(`${ROW_SELECTOR} ${OPENER}`).trigger('click')
+    await nextTick()
+    const confirm = document.querySelector<HTMLButtonElement>(CONFIRM)!
+    confirm.focus()
+    expect(document.activeElement).toBe(confirm)
+
+    updateBatch({ ...ARCHIVED_BATCH, state: 'returning', canReturn: false })
+    await nextTick()
+
+    const body = document.querySelector(DIALOG_BODY)!
+    expect(
+      body
+        .querySelector('[data-id="hilos-change-log-batch-return-notice"]')
+        ?.textContent?.trim(),
+    ).toBe('This month is no longer in the archive.')
+    expect(confirm.disabled).toBe(true)
+    const cancel = document.querySelector<HTMLButtonElement>(CANCEL)!
+    expect(document.activeElement).toBe(cancel)
+    confirm.click()
+    expect(connection.sendAction).not.toHaveBeenCalled()
+    cancel.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+    await nextTick()
+    expect(document.querySelector(DIALOG_BODY)).toBeNull()
+  })
+
+  it('keeps focus in the open confirmation when the session becomes a viewer', async () => {
+    const { wrapper, setSessionAdmin } = await mountPage({
+      rows: [ARCHIVED_ROW],
+      adminViewMode: true,
+    })
+    expect(hilosAdminAccess.get()).toBe('full')
+    const opener = wrapper.get<HTMLButtonElement>(`${ROW_SELECTOR} ${OPENER}`)
+    opener.element.focus()
+    await opener.trigger('click')
+    await nextTick()
+    const dialog = document
+      .querySelector(DIALOG_BODY)!
+      .closest('[role="dialog"]')!
+    const confirm = dialog.querySelector<HTMLButtonElement>(CONFIRM)!
+    const cancel = dialog.querySelector<HTMLButtonElement>(CANCEL)!
+    const onCancelFocus = vi.fn()
+    cancel.addEventListener('focus', () => onCancelFocus(confirm.disabled))
+    expect(confirm.disabled).toBe(false)
+    confirm.focus()
+    expect(document.activeElement).toBe(confirm)
+
+    setSessionAdmin(false)
+    await nextTick()
+
+    expect(hilosAdminAccess.get()).toBe('view')
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    expect(document.activeElement).toBe(cancel)
+    expect(onCancelFocus).toHaveBeenCalledExactlyOnceWith(false)
+    const tab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    })
+    document.activeElement?.dispatchEvent(tab)
+    expect(tab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(
+      dialog.querySelector('[aria-label="Close"]'),
+    )
+
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+    await nextTick()
+    expect(document.querySelector(DIALOG_BODY)).toBeNull()
+    expect(document.activeElement).toBe(opener.element)
+  })
+
+  it('lets a viewer open the card confirmation with the mode banner describing the disabled submit', async () => {
+    const { wrapper, connection } = await mountPage({
+      rows: [ARCHIVED_ROW],
+      viewer: true,
+    })
+    const opener = wrapper.get<HTMLButtonElement>(
+      `[data-id="hilos-table-card-${ROW.rowKey}"] ${OPENER}`,
+    )
+    expect(opener.element.disabled).toBe(false)
+    expect(opener.text()).toBe('Return to the database')
+    await opener.trigger('click')
+
+    expect(document.querySelector(DIALOG_BODY)?.textContent).toContain(
+      '1.2M records, 1.5 KB',
+    )
+    const confirm = document.querySelector<HTMLButtonElement>(CONFIRM)!
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    confirm.click()
+    expect(connection.sendAction).not.toHaveBeenCalled()
+    const cancel = document.querySelector<HTMLButtonElement>(CANCEL)!
+    expect(cancel.disabled).toBe(false)
+    cancel.click()
+    await nextTick()
+    expect(document.querySelector(DIALOG_BODY)).toBeNull()
   })
 
   it('shows the archive empty message for an unfiltered window with no batches', async () => {

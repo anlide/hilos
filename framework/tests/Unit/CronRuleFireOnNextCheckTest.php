@@ -199,6 +199,36 @@ final class CronRuleFireOnNextCheckTest extends TestCase
         $this->assertFalse($rule->shouldRun());
     }
 
+    public function testAnArmedCheckTakesPrecedenceOverThePreservedSchedule(): void
+    {
+        $rule = $this->ruleAt('*/15 * * * *', '2026-10-08 10:14:30 UTC');
+        $rule->preserveScheduleFromNow();
+        $rule->now = strtotime('2026-10-08 10:16:00 UTC');
+        $rule->fireOnNextCheck();
+
+        self::assertTrue($rule->shouldRun());
+        self::assertSame($rule->now, $rule->lastFiredAt);
+        self::assertSame(29_857_576.0, $rule->lastRun);
+        self::assertFalse($rule->isArmedForNextCheck());
+        self::assertFalse($rule->shouldRun());
+    }
+
+    public function testPausingDiscardsThePreservedSchedule(): void
+    {
+        $rule = $this->ruleAt('*/15 * * * *', '2026-10-08 10:14:30 UTC');
+        $rule->preserveScheduleFromNow();
+        $rule->pauseSchedule('pause-a');
+        $rule->preserveScheduleFromNow();
+        $rule->now = strtotime('2026-10-08 10:16:00 UTC');
+        $rule->resumeSchedule('pause-a');
+
+        self::assertFalse($rule->shouldRun());
+        self::assertNull($rule->lastFiredAt);
+
+        $rule->now = strtotime('2026-10-08 10:30:00 UTC');
+        self::assertTrue($rule->shouldRun());
+    }
+
     /**
      * @param string $expression Cron expression of the rule
      * @param string $moment The rule's first "now", a time string naming its own zone

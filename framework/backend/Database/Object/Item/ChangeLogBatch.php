@@ -139,12 +139,18 @@ class ChangeLogBatch extends Object_
         $this->entity->state = ChangeLogBatchState::Archived->value;
     }
 
-    /** @param string $manifestSha256 Digest of the complete return manifest */
-    public function setReturning(string $manifestSha256): void
+    /** Records an accepted return before file verification begins. */
+    public function setReturning(): void
     {
         $this->entity->state = ChangeLogBatchState::Returning->value;
-        $this->entity->return_manifest_sha256 = $manifestSha256;
+        $this->entity->return_manifest_sha256 = null;
         $this->entity->return_refusal = null;
+    }
+
+    /** @param string $manifestSha256 Digest of the complete return manifest */
+    public function setReturnManifest(string $manifestSha256): void
+    {
+        $this->entity->return_manifest_sha256 = $manifestSha256;
     }
 
     public function setReturned(): void

@@ -6,28 +6,41 @@ import {
   CHANGE_LOG_BATCH_FILE_BYTES_FIELD,
   CHANGE_LOG_BATCH_MONTH_FIELD,
   CHANGE_LOG_BATCH_STATE_FIELD,
+  CHANGE_LOG_BATCH_WAIT,
+  HILOS_CHANGE_LOG_BATCH_RETURN_COPY,
   changeLogBatchState,
+  createHilosChangeLogBatchReturn,
   createHilosChangeLogBatchesTable,
   formatChangeLogBatchEntries,
   formatChangeLogBatchFileSize,
   formatChangeLogBatchMonth,
   formatChangeLogBatchWeight,
-  type HilosChangeLogContext,
+  type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
 import { HilosPages } from '@hilos/core/base'
 import { onMounted, onUnmounted } from 'vue'
 
 import HilosAdminPage from '../../HilosAdminPage.vue'
 import HilosViewportTable from '../../HilosViewportTable.vue'
+import LoadingButton from '../../LoadingButton.vue'
+import HilosChangeLogBatchReturnModal from './HilosChangeLogBatchReturnModal.vue'
 
 const props = defineProps<{
-  /** The project's connection and page scope. */
-  context: HilosChangeLogContext
+  /** The project's connection, page scope, and tracked actions. */
+  context: HilosChangeLogReceiptContext
 }>()
 
 const batches = createHilosChangeLogBatchesTable(props.context)
-onMounted(() => batches.start())
-onUnmounted(() => batches.dispose())
+const confirmation = createHilosChangeLogBatchReturn(props.context, batches)
+
+onMounted(() => {
+  batches.start()
+  confirmation.start()
+})
+onUnmounted(() => {
+  confirmation.dispose()
+  batches.dispose()
+})
 </script>
 
 <template>
@@ -61,10 +74,37 @@ onUnmounted(() => batches.dispose())
           ></i>
           {{ changeLogBatchState(row.state).label }}
         </span>
+        <span
+          v-if="row.returnRefusal !== null"
+          class="d-block small text-danger-emphasis text-wrap text-break"
+          :data-id="`hilos-change-log-batch-refusal-${row.month}`"
+        >
+          {{ row.returnRefusal }}
+        </span>
+      </template>
+      <template #cell-actions="{ row }">
+        <LoadingButton
+          v-if="row.state === 'archived' && row.canReturn"
+          class="btn-sm btn-outline-primary text-wrap"
+          aria-haspopup="dialog"
+          opens-window
+          :data-id="`hilos-change-log-batch-return-${row.month}`"
+          data-hilos-focus-return="change-log-open"
+          @click="confirmation.open(row.month)"
+        >
+          {{ HILOS_CHANGE_LOG_BATCH_RETURN_COPY.open }}
+        </LoadingButton>
+        <span
+          v-else-if="row.state === 'transferring' || row.state === 'returning'"
+          class="small text-body-secondary"
+        >
+          {{ CHANGE_LOG_BATCH_WAIT }}
+        </span>
       </template>
     </HilosViewportTable>
     <p class="small text-body-secondary mt-2 mb-0">
       {{ CHANGE_LOG_ARCHIVE_NOTE }}
     </p>
+    <HilosChangeLogBatchReturnModal :confirmation="confirmation" />
   </HilosAdminPage>
 </template>

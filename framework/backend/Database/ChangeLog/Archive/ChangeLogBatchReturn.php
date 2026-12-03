@@ -41,6 +41,53 @@ final class ChangeLogBatchReturn
     }
 
     /**
+     * @param string $key Requested UTC archive month
+     * @param ?ChangeLogBatch $batch Current batch for the requested month
+     * @param list<string> $transferring Months moving to the archive
+     * @param list<string> $returning Months moving back to the database
+     * @return ?string Public refusal, or null when the request can be accepted
+     */
+    public static function requestRefusal(string $key, ?ChangeLogBatch $batch, array $transferring, array $returning): ?string
+    {
+        $refusal = match ($batch?->state) {
+            null => "Month {$key} is not in the archive",
+            ChangeLogBatchState::Transferring->value => "Month {$key} is moving to the archive",
+            ChangeLogBatchState::Returning->value => "Month {$key} is already returning to the database",
+            ChangeLogBatchState::Returned->value => "Month {$key} is already in the database",
+            default => null,
+        };
+        if ($refusal !== null) {
+            return $refusal;
+        }
+
+        $other = $transferring[0] ?? $returning[0] ?? null;
+        return $other === null ? null : "Month {$other} is still on its way: return another month when it is done";
+    }
+
+    /**
+     * Record the request inside the archive boundary before any file verification.
+     *
+     * @param ChangeLogMonth $month Archive month to return to the database
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Accepted batch awaiting verification, or the held boundary
+     * @throws ValidationException When the batch or another moving month prevents acceptance
+     * @throws HilosException When authorization, persistence or the archive boundary fails
+     * @throws Throwable Any other executor failure
+     */
+    public function request(ChangeLogMonth $month): ChangeLogBatch|ChangeLogArchiveBusy
+    {
+        $key = $month->toString();
+        $verify = $this->executor("return change log {$key}: verify");
+        return ChangeLogArchiveBoundary::tryHold(static fn (): ChangeLogBatch => $verify(static function () use ($key): ChangeLogBatch {
+            return self::acceptRequest(
+                $key,
+                Hilos::$db->changeLogBatches->readForTransfer($key),
+                Hilos::$db->changeLogBatches->interruptedMonths(),
+                Hilos::$db->changeLogBatches->interruptedReturnMonths(),
+            );
+        }));
+    }
+
+    /**
      * Return the month inside the archive boundary, from its first state read to its last state write.
      *
      * A boundary held by another process is answered with {@see ChangeLogArchiveBusy::BoundaryHeld}:
@@ -56,6 +103,29 @@ final class ChangeLogBatchReturn
     public function returnMonth(ChangeLogMonth $month, ?Closure $onFailure = null): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return $this->returnWithReporter($month, $onFailure ?? self::logFailure(...));
+    }
+
+    /**
+     * Continue a persisted request, checking its state inside the same archive boundary as the return.
+     *
+     * @param ChangeLogMonth $month Archive month scheduled for return
+     * @param Closure(HilosException): void $report Destination for internal diagnostics
+     * @return ChangeLogBatch|ChangeLogArchiveBusy|null Returned batch, held boundary, or null if the request has already settled
+     * @throws HilosException When the batch cannot be read or returned, or the boundary fails
+     * @throws Throwable Any other executor or observer failure
+     */
+    public function continueRequestedMonth(ChangeLogMonth $month, Closure $report): ChangeLogBatch|ChangeLogArchiveBusy|null
+    {
+        $key = $month->toString();
+        $verify = $this->executor("return change log {$key}: verify");
+        return ChangeLogArchiveBoundary::tryHold(function () use ($month, $key, $verify, $report): ?ChangeLogBatch {
+            $batch = $verify(static fn (): ?ChangeLogBatch => Hilos::$db->changeLogBatches->readForTransfer($key));
+            if ($batch?->state !== ChangeLogBatchState::Returning->value) {
+                return null;
+            }
+
+            return $this->replayHeld($month, $batch, $verify, $report);
+        });
     }
 
     /**
@@ -109,7 +179,10 @@ final class ChangeLogBatchReturn
         $completed = [];
         foreach ($months as $key) {
             try {
-                if ($this->returnWithReporter(ChangeLogMonth::fromString($key), $report) instanceof ChangeLogBatch) {
+                $result = $this->returnWithReporter(ChangeLogMonth::fromString($key), $report);
+                if ($result === ChangeLogArchiveBusy::BoundaryHeld) {
+                    $report(new HilosException("Cannot resume change log return for {$key}: the archive boundary is held"));
+                } else {
                     $completed[] = $key;
                 }
             } catch (ValidationException $failure) {
@@ -121,6 +194,27 @@ final class ChangeLogBatchReturn
             }
         }
         return $completed;
+    }
+
+    /**
+     * @param string $key Requested UTC archive month
+     * @param ?ChangeLogBatch $batch Batch read inside the archive boundary
+     * @param list<string> $transferring Months moving to the archive
+     * @param list<string> $returning Months moving back to the database
+     * @return ChangeLogBatch Accepted batch awaiting verification
+     * @throws ValidationException When the request cannot be accepted
+     * @throws HilosException When authorization or persistence refuses the write
+     */
+    private static function acceptRequest(string $key, ?ChangeLogBatch $batch, array $transferring, array $returning): ChangeLogBatch
+    {
+        $refusal = self::requestRefusal($key, $batch, $transferring, $returning);
+        if ($refusal !== null) {
+            throw new ValidationException($refusal);
+        }
+
+        assert($batch !== null);
+        $batch->actions->requestReturn();
+        return $batch;
     }
 
     /**
@@ -146,13 +240,13 @@ final class ChangeLogBatchReturn
     {
         $key = $month->toString();
         $verify = $this->executor("return change log {$key}: verify");
-        $batch = $verify(static fn (): ?ChangeLogBatch => Hilos::$db->changeLogBatches->readForTransfer($key));
-        if ($batch === null) {
-            throw new ValidationException("Month {$key} is not in the archive");
-        }
-        if ($batch->state === ChangeLogBatchState::Transferring->value) {
-            throw new ValidationException("Month {$key} is moving to the archive");
-        }
+        $batch = $verify(static function () use ($key): ChangeLogBatch {
+            $batch = Hilos::$db->changeLogBatches->readForTransfer($key);
+            if ($batch?->state === ChangeLogBatchState::Returning->value || $batch?->state === ChangeLogBatchState::Returned->value) {
+                return $batch;
+            }
+            return self::acceptRequest($key, $batch, [], []);
+        });
         if ($batch->state === ChangeLogBatchState::Returned->value) {
             if (!$batch->protected_from_night) {
                 $verify($batch->actions->protectFromNight(...));
@@ -160,13 +254,28 @@ final class ChangeLogBatchReturn
             return $batch;
         }
 
+        return $this->replayHeld($month, $batch, $verify, $report);
+    }
+
+    /**
+     * @param ChangeLogMonth $month Archive month to return
+     * @param ChangeLogBatch $batch Returning batch read under the archive boundary
+     * @param Closure(Closure): mixed $verify Watchdog executor for reading and verification
+     * @param Closure(HilosException): void $report Destination for internal diagnostics
+     * @return ChangeLogBatch Returned and protected batch
+     * @throws HilosException When the month cannot be returned
+     * @throws Throwable Any other executor or observer failure
+     */
+    private function replayHeld(ChangeLogMonth $month, ChangeLogBatch $batch, Closure $verify, Closure $report): ChangeLogBatch
+    {
+        $key = $month->toString();
         $fileName = ChangeLogBatchFile::fileName($month, $batch->fileVersion);
         $fileSha256 = $batch->fileSha256 ?? throw new DatabaseException("Change log batch {$key} has no file digest");
         $manifest = ChangeLogBatchReturnManifest::forJournal($month, $batch->fileVersion, $fileSha256);
         $rows = ChangeLogBatchRows::forJournal();
 
         try {
-            if ($batch->state === ChangeLogBatchState::Archived->value) {
+            if ($batch->returnManifestSha256 === null) {
                 try {
                     $this->clearCandidate($manifest, $verify);
                     $number = 0;
@@ -179,7 +288,7 @@ final class ChangeLogBatchReturn
                 } catch (ChangeLogBatchReturnFileException | DatabaseException $failure) {
                     $this->refuse($batch, $fileName, $manifest, $failure, $verify, $report);
                 }
-                $verify(static fn () => $batch->actions->startReturn($digest));
+                $verify(static fn () => $batch->actions->publishReturnManifest($digest));
             }
 
             try {

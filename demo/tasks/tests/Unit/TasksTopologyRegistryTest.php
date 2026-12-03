@@ -1394,6 +1394,7 @@ final class TasksTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => HilosAgentType::HILOS_UPLOADS,
                 HilosSignalConstants::HILOS_IMAGE_RENDER => HilosAgentType::HILOS_IMAGES,
                 HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+                HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
                 HilosSignalConstants::HILOS_DATA_EXPORT_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_DATA_EXPORT,
                 HilosSignalConstants::HILOS_SESSION_STATE => AgentType::TASKS,
                 HilosSignalConstants::HILOS_SESSIONS_SWEPT => AgentType::TASKS,

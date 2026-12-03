@@ -672,6 +672,12 @@ final class HilosSignalConstants
     /** Settings library answer routed back to the change log overview. */
     public const string HILOS_CHANGE_LOG_SETTING_WRITE_DONE = 'hilos_change_log_setting_write_done';
 
+    /** Client → Archive page: request that an archived journal month return to the database. */
+    public const string HILOS_CHANGE_LOG_BATCH_RETURN = 'hilos_change_log_batch_return';
+
+    /** Archive owner → Archive page: report whether the request to return a journal month was accepted. */
+    public const string HILOS_CHANGE_LOG_BATCH_RETURN_DONE = 'hilos_change_log_batch_return_done';
+
     /** Wire signal name for incremental table row mutations. */
     public const string TABLE_MUTATION = 'table_mutation';
 
@@ -3305,6 +3311,9 @@ final class HilosSignalConstants
      * the same attempt. Carried by {@see ChangeLogArchiverPrepareBackupSignalData}.
      */
     public const string CHANGE_LOG_ARCHIVER_PREPARE_BACKUP = 'change_log_archiver_prepare_backup';
+
+    /** Archive page → archive owner: accept the requested month for return to the database. */
+    public const string CHANGE_LOG_ARCHIVER_RETURN_MONTH = 'change_log_archiver_return_month';
 
     /**
      * {@see AbstractHilosChangeLogArchiverAgent} → {@see BackupAgent}: the archive is ready for the journal's SQL, or stuck (HIL-2393).

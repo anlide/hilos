@@ -23,7 +23,7 @@ const BATCH = {
 }
 
 describe('Change Log archive batches', () => {
-  it('reads the eight fields from the batch slot and the key from the envelope', () => {
+  it('reads the batch fields from its slot and the key from the envelope', () => {
     expect(
       resolveHilosChangeLogBatchesRow({
         rowKey: '2025-09',
@@ -39,7 +39,17 @@ describe('Change Log archive batches', () => {
       protectedFromNight: true,
       canReturn: false,
       canSendBack: true,
+      returnRefusal: null,
     })
+  })
+
+  it('preserves the server words on an archived batch', () => {
+    const returnRefusal = 'The archive file could not be read.'
+    const row = resolveHilosChangeLogBatchesRow({
+      rowKey: '2025-09',
+      slots: { batch: { ...BATCH, state: 'archived', returnRefusal } },
+    })
+    expect(row.returnRefusal).toBe(returnRefusal)
   })
 
   it.each([
@@ -106,7 +116,13 @@ describe('Change Log archive batches', () => {
           cellClass: 'text-end',
           card: 'field',
         },
-        { key: 'state', label: 'Where', card: 'badge' },
+        {
+          key: 'state',
+          label: 'Where',
+          card: 'badge',
+          reads: ['returnRefusal'],
+        },
+        { key: 'actions', label: '', reads: ['month', 'state', 'canReturn'] },
       ],
       search: { placeholder: 'Month, e.g. 2025-09' },
       filters: [

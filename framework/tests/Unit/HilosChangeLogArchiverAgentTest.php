@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use DateTimeImmutable;
+use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupJournalSnapshotOutcome;
 use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
@@ -12,6 +14,7 @@ use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Exception\ValidationException;
@@ -27,6 +30,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
+use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
@@ -62,6 +66,8 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
     private const string TRANSFER_LIST = 'archive change log: list interrupted months';
     private const string DUE_LIST = 'archive change log: list due months';
     private const string RETURN_SCAN = 'return change log: verify';
+    private const string RETURN_LIST = 'return change log: list unfinished months';
+    private const string RETURN_MONTH = 'return change log ' . self::MONTH . ': verify';
     private const string CLEANUP_FAILURE = 'Cannot clean up unpublished change log return portions: Not connected to database at index '
         . ChangeLogDatabase::CONNECTION_INDEX;
     private const float PORTION_SECONDS = 120.0;
@@ -147,11 +153,14 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             self::assertSame([self::TRANSFER_LIST, self::PORTION_SECONDS], end($agent->declarations));
             return [];
         });
-        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturnCallback(static function () use ($agent): array {
-            self::assertSame([self::RETURN_SCAN, self::PORTION_SECONDS], end($agent->declarations));
-            self::assertSame(self::CLEANUP_FAILURE, end($agent->errors));
-            return [];
-        });
+        $returnReads = 0;
+        $batches->expects(self::exactly(4))->method('interruptedReturnMonths')
+            ->willReturnCallback(static function () use ($agent, &$returnReads): array {
+                $label = ++$returnReads % 2 === 1 ? self::RETURN_SCAN : self::RETURN_LIST;
+                self::assertSame([$label, self::PORTION_SECONDS], end($agent->declarations));
+                self::assertSame(self::CLEANUP_FAILURE, end($agent->errors));
+                return [];
+            });
 
         $agent->onTick();
         $agent->onStart();
@@ -162,6 +171,7 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             [self::TRANSFER_LIST, self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS], // Sweep unpublished portions.
             [self::RETURN_SCAN, self::PORTION_SECONDS], // List returning batches.
+            [self::RETURN_LIST, self::PORTION_SECONDS], // Reconcile after recovery.
         ];
         self::assertSame($pass, $agent->declarations);
         self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
@@ -322,12 +332,12 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertSame([self::MONTH], $agent->attemptedMonths);
     }
 
-    public function testListFailuresAreLoggedOnceAndDoNotPreventTheOtherPassOrRearmTheTick(): void
+    public function testStartupListFailuresAreLoggedAndDelayTheNextRead(): void
     {
         $agent = new RecordingChangeLogArchiverAgent();
         $batches = $this->mountBatches();
         $batches->expects(self::once())->method('interruptedMonths')->willThrowException(new DatabaseException('journal unavailable'));
-        $batches->expects(self::once())->method('interruptedReturnMonths')
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')
             ->willThrowException(new DatabaseException('returning batches unavailable'));
 
         $agent->onStart();
@@ -338,11 +348,13 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             [self::TRANSFER_LIST, self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
         ], $agent->declarations);
         self::assertSame([
             'Cannot resume interrupted change log archives: journal unavailable',
             self::CLEANUP_FAILURE,
             'Cannot resume interrupted change log returns: returning batches unavailable',
+            'Cannot list unfinished change log returns: returning batches unavailable',
         ], $agent->errors);
     }
 
@@ -363,6 +375,7 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             ['archive change log ' . self::MONTH . ': write', self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
         ], $agent->declarations);
         self::assertSame([$message, self::CLEANUP_FAILURE], $agent->errors);
     }
@@ -518,11 +531,11 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $agent = new RecordingChangeLogArchiverAgent();
         $batches = $this->mountBatches();
         $nextMonth = '2001-04';
-        $batches->expects(self::once())->method('interruptedReturnMonths')->willReturn([self::MONTH, $nextMonth]);
-        $batches->expects(self::exactly(2))->method('readForTransfer')->willReturnMap([
-            [self::MONTH, $this->returningBatchWithoutManifest()],
-            [$nextMonth, null],
-        ]);
+        $readPublished = $this->publishedReturnWithReadFailure();
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')
+            ->willReturnOnConsecutiveCalls([self::MONTH, $nextMonth], [self::MONTH]);
+        $batches->expects(self::exactly(3))->method('readForTransfer')
+            ->willReturnCallback(static fn (string $month): ?ChangeLogBatch => $month === self::MONTH ? $readPublished() : null);
 
         $agent->onStart();
         $agent->onTick();
@@ -533,12 +546,13 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             [self::RETURN_SCAN, self::PORTION_SECONDS],
             [self::RETURN_SCAN, self::PORTION_SECONDS],
             ['return change log ' . self::MONTH . ': verify', self::PORTION_SECONDS],
+            ['return change log ' . self::MONTH . ': verify', self::PORTION_SECONDS],
             ["return change log {$nextMonth}: verify", self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
         ], $agent->declarations);
         self::assertSame([
             self::CLEANUP_FAILURE,
-            'Cannot verify the published return manifest for ' . self::MONTH . ': Change log batch ' . self::MONTH
-                . ' has no published return manifest',
+            'Cannot verify the published return manifest for ' . self::MONTH . ': Cannot read the published return batch',
             "Cannot resume change log return for {$nextMonth}: Month {$nextMonth} is not in the archive",
         ], $agent->errors);
     }
@@ -547,23 +561,27 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
     {
         $agent = new RecordingChangeLogArchiverAgent();
         $batches = $this->mountBatches();
-        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)
-            ->willReturnCallback(function () use ($agent): ChangeLogBatch {
-                self::assertSame([['return change log ' . self::MONTH . ': verify', self::PORTION_SECONDS]], $agent->declarations);
-                return $this->returningBatchWithoutManifest();
+        $readPublished = $this->publishedReturnWithReadFailure();
+        $reads = 0;
+        $batches->expects(self::exactly(2))->method('readForTransfer')->with(self::MONTH)
+            ->willReturnCallback(static function () use ($agent, $readPublished, &$reads): ChangeLogBatch {
+                self::assertSame(
+                    array_fill(0, ++$reads, ['return change log ' . self::MONTH . ': verify', self::PORTION_SECONDS]),
+                    $agent->declarations,
+                );
+                return $readPublished();
             });
 
         try {
             $agent->restore(self::MONTH);
-            self::fail('A returning month with missing manifest metadata should be refused');
+            self::fail('A returning month with an unreadable publication should be refused');
         } catch (ValidationException $failure) {
             self::assertSame('Month ' . self::MONTH . ' could not finish returning to the database', $failure->getMessage());
             self::assertInstanceOf(DatabaseException::class, $failure->getPrevious());
         }
 
         self::assertSame([
-            'Cannot verify the published return manifest for ' . self::MONTH . ': Change log batch ' . self::MONTH
-                . ' has no published return manifest',
+            'Cannot verify the published return manifest for ' . self::MONTH . ': Cannot read the published return batch',
         ], $agent->errors);
     }
 
@@ -579,6 +597,215 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertSame($batch, $agent->sendBack(self::MONTH));
         self::assertSame([], $agent->declarations);
         self::assertSame([], $agent->errors);
+    }
+
+    #[DataProvider('settledReturnStates')]
+    public function testAcceptedReturnGetsATurnBeforeNightlyRecoveryAndLeavesSettledBatchesAlone(ChangeLogBatchState $state): void
+    {
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('readForTransfer')->with(self::MONTH)->willReturnOnConsecutiveCalls(
+            $this->archivedBatchWithRequest(),
+            self::batch(self::MONTH, $state, false, 1),
+        );
+        $agent = $this->startNightlyAgent();
+        $agent->declarations = [];
+
+        $answer = $this->askForReturn($agent);
+        self::assertNull($answer->error);
+        self::assertSame('Month ' . self::MONTH . ' is returning to the database', $answer->successMessage);
+        self::assertSame([[self::RETURN_MONTH, self::PORTION_SECONDS]], $agent->declarations);
+
+        $this->fireNightlyRule($agent);
+        self::assertSame([[self::RETURN_MONTH, self::PORTION_SECONDS]], $agent->declarations);
+        $agent->onTick();
+
+        self::assertSame([
+            [self::RETURN_MONTH, self::PORTION_SECONDS],
+            [self::RETURN_MONTH, self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
+            [self::TRANSFER_LIST, self::PORTION_SECONDS],
+        ], $agent->declarations);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+    }
+
+    /** @return iterable<string, array{ChangeLogBatchState}> A batch already settled by another archive operation */
+    public static function settledReturnStates(): iterable
+    {
+        yield 'refused' => [ChangeLogBatchState::Archived];
+        yield 'returned' => [ChangeLogBatchState::Returned];
+    }
+
+    public function testTheNightlyPassRunsOnceAfterAReturnCrossesTheScheduledMinute(): void
+    {
+        $env = $this->createPartialMock(EnvAccessor::class, ['effectiveValueFor']);
+        $env->method('effectiveValueFor')->with(EnvConstants::HILOS_PROJECT_TIME_ZONE->name)->willReturn('Europe/Warsaw');
+        Hilos::$env = $env;
+        $rule = new class ('nightly-test', ChangeLogNightlyTransfer::SCHEDULE) extends CronRule {
+            public int $now;
+
+            protected function currentTimestamp(): int
+            {
+                return $this->now;
+            }
+        };
+        $rule->lastRun = 0.0;
+        $rule->now = (new DateTimeImmutable('2026-03-19 03:29:50 UTC'))->getTimestamp();
+        $returnFinishedAt = (new DateTimeImmutable('2026-03-19 03:31:10 UTC'))->getTimestamp();
+        $batches = $this->mountBatches();
+        $started = false;
+        $batches->expects(self::exactly(2))->method('readForTransfer')->with(self::MONTH)
+            ->willReturnCallback(function () use ($rule, $returnFinishedAt, &$started): ChangeLogBatch {
+                if (!$started) {
+                    $started = true;
+                    return $this->archivedBatchWithRequest();
+                }
+
+                $rule->now = $returnFinishedAt;
+                return self::batch(self::MONTH, ChangeLogBatchState::Returned, false, 1);
+            });
+        $agent = $this->startNightlyAgent();
+        (new ReflectionProperty(AbstractHilosChangeLogArchiverAgent::class, 'transferRule'))->setValue($agent, $rule);
+        $agent->retention = ChangeLogRetention::FOREVER;
+        $agent->declarations = [];
+
+        $this->askForReturn($agent);
+        $agent->onTick();
+        $agent->onTick();
+        $agent->onTick();
+
+        self::assertSame([
+            [self::RETURN_MONTH, self::PORTION_SECONDS],
+            [self::RETURN_MONTH, self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
+            [self::TRANSFER_LIST, self::PORTION_SECONDS],
+        ], $agent->declarations);
+        self::assertSame($returnFinishedAt, $rule->lastFiredAt);
+        self::assertSame(floor((new DateTimeImmutable('2026-03-19 03:30:00 UTC'))->getTimestamp() / 60), $rule->lastRun);
+    }
+
+    public function testAnUnavailableMonthGetsARefusalInTheWritersWords(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willReturn(null);
+
+        self::assertSame('Month ' . self::MONTH . ' is not in the archive', $this->askForReturn($agent)->error);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testARequestBehindTheBackupBoundaryDoesNotReadTheBatch(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $this->mountBatches()->expects(self::never())->method('readForTransfer');
+
+        $answer = ChangeLogArchiveBoundary::tryHold(fn (): HandoverAnswerSignalData => $this->askForReturn($agent));
+
+        self::assertInstanceOf(HandoverAnswerSignalData::class, $answer);
+        self::assertSame('The archive is being backed up: return month ' . self::MONTH . ' when the backup is done', $answer->error);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testAFailedAcceptanceWriteReturnsSafeWordsAndLogsTheCause(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $failure = new DatabaseException('batch write unavailable');
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willReturn($this->archivedBatchWithRequest($failure));
+
+        $answer = $this->askForReturn($agent);
+
+        self::assertSame('Month ' . self::MONTH . ' could not start returning to the database: try again', $answer->error);
+        self::assertNull($answer->errorDetail);
+        self::assertSame(['Cannot accept change log return for ' . self::MONTH . ': batch write unavailable'], $agent->errors);
+    }
+
+    public function testTheScheduledReturnRetriesAHitBoundaryAfterOneMinute(): void
+    {
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('readForTransfer')->with(self::MONTH)->willReturnOnConsecutiveCalls(
+            $this->archivedBatchWithRequest(),
+            self::batch(self::MONTH, ChangeLogBatchState::Returned, false, 1),
+        );
+        $batches->expects(self::exactly(5))->method('interruptedReturnMonths')
+            ->willReturnOnConsecutiveCalls([], [], [], [self::MONTH], []);
+        $agent = $this->startNightlyAgent();
+        $this->askForReturn($agent);
+        $agent->onTick();
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold($agent->onTick(...)));
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot continue change log return for ' . self::MONTH . ': the archive boundary is held',
+        ], $agent->errors);
+        $beforeRetry = $agent->declarations;
+        $agent->returnCheckMoment += 59;
+        $agent->onTick();
+        self::assertSame($beforeRetry, $agent->declarations);
+
+        ++$agent->returnCheckMoment;
+        $agent->onTick();
+        $afterRetry = [
+            ...$beforeRetry,
+            [self::RETURN_MONTH, self::PORTION_SECONDS],
+            [self::RETURN_LIST, self::PORTION_SECONDS],
+        ];
+        self::assertSame($afterRetry, $agent->declarations);
+        $agent->returnCheckMoment += 60;
+        $agent->onTick();
+        self::assertSame($afterRetry, $agent->declarations);
+    }
+
+    public function testStartupRetriesPersistedReturnsAndGivesTheOtherMonthATurn(): void
+    {
+        $nextMonth = '2001-04';
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(4))->method('interruptedReturnMonths')->willReturn([self::MONTH, $nextMonth]);
+        $reads = [];
+        $batches->expects(self::exactly(4))->method('readForTransfer')
+            ->willReturnCallback(static function (string $month) use (&$reads): never {
+                $reads[] = $month;
+                throw new DatabaseException('batch read unavailable');
+            });
+        $agent = $this->startNightlyAgent();
+        self::assertSame([self::MONTH, $nextMonth], $reads);
+
+        $agent->returnCheckMoment += 59;
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth], $reads);
+
+        ++$agent->returnCheckMoment;
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth, self::MONTH], $reads);
+        $agent->onTick();
+        self::assertSame([self::MONTH, $nextMonth, self::MONTH, $nextMonth], $reads);
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot resume change log return for ' . self::MONTH . ': batch read unavailable',
+            "Cannot resume change log return for {$nextMonth}: batch read unavailable",
+            'Cannot continue change log return for ' . self::MONTH . ': batch read unavailable',
+            "Cannot continue change log return for {$nextMonth}: batch read unavailable",
+        ], $agent->errors);
+    }
+
+    public function testBackupPreparationWaitsForDispatchOrNamesTheAcceptedMonthAtItsDeadline(): void
+    {
+        $this->mountBackupTimeout();
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willReturn($this->archivedBatchWithRequest());
+        $agent = $this->startNightlyAgent();
+        $agent->declarations = [];
+        $this->askForReturn($agent);
+
+        $agent->deadlineCheckMoment = self::momentWithSecondsLeft(2 * BackupAgent::JOURNAL_SNAPSHOT_REASK_SECONDS);
+        $this->prepare($agent, self::DATED_BACKUP);
+        self::assertNull($this->nextAnswer());
+
+        ++$agent->deadlineCheckMoment;
+        $this->prepare($agent, self::DATED_BACKUP);
+        $answer = $this->nextAnswer();
+        self::assertNotNull($answer);
+        self::assertSame(BackupJournalSnapshotOutcome::Stuck, $answer->outcome);
+        self::assertSame(self::MONTH, $answer->month);
+        self::assertSame([[self::RETURN_MONTH, self::PORTION_SECONDS]], $agent->declarations);
     }
 
     public function testABackupIsToldReadyWhenNoBatchIsLeftMoving(): void
@@ -629,9 +856,10 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $batches = $this->mountBatches();
         $batches->method('interruptedMonths')->willReturn(['2001-05', '2001-04']);
         $batches->method('interruptedReturnMonths')->willReturn([self::MONTH]);
-        $batches->method('readForTransfer')->willReturnCallback(function (string $month): ChangeLogBatch {
+        $readPublished = $this->publishedReturnWithReadFailure();
+        $batches->method('readForTransfer')->willReturnCallback(static function (string $month) use ($readPublished): ChangeLogBatch {
             if ($month === self::MONTH) {
-                return $this->returningBatchWithoutManifest();
+                return $readPublished();
             }
             throw new FileReadException("Cannot finish change log archive for {$month}: file is absent");
         });
@@ -683,7 +911,8 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $batches = $this->mountBatches();
         $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturn([]);
         $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturn([self::MONTH]);
-        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willReturn($this->returningBatchWithoutManifest());
+        $batches->expects(self::exactly(2))->method('readForTransfer')->with(self::MONTH)
+            ->willReturnCallback($this->publishedReturnWithReadFailure());
         $this->mountBackupTimeout();
         $agent->deadlineCheckMoment = self::momentWithSecondsLeft(1800);
 
@@ -691,8 +920,7 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
 
         self::assertSame([
             self::CLEANUP_FAILURE,
-            'Cannot verify the published return manifest for ' . self::MONTH . ': Change log batch ' . self::MONTH
-                . ' has no published return manifest',
+            'Cannot verify the published return manifest for ' . self::MONTH . ': Cannot read the published return batch',
         ], $agent->errors);
         self::assertSame(['Change log months still moving for backup ' . self::DATED_BACKUP . ', no answer yet: ' . self::MONTH], $agent->warnings);
         self::assertNull($this->nextAnswer());
@@ -1009,6 +1237,47 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         return $agent;
     }
 
+    private function askForReturn(RecordingChangeLogArchiverAgent $agent): HandoverAnswerSignalData
+    {
+        $ask = new ChangeLogArchiverReturnMonthSignalData(
+            month: ChangeLogMonth::fromString(self::MONTH),
+            replySignal: HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN_DONE,
+            acceptKey: 'return-action-tab',
+            requestId: self::REQUEST,
+            action: HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN,
+            successMessage: 'Month ' . self::MONTH . ' is returning to the database',
+        );
+        $agent->onSignalAgent(new AgentSignalData($ask), 'agent', HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH);
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame($ask->replySignal, $signal->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $signal->data);
+        $answer = $signal->data->data;
+        self::assertInstanceOf(HandoverAnswerSignalData::class, $answer);
+        self::assertSame($ask->acceptKey, $answer->acceptKey);
+        self::assertSame($ask->requestId, $answer->requestId);
+        self::assertSame($ask->action, $answer->action);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $answer;
+    }
+
+    private function archivedBatchWithRequest(?DatabaseException $failure = null): ChangeLogBatch
+    {
+        $actions = $this->createMock(ChangeLogBatchActions::class);
+        $request = $actions->expects(self::once())->method('requestReturn');
+        if ($failure !== null) {
+            $request->willThrowException($failure);
+        }
+        $batch = $this->createMock(ChangeLogBatch::class);
+        $batch->method('__get')->willReturnMap([
+            ['state', ChangeLogBatchState::Archived->value],
+            ['actions', $actions],
+        ]);
+
+        return $batch;
+    }
+
     private function fireNightlyRule(RecordingChangeLogArchiverAgent $agent): void
     {
         self::assertNotNull($agent->armCronRuleForTest(ChangeLogNightlyTransfer::RULE_NAME));
@@ -1026,16 +1295,24 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         return $batches;
     }
 
-    private function returningBatchWithoutManifest(): ChangeLogBatch
+    /** @return Closure(): ChangeLogBatch Reads the published batch, then fails on the verification read */
+    private function publishedReturnWithReadFailure(): Closure
     {
         $batch = $this->createMock(ChangeLogBatch::class);
         $batch->method('__get')->willReturnMap([
             ['state', ChangeLogBatchState::Returning->value],
             ['fileVersion', 1],
             ['fileSha256', hash(ContentHash::ALGORITHM, 'published archive')],
-            ['returnManifestSha256', null],
+            ['returnManifestSha256', hash(ContentHash::ALGORITHM, 'published return manifest')],
         ]);
-        return $batch;
+        $read = false;
+        return static function () use ($batch, &$read): ChangeLogBatch {
+            if ($read) {
+                throw new DatabaseException('Cannot read the published return batch');
+            }
+            $read = true;
+            return $batch;
+        };
     }
 }
 
@@ -1058,6 +1335,8 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
 
     /** Unix seconds the owner checks a backup's deadline at; a case that reaches the check sets it. */
     public float $deadlineCheckMoment;
+
+    public float $returnCheckMoment = 100.0;
 
     public int $retention = 12;
 
@@ -1121,6 +1400,11 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     protected function deadlineCheckTime(): float
     {
         return $this->deadlineCheckMoment;
+    }
+
+    protected function returnCheckTime(): float
+    {
+        return $this->returnCheckMoment;
     }
 
     protected function retentionMonths(): int

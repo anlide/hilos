@@ -86,10 +86,10 @@ class CronRule
     /** @var string Cron expression (minute hour day month weekday) */
     public string $expression;
 
-    /** @var float Last execution timestamp */
+    /** Absolute minute most recently marked as run, initialized to the creation minute. */
     public float $lastRun;
 
-    /** Unix time of the last matching run, distinct from the seeded minute in $lastRun. */
+    /** Unix time when a check last fired, including a check for a preserved minute. */
     public ?int $lastFiredAt = null;
 
     /** Armed by {@see fireOnNextCheck()} and taken by the next {@see shouldRun()}. */
@@ -97,6 +97,9 @@ class CronRule
 
     /** @var array<string, true> Test-only pause ids, owned and lost with this rule instance */
     private array $schedulePauses = [];
+
+    /** Start of an explicitly preserved interval, consumed by the next check. */
+    private ?int $scheduleCheckFrom = null;
 
     /** Last absolute minute whose expression did not match; private to this rule instance. */
     private ?float $lastUnmatchedMinute = null;
@@ -318,6 +321,17 @@ class CronRule
     }
 
     /**
+     * Keep the minutes from now until the next check eligible while the owner does work first.
+     * Keep the earliest start when more work begins before the check. A paused rule keeps no interval.
+     */
+    public function preserveScheduleFromNow(): void
+    {
+        if ($this->schedulePauses === []) {
+            $this->scheduleCheckFrom ??= $this->currentTimestamp();
+        }
+    }
+
+    /**
      * Check if cron job should run now.
      *
      * Reuses a negative check within the same absolute minute while the expression and env
@@ -332,11 +346,16 @@ class CronRule
      * Schedule pauses suppress unarmed checks before reading time, leaving run history and the
      * negative cache untouched. An armed check takes precedence and leaves the pauses in place.
      *
+     * With an explicitly preserved interval, a current match takes precedence. Otherwise
+     * one matching minute crossed during the interval can fire. The interval is consumed either way.
+     *
      * @return bool True if should run
      * @throws EnvException When the project time zone cannot be read
      */
     public function shouldRun(): bool
     {
+        $checkFrom = $this->scheduleCheckFrom;
+        $this->scheduleCheckFrom = null;
         if ($this->fireOnNextCheck) {
             $this->fireOnNextCheck = false;
             $this->lastUnmatchedMinute = null;
@@ -352,31 +371,8 @@ class CronRule
 
         $currentTime = $this->currentTimestamp();
 
-        // Don't run if already executed in current minute
-        // Compare minute-level timestamps (lastRun is already stored at minute level)
-        $currentMinuteTimestamp = floor($currentTime / self::SECONDS_PER_MINUTE);
-
-        if ($this->lastRun === $currentMinuteTimestamp) {
-            return false;
-        }
-
-        if ($this->lastUnmatchedMinute === $currentMinuteTimestamp
-            && $this->lastUnmatchedExpression === $this->expression
-            && $this->lastUnmatchedEnv === Hilos::$env) {
-            return false;
-        }
-
-        $this->lastUnmatchedMinute = null;
-        if ($this->matchesAt($currentTime)) {
-            $this->lastRun = $currentMinuteTimestamp;
-            $this->lastFiredAt = $currentTime;
-            return true;
-        }
-
-        $this->lastUnmatchedMinute = $currentMinuteTimestamp;
-        $this->lastUnmatchedExpression = $this->expression;
-        $this->lastUnmatchedEnv = Hilos::$env;
-        return false;
+        return $this->checkCurrentMinute($currentTime)
+            || ($checkFrom !== null && $this->checkCrossedMinute($checkFrom, $currentTime));
     }
 
     /**
@@ -418,6 +414,7 @@ class CronRule
     public function pauseSchedule(string $pauseId): void
     {
         $this->schedulePauses[$pauseId] = true;
+        $this->scheduleCheckFrom = null;
     }
 
     /**
@@ -479,6 +476,61 @@ class CronRule
             $currentMonth,
             $currentWeekday,
         );
+    }
+
+    /**
+     * @param int $now Unix time of this check
+     * @return bool Whether the current minute fired
+     * @throws EnvException When the project time zone cannot be read
+     */
+    private function checkCurrentMinute(int $now): bool
+    {
+        $minute = floor($now / self::SECONDS_PER_MINUTE);
+        if ($this->lastRun === $minute) {
+            return false;
+        }
+
+        if ($this->lastUnmatchedMinute === $minute
+            && $this->lastUnmatchedExpression === $this->expression
+            && $this->lastUnmatchedEnv === Hilos::$env) {
+            return false;
+        }
+
+        $this->lastUnmatchedMinute = null;
+        if ($this->matchesAt($now)) {
+            $this->lastRun = $minute;
+            $this->lastFiredAt = $now;
+            return true;
+        }
+
+        $this->lastUnmatchedMinute = $minute;
+        $this->lastUnmatchedExpression = $this->expression;
+        $this->lastUnmatchedEnv = Hilos::$env;
+        return false;
+    }
+
+    /**
+     * @param int $from Unix time when the owner deferred its schedule check
+     * @param int $now Unix time of this check
+     * @return bool Whether a previous minute in the preserved interval fired
+     * @throws EnvException When the project time zone cannot be read
+     */
+    private function checkCrossedMinute(int $from, int $now): bool
+    {
+        $firstMinute = max(floor($from / self::SECONDS_PER_MINUTE), $this->lastRun + 1);
+        $currentMinute = floor($now / self::SECONDS_PER_MINUTE);
+        if ($firstMinute >= $currentMinute) {
+            return false;
+        }
+
+        $scheduledAt = self::nextRunAfter($this->expression, (int)$firstMinute * self::SECONDS_PER_MINUTE - 1);
+        if ($scheduledAt === null || $scheduledAt >= $currentMinute * self::SECONDS_PER_MINUTE) {
+            return false;
+        }
+
+        $this->lastRun = floor($scheduledAt / self::SECONDS_PER_MINUTE);
+        $this->lastFiredAt = $now;
+        return true;
     }
 
     /**

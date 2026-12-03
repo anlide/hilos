@@ -79,6 +79,8 @@ final class HilosChangeLogBatchesTableTest extends TestCase
         self::assertNull($table->wireFields()[HilosChangeLogBatchesTableRow::canReturn]->field);
         self::assertNull($table->wireFields()[HilosChangeLogBatchesTableRow::canSendBack]->collection);
         self::assertNull($table->wireFields()[HilosChangeLogBatchesTableRow::canSendBack]->field);
+        self::assertNull($table->wireFields()[HilosChangeLogBatchesTableRow::returnRefusal]->collection);
+        self::assertNull($table->wireFields()[HilosChangeLogBatchesTableRow::returnRefusal]->field);
     }
 
     public function testAForeignSourceBuildsNoMutationAndAClearKeepsTheMonthAString(): void
@@ -131,6 +133,7 @@ final class HilosChangeLogBatchesTableTest extends TestCase
             HilosChangeLogBatchesTableRow::protectedFromNight => false,
             HilosChangeLogBatchesTableRow::canReturn => false,
             HilosChangeLogBatchesTableRow::canSendBack => false,
+            HilosChangeLogBatchesTableRow::returnRefusal => null,
         ];
     }
 

@@ -10,6 +10,7 @@ import {
   CHANGE_LOG_NOISY_PATH,
   CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_TABLES_PATH,
+  advanceTableToRow,
   chooseChangeLogFeedTable,
   cleanupFixtures,
   dismissToasts,
@@ -280,7 +281,10 @@ archiveTest(
 archiveTest(
   'shows a month the nightly transfer moved on Overview and the Archive tab',
   async ({ page, cleanup }) => {
-    const { month, entries } = await leaveMonthInArchive(cleanup, expect)
+    const { month, entries, receiptId } = await leaveMonthInArchive(
+      cleanup,
+      expect,
+    )
     await grantAdminToSelf(expect, page)
     await gotoPage(expect, page, CHANGE_LOG_PATH)
     await expect(page.getByTestId('hilos-change-log-tile-archive')).toHaveText(
@@ -310,6 +314,42 @@ archiveTest(
     await expect(batch.getByRole('cell').nth(recordsColumn)).toHaveText(
       String(entries),
     )
+
+    await test.step('returns the archived month and opens its receipt in Feed', async () => {
+      await batch.getByTestId(`hilos-change-log-batch-return-${month}`).click()
+      const dialog = page.getByRole('dialog').filter({
+        has: page.getByTestId('hilos-change-log-batch-return'),
+      })
+      await expect(dialog).toBeVisible()
+      await clickSubmit(
+        expect,
+        dialog.getByTestId('hilos-change-log-batch-return-confirm'),
+      )
+      await expect(dialog).toBeHidden()
+      await expect(
+        page
+          .getByTestId('hilos-toast-success')
+          .getByText(`Month ${month} is returning to the database`, {
+            exact: true,
+          }),
+      ).toBeVisible()
+      await expect(batch).toContainText('Returned to the database')
+
+      await page.getByTestId(`hilos-page-tab-${SECTION[1].key}`).click()
+      await expectChangeLogFeed(expect, page)
+      const rowKey = `receipt:${receiptId}`
+      await advanceTableToRow(expect, page, rowKey)
+      const receipt = page
+        .getByRole('table', { name: 'Change Log', exact: true })
+        .getByTestId(`hilos-table-row-${rowKey}`)
+      await receipt.getByTestId(`hilos-change-log-open-${rowKey}`).click()
+      await expectChangeLogReceiptOpen(expect, page, String(receiptId))
+      await expect(
+        page
+          .getByTestId('modal')
+          .getByTestId('hilos-change-log-changes-heading'),
+      ).toBeVisible()
+    })
   },
 )
 

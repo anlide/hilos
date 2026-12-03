@@ -11,6 +11,7 @@ use Hilos\Core\Browser\Config\BrowserTableConfigKey;
 use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Source\SourceChange;
@@ -67,6 +68,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
                 BrowserTableFieldKey::COMPUTED => [
                     HilosChangeLogBatchesTableRow::canReturn,
                     HilosChangeLogBatchesTableRow::canSendBack,
+                    HilosChangeLogBatchesTableRow::returnRefusal,
                 ],
             ],
         ],
@@ -89,7 +91,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
     }
 
     /**
-     * Stored columns keep the entity's not-personal verdict. The two flags are computed.
+     * Stored columns keep the entity's not-personal verdict. Availability and refusal words are computed.
      *
      * @return array<string, WireField> Row field to where it comes from
      */
@@ -122,6 +124,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
             ),
             HilosChangeLogBatchesTableRow::canReturn => WireField::notPersonal(),
             HilosChangeLogBatchesTableRow::canSendBack => WireField::notPersonal(),
+            HilosChangeLogBatchesTableRow::returnRefusal => WireField::notPersonal(),
         ];
     }
 
@@ -131,6 +134,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
      * @throws DatabaseException When the changed batch cannot be read
      * @throws LogicException When the batch collection is not configured
      * @throws InvalidArgumentException When a loaded batch has the wrong type
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     public function buildMutationForSourceEvent(SourceChange $change): ?TableRowMutationDTO
     {
@@ -188,6 +192,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
      * @throws InvalidArgumentException When a loaded batch has the wrong type, or the returned filter is unknown
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     public function containsRow(string|int $rowKey, TableQueryDTO $query): ?bool
     {
@@ -209,6 +214,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
      * @throws DatabaseException When the batch cannot be read
      * @throws LogicException When the batch collection is not configured
      * @throws InvalidArgumentException When a loaded batch has the wrong type
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     public function findRow(string|int $rowKey): ?AbstractTableRow
     {
@@ -261,6 +267,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
      * @throws ValidationException When a collection-specific window filter is malformed
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
@@ -281,6 +288,7 @@ class HilosChangeLogBatchesTable extends TableDefinition implements ViewportTabl
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field names no column of the entity
      * @throws ValidationException When a collection-specific window filter is malformed
+     * @throws InvalidFormatException When a refused batch has an invalid month or file version
      */
     protected function batchRows(): array
     {

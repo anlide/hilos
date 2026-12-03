@@ -63,17 +63,31 @@ class ChangeLogBatchActions extends DbActions
     }
 
     /**
-     * @param string $manifestSha256 Digest of the complete return manifest
      * @throws ValidationException When the batch is not archived
      * @throws HilosException When ownership or persistence refuses the write
      */
-    public function startReturn(string $manifestSha256): void
+    public function requestReturn(): void
     {
         $this->ensureCanWrite();
         if ($this->object->state !== ChangeLogBatchState::Archived->value) {
             throw new ValidationException('Only an archived batch can start its return');
         }
-        $this->object->setReturning($manifestSha256);
+        $this->object->setReturning();
+        $this->object->sync();
+    }
+
+    /**
+     * @param string $manifestSha256 Digest of the complete return manifest
+     * @throws ValidationException When the batch is not awaiting manifest publication
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function publishReturnManifest(string $manifestSha256): void
+    {
+        $this->ensureCanWrite();
+        if ($this->object->state !== ChangeLogBatchState::Returning->value || $this->object->returnManifestSha256 !== null) {
+            throw new ValidationException('Only a returning batch without a published manifest can publish it');
+        }
+        $this->object->setReturnManifest($manifestSha256);
         $this->object->sync();
     }
 

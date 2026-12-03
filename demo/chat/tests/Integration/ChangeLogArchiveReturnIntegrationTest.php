@@ -14,10 +14,13 @@ use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBusy;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnChunk;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnManifest;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnSnapshotException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
@@ -104,6 +107,10 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         $return = new ChangeLogBatchReturn(portionRows: 4);
         $this->assertRefusal(
             static fn () => self::underOwner(fn () => $return->returnMonth($month)),
+            'Month ' . self::MONTH . ' is not in the archive',
+        );
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($month)),
             'Month ' . self::MONTH . ' is not in the archive',
         );
         $this->assertRefusal(
@@ -386,11 +393,74 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
             static fn () => self::underOwner(fn () => $return->returnMonth($month)),
             'Month ' . self::MONTH . ' is moving to the archive',
         );
+        $before = self::storedBatch();
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($month)),
+            'Month ' . self::MONTH . ' is moving to the archive',
+        );
         $this->assertRefusal(
             static fn () => self::underOwner(fn () => $return->sendBack($month)),
             'Only a returned month can be sent back',
         );
         $this->assertBatch(ChangeLogBatchState::Transferring);
+        self::assertSame($before, self::storedBatch());
+
+        $later = ChangeLogMonth::fromString(self::LATER_MONTH);
+        $this->entry($later->startMs(), null);
+        $this->archive($later);
+        $laterBefore = self::storedBatch(self::LATER_MONTH);
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($later)),
+            'Month ' . self::MONTH . ' is still on its way: return another month when it is done',
+        );
+        self::assertSame($laterBefore, self::storedBatch(self::LATER_MONTH));
+    }
+
+    public function testAnAcceptedRequestRefusesDuplicatesAndKeepsAnotherMonthArchived(): void
+    {
+        $month = ChangeLogMonth::fromString(self::MONTH);
+        $later = ChangeLogMonth::fromString(self::LATER_MONTH);
+        $this->createOperation($month);
+        $this->archive($month);
+        $this->entry($later->startMs(), null);
+        $this->archive($later);
+
+        $return = new ChangeLogBatchReturn();
+        $before = self::storedBatch();
+        $laterBefore = self::storedBatch(self::LATER_MONTH);
+        self::assertSame(
+            ChangeLogArchiveBusy::BoundaryHeld,
+            ChangeLogArchiveBoundary::tryHold(fn () => self::underOwner(fn () => $return->request($month))),
+        );
+        self::assertSame($before, self::storedBatch());
+
+        $accepted = self::underOwner(fn () => $return->request($month));
+        self::assertInstanceOf(BatchView::class, $accepted);
+        self::assertSame(ChangeLogBatchState::Returning->value, $accepted->state);
+        $this->assertBatch(ChangeLogBatchState::Returning);
+        self::assertSame(0, self::chunkCount());
+
+        $before = self::storedBatch();
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($month)),
+            'Month ' . self::MONTH . ' is already returning to the database',
+        );
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($later)),
+            'Month ' . self::MONTH . ' is still on its way: return another month when it is done',
+        );
+        self::assertSame($before, self::storedBatch());
+        self::assertSame($laterBefore, self::storedBatch(self::LATER_MONTH));
+
+        $owner = self::firstOwnerTick();
+        self::assertSame([], $owner->errors);
+        $this->assertBatch(ChangeLogBatchState::Returned, protected: true);
+        $before = self::storedBatch();
+        $this->assertRefusal(
+            static fn () => self::underOwner(fn () => $return->request($month)),
+            'Month ' . self::MONTH . ' is already in the database',
+        );
+        self::assertSame($before, self::storedBatch());
     }
 
     /** @return iterable<string, array{bool, string}> File loss or truncation and its persisted code */
@@ -486,18 +556,13 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         $this->createOperation($month);
         $this->archive($month);
         self::interruptReturnAfter($month, static fn (string $label): bool => $label === self::VERIFY && self::chunkCount() === 1);
-        $this->assertBatch(ChangeLogBatchState::Archived);
+        $this->assertBatch(ChangeLogBatchState::Returning);
         self::assertSame(1, self::chunkCount());
         $this->assertJournalKeys([0, 0, 0, 0, 0]);
 
         $owner = self::firstOwnerTick();
         self::assertSame([], $owner->errors);
-        self::assertNotContains(self::INSERT, $owner->declarations);
-        $this->assertBatch(ChangeLogBatchState::Archived);
-        $this->assertJournalKeys([0, 0, 0, 0, 0]);
-        self::assertSame(0, self::chunkCount());
-
-        self::underOwner(fn () => (new ChangeLogBatchReturn(portionRows: 4))->returnMonth($month));
+        self::assertContains(self::INSERT, $owner->declarations);
         $this->assertBatch(ChangeLogBatchState::Returned, protected: true);
         $this->assertJournalKeys([1, 1, 1, 1, 1]);
         self::assertSame(0, self::chunkCount());
@@ -515,6 +580,10 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
             $key = $candidate->toString();
             $verify = "return change log {$key}: verify";
             self::interruptReturnAfter($candidate, static fn (string $label): bool => $label === $verify && self::chunkCount($key) === 1);
+            // Leave the portions behind as if refusal was recorded just before the owner stopped.
+            $batch = Hilos::$db->changeLogBatches->readForTransfer($key);
+            self::assertNotNull($batch);
+            self::underOwner(fn () => $batch->actions->refuseReturn(ChangeLogBatchReturnRefusal::Database));
             self::assertSame(1, self::chunkCount($key));
         }
 
@@ -757,7 +826,11 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
             self::assertNotSame(self::INSERT, $label);
             return $work();
         };
-        $this->assertRefusal(static fn () => self::underOwner(fn () => (new ChangeLogBatchReturn($executor, 4))->returnMonth($month)), $words);
+        $return = new ChangeLogBatchReturn($executor, 4);
+        self::underOwner(fn () => $return->request($month));
+        $this->assertBatch(ChangeLogBatchState::Returning);
+        self::assertSame(0, self::chunkCount());
+        $this->assertRefusal(static fn () => self::underOwner(fn () => $return->returnMonth($month)), $words);
         $this->assertBatch(ChangeLogBatchState::Archived, refusal: $code);
         $this->assertJournalKeys([0, 0, 0, 0, 0]);
         self::assertSame(0, self::chunkCount());
@@ -771,7 +844,13 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
             }
             return $work();
         };
-        self::underOwner(fn () => (new ChangeLogBatchReturn($executor, 4))->returnMonth($month));
+        $return = new ChangeLogBatchReturn($executor, 4);
+        self::underOwner(fn () => $return->request($month));
+        $this->assertBatch(ChangeLogBatchState::Returning);
+        $this->assertJournalKeys([0, 0, 0, 0, 0]);
+        self::assertSame(0, self::chunkCount());
+
+        self::underOwner(fn () => $return->returnMonth($month));
         $this->assertBatch(ChangeLogBatchState::Returned, protected: true);
         $this->assertJournalKeys([1, 1, 1, 1, 1]);
         self::assertSame(0, self::chunkCount());
@@ -817,9 +896,9 @@ final class ChangeLogArchiveReturnIntegrationTest extends IntegrationTestCase
         self::assertSame($expected, $actual);
     }
 
-    private static function storedBatch(): array
+    private static function storedBatch(string $month = self::MONTH): array
     {
-        return self::sql('SELECT * FROM ' . self::table(ChangeLogBatch::_table) . ' WHERE month = ?', [self::MONTH])->row();
+        return self::sql('SELECT * FROM ' . self::table(ChangeLogBatch::_table) . ' WHERE month = ?', [$month])->row();
     }
 
     private static function chunkCount(string $month = self::MONTH): int

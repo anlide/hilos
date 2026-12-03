@@ -733,12 +733,12 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
   owner is their only writer.
   Its `OWNS_DB` claim grants `Add`, `Update`, and `Remove` and provides its reader interest.
 - Every change of a batch's state passes one cross-process boundary: a transfer,
-  a return, the recovery of either, and setting or lifting the night protection.
-  The owner holds it for the whole change, from the first state read to the last
-  state write, not for each write; a full backup holds it while it reads the
-  batch list and takes the journal's SQL. Holding it is exclusive across
-  processes and nodes, so a holder never sees a live `transferring` or
-  `returning` batch: one it finds there was left by a process that died.
+  accepting a return, attempting a return, recovery, and changing night
+  protection. The owner holds it from the first state read to the last write
+  of each operation. A full backup holds it while it reads the batch list and
+  takes the journal's SQL. An exclusive holder can find a persisted
+  `returning` request awaiting work or a transitional state left by an
+  interrupted attempt.
   The boundary is never waited for inside an agent. When another process holds
   it, the change does not start, the month keeps its state, and the caller tries
   again later; this is not a failure of the month.
@@ -814,7 +814,8 @@ is in the archive.
 
 - The archive owner holds one framework [cron rule](daemon-lifecycle.md#cron)
   per cluster. `hilos_change_log_transfer` uses `30 4 * * *`, which runs at 04:30
-  in the project time zone.
+  in the project time zone. If return work crosses that minute, the owner
+  still opens one nightly pass after the return attempt.
 - Eligibility uses UTC month boundaries. With a one-year term, November 2025
   becomes eligible on December 1, 2026 at 00:00 UTC.
   `ChangeLogNightlyTransfer::firstDueMonth()` stops reading the journal at the
@@ -844,13 +845,39 @@ is in the archive.
 
 ### Returning A Month
 
+- The Archive page accepts a tracked `hilos_change_log_batch_return` action
+  with `{month}` in UTC `YYYY-MM` form. It checks the current batch and the
+  months in transit before sending the request to the archive owner. The
+  owner repeats the check under the archive boundary. Both use the following
+  refusal messages.
+  - `Month {month} is not in the archive`
+  - `Month {month} is moving to the archive`
+  - `Month {month} is already returning to the database`
+  - `Month {month} is already in the database`
+  - `Month {other} is still on its way: return another month when it is done`
+- Accept one month at a time. The owner sets `returning`, clears the previous
+  refusal and leaves the manifest digest null in one write. It answers the
+  page with `Month {month} is returning to the database`, which confirms
+  acceptance. If a copy holds the boundary, the reply is
+  `The archive is being backed up: return month {month} when the backup is done`.
+  A database failure in acceptance yields
+  `Month {month} could not start returning to the database: try again`, and the
+  owner logs the cause.
+- The worker dispatches the acceptance and DB sync before the owner can start
+  recovery, return work or a nightly step. A backup preparation request in
+  the same message batch uses the accepted month to decide whether to wait or
+  report it as stuck. After dispatch, the owner processes the return before
+  the nightly step. A temporary failure or held boundary leaves the return
+  pending. The owner logs the cause and schedules another attempt after 60
+  seconds. At the retry it checks the persisted state under the boundary, so
+  a month settled by backup preparation keeps that outcome.
 - Verify the active compressed file against the batch digest, month, version,
   entry count and live columns. The scan verifies the gzip trailer and all four
   table counts. Each table uses one column set throughout the file. Field change
   rows may use the previous set without `custom_trigger_name`. The scan saves
   each portion's ordered keys and content digest from the fields in the file.
-  Once the entire scan succeeds, mark the batch returning, publish the manifest
-  digest and clear any previous refusal in one write.
+  Once the entire scan succeeds, publish the manifest digest while the batch
+  stays `returning`.
 - Compare each file portion with its published keys and content digest before
   inserting its missing keys in one transaction. Each row keeps its original
   timestamp and partition placement, including changes in the following month.
@@ -866,10 +893,12 @@ is in the archive.
 - Once protection is lifted, move the batch on the next nightly run for which
   the whole month is older than the retention term, leaving it in the database
   while retention is forever.
-- A subsequent return call resumes a returning batch using the verified
-  manifest and its original portion boundaries. It skips exact keys already
-  present. After trying interrupted transfers on its first pass, the owner
-  sweeps unpublished portions and resumes interrupted returns.
+- After trying interrupted transfers on its first pass, the owner sweeps
+  unpublished portions and resumes interrupted returns. A `returning` batch
+  without a digest starts from file verification. A batch with a digest uses
+  its verified manifest and original portion boundaries, skipping exact keys
+  already present. Months still returning get another attempt after 60 seconds.
+  A failed retry gives the next persisted month a turn.
 - A refusal before publication leaves the archive rows untouched. A refusal
   after publication verifies the entire manifest against the active batch
   before deleting its exact keys in reverse portion order, with children before
@@ -877,9 +906,8 @@ is in the archive.
   undo, mark the batch archived, record the refusal code and clear the manifest
   digest in one write. A failed undo keeps the publication and returning state
   for another attempt. Unpublished portions are removed in bounded groups.
-  The caller receives the server's wording, and the node log records the
-  underlying failure.
-  Show the administrator the server's refusal (not in the code yet — HIL-2405).
+  The batch row carries the server's refusal words and the node log records
+  the underlying failure.
 
 ### What The Screens See
 
@@ -915,7 +943,7 @@ is in the archive.
   library, which judges the value; the Overview is sent again with the new rule.
 - Follow [What A New Admin Section Owes](admin-view-mode.md#what-a-new-admin-section-owes)
   for viewers in admin view mode. Refuse a viewer's retention change.
-  Refuse a viewer's request to return a batch (not in the code yet — HIL-2405).
+  Refuse a viewer's request to return a batch.
   Refuse a viewer's request to send a batch back (not in the code yet — HIL-2406).
 - Give React the same behavior as Vue (not in the code yet — HIL-2407).
   Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
@@ -932,12 +960,15 @@ is in the archive.
   them in its own process. Files that will not fit the free space fail the
   attempt before the first one is placed, and a file the copy could not write
   fails it too.
-  Wait for the owner's answer before taking the journal's SQL. Take the SQL and
+  Wait for the owner's answer before taking the journal's SQL. The owner's
+  preparation resumes every `returning` batch, including a request whose
+  manifest has yet to be published. Take the SQL and
   the batch list inside the archive boundary, and let it go before copying
   files and packing the copy. Fail the attempt with the month the owner names as
   stuck — one it cannot finish, or one still moving when the attempt is too
   close to its deadline to ask again — or with the first month the backup itself
-  finds still moving under the boundary. An attempt that has not got past the
+  finds still moving under the boundary. This check also catches a return
+  accepted after the owner said `ready`. An attempt that has not got past the
   boundary within `BACKUP_TIMEOUT` of its acceptance fails without a month only
   where nobody could name one: the owner did not answer at all, or the boundary
   stayed held. The first answer to the attempt is taken; a repeated one, and one
@@ -1202,10 +1233,12 @@ The `hilosChangeLogBatches` table reads every batch through
 `Hilos::$db->changeLogBatches->queryPageItems()` into windows of 25, ordered
 by month descending. Its row key is the UTC receipt month; the `batch` slot
 contains `{month, state, entries, databaseBytes, fileBytes, protectedFromNight,
-canReturn, canSendBack}`, with no nested `rowKey`. `month`, `state`,
+canReturn, canSendBack, returnRefusal}`, with no nested `rowKey`. `month`, `state`,
 `entries`, `databaseBytes`, `fileBytes` and `protectedFromNight` are
-`WireField::column()` of `changeLogBatches`. `canReturn` and `canSendBack`
-are `WireField::notPersonal()`. `month`, `entries`, `databaseBytes` and
+`WireField::column()` of `changeLogBatches`. `canReturn`, `canSendBack` and
+`returnRefusal` are `WireField::notPersonal()`. `returnRefusal` is the
+server's wording for an archived batch with a refusal code and is null
+otherwise. `month`, `entries`, `databaseBytes` and
 `fileBytes` each sort by themselves, and a null file size stays last in
 either direction. Search matches a substring of the `YYYY-MM` month. The
 `returned` filter shows every batch when the key is absent or false, and

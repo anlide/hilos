@@ -94,6 +94,7 @@ use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
 use Demo\Chat\Pages\Hilos\Moderation\ModerationPage;
 use Demo\Chat\Pages\Hilos\Moderation\ModerationKindPage;
 use Demo\Chat\Pages\Hilos\Moderation\ModerationKindRulesPage;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogBatchReturnActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
@@ -330,6 +331,7 @@ use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
 use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
+use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
 use Hilos\Backup\BackupConstants;
@@ -998,9 +1000,6 @@ final class ChatTopologyRegistryTest extends TestCase
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
             ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
-        self::assertSame([
-            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
-        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(ChangeLogArchivePage::class, Hilos::PAGES[ChangeLogArchivePage::PAGE]);
@@ -1034,6 +1033,11 @@ final class ChatTopologyRegistryTest extends TestCase
         self::assertSame(AgentType::HILOS_CHANGE_LOG, ChangeLogTablePage::SUBSCRIPTION_AGENT_TYPE);
         self::assertSame(AgentType::HILOS_CHANGE_LOG, ChangeLogTablesPage::SUBSCRIPTION_AGENT_TYPE);
         self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame(HilosChangeLogRetentionSetActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET]);
+        self::assertSame([
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosChangeLogReceiptReadActionDTO::class,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosChangeLogEntryReadActionDTO::class,
         ], ChangeLogFeedPage::ACTIONS);
@@ -1041,6 +1045,11 @@ final class ChatTopologyRegistryTest extends TestCase
             Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ]);
         self::assertSame(HilosChangeLogEntryReadActionDTO::class,
             Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ]);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN => HilosChangeLogBatchReturnActionDTO::class,
+        ], ChangeLogArchivePage::ACTIONS);
+        self::assertSame(HilosChangeLogBatchReturnActionDTO::class,
+            Hilos::getActionDtoRoutes()[HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN]);
     }
 
     /** Appearance reuses the index agent and the framework's self-snapshot table. */
@@ -1999,6 +2008,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosPageConstants::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
+            HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN => HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => HilosPageConstants::HILOS_TERMS,
             HilosSignalConstants::HILOS_PRIVACY_REVISION_TEXT => HilosPageConstants::HILOS_PRIVACY,
             HilosSignalConstants::HILOS_STATUS_CANCEL_PUBLICATION => HilosPageConstants::HILOS_STATUS,
@@ -2111,6 +2121,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => AgentType::HILOS_CHANGE_LOG,
+            HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_PRIVACY_REVISION_TEXT => AgentType::HILOS_INDEX,
             HilosSignalConstants::HILOS_STATUS_CANCEL_PUBLICATION => AgentType::HILOS_INDEX,
@@ -2157,6 +2168,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_SIGN_IN_METHODS_WRITE_DONE => HilosPageConstants::HILOS_SECURITY_SIGN_IN_METHODS,
                 HilosSignalConstants::HILOS_IMPERSONATION_SETTING_WRITE_DONE => HilosPageConstants::HILOS_SECURITY_IMPERSONATION,
                 HilosSignalConstants::HILOS_CHANGE_LOG_SETTING_WRITE_DONE => HilosPageConstants::HILOS_CHANGE_LOG,
+                HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN_DONE => HilosPageConstants::HILOS_CHANGE_LOG_ARCHIVE,
                 HilosSignalConstants::HILOS_STATUS_WRITE_DONE => HilosPageConstants::HILOS_STATUS,
                 HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_WRITE_DONE => HilosPageConstants::HILOS_STATUS_SUBSCRIBERS,
                 HilosSignalConstants::HILOS_STATUS_WORK_WRITE_DONE => HilosPageConstants::HILOS_STATUS_WORKS,
@@ -2195,6 +2207,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_SIGN_IN_METHODS_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_IMPERSONATION_SETTING_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_CHANGE_LOG_SETTING_WRITE_DONE => AgentType::HILOS_CHANGE_LOG,
+                HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN_DONE => AgentType::HILOS_CHANGE_LOG,
                 HilosSignalConstants::HILOS_STATUS_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_STATUS_WORK_WRITE_DONE => AgentType::HILOS_INDEX,
@@ -2373,6 +2386,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => HilosAgentType::HILOS_LOGS,
             HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => HilosAgentType::HILOS_DAEMON,
             HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_LEGAL,
@@ -2825,6 +2839,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => ManualMaintenancePassSignalData::class,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => ChangeLogArchiverReturnMonthSignalData::class,
             HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => ClusterLogIndexPortionSignalData::class,
             HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
             HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,

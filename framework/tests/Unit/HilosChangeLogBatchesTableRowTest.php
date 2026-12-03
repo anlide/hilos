@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Entity\Item\ChangeLogBatch as EntityChangeLogBatch;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
@@ -62,8 +63,25 @@ final class HilosChangeLogBatchesTableRowTest extends TestCase
         self::assertSame(array_keys($row->toArray()), array_keys($table->wireFields()));
     }
 
-    private function row(ChangeLogBatchState $state, bool $protectedFromNight, ?int $fileBytes): HilosChangeLogBatchesTableRow
+    public function testOnlyAnArchivedBatchCarriesReturnRefusalWords(): void
     {
+        $refusal = ChangeLogBatchReturnRefusal::FileMissing;
+        $archived = $this->row(ChangeLogBatchState::Archived, false, 1, $refusal);
+        self::assertTrue($archived->canReturn);
+        self::assertSame('Month 2025-08 stays in the archive: its file 2025-08.v3.jsonl.gz is missing', $archived->returnRefusal);
+        self::assertSame($archived->returnRefusal, HilosChangeLogBatchesTableRow::fromArray($archived->toArray())->returnRefusal);
+        self::assertNull($this->row(ChangeLogBatchState::Archived, false, 1)->returnRefusal);
+        self::assertNull($this->row(ChangeLogBatchState::Returning, false, 1, $refusal)->returnRefusal);
+        self::assertNull($this->row(ChangeLogBatchState::Returned, true, 1, $refusal)->returnRefusal);
+        self::assertNull($this->row(ChangeLogBatchState::Transferring, false, 1, $refusal)->returnRefusal);
+    }
+
+    private function row(
+        ChangeLogBatchState $state,
+        bool $protectedFromNight,
+        ?int $fileBytes,
+        ?ChangeLogBatchReturnRefusal $refusal = null,
+    ): HilosChangeLogBatchesTableRow {
         $entity = EntityChangeLogBatch::fromRow([
             EntityChangeLogBatch::month => '2025-08',
             EntityChangeLogBatch::state => $state->value,
@@ -71,6 +89,8 @@ final class HilosChangeLogBatchesTableRowTest extends TestCase
             EntityChangeLogBatch::entries => 1100000,
             EntityChangeLogBatch::database_bytes => 398458880,
             EntityChangeLogBatch::file_bytes => $fileBytes,
+            EntityChangeLogBatch::file_version => 3,
+            EntityChangeLogBatch::return_refusal => $refusal?->value,
         ]);
 
         return HilosChangeLogBatchesTableRow::fromBatch(new ChangeLogBatch(ObjectChangeLogBatch::fromEntity($entity)));

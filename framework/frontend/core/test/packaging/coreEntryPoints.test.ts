@@ -11,6 +11,7 @@ import * as analyticsSessionList from '../../src/admin/analytics/hilosAnalyticsB
 import * as appearance from '../../src/admin/appearance/index.js'
 import * as backup from '../../src/admin/backup/index.js'
 import * as changeLog from '../../src/admin/changeLog/index.js'
+import * as changeLogBatchReturn from '../../src/admin/changeLog/hilosChangeLogBatchReturn.js'
 import * as changeLogBatches from '../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { changeLogMutationBadge } from '../../src/admin/changeLog/hilosChangeLog.js'
 import { changeLogHistoryChangeLines } from '../../src/admin/changeLog/hilosChangeLogTable.js'
@@ -829,6 +830,7 @@ const changeLogPresentationValues = [
   'CHANGE_LOG_BATCH_ENTRIES_FIELD',
   'CHANGE_LOG_BATCH_DATABASE_BYTES_FIELD',
   'CHANGE_LOG_BATCH_FILE_BYTES_FIELD',
+  'CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD',
   'resolveHilosChangeLogBatchesRow',
   'CHANGE_LOG_BATCH_STATES',
   'changeLogBatchState',
@@ -837,20 +839,27 @@ const changeLogPresentationValues = [
   'formatChangeLogBatchWeight',
   'formatChangeLogBatchFileSize',
   'CHANGE_LOG_ARCHIVE_NOTE',
+  'CHANGE_LOG_BATCH_WAIT',
   'CHANGE_LOG_ARCHIVE_EMPTY',
   'CHANGE_LOG_ARCHIVE_RETURNED_FILTER',
   'createHilosChangeLogBatchesTable',
+  'HILOS_CHANGE_LOG_BATCH_RETURN_ACTION',
+  'HILOS_CHANGE_LOG_BATCH_RETURN_COPY',
+  'createHilosChangeLogBatchReturn',
 ]
 const changeLogPresentationTypes = [
   'HilosChangeLogHistoryChangeLine',
   'HilosChangeLogBatchState',
   'HilosChangeLogBatchesRow',
   'HilosChangeLogBatchesTable',
+  'HilosChangeLogBatchReturnTarget',
+  'HilosChangeLogBatchReturn',
 ]
 const changeLogPresentation = {
   changeLogMutationBadge,
   changeLogHistoryChangeLines,
   ...changeLogBatches,
+  ...changeLogBatchReturn,
 }
 
 /**
@@ -1929,6 +1938,7 @@ describe('core public entries', () => {
       ...exportsOf('admin/changeLog/hilosChangeLog.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogTable.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogBatches.ts'),
+      ...exportsOf('admin/changeLog/hilosChangeLogBatchReturn.ts'),
     ])
     const changeLogPresentationNames = [
       ...changeLogPresentationValues,

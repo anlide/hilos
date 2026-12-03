@@ -119,7 +119,7 @@ final readonly class ChangeLogBatchReturnManifest
             "INSERT INTO {$this->chunkTable} (`month`, `file_version`, `chunk_number`, `keys_json`, `rows_sha256`)"
             . " SELECT `month`, `file_version`, ?, ?, ? FROM {$this->batchTable}"
             . ' WHERE `month` = ? AND `file_version` = ? AND `file_sha256` = ? AND `state` = ? AND `return_manifest_sha256` IS NULL',
-            [$number, $keysJson, $chunk->rowsSha256, $this->month, $this->version, $this->fileSha256, ChangeLogBatchState::Archived->value],
+            [$number, $keysJson, $chunk->rowsSha256, $this->month, $this->version, $this->fileSha256, ChangeLogBatchState::Returning->value],
             index: $index,
         );
         if (Database::affectedRows($index) !== 1) {

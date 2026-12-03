@@ -12,6 +12,8 @@ use Hilos\Backup\BackupCreator;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Action\ActionRefusal;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
@@ -34,6 +36,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
+use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
@@ -75,11 +78,12 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     ];
 
     /**
-     * A full backup asks this owner to bring the archive to a whole state before it takes the
-     * journal's SQL (HIL-2393). The owner is one per cluster, so the name maps straight to its payload.
+     * Requests to settle the archive for a full backup or to accept an archived month for return.
+     * The owner is one per cluster, so each name maps straight to its payload.
      */
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
+        HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => ChangeLogArchiverReturnMonthSignalData::class,
     ];
 
     /** Watchdog label of the fresh batch read that decides the answer to a backup. */
@@ -92,6 +96,8 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      * arrive before the backup's timeout, so a month still moving is named while about one interval is still left.
      */
     private const int REASKS_LEFT_TO_STAY_SILENT = 2;
+
+    private const int RETURN_RETRY_SECONDS = 60;
 
     /**
      * The first pass belongs to this agent instance. No other worker reads the flag.
@@ -106,6 +112,12 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     /** @var array<string, true> Months attempted without a transfer during this owner's current nightly pass */
     private array $unmovedMonths = [];
 
+    /** Next persisted return to attempt, when a month is known. */
+    private ?string $returnDue = null;
+
+    /** Monotonic time for the next attempt or list read. A new return has no deadline until its first tick yields to dispatch. */
+    private ?float $returnRetryAt = null;
+
     /**
      * Schedules startup recovery and registers the nightly transfer rule.
      *
@@ -115,6 +127,8 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     {
         $this->resumePending = true;
         $this->nightlyPassOpen = false;
+        $this->returnDue = null;
+        $this->returnRetryAt = null;
         $this->transferRule = new CronRule(
             ChangeLogNightlyTransfer::RULE_NAME,
             ChangeLogNightlyTransfer::SCHEDULE,
@@ -123,16 +137,27 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
-     * Finishes startup recovery, then runs one step of the nightly pass per tick.
+     * Gives a newly accepted return a dispatch pass before startup recovery, return work or a nightly step.
      *
      * @throws EnvException When the cron rule cannot read the project time zone
      * @throws DbCollectionNotReadableException When this worker cannot read a required collection for the nightly pass
      */
     public function onTick(): void
     {
+        $this->transferRule?->preserveScheduleFromNow();
+        if ($this->returnDue !== null && $this->returnRetryAt === null) {
+            $this->returnRetryAt = $this->returnCheckTime();
+
+            return;
+        }
+
         if ($this->resumePending) {
             $this->resumePending = false;
             $this->resumeAfterStart();
+        }
+
+        if ($this->returnRetryAt !== null && $this->returnCheckTime() >= $this->returnRetryAt) {
+            $this->runScheduledReturn();
         }
 
         if ($this->transferRule?->shouldRun() === true && !$this->nightlyPassOpen) {
@@ -148,10 +173,7 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
-     * Answers a full backup's request to bring the archive to a whole state, for the attempt it names.
-     *
-     * The worker hands this agent a frame only between two ticks, so no transfer or return of this
-     * owner is open here: the request stands on a month boundary. See {@see self::prepareBackup()}.
+     * Answers a full backup's preparation request or accepts a month for return between ticks.
      *
      * @param AgentSignalData $data Wrapped agent-signal payload
      * @param string $sender Sender in full, unused
@@ -172,6 +194,16 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
                 }
 
                 $this->prepareBackup($prepare);
+
+                return;
+
+            case HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH:
+                $ask = $data->data;
+                if (!$ask instanceof ChangeLogArchiverReturnMonthSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ChangeLogArchiverReturnMonthSignalData::class, $ask);
+                }
+
+                $this->answerReturnRequest($ask);
 
                 return;
 
@@ -339,7 +371,126 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
         return microtime(true);
     }
 
-    /** Resumes interrupted transfers and returns in the original startup order. */
+    /** @return float Monotonic seconds for scheduling a return attempt */
+    protected function returnCheckTime(): float
+    {
+        return $this->longOperationTime();
+    }
+
+    /**
+     * Records acceptance and queues the answer before scheduling a return past the next dispatch.
+     *
+     * @param ChangeLogArchiverReturnMonthSignalData $ask Requested month and page answer address
+     * @throws InvalidArgumentException When the answer cannot be queued
+     * @throws HilosException When a required batch read or write is refused for missing wiring
+     */
+    private function answerReturnRequest(ChangeLogArchiverReturnMonthSignalData $ask): void
+    {
+        $month = $ask->month->toString();
+        $refusal = null;
+        try {
+            $accepted = (new ChangeLogBatchReturn($this->longOperation(...)))->request($ask->month);
+            if ($accepted === ChangeLogArchiveBusy::BoundaryHeld) {
+                $refusal = ActionRefusal::said("The archive is being backed up: return month {$month} when the backup is done");
+            } else {
+                $this->returnDue = $month;
+                $this->returnRetryAt = null;
+            }
+        } catch (WiringRefusal $failure) {
+            throw $failure;
+        } catch (ValidationException $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $this->logAgentError("Cannot accept change log return for {$month}: {$failure->getMessage()}");
+            if ($this->returnDue === null) {
+                $this->returnRetryAt ??= $this->returnCheckTime() + self::RETURN_RETRY_SECONDS;
+            }
+            $refusal = ActionRefusal::said("Month {$month} could not start returning to the database: try again");
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * Continues one request, then reconciles the schedule with persisted returning months.
+     *
+     * @throws DbCollectionNotReadableException When this worker cannot read change log batches
+     */
+    private function runScheduledReturn(): void
+    {
+        $month = $this->returnDue;
+        if ($month !== null) {
+            $reported = false;
+            try {
+                $result = (new ChangeLogBatchReturn($this->longOperation(...)))->continueRequestedMonth(
+                    ChangeLogMonth::fromString($month),
+                    function (HilosException $failure) use (&$reported): void {
+                        $reported = true;
+                        $this->logAgentError($failure->getMessage());
+                    },
+                );
+                if ($result === ChangeLogArchiveBusy::BoundaryHeld) {
+                    $this->logAgentError("Cannot continue change log return for {$month}: the archive boundary is held");
+                }
+            } catch (WiringRefusal $failure) {
+                throw $failure;
+            } catch (Throwable $failure) {
+                if (!$reported || !$failure instanceof ValidationException) {
+                    $this->logAgentError("Cannot continue change log return for {$month}: {$failure->getMessage()}");
+                }
+            }
+        }
+
+        $this->scheduleRemainingReturns($month);
+    }
+
+    /**
+     * Read persisted work after startup or an attempt. Give every later month a turn
+     * before waiting to retry the months still returning.
+     *
+     * @param ?string $attemptedMonth Month just attempted, or null when discovering unfinished work
+     * @throws DbCollectionNotReadableException When this worker cannot read change log batches
+     */
+    private function scheduleRemainingReturns(?string $attemptedMonth): void
+    {
+        try {
+            $months = $this->longOperation(
+                'return change log: list unfinished months',
+                ChangeLogBatchTransfer::PORTION_SECONDS,
+                static fn (): array => Hilos::$db->changeLogBatches->interruptedReturnMonths(),
+            );
+        } catch (WiringRefusal $failure) {
+            throw $failure;
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot list unfinished change log returns: ' . $failure->getMessage());
+            $this->returnRetryAt = $this->returnCheckTime() + self::RETURN_RETRY_SECONDS;
+            return;
+        }
+
+        $this->returnDue = $months[0] ?? null;
+        $this->returnRetryAt = null;
+        if ($this->returnDue === null) {
+            return;
+        }
+
+        if ($attemptedMonth !== null) {
+            foreach ($months as $month) {
+                if ($month > $attemptedMonth) {
+                    $this->returnDue = $month;
+                    $this->returnRetryAt = $this->returnCheckTime();
+                    return;
+                }
+            }
+        }
+
+        $this->returnRetryAt = $this->returnCheckTime() + self::RETURN_RETRY_SECONDS;
+    }
+
+    /**
+     * Resumes interrupted transfers and returns in the original startup order.
+     *
+     * @throws DbCollectionNotReadableException When this worker cannot read change log batches
+     */
     private function resumeAfterStart(): void
     {
         try {
@@ -355,6 +506,8 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
         } catch (Throwable $failure) {
             $this->logAgentError('Cannot resume interrupted change log returns: ' . $failure->getMessage());
         }
+
+        $this->scheduleRemainingReturns(null);
     }
 
     /**
@@ -460,6 +613,9 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     /**
      * Runs the ordinary recovery of both kinds, then answers the attempt by a fresh read of the batches.
      *
+     * A return accepted in this message batch is already known to be moving. The backup can wait
+     * or be told it is stuck on that month without starting recovery before the acceptance goes out.
+     *
      * `ready` when no batch is left moving to the archive or back. `stuck` for a month this recovery
      * established it cannot finish and the fresh read still finds moving - a transfer whose file
      * cannot be read - and with the earliest such month when there are several. A month left moving
@@ -480,6 +636,16 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      */
     private function prepareBackup(ChangeLogArchiverPrepareBackupSignalData $request): void
     {
+        if ($this->returnDue !== null && $this->returnRetryAt === null) {
+            $month = $this->monthStuckAtDeadline($request->backupId, [$this->returnDue]);
+            if ($month !== null) {
+                $this->answerBackupPreparation($request, $month);
+            }
+
+            return;
+        }
+
+        $this->transferRule?->preserveScheduleFromNow();
         $unreadable = [];
         try {
             (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
@@ -528,6 +694,17 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
             }
         }
 
+        $this->answerBackupPreparation($request, $month);
+    }
+
+    /**
+     * @param ChangeLogArchiverPrepareBackupSignalData $request Attempt to answer
+     * @param ?string $month Month still moving, or null when the archive is ready
+     * @throws InvalidArgumentException When the answer cannot be named
+     * @throws InvalidFormatException When the answer cannot be built from the month
+     */
+    private function answerBackupPreparation(ChangeLogArchiverPrepareBackupSignalData $request, ?string $month): void
+    {
         $this->sendToAgent(HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED, new BackupJournalSnapshotPreparedSignalData(
             $request->requestId,
             $request->backupId,

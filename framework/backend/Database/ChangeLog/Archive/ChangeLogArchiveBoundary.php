@@ -14,11 +14,11 @@ use Hilos\Hilos;
 /**
  * The one cross-process boundary that every change of an archive batch's state passes.
  *
- * The archive owner holds it for a whole transfer, a whole return and a protection change, from
- * its first state read to its last state write. A full backup holds it while it reads the batch
- * list and dumps the journal's SQL. Holding it is exclusive for every holder on every node, so a
- * holder never sees a live `transferring` or `returning` batch: a transitional state found under
- * the boundary was left by a process that died.
+ * The archive owner holds it for a transfer, for accepting a return, for each return attempt and
+ * for a protection change, from the first state read to the last state write. A full backup holds
+ * it while it reads the batch list and dumps the journal's SQL. An exclusive holder may see a
+ * persisted `returning` request awaiting work or a transitional state left by an interrupted
+ * attempt.
  *
  * It is an advisory lock on a permanent service file in the cluster archive directory, held by a
  * private descriptor: released when the work ends on every outcome, and by the kernel when the

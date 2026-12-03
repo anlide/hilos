@@ -7,6 +7,7 @@ import {
   readNumber,
   readNumberOrNull,
   readString,
+  readStringOrNull,
 } from '../../state/fieldReaders.js'
 import { type TableRow } from '../../state/TableRowsStore.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
@@ -34,6 +35,8 @@ const CHANGE_LOG_BATCH_PROTECTED_FROM_NIGHT_FIELD = 'protectedFromNight'
 const CHANGE_LOG_BATCH_CAN_RETURN_FIELD = 'canReturn'
 /** Row payload key of whether this batch can be sent back to the archive. */
 const CHANGE_LOG_BATCH_CAN_SEND_BACK_FIELD = 'canSendBack'
+/** Row payload key of the server's words for the last return refusal. */
+export const CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD = 'returnRefusal'
 
 /** Known states of an archive batch. */
 export type HilosChangeLogBatchState =
@@ -50,6 +53,7 @@ export interface HilosChangeLogBatchesRow {
   readonly protectedFromNight: boolean
   readonly canReturn: boolean
   readonly canSendBack: boolean
+  readonly returnRefusal: string | null
 }
 
 /** Resolve the inline batch slot and its envelope key. */
@@ -74,6 +78,10 @@ export function resolveHilosChangeLogBatchesRow(
     ),
     canReturn: readBoolean(slot, CHANGE_LOG_BATCH_CAN_RETURN_FIELD),
     canSendBack: readBoolean(slot, CHANGE_LOG_BATCH_CAN_SEND_BACK_FIELD),
+    returnRefusal: readStringOrNull(
+      slot,
+      CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD,
+    ),
   }
 }
 
@@ -143,6 +151,8 @@ export function formatChangeLogBatchFileSize(
 /** Explain what happens to batches returned to the database. */
 export const CHANGE_LOG_ARCHIVE_NOTE =
   'A returned batch stays in the database until you send it back: the nightly transfer leaves it alone.'
+/** Action cell copy while the batch is moving. */
+export const CHANGE_LOG_BATCH_WAIT = 'Wait until the transfer finishes'
 /** Copy shown when the archive has no batches. */
 export const CHANGE_LOG_ARCHIVE_EMPTY: HilosTableEmpty = {
   title: 'Archive is empty',
@@ -193,7 +203,21 @@ export function createHilosChangeLogBatchesTable(
       cellClass: 'text-end',
       card: 'field',
     },
-    { key: CHANGE_LOG_BATCH_STATE_FIELD, label: 'Where', card: 'badge' },
+    {
+      key: CHANGE_LOG_BATCH_STATE_FIELD,
+      label: 'Where',
+      card: 'badge',
+      reads: [CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD],
+    },
+    {
+      key: 'actions',
+      label: '',
+      reads: [
+        CHANGE_LOG_BATCH_MONTH_FIELD,
+        CHANGE_LOG_BATCH_STATE_FIELD,
+        CHANGE_LOG_BATCH_CAN_RETURN_FIELD,
+      ],
+    },
   ]
   const address = {
     page: HilosPages.CHANGE_LOG_ARCHIVE,
@@ -212,6 +236,12 @@ export function createHilosChangeLogBatchesTable(
         address.page,
         address.tableKey,
         rendered,
+      ),
+    sendFocus: (rowKey) =>
+      context.connection.sendTableRowFocus(
+        address.page,
+        address.tableKey,
+        rowKey,
       ),
     frame: {
       columns,

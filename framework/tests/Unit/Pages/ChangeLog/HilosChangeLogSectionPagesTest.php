@@ -8,6 +8,7 @@ use Hilos\AdminViewMode\ViewerFields;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
@@ -28,6 +29,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTablesPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableColumnsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogBatchReturnActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
@@ -64,7 +66,9 @@ final class HilosChangeLogSectionPagesTest extends TestCase
             HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
         ], AbstractHilosChangeLogDashboardPage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogDashboardPage::READING_ACTIONS);
-        self::assertSame([], AbstractHilosChangeLogArchivePage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN => HilosChangeLogBatchReturnActionDTO::class,
+        ], AbstractHilosChangeLogArchivePage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogArchivePage::READING_ACTIONS);
         self::assertSame([
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosChangeLogReceiptReadActionDTO::class,
@@ -72,6 +76,12 @@ final class HilosChangeLogSectionPagesTest extends TestCase
         ], AbstractHilosChangeLogFeedPage::ACTIONS);
         self::assertSame(array_keys(AbstractHilosChangeLogFeedPage::ACTIONS), AbstractHilosChangeLogFeedPage::READING_ACTIONS);
         self::assertFalse(is_subclass_of(AbstractHilosChangeLogFeedPage::class, AbstractHilosChangeLogDashboardPage::class));
+    }
+
+    public function testTheReturnPayloadRequiresACalendarMonth(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        HilosChangeLogBatchReturnActionDTO::fromArray([HilosChangeLogBatchReturnActionDTO::month => '2025-13']);
     }
 
     public function testOverviewObservesArchiveAndPotentialRetentionChangesOnly(): void
