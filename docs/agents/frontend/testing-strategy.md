@@ -817,8 +817,11 @@ React section head through the shared owner-page checks. Concert Tickets checks
 the Angular section and table heads. Its table paths cover direct entry,
 reload/F5, Back and Forward, with receipt/history
 links, record-filter clearing, the old-address refusal and the Noisy page.
-Only chat carries `change-log-bot.spec.ts` (`spec-owner: demo`): a bot's
-description is the only long text under the journal. binance-btc-tracker,
+Only chat carries `change-log-bot.spec.ts` (`spec-owner: demo`). A bot's
+description is the only long text under the journal. The spec also checks that
+a bot's new message raises `message_count` by one in the `bot_message` receipt,
+where the field's badge names `chat_bot_message_count`, the only live custom
+trigger covered by the journal in the Vue demos. binance-btc-tracker,
 ecommerce-shop and online-testing mount the section without the single-node
 specs (HIL-1464).
 binance-btc-tracker additionally carries the separate cluster proof in

@@ -238,7 +238,7 @@ describe('change-log table labels', () => {
     )
   })
 
-  it('keeps mode order and combines personal and binary columns as facts', () => {
+  it('keeps mode order and combines values with triggers and facts with binaries', () => {
     expect(
       formatChangeLogColumnCounts({
         value: 2,
@@ -246,9 +246,9 @@ describe('change-log table labels', () => {
         binary: 4,
         secret: 5,
         noise: 6,
-        trig: 0,
+        trig: 4,
       }),
-    ).toBe('with value 2 · as fact 7 · noisy 6 · secret 5')
+    ).toBe('with value 6 · as fact 7 · noisy 6 · secret 5')
   })
 
   it('omits zero parts and counts binary-only columns as facts', () => {
@@ -272,6 +272,16 @@ describe('change-log table labels', () => {
         trig: 0,
       }),
     ).toBe('with value 1')
+    expect(
+      formatChangeLogColumnCounts({
+        value: 0,
+        personal: 0,
+        binary: 0,
+        secret: 0,
+        noise: 0,
+        trig: 3,
+      }),
+    ).toBe('with value 3')
   })
 
   it('shows dashes for absent counts, all-zero modes and absent activity', () => {

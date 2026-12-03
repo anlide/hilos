@@ -1777,7 +1777,8 @@ and announcement timing.
 - In a table's Triggers tab, list custom triggers on the table and into it, and
   in Overview show when a custom trigger writes into the table.
 - Show the mode of a column a custom trigger writes, and mark the field the
-  trigger changed in the receipt and history (not in the code yet — HIL-2430).
+  trigger changed in the receipt and history. The field badge uses the trigger
+  name saved with that change. The column mode comes from the declared schema.
 - Match Vue in React (not in the code yet — HIL-2431).
 - Match Vue in Angular and cover the behavior in component tests because the
   Angular demos have no tables of their own (not in the code yet — HIL-2432).

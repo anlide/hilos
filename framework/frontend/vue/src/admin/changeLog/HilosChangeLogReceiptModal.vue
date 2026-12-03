@@ -310,7 +310,15 @@ async function hide(): Promise<void> {
                   >
                 </template>
               </template>
-              <div v-else class="row g-2 mt-1 p-2">
+              <span
+                v-if="field.customTriggerName !== null"
+                class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                :data-id="`hilos-change-log-custom-trigger-${entry.entryId}-${field.field}`"
+              >
+                <i class="bi bi-lightning-charge me-1" aria-hidden="true"></i>
+                {{ copy.customTrigger }} {{ field.customTriggerName }}
+              </span>
+              <div v-if="field.kind === 'long'" class="row g-2 mt-1 p-2">
                 <div :class="field.newValue ? 'col-sm-6' : 'col-12'">
                   <div
                     v-if="field.newValue"

@@ -186,23 +186,32 @@ describe('HilosChangeLogTablePage', () => {
     ).toBe(false)
     expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
   })
-  it('keeps the total column count, combines facts and omits zero modes', async () => {
+  it('keeps the total column count, combines facts and counts trigger columns with value', async () => {
     const h = harness({
       ...BOT,
       changesLast24h: 0,
       columns: [
         BOT.columns[0],
+        BOT.columns[1],
         BOT.columns[3],
         { ...BOT.columns[3], name: 'photo', mode: 'binary' },
         { ...BOT.columns[3], name: 'token', mode: 'secret' },
+        {
+          ...BOT.columns[1],
+          name: 'message_count',
+          mode: 'trig',
+          sqlType: 'int',
+        },
       ],
     })
     const { wrapper } = await mountOverview(h)
     const columns = wrapper.get(
       '[data-id="hilos-change-log-table-link-columns"]',
     )
-    expect(columns.get('.fs-4').text()).toBe('4')
-    expect(columns.get('div.small').text()).toBe('as fact 2 · secret 1')
+    expect(columns.get('.fs-4').text()).toBe('6')
+    expect(columns.get('div.small').text()).toBe(
+      'with value 2 · as fact 2 · secret 1',
+    )
     expect(
       wrapper
         .get('[data-id="hilos-change-log-table-link-history"] .fs-4')

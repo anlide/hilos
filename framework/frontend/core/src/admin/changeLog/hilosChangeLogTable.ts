@@ -218,14 +218,19 @@ export function readChangeLogRecordRouteParam(
 }
 
 /**
- * Name how a value column is stored, by its storage and SQL type.
+ * Name a column's storage from its storage and SQL type.
  *
  * @param column Column of the table section.
  */
 export function formatChangeLogColumnStorage(
   column: HilosChangeLogTableColumn,
 ): string {
-  if (column.mode !== 'value') return '—'
+  if (
+    (column.mode !== 'value' && column.mode !== 'trig') ||
+    column.storage === 'fact'
+  ) {
+    return '—'
+  }
   if (column.storage === 'long') return 'Long text'
   switch (column.sqlType) {
     // The framework and the demos declare TINYINT only as TINYINT(1) flags,
@@ -404,9 +409,20 @@ export type HilosChangeLogHistoryChangeLine =
       readonly field: string
       readonly oldValue: HilosChangeLogValueSide
       readonly newValue: HilosChangeLogValueSide
+      readonly customTriggerName: string | null
     }
-  | { readonly kind: 'fact'; readonly field: string; readonly text: string }
-  | { readonly kind: 'long'; readonly field: string; readonly text: string }
+  | {
+      readonly kind: 'fact'
+      readonly field: string
+      readonly text: string
+      readonly customTriggerName: string | null
+    }
+  | {
+      readonly kind: 'long'
+      readonly field: string
+      readonly text: string
+      readonly customTriggerName: string | null
+    }
 
 /**
  * Project history changes in field order, keeping personal values and long
@@ -431,18 +447,21 @@ export function changeLogHistoryChangeLines(
           field: change.field,
           oldValue: changeLogFieldValue(change, 'old'),
           newValue: changeLogFieldValue(change, 'new'),
+          customTriggerName: change.customTriggerName,
         }
       case 'fact':
         return {
           kind: 'fact',
           field: change.field,
           text: CHANGE_LOG_RECEIPT_COPY.personal,
+          customTriggerName: change.customTriggerName,
         }
       case 'long':
         return {
           kind: 'long',
           field: change.field,
           text: CHANGE_LOG_RECEIPT_COPY.longChanged,
+          customTriggerName: change.customTriggerName,
         }
     }
   })

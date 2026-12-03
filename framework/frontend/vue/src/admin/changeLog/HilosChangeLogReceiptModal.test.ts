@@ -485,6 +485,58 @@ describe('HilosChangeLogReceiptModal', () => {
     )
   })
 
+  it('identifies the recorded custom trigger beside each changed field', async () => {
+    const { detail } = await render(
+      dialog([
+        entry({
+          changes: (
+            [
+              ['message_count', 'inline', 'count_messages'],
+              ['email', 'fact', 'sync_contact'],
+              ['description', 'long', 'refresh_description'],
+              ['name', 'inline', null],
+            ] as const
+          ).map(([field, kind, customTriggerName]) => ({
+            field,
+            kind,
+            oldPresent: true,
+            newPresent: true,
+            oldValue: '1',
+            newValue: '2',
+            customTriggerName,
+            bodyOmitted: false,
+          })),
+        }),
+      ]),
+    )
+    const inline = detail.querySelector(
+      '[data-id="hilos-change-log-custom-trigger-11-message_count"]',
+    )!
+    const fact = detail.querySelector(
+      '[data-id="hilos-change-log-custom-trigger-11-email"]',
+    )!
+    const long = detail.querySelector(
+      '[data-id="hilos-change-log-custom-trigger-11-description"]',
+    )!
+    for (const [badge, name] of [
+      [inline, 'count_messages'],
+      [fact, 'sync_contact'],
+      [long, 'refresh_description'],
+    ] as const) {
+      expect(badge.textContent?.trim()).toBe(`Custom trigger ${name}`)
+      expect(badge.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+    }
+    expect(inline.previousElementSibling?.textContent).toBe('2')
+    expect(fact.previousElementSibling?.textContent?.trim()).toBe(
+      'Personal — no value',
+    )
+    expect(long.previousElementSibling?.textContent).toBe('description')
+    expect(long.nextElementSibling?.textContent).toContain('Was')
+    expect(
+      detail.querySelectorAll('[data-id^="hilos-change-log-custom-trigger-"]'),
+    ).toHaveLength(3)
+  })
+
   it('uses kind even for a large inline value and a short long value, escaping both', async () => {
     const inline = '<img src=x onerror=bad()>' + 'x'.repeat(6000)
     const { detail, wrapper } = await render(

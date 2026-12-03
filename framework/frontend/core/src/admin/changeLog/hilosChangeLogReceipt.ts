@@ -167,6 +167,7 @@ export const CHANGE_LOG_RECEIPT_COPY = {
   source: 'Source',
   action: 'Action',
   agent: 'Agent',
+  customTrigger: 'Custom trigger',
   whatChanged: 'What changed',
   oldValue: 'Was',
   newValue: 'Now',
@@ -597,6 +598,7 @@ export interface HilosChangeLogEntryDetails {
     readonly kind: HilosChangeLogFieldChange['kind']
     readonly oldValue: HilosChangeLogValueSide
     readonly newValue: HilosChangeLogValueSide | null
+    readonly customTriggerName: string | null
   }[]
 }
 
@@ -628,6 +630,7 @@ export function changeLogEntryDetails(
               entry.mutation === 'delete'
                 ? null
                 : changeLogFieldValue(change, 'new'),
+            customTriggerName: change.customTriggerName,
           })),
   }
 }

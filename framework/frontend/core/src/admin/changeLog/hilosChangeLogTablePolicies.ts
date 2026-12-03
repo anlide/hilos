@@ -36,10 +36,10 @@ export const CHANGE_LOG_NOISY_COLUMNS_REASON_LABEL = 'Why noisy'
 /** Link text for opening a tracked table. */
 export const CHANGE_LOG_TABLES_OPEN_LABEL = 'Open'
 
-/** Heading of the phase-1 column-mode reference. */
+/** Heading of the column-mode reference. */
 export const CHANGE_LOG_COLUMN_MODES_TITLE = 'How a column enters the journal'
 
-/** Phase-1 journal modes and their ready-to-render reference cards. */
+/** Journal modes and their ready-to-render reference cards. */
 export const CHANGE_LOG_COLUMN_MODES = [
   {
     key: 'value',
@@ -80,6 +80,14 @@ export const CHANGE_LOG_COLUMN_MODES = [
     tone: 'text-bg-warning-subtle text-warning-emphasis border border-warning-subtle',
     description:
       'A binary column records only the fact that it changed, never its binary value.',
+  },
+  {
+    key: 'trig',
+    label: 'Written by a custom trigger',
+    icon: 'bi-lightning-charge',
+    tone: 'bg-info-subtle text-info-emphasis border border-info-subtle',
+    description:
+      "The project's custom trigger writes this column. The code only reads it, and it cannot be excluded from the journal, even when it is noisy by nature.",
   },
   {
     key: 'record_key',

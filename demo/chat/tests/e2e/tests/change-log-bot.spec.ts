@@ -1,8 +1,10 @@
-import { expect, test } from '../test.js'
+import { expect, test as base } from '../test.js'
 
 import {
   CHANGE_LOG_FEED_PATH,
   chooseChangeLogFeedTable,
+  cleanupFixtures,
+  type TestCleanup,
   dismissToasts,
   expectChangeLogFeedRow,
   expectChangeLogReceiptOpen,
@@ -15,8 +17,15 @@ import {
   tableRowKeyByText,
   createTestAdmin,
 } from '../../../../../framework/frontend/e2e/index.js'
+import {
+  dictateModelAnswer,
+  modelKey,
+} from '../../../../../framework/frontend/scripts/standModel.mjs'
+import { answerBotNow, openBotEdit, watchBotSearch } from '../helpers/bots.js'
 
-// spec-owner: demo — a bot description is chat's product and the only long text under the journal
+// spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes
+
+const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 
 // Only chat's bot description supplies long text to prove full receipt values
 // and their omission from record history. The common change-log*.spec.ts
@@ -84,4 +93,69 @@ test("keeps a bot description's full old and new values in its receipt and leave
   await expect(edit).not.toContainText(before)
   await expect(edit).not.toContainText(after)
   await expect(edit).toContainText('Web')
+})
+
+test("a bot's new message raises its message count under the message's receipt, marked by the custom trigger that wrote it", async ({
+  page,
+  cleanup,
+}) => {
+  const key = modelKey()
+  const name = `AAA journal ${key}`
+  const answer = `A journaled bot reply ${key}`
+  const botSearch = await watchBotSearch(page)
+  await createTestAdmin(expect, page)
+
+  await gotoPage(expect, page, '/hilos/bots')
+  await page.getByTestId('hilos-table-main-action').click()
+  await typeInto(page.getByTestId('admin-bots-name'), name)
+  await typeInto(page.getByTestId('admin-bots-description'), key)
+  await page.getByTestId('admin-bots-active').check()
+  cleanup.defer(async () => {
+    await openBotEdit(page, name, botSearch)
+    await page.getByTestId('admin-bots-active').uncheck()
+    await clickSubmit(expect, page.getByTestId('admin-bots-save'))
+    await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
+  })
+  await clickSubmit(expect, page.getByTestId('admin-bots-save'))
+  await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
+  const botKey = await tableRowKeyByText(expect, page, name)
+
+  await dictateModelAnswer(key, answer)
+  await answerBotNow(Number(botKey))
+  await gotoPage(expect, page, '/')
+  await expect(
+    page.getByTestId('event-text').filter({ hasText: answer }),
+  ).toHaveText(answer)
+
+  await gotoPage(expect, page, CHANGE_LOG_FEED_PATH)
+  await chooseChangeLogFeedTable(page, 'bot')
+  const action = 'bot_message'
+  const record = `bot #${botKey}`
+  const { rowKey, receiptId } = await expectChangeLogFeedRow(
+    expect,
+    page,
+    `${record} · updated`,
+    action,
+  )
+  await shownByTestId(page, `hilos-change-log-open-${rowKey}`).click()
+  await expectChangeLogReceiptOpen(expect, page, receiptId)
+  const detail = page.getByTestId('hilos-change-log-detail')
+  await expect(detail.getByText(action, { exact: true })).toBeVisible()
+  const entry = detail
+    .getByTestId(/^hilos-change-log-entry-\d+$/)
+    .filter({ has: page.getByText(record, { exact: true }) })
+  const oldValue = entry.getByTestId(
+    /^hilos-change-log-value-\d+-message_count-old$/,
+  )
+  const newValue = entry.getByTestId(
+    /^hilos-change-log-value-\d+-message_count-new$/,
+  )
+  await expect(oldValue).toHaveText(/^\d+$/)
+  await expect(newValue).toHaveText(/^\d+$/)
+  const before = Number(await oldValue.textContent())
+  const after = Number(await newValue.textContent())
+  expect(after - before).toBe(1)
+  await expect(
+    entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-message_count$/),
+  ).toHaveText('Custom trigger chat_bot_message_count')
 })

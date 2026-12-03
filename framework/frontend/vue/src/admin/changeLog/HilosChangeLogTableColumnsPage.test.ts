@@ -199,7 +199,7 @@ describe('HilosChangeLogTableColumnsPage', () => {
     )
   })
 
-  it('reads nullable, secret and binary modes from the column slot and keeps the envelope key', async () => {
+  it('reads nullable, secret, binary and custom trigger modes from the column slot and keeps the envelope key', async () => {
     const h = harness({
       ...BOT,
       columns: BOT.columns.filter(({ mode }) => mode !== 'noise'),
@@ -242,6 +242,30 @@ describe('HilosChangeLogTableColumnsPage', () => {
           },
         },
       },
+      {
+        rowKey: 'message_count',
+        slots: {
+          column: {
+            name: 'message_count',
+            sqlType: 'int',
+            mode: 'trig',
+            storage: 'inline',
+            noiseReason: null,
+          },
+        },
+      },
+      {
+        rowKey: 'body_digest',
+        slots: {
+          column: {
+            name: 'body_digest',
+            sqlType: 'blob',
+            mode: 'trig',
+            storage: 'fact',
+            noiseReason: null,
+          },
+        },
+      },
     ])
     await settle()
     expect(
@@ -257,6 +281,20 @@ describe('HilosChangeLogTableColumnsPage', () => {
     expect(
       wrapper.get('table [data-id="hilos-table-row-picture"]').text(),
     ).toContain('Binary — only a fact')
+    for (const [field, storage] of [
+      ['message_count', 'Number'],
+      ['body_digest', '—'],
+    ]) {
+      const cells = wrapper
+        .get(`table [data-id="hilos-table-row-${field}"]`)
+        .findAll('td')
+      expect(cells.slice(0, 3).map((cell) => cell.text())).toEqual([
+        field,
+        storage,
+        'Written by a custom trigger',
+      ])
+      expect(cells[2]!.get('i').attributes('aria-hidden')).toBe('true')
+    }
     expect(wrapper.text()).not.toContain(CHANGE_LOG_TABLE_COPY.noisyNote)
     expect(wrapper.text()).not.toContain('seen_at')
   })

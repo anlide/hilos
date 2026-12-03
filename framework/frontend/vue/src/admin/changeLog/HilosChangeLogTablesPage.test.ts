@@ -74,7 +74,7 @@ const ROWS = [
           binary: 3,
           secret: 1,
           noise: 2,
-          trig: 0,
+          trig: 2,
           key: 77,
         },
         changesLast24h: 0,
@@ -291,7 +291,7 @@ describe('HilosChangeLogTablesPage', () => {
       expect(tracked.get('code').text()).toBe('project_record')
       expect(tracked.text()).toContain('Project')
       expect(tracked.text()).toContain(
-        'with value 4 · as fact 5 · noisy 2 · secret 1',
+        'with value 6 · as fact 5 · noisy 2 · secret 1',
       )
       expect(tracked.text()).not.toContain('77')
       expect(tracked.findAll('td')[3]!.text()).toBe('0')
@@ -313,6 +313,10 @@ describe('HilosChangeLogTablesPage', () => {
       ).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)
       const modes = wrapper.get('[data-id="hilos-change-log-column-modes"]')
       expect(modes.get('h2').text()).toBe('How a column enters the journal')
+      const triggerMode = modes
+        .findAll('span')
+        .find((mode) => mode.text() === 'Written by a custom trigger')
+      expect(triggerMode?.get('i').attributes('aria-hidden')).toBe('true')
       for (const mode of CHANGE_LOG_COLUMN_MODES) {
         expect(modes.text()).toContain(mode.label)
         expect(modes.text()).toContain(mode.description)

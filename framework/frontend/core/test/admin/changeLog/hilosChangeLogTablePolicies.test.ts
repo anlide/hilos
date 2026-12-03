@@ -105,13 +105,14 @@ describe('change-log table policies reference', () => {
     expect(CHANGE_LOG_NOISY_COLUMNS_NOTE).toContain('may have no journal label')
   })
 
-  it('lists exactly the six phase-1 modes, including binary', () => {
+  it('lists all seven modes, with trig between binary and the record key', () => {
     expect(CHANGE_LOG_COLUMN_MODES.map((mode) => mode.key)).toEqual([
       'value',
       'personal',
       'secret',
       'noise',
       'binary',
+      'trig',
       'record_key',
     ])
     for (const mode of CHANGE_LOG_COLUMN_MODES) {
@@ -119,12 +120,14 @@ describe('change-log table policies reference', () => {
       expect(mode.icon).toMatch(/^bi-/)
       expect(mode.tone).not.toBe('')
       expect(mode.description).not.toBe('')
-      expect(mode.description).not.toMatch(/custom trigger/i)
+      if (mode.key !== 'trig') {
+        expect(mode.description).not.toMatch(/custom trigger/i)
+      }
     }
   })
 
   it('explains values, facts, omissions, and the record identity', () => {
-    const [value, personal, secret, noise, binary, key] =
+    const [value, personal, secret, noise, binary, trig, key] =
       CHANGE_LOG_COLUMN_MODES
     expect(value.description).toContain('old and new values')
     expect(value.description).toContain('Numbers, short strings, and dates')
@@ -136,6 +139,8 @@ describe('change-log table policies reference', () => {
     expect(noise.description).toContain('produces no journal row')
     expect(binary.description).toContain('only the fact')
     expect(binary.description).toContain('never its binary value')
+    expect(trig.description).toContain('custom trigger writes this column')
+    expect(trig.description).toContain('cannot be excluded from the journal')
     expect(key.description).toContain('identifies the record')
     expect(key.description).toContain('not recorded as a separate field change')
   })

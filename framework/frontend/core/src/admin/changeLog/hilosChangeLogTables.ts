@@ -181,7 +181,8 @@ export function formatChangeLogColumnCounts(
   if (columns === null) return '—'
 
   const parts: string[] = []
-  if (columns.value > 0) parts.push(`with value ${columns.value}`)
+  const withValue = columns.value + columns.trig
+  if (withValue > 0) parts.push(`with value ${withValue}`)
   const facts = columns.personal + columns.binary
   if (facts > 0) parts.push(`as fact ${facts}`)
   if (columns.noise > 0) parts.push(`noisy ${columns.noise}`)

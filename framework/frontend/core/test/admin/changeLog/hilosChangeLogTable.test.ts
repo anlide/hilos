@@ -222,7 +222,7 @@ describe('change-log table section', () => {
     ).toBeNull()
   })
 
-  it('counts each journal mode and lets the formatter combine personal and binary as facts', () => {
+  it('counts each mode and combines values with triggers and facts with binaries', () => {
     const modes: HilosChangeLogTableColumn['mode'][] = [
       'record_key',
       'value',
@@ -254,7 +254,7 @@ describe('change-log table section', () => {
       trig: 1,
     })
     expect(formatChangeLogColumnCounts(counts)).toBe(
-      'with value 2 · as fact 3 · noisy 1 · secret 1',
+      'with value 3 · as fact 3 · noisy 1 · secret 1',
     )
     expect(detail.columns).toHaveLength(10)
     expect(detail).toEqual(before)
@@ -371,6 +371,17 @@ describe('change-log column formatting', () => {
     expect(formatChangeLogColumnStorage(valueColumn('varchar', 'long'))).toBe(
       'Long text',
     )
+    const trigInlineColumn = {
+      ...valueColumn('varchar'),
+      mode: 'trig',
+    } as const
+    expect(formatChangeLogColumnStorage(trigInlineColumn)).toBe('String')
+    expect(
+      formatChangeLogColumnStorage({ ...trigInlineColumn, storage: 'long' }),
+    ).toBe('Long text')
+    expect(
+      formatChangeLogColumnStorage({ ...trigInlineColumn, storage: 'fact' }),
+    ).toBe('—')
     for (const column of [...journaled.columns, ...untracked.columns]) {
       if (column.mode !== 'value') {
         expect(formatChangeLogColumnStorage(column)).toBe('—')
@@ -388,6 +399,9 @@ describe('change-log column formatting', () => {
   it('finds the mode card by key, and none for an untracked table', () => {
     expect(changeLogColumnModeCard('personal')?.label).toBe(
       'Personal — only a fact',
+    )
+    expect(changeLogColumnModeCard('trig')?.label).toBe(
+      'Written by a custom trigger',
     )
     expect(changeLogColumnModeCard('record_key')?.icon).toBe('bi-key')
     expect(changeLogColumnModeCard(null)).toBeNull()
@@ -612,7 +626,7 @@ describe('change-log history changes cell', () => {
 })
 
 describe('typed change-log history lines', () => {
-  it('keeps field order and both inline sides, regardless of text length', () => {
+  it('keeps field order, inline sides, and recorded trigger names', () => {
     const before = 'Before\n<em>plain text</em>'
     const after = 'A long inline value '.repeat(100)
     const row = historyRow({
@@ -624,7 +638,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: 'a',
           newValue: 'b',
-          customTriggerName: null,
+          customTriggerName: 'SetBotPrompt',
           bodyOmitted: false,
         },
         {
@@ -634,7 +648,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: before,
           newValue: after,
-          customTriggerName: null,
+          customTriggerName: 'SetBotName',
           bodyOmitted: false,
         },
         {
@@ -644,7 +658,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: 'old@example.test',
           newValue: 'new@example.test',
-          customTriggerName: null,
+          customTriggerName: 'SetBotEmail',
           bodyOmitted: false,
         },
       ],
@@ -652,14 +666,25 @@ describe('typed change-log history lines', () => {
     const lines: readonly HilosChangeLogHistoryChangeLine[] =
       changeLogHistoryChangeLines(row)
     expect(lines).toEqual([
-      { kind: 'long', field: 'body', text: 'long text changed' },
+      {
+        kind: 'long',
+        field: 'body',
+        text: 'long text changed',
+        customTriggerName: 'SetBotPrompt',
+      },
       {
         kind: 'inline',
         field: 'name',
         oldValue: { kind: 'value', text: before },
         newValue: { kind: 'value', text: after },
+        customTriggerName: 'SetBotName',
       },
-      { kind: 'fact', field: 'email', text: 'Personal — no value' },
+      {
+        kind: 'fact',
+        field: 'email',
+        text: 'Personal — no value',
+        customTriggerName: 'SetBotEmail',
+      },
     ])
   })
 
@@ -683,7 +708,14 @@ describe('typed change-log history lines', () => {
             ],
           }),
         ),
-      ).toEqual([{ kind: 'fact', field: 'email', text: 'Personal — no value' }])
+      ).toEqual([
+        {
+          kind: 'fact',
+          field: 'email',
+          text: 'Personal — no value',
+          customTriggerName: null,
+        },
+      ])
     },
   )
 
@@ -707,7 +739,14 @@ describe('typed change-log history lines', () => {
             ],
           }),
         ),
-      ).toEqual([{ kind: 'long', field: 'prompt', text: 'long text changed' }])
+      ).toEqual([
+        {
+          kind: 'long',
+          field: 'prompt',
+          text: 'long text changed',
+          customTriggerName: null,
+        },
+      ])
     },
   )
 
@@ -755,6 +794,7 @@ describe('typed change-log history lines', () => {
           field: 'note',
           oldValue: { kind, text },
           newValue: { kind, text },
+          customTriggerName: null,
         },
       ])
     },

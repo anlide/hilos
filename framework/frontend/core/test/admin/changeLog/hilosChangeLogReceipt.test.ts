@@ -971,6 +971,7 @@ describe('change-log detail copy and projections', () => {
   })
 
   it('projects creation as a fact, deletion as saved old sides, and updates as both full sides', () => {
+    expect(CHANGE_LOG_RECEIPT_COPY.customTrigger).toBe('Custom trigger')
     expect(
       changeLogEntryDetails(entry(1, { mutation: 'create', recordKey: null })),
     ).toEqual({
@@ -995,21 +996,34 @@ describe('change-log detail copy and projections', () => {
     )
     expect(deletion.explanation).toBe('Snapshot before deletion:')
     expect(
-      deletion.fields.map(({ oldValue, newValue }) => ({ oldValue, newValue })),
+      deletion.fields.map(({ oldValue, newValue, customTriggerName }) => ({
+        oldValue,
+        newValue,
+        customTriggerName,
+      })),
     ).toEqual([
       {
         oldValue: { kind: 'value', text: 'Before\n\n<em>plain text</em>' },
         newValue: null,
+        customTriggerName: null,
       },
       {
         oldValue: { kind: 'fact', text: 'Personal — no value' },
         newValue: null,
+        customTriggerName: null,
       },
     ])
     const update = changeLogEntryDetails(
       entry(3, {
         recordKey: [9, 'en'],
-        changes: [change({ kind: 'inline', oldValue: null, newValue: '' })],
+        changes: [
+          change({
+            kind: 'inline',
+            oldValue: null,
+            newValue: '',
+            customTriggerName: 'SetBotPrompt',
+          }),
+        ],
       }),
     )
     expect(update.record).toBe('bot #9, en')
@@ -1019,6 +1033,7 @@ describe('change-log detail copy and projections', () => {
       kind: 'inline',
       oldValue: { kind: 'null', text: 'NULL' },
       newValue: { kind: 'empty', text: 'Empty string' },
+      customTriggerName: 'SetBotPrompt',
     })
     expect(HILOS_CHANGE_LOG_RECEIPT_READ).toBe('hilos_change_log_receipt_read')
     expect(HILOS_CHANGE_LOG_ENTRY_READ).toBe('hilos_change_log_entry_read')

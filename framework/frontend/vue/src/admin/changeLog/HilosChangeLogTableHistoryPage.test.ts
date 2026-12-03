@@ -62,6 +62,11 @@ describe('HilosChangeLogTableHistoryPage', () => {
     ).toBe('before')
     expect(change.querySelector('strong')?.textContent).toBe('after')
     expect(change.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+    expect(
+      row
+        .find('[data-id^="hilos-change-log-history-custom-trigger-"]')
+        .exists(),
+    ).toBe(false)
     expect(row.text()).toContain('Ada')
     expect(row.text()).toContain('Web')
     expect(
@@ -131,7 +136,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: '<b>before</b>',
                 newValue: '<img src=x>',
-                customTriggerName: null,
+                customTriggerName: 'sync_name',
                 bodyOmitted: false,
               },
               {
@@ -141,7 +146,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'private old',
                 newValue: 'private new',
-                customTriggerName: null,
+                customTriggerName: 'sync_contact',
                 bodyOmitted: false,
               },
               {
@@ -151,7 +156,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'long old body',
                 newValue: 'long new body',
-                customTriggerName: null,
+                customTriggerName: 'refresh_description',
                 bodyOmitted: false,
               },
             ],
@@ -193,6 +198,21 @@ describe('HilosChangeLogTableHistoryPage', () => {
     expect(fields[2]!.element.parentElement!.textContent).toContain(
       'long text changed',
     )
+    for (const [field, name] of [
+      ['name', 'sync_name'],
+      ['email', 'sync_contact'],
+      ['description', 'refresh_description'],
+    ]) {
+      const badge = update.get(
+        `[data-id="hilos-change-log-history-custom-trigger-201-${field}"]`,
+      )
+      expect(badge.text()).toBe(`Custom trigger ${name}`)
+      expect(badge.get('i').attributes('aria-hidden')).toBe('true')
+      expect(
+        badge.element.parentElement?.querySelector('code')?.textContent,
+      ).toBe(field)
+      expect(badge.element.nextElementSibling).toBeNull()
+    }
     for (const value of [
       'private old',
       'private new',
@@ -212,7 +232,14 @@ describe('HilosChangeLogTableHistoryPage', () => {
         .find((span) => span.text() === label)!
       expect(operation.text()).toBe(label)
       expect(operation.get('i').attributes('aria-hidden')).toBe('true')
-      if (message) expect(row.text()).toContain(message)
+      if (message) {
+        expect(row.text()).toContain(message)
+        expect(
+          row
+            .find('[data-id^="hilos-change-log-history-custom-trigger-"]')
+            .exists(),
+        ).toBe(false)
+      }
     }
   })
 
