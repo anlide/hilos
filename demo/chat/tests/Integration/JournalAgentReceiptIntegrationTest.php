@@ -7,12 +7,15 @@ namespace Demo\Chat\Tests\Integration;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\BotAgent;
 use Demo\Chat\Agents\ChatAgent;
+use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Chat\Constants\ChatEventType;
 use Demo\Chat\Constants\ChatSignalConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Database\Settings\SettingsCatalog;
+use Demo\Chat\Database\View\Item\Bot;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\AdminBotsPage;
 use Demo\Chat\Runtime\State\Item\BotAgentStatus;
@@ -34,6 +37,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -52,6 +56,7 @@ use Hilos\HilosException;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\Helpers\TimeHelper;
 use JsonException;
 use Random\RandomException;
 use ReflectionProperty;
@@ -180,7 +185,13 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertReceiptContextCleared();
     }
 
-    /** @throws HilosException When the bot handover, message write, or journal query fails */
+    /**
+     * A bot's reply hands its receipt to the chat, journals the counter change under it and leaves the held profile.
+     *
+     * characterization: HIL-2425 turns the held profile's count
+     *
+     * @throws HilosException When the bot handover, message write, or journal query fails
+     */
     public function testCompletedBotResultHandsReceiptToChatAndKeepsItsCounterChange(): void
     {
         $humanId = $this->underAgent($this->writer, fn (): ?int => JournalReceiptScope::run(
@@ -306,6 +317,93 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                 $this->assertSame(0, $this->logCount($receiptId));
             },
         ));
+        $this->assertSame(0, $this->newReceiptCount());
+        $this->assertReceiptContextCleared();
+    }
+
+    /**
+     * Delivering the chat's row facts to the journal agent leaves the bot as the receipt's agent:
+     * the facts name the chat as their writer, but event and event_message are not journaled.
+     *
+     * characterization: HIL-2425/HIL-2426 turn this assertion
+     */
+    public function testDeliveredBotReplyFactsLeaveTheBotAsReceiptAgent(): void
+    {
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
+        $bot = $this->botWithCompletedResult('An autonomous bot reply');
+        $this->underAgent($bot, static fn () => $bot->onTick());
+        $frame = $this->nextBotMessage();
+        $this->assertInstanceOf(AgentSignalData::class, $frame->data);
+        $receiptId = $frame->data->receiptId;
+        $this->assertNotNull($receiptId);
+        $this->recipient = new ChatAgent();
+        OwnershipDeclaration::claimAll($this->recipient);
+        $this->underAgent($this->recipient, fn () => JournalReceiptScope::join(
+            $receiptId,
+            $this->recipient->getId(),
+            fn () => $this->recipient->onSignalAgent(
+                $frame->data, SignalSource::describe($frame->signalSource), $frame->signalName->getName(),
+            ),
+        ));
+        $this->assertSame([
+            [ChatDbContext::events, $receiptId, $this->recipient->getId()],
+            [ChatDbContext::eventMessages, $receiptId, $this->recipient->getId()],
+        ], $this->receiptFacts($this->queuedRowFacts()));
+
+        try {
+            $router->deliverTo();
+        } finally {
+            self::releaseFixtureClaims(DemoHilosChangeLogAgent::AGENT_TYPE);
+        }
+        $closedReceipt = $this->receipt($receiptId);
+        $this->assertNotNull($closedReceipt);
+        $this->assertSame(0, (int) $closedReceipt['open_handovers']);
+        $this->assertSame($bot->getId(), $closedReceipt['agent']);
+        $this->assertReceiptContextCleared();
+    }
+
+    /**
+     * A bot message written past Hilos::$db under a receipt journals the trigger's counter change and leaves the holder.
+     *
+     * boundary: stays after HIL-2425/HIL-2426 — raw SQL reaches no owner (change-log.md, The Owners Of The Rows It Touches)
+     */
+    public function testRawBotMessageUnderReceiptJournalsTriggerChangeAndLeavesHolder(): void
+    {
+        $heldProfile = $this->rawMessageFixture();
+        $receiptId = $this->underAgent($this->recipient, fn (): ?int => JournalReceiptScope::run(
+            JournalReceiptData::agent(ChatSignalConstants::BOT_MESSAGE, $this->recipient->getId()),
+            function (): ?int {
+                $this->insertRawBotMessage('Raw bot message under a receipt');
+                return JournalReceiptScope::currentId();
+            },
+        ));
+        $collections = array_map(static fn (DbSyncSignalDataInterface $fact): string => $fact->collectionKey, $this->queuedRowFacts());
+
+        $this->assertNotNull($receiptId);
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame([$this->triggerCounterChange((string) $receiptId)], $this->counterChangesAboveBaseline());
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(0, $heldProfile->messageCount);
+        $this->assertSame([HilosDbContext::changeLogReceipts], array_values(array_unique($collections)));
+        $this->assertReceiptContextCleared();
+    }
+
+    /**
+     * The same write outside any receipt journals the trigger's counter change without a receipt and leaves the holder.
+     *
+     * boundary: stays after HIL-2425/HIL-2426 — a write without a receipt reaches no owner (change-log.md, The Owners Of The Rows It Touches)
+     */
+    public function testRawBotMessageOutsideReceiptJournalsTriggerChangeWithoutReceipt(): void
+    {
+        $heldProfile = $this->rawMessageFixture();
+        $this->underAgent($this->recipient, fn () => $this->insertRawBotMessage('Raw bot message outside a receipt'));
+
+        $this->assertSame([], $this->queuedRowFacts());
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame([$this->triggerCounterChange(null)], $this->counterChangesAboveBaseline());
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(0, $heldProfile->messageCount);
         $this->assertSame(0, $this->newReceiptCount());
         $this->assertReceiptContextCleared();
     }
@@ -542,6 +640,87 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
             'old_value' => '0',
             'new_value' => '1',
         ]], $changes);
+    }
+
+    /**
+     * Creates the fixture bot and the chat agent whose claim also removes the raw events in tearDown.
+     *
+     * @return Bot The bot profile held by Hilos::$db before the raw write
+     */
+    private function rawMessageFixture(): Bot
+    {
+        $this->botId = (int) Hilos::$db->bots->actions->create('Receipt Bot')->id;
+        $heldProfile = Hilos::$db->bots[$this->botId];
+        $this->recipient = new ChatAgent();
+        OwnershipDeclaration::claimAll($this->recipient);
+        $this->drainSignals();
+        return $heldProfile;
+    }
+
+    /**
+     * Writes one bot message past Hilos::$db, so only the chat's own trigger moves the counter.
+     *
+     * @param string $message Message text
+     */
+    private function insertRawBotMessage(string $message): void
+    {
+        Database::sql('INSERT INTO `event` (`type`, `timestamp`) VALUES (?, ?)', [ChatEventType::MESSAGE_SENT->value, TimeHelper::nowMs()]);
+        Database::sql('INSERT INTO `event_message` (`event_id`, `author_bot_id`, `message`) VALUES (?, ?, ?)',
+            [Database::lastInsertId(), $this->botId, $message]);
+    }
+
+    /** @return list<array<string, ?string>> Counter changes of the fixture bot journaled above the case's high water mark */
+    private function counterChangesAboveBaseline(): array
+    {
+        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        return Database::sql("SELECT l.receipt_id, f.name, c.old_value, c.new_value, c.custom_trigger_name FROM {$database}.hilos_change_log l"
+            . " JOIN {$database}.hilos_change_log_table t ON t.id = l.table_id"
+            . " JOIN {$database}.hilos_change_log_change c ON c.log_id = l.id"
+            . " JOIN {$database}.hilos_change_log_field f ON f.id = c.field_id"
+            . " WHERE l.id > ? AND t.name = 'bot' AND l.mutation_type = 'update' AND l.record_key = ?",
+            [$this->baseline['hilos_change_log'], json_encode([$this->botId], JSON_THROW_ON_ERROR)])->rows();
+    }
+
+    /**
+     * @param ?string $receiptId Receipt the change is journaled under, or null outside a receipt
+     * @return array<string, ?string> The chat trigger's first increment of the fixture bot's counter
+     */
+    private function triggerCounterChange(?string $receiptId): array
+    {
+        return [
+            'receipt_id' => $receiptId,
+            'name' => 'message_count',
+            'old_value' => '0',
+            'new_value' => '1',
+            'custom_trigger_name' => 'chat_bot_message_count',
+        ];
+    }
+
+    /** @return list<DbSyncSignalDataInterface> Row facts queued since the last drain, in emission order */
+    private function queuedRowFacts(): array
+    {
+        $facts = [];
+        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($frame->data instanceof DbSyncSignalDataInterface) {
+                $facts[] = $frame->data;
+            }
+        }
+        return $facts;
+    }
+
+    /**
+     * @param list<DbSyncSignalDataInterface> $facts Queued row facts
+     * @return list<array{string, int, ?string}> Collection, receipt and writer of each fact written under a receipt
+     */
+    private function receiptFacts(array $facts): array
+    {
+        $attributed = [];
+        foreach ($facts as $fact) {
+            if ($fact->receiptId !== null) {
+                $attributed[] = [$fact->collectionKey, $fact->receiptId, $fact->writerAgentId];
+            }
+        }
+        return $attributed;
     }
 
     /** @throws DatabaseException When the primary session's last allocated identifier cannot be read */

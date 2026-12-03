@@ -1690,15 +1690,36 @@ and announcement timing.
   announces the new value so every screen shows it without a reload (not in the code yet — HIL-2425).
 - Attribute the receipt to the agent whose write fired the trigger, such as the
   agent that wrote the message in chat, regardless of which agent opened the
-  receipt (not in the code yet — HIL-2426).
+  receipt. Take that agent from the writer on the same announcement the
+  delivery below starts from, even when the table the trigger hangs on is not
+  journaled (not in the code yet — HIL-2426).
 - On a cluster, deliver the row to its owner on whichever node holds it (not in the code yet — HIL-2433).
-- Use a live probe on chat's trigger to choose how the row reaches its owner
-  and show what happens after raw SQL and a write without a receipt (HIL-2424).
-  Put the delivery mechanism here in the same commit that implements it (not in the code yet — HIL-2425).
-- The ORM's save path announces the rows it saves, and the journal agent learns
-  the writer from those announcements ([The Receipt](#the-receipt)). Relying on
-  those announcements alone would leave the owner with the old value and the
-  receipt naming the agent that opened it.
+- The ORM already announces each row it saves, after the commit, with the
+  receipt and the writer of that write ([The Receipt](#the-receipt)). Catch the
+  rows a custom trigger touched on that announcement, when it is for the table
+  the trigger hangs on and for the trigger's event. The trigger's `writes`,
+  `inserts into` and `deletes from` declarations
+  ([The Header Is Checked Against The Body](#the-header-is-checked-against-the-body))
+  name the touched tables, and the journal rows of that receipt in those
+  tables, whether an update, an insert or a delete, give the keys of the
+  touched rows. The framework, not the project, sends each touched table's
+  owner those keys after the commit, and the owner rereads the rows and
+  announces what changed: the new values, a new row, or a removed row. In
+  chat, a bot's saved message leads to the `bot` row whose counter the trigger
+  incremented. The write itself does no extra work; the journal is read once
+  per such announcement and never polled. The leaf that builds the delivery
+  names its classes and methods here in the same commit
+  (not in the code yet — HIL-2425).
+- Nothing reaches the owner after raw SQL inside the application, because the
+  ORM does not announce it, or after a write without a receipt, because no
+  receipt leads to the keys. Nor does it after a write past the application:
+  a database client, `cli-offline-write` commands, `daemon-spawned` children
+  and commands the master answers itself ([The Receipt](#the-receipt)). After
+  any of these the journal still records the change, under the active receipt
+  or with a NULL receipt number ([What A Trigger Writes](#what-a-trigger-writes)),
+  while the owner, every agent holding the row and every open screen keep the
+  old value. A Bots page in chat opened afterwards reads the database and shows
+  the new count; whether a page may read past the owner's copy is P-1599.
 
 ### What The Section Shows
 
