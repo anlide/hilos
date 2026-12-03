@@ -20,6 +20,7 @@
     "admin/daemon/package.json",
     "admin/dashboard/package.json",
     "admin/i18n/package.json",
+    "admin/integrations/package.json",
     "admin/legal/package.json",
     "admin/logs/package.json",
     "admin/maintenance/package.json",

@@ -226,7 +226,7 @@ describe('HilosCommunicationsChannelPage Overview', () => {
       '6',
     )
     expect(element(fixture, 'channel-summary-fields')?.textContent).toContain(
-      '1 secret, set in env only',
+      '1 secret, kept in Integrations',
     )
     expect(
       element(fixture, 'channel-summary-overridden')?.textContent,
@@ -255,6 +255,7 @@ describe('HilosCommunicationsChannelPage Overview', () => {
       configured: false,
       missingFields: 3,
       fieldCount: 8,
+      secretFieldCount: 0,
       overriddenFieldCount: 4,
     })
     fixture.detectChanges()
@@ -266,6 +267,9 @@ describe('HilosCommunicationsChannelPage Overview', () => {
     ).toContain('3 missing')
     expect(element(fixture, 'channel-summary-fields')?.textContent).toContain(
       '8',
+    )
+    expect(element(fixture, 'channel-summary-fields')?.textContent).toContain(
+      'no secrets',
     )
     expect(
       element(fixture, 'channel-summary-overridden')?.textContent,

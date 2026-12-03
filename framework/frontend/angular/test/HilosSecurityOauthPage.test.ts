@@ -17,6 +17,8 @@ import {
   bindSessionScope,
   createSignal,
   createAppPageRouter,
+  createPageViewState,
+  resolveHilosPath,
 } from '@hilos/core/base'
 import type {
   HilosConnection,
@@ -26,7 +28,7 @@ import type {
 } from '@hilos/core/base'
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosSecurityOauthPage } from '../src/admin/security/HilosSecurityOauthPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -35,7 +37,7 @@ const REDIRECT_TABLE = 'hilosSecurityOauthRedirect'
 const PROVIDERS_TABLE = 'hilosSecurityOauthProviders'
 const ROW_KEY = 'oauth_redirect_uri'
 
-function router(): HilosRouter {
+function router(resolveSecrets = true): HilosRouter {
   const paths = createAppPageRouter({})
   return {
     currentRoute: createSignal<PageRouteMatch>({
@@ -49,12 +51,15 @@ function router(): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: (page, params) => paths.path(page, params),
+    resolvePath: (page, params) =>
+      page === HilosPages.INTEGRATIONS_SECRETS && !resolveSecrets
+        ? undefined
+        : paths.path(page, params),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -109,9 +114,9 @@ function seededContext(initial: unknown): {
         page: HilosPages.SECURITY_OAUTH,
         tableKey,
         rows: [
-          { providerKey: 'oauth:github', label: 'GitHub' },
-          { providerKey: 'oauth:google', label: 'Google' },
-        ].map(({ providerKey, label }) => ({
+          { providerKey: 'oauth:github', label: 'GitHub', secretSet: true },
+          { providerKey: 'oauth:google', label: 'Google', secretSet: false },
+        ].map(({ providerKey, label, secretSet }) => ({
           rowKey: providerKey,
           slots: {
             provider: {
@@ -120,7 +125,7 @@ function seededContext(initial: unknown): {
               builtIn: true,
               configured: true,
               missingFields: 0,
-              secretSet: true,
+              secretSet,
               clientIdSource: 'db',
             },
           },
@@ -760,9 +765,10 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
 
   function mountPage(
     context: HilosSecurityOauthContext,
+    nav = router(),
   ): ComponentFixture<HilosSecurityOauthPage> {
     TestBed.configureTestingModule({
-      providers: [{ provide: HILOS_ROUTER, useValue: router() }],
+      providers: [{ provide: HILOS_ROUTER, useValue: nav }],
     })
     const fixture = TestBed.createComponent(HilosSecurityOauthPage)
     fixture.componentRef.setInput('context', context)
@@ -870,6 +876,56 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
         ?.getAttribute('href'),
     ).toBe('/hilos/security/oauth/provider/google')
   })
+
+  it.each([
+    { mounted: true, resolves: true },
+    { mounted: true, resolves: false },
+    { mounted: false, resolves: true },
+  ])(
+    'shows secret status to a viewer and links to Service keys when available (mounted=$mounted, resolves=$resolves)',
+    ({ mounted, resolves }) => {
+      const { context, sent } = seededContext('https://a.example/cb')
+      bindSession(context.scopes).handshake(null, true)
+      const nav = router(resolves)
+      const outlet = createPageViewState(nav)
+      outlet.setPages(
+        mounted ? { [HilosPages.INTEGRATIONS_SECRETS]: true } : {},
+      )
+      releases.push(outlet.dispose)
+      const fixture = mountPage(context, nav)
+      const root = fixture.nativeElement as HTMLElement
+      const secretIndex = [
+        ...root.querySelectorAll('table thead th'),
+      ].findIndex((heading) => heading.textContent?.trim() === 'Secret')
+      expect(secretIndex).toBeGreaterThanOrEqual(0)
+      const rows = root.querySelectorAll<HTMLTableRowElement>('table tbody tr')
+      expect(rows).toHaveLength(2)
+      const expectedPath = resolveHilosPath(HilosPages.INTEGRATIONS_SECRETS)
+
+      for (const [index, status] of ['Set', 'Not set'].entries()) {
+        const cell = rows[index]!.cells[secretIndex]!
+        const link = cell.querySelector('a')
+        expect(cell.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+          mounted && resolves ? `${status} in Integrations` : status,
+        )
+        if (mounted && resolves) {
+          expect(link?.getAttribute('href')).toBe(expectedPath)
+          expect(link?.getAttribute('aria-disabled')).toBeNull()
+          link!.click()
+        } else {
+          expect(link).toBeNull()
+        }
+      }
+
+      if (mounted && resolves) {
+        expect(nav.navigate).toHaveBeenCalledTimes(2)
+        expect(nav.navigate).toHaveBeenCalledWith(expectedPath)
+      } else {
+        expect(nav.navigate).not.toHaveBeenCalled()
+      }
+      expect(sent).toEqual([])
+    },
+  )
 
   it('an admin on a node in the mode has Save and Reset active', () => {
     const { context } = seededContext('https://a.example/cb')

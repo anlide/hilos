@@ -44,7 +44,7 @@ export function validateApf(packageDir, manifest) {
   }
   secondary(packageDir)
   if (
-    expected.length !== 24 ||
+    expected.length !== 25 ||
     JSON.stringify(Object.keys(manifest.exports ?? {}).sort()) !==
       JSON.stringify(expected.sort()) ||
     ['main', 'module', 'types', 'typings'].some((key) => key in manifest)

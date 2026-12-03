@@ -595,7 +595,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(router.match('/status').page).toBe(HilosPages.PUBLIC_STATUS)
   })
 
-  it('addresses Integrations without parameters and keeps its unbuilt views honest', () => {
+  it('addresses Integrations without parameters and recognizes its built views', () => {
     const page = HilosPages.INTEGRATIONS
     const path = '/hilos/integrations'
     const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
@@ -619,10 +619,10 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(router.match(`${path}/extra`).page).toBeNull()
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
     expect(hilosUnbuiltPages('react').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(page)).toBe(false)
   })
 
-  it('addresses Integrations Service keys without parameters and tracks its unbuilt views', () => {
+  it('addresses Integrations Service keys without parameters and recognizes its built views', () => {
     const page = HilosPages.INTEGRATIONS_SECRETS
     const path = '/hilos/integrations/secrets'
     const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
@@ -642,7 +642,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     expect(router.match(`${path}/extra`).page).toBeNull()
     expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
     expect(hilosUnbuiltPages('react').has(page)).toBe(false)
-    expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(page)).toBe(false)
   })
 
   it('registers Subscribers with the Vue, React and Angular views built', () => {

@@ -886,6 +886,10 @@ through a thin wrapper with `:context="{ scopes }"` under
 In React, mount the same page from `@hilos/react/admin/integrations` through a
 thin wrapper that passes the project's overview context as `context` under
 `HilosPages.INTEGRATIONS`, also outside the context-free default admin view map.
+In Angular, register a lazy wrapper under `HilosPages.INTEGRATIONS`. Import the
+standalone `HilosIntegrationsPage` from `@hilos/angular/admin/integrations` in
+the wrapper and bind `[context]` to the project's `HilosIntegrationsOverviewContext`
+with `scopes`. The context type comes from `@hilos/core/admin/integrations`.
 
 For the Service keys tab, register a thin
 `IntegrationsSecretsPage extends Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage`
@@ -900,16 +904,23 @@ in `Hilos::PAGE_TABLES`. In Vue, mount `HilosIntegrationsSecretsPage` from
 `@hilos/react/admin/integrations` through a thin wrapper that passes the
 project's Service keys context as `context` under
 `HilosPages.INTEGRATIONS_SECRETS`.
+In Angular, register a lazy wrapper under `HilosPages.INTEGRATIONS_SECRETS`.
+Import the standalone `HilosIntegrationsSecretsPage` from the same Angular
+entry and bind `[context]` to the project's `HilosIntegrationsServiceKeysContext`
+with `scopes`, `connection` and `actions`. Register both Angular wrappers
+outside the context-free default admin view map.
+
+Register both shared Daemon agent pairs in `Hilos::AGENTS` when activating
+either Integrations page. `DaemonNodeAgent`/`DaemonNodeAgentDaemon` has
+`NODE` scope. `DaemonCollectorAgent`/`DaemonCollectorAgentDaemon` has
+`CLUSTER` scope, `POLICY` placement and no index. The pairs supply node
+environment facts even when the project leaves the Daemon pages inactive, as
+Solar System Model and Preferans do.
 
 `binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server` register both
 pages in Vue. React mounts the section in `tasks`, `solar-system-model`,
-`ecommerce-shop` and `file-gallery-manager`.
-Angular mounts the section (not in the code yet — HIL-2449).
-Solar System Model keeps the `DaemonNodeAgent`/`DaemonNodeAgentDaemon` and
-`DaemonCollectorAgent`/`DaemonCollectorAgentDaemon` pairs as data sources for
-Integrations' node environment facts. They do not activate the Daemon pages.
-The node agent has `NODE` scope. The collector has `CLUSTER` scope,
-`POLICY` placement and no index.
+`ecommerce-shop` and `file-gallery-manager`. Angular mounts it in `polls`,
+`online-testing`, `concert-tickets` and `preferans`.
 For the section's rules, read [service-keys.md](service-keys.md).
 
 ### a future framework feature (roles, …)

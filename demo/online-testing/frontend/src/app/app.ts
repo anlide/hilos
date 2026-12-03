@@ -133,6 +133,16 @@ export class App {
     // activated by its backend to their Angular contexts and leaves the rest to
     // the defaults.
     ...hilosAdminViews(),
+    [HilosPages.INTEGRATIONS]: lazyPage(() =>
+      import('./views/hilos/integrations/integrations.js').then(
+        (module) => module.Integrations,
+      ),
+    ),
+    [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+      import('./views/hilos/integrations/secrets.js').then(
+        (module) => module.IntegrationsSecrets,
+      ),
+    ),
     [HilosPages.SETTINGS]: lazyPage(() =>
       import('./views/hilos/settings/settings.js').then(
         (module) => module.Settings,

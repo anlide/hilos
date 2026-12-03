@@ -73,6 +73,9 @@
       "@hilos/angular/admin/maintenance": [
         "../../../framework/frontend/angular/src/admin/maintenance/index.ts"
       ],
+      "@hilos/angular/admin/integrations": [
+        "../../../framework/frontend/angular/src/admin/integrations/index.ts"
+      ],
       "@hilos/angular/admin/moderation": [
         "../../../framework/frontend/angular/src/admin/moderation/index.ts"
       ],
@@ -144,6 +147,9 @@
       ],
       "@hilos/core/admin/legal": [
         "../../../framework/frontend/core/src/admin/legal/index.ts"
+      ],
+      "@hilos/core/admin/integrations": [
+        "../../../framework/frontend/core/src/admin/integrations/index.ts"
       ],
       "@hilos/core/admin/moderation": [
         "../../../framework/frontend/core/src/admin/moderation/index.ts"

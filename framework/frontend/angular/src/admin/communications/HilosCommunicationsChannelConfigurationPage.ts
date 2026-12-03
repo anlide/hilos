@@ -14,6 +14,7 @@ import {
   HilosPages,
   bindPageInstanceName,
   computedSignal,
+  hilosRoutedPages,
   hilosRowEditIdle,
 } from '@hilos/core/base'
 import type { Hideable } from '@hilos/core/base'
@@ -42,11 +43,13 @@ import {
   HilosEditNotice,
   HilosHiddenMark,
   HilosHideable,
+  HilosLink,
   HilosModal,
   HilosTableCell,
   HilosViewportTable,
   LoadingButton,
   HILOS_ROUTER,
+  hilosSignal,
   mirrorHilosSignal,
   createHilosTrackedAction,
 } from '@hilos/angular/base'
@@ -84,6 +87,7 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
     HilosEditNotice,
     HilosHiddenMark,
     HilosHideable,
+    HilosLink,
     HilosTableCell,
     HilosViewportTable,
     LoadingButton,
@@ -120,6 +124,10 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
             <span class="text-body-secondary fst-italic">
               {{ row.valueSource === 'env' ? 'Set in env' : 'Not set' }}
             </span>
+            {{ ' ' }}
+            <span class="small text-body-secondary"
+              >· kept in Integrations</span
+            >
           } @else {
             <hilos-hideable [value]="row.value">
               <ng-template let-value>
@@ -134,7 +142,19 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
           </span>
         </ng-template>
         <ng-template hilosTableCell="actions" let-row>
-          @if (row.editable) {
+          @if (row.secret) {
+            @if (integrationsSecretsPath(); as path) {
+              <a
+                hilosLink
+                [hilosLink]="path"
+                class="btn btn-sm btn-outline-secondary text-nowrap"
+                [attr.data-id]="'hilos-channel-field-integrations-' + row.field"
+              >
+                <i class="bi bi-box-arrow-up-right me-1" aria-hidden="true"></i>
+                Integrations
+              </a>
+            }
+          } @else if (row.editable) {
             <button
               type="button"
               class="btn btn-sm btn-outline-primary"
@@ -332,6 +352,12 @@ export class HilosCommunicationsChannelConfigurationPage {
   protected readonly page = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION
 
   private readonly router = inject(HILOS_ROUTER, { optional: true })
+  private readonly routedPages = hilosSignal(hilosRoutedPages)
+  protected readonly integrationsSecretsPath = computed(() =>
+    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
+      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+      : undefined,
+  )
 
   // The route channel, as a core signal the fields table follows: navigating to
   // another channel sets the table's channel filter again and asks for its window.

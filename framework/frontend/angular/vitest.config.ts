@@ -160,6 +160,10 @@ export default defineConfig({
         packageDir,
         'src/admin/i18n/index.ts',
       ),
+      '@hilos/angular/admin/integrations': resolve(
+        packageDir,
+        'src/admin/integrations/index.ts',
+      ),
       '@hilos/angular/admin/legal': resolve(
         packageDir,
         'src/admin/legal/index.ts',

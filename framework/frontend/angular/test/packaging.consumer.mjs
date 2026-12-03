@@ -35,6 +35,7 @@ try {
     import { HilosDashboardPage } from '@hilos/angular/admin/dashboard'
     import { HilosSettingsPage } from '@hilos/angular/admin/settings'
     import { HilosModerationPage, HilosModerationKindPage, HilosModerationKindRulesPage } from '@hilos/angular/admin/moderation'
+    import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/angular/admin/integrations'
     import { HilosStatusPage } from '@hilos/angular/admin/status'
     import { HilosStatusPage as PublicStatusPage } from '@hilos/angular/status'
     import { Component, createEnvironmentInjector, Injector, runInInjectionContext, type EnvironmentInjector } from '@angular/core'
@@ -57,6 +58,7 @@ try {
       type HilosTableViews,
     } from '@hilos/core/base'
     import type { HilosModerationRulesContext } from '@hilos/core/admin/moderation'
+    import type { HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
     import type { HilosStatusContext } from '@hilos/core/admin/status'
     import * as coreBase from '@hilos/core/base'
     import * as coreSettings from '@hilos/core/admin/settings'
@@ -73,6 +75,19 @@ try {
     })
     class HilosModerationConsumer {
       readonly context!: HilosModerationRulesContext
+    }
+    @Component({
+      selector: 'hilos-integrations-consumer',
+      standalone: true,
+      imports: [HilosIntegrationsPage, HilosIntegrationsSecretsPage],
+      template: \`
+        <hilos-integrations-page [context]="overview" />
+        <hilos-integrations-secrets-page [context]="serviceKeys" />
+      \`,
+    })
+    class HilosIntegrationsConsumer {
+      readonly overview!: HilosIntegrationsOverviewContext
+      readonly serviceKeys!: HilosIntegrationsServiceKeysContext
     }
     @Component({
       selector: 'hilos-status-consumer',
@@ -285,6 +300,8 @@ try {
       loaded,
       moderationPages: [HilosModerationPage, HilosModerationKindPage, HilosModerationKindRulesPage],
       moderationHost: HilosModerationConsumer,
+      integrationsPages: [HilosIntegrationsPage, HilosIntegrationsSecretsPage],
+      integrationsHost: HilosIntegrationsConsumer,
       statusPages: [HilosStatusPage, PublicStatusPage],
       statusHost: HilosStatusConsumer,
       statusTypes: statusContext && publicConnection && publicActions,
@@ -318,6 +335,9 @@ try {
           ],
           '@hilos/core/admin/moderation': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/moderation'),
+          ],
+          '@hilos/core/admin/integrations': [
+            join(consumer, 'node_modules/@hilos/core/dist/admin/integrations'),
           ],
           '@hilos/core/admin/status': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/status'),
@@ -397,6 +417,19 @@ try {
   for (const page of result.moderationPages) {
     assert.ok(page.ɵcmp, 'Real AOT Moderation page')
     assert.equal(page.ɵcmp.standalone, true)
+    assert.equal(typeof page.ɵcmp.template, 'function')
+  }
+  assert.equal(result.integrationsPages.length, 2)
+  assert.ok(
+    result.integrationsHost.ɵcmp,
+    'Real AOT contextual integrations host',
+  )
+  assert.equal(result.integrationsHost.ɵcmp.standalone, true)
+  assert.equal(typeof result.integrationsHost.ɵcmp.template, 'function')
+  for (const page of result.integrationsPages) {
+    assert.ok(page.ɵcmp, 'Real AOT Integrations page')
+    assert.equal(page.ɵcmp.standalone, true)
+    assert.ok(page.ɵcmp.inputs.context)
     assert.equal(typeof page.ɵcmp.template, 'function')
   }
   assert.equal(result.statusPages.length, 2)

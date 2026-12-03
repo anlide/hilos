@@ -84,7 +84,7 @@ entry declarations define the supported owners and preserve shared identities.
 | `@hilos/core` | `/base`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/moderation`, `/admin/security`, `/admin/settings`, `/admin/status`, `/admin/users` |
 | `@hilos/vue` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
 | `@hilos/react` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
-| `@hilos/angular` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
+| `@hilos/angular` | `/base`, `/admin-views`, `/status`; `/admin/analytics`, `/admin/appearance`, `/admin/backup`, `/admin/billing`, `/admin/change-log`, `/admin/communications`, `/admin/daemon`, `/admin/dashboard`, `/admin/i18n`, `/admin/integrations`, `/admin/legal`, `/admin/logs`, `/admin/maintenance`, `/admin/mcp-skills`, `/admin/moderation`, `/admin/roles`, `/admin/security`, `/admin/settings`, `/admin/sil`, `/admin/status`, `/admin/users` |
 
 Core has no `/admin-views` or view-only billing, dashboard, MCP skills, roles or
 SIL entrypoint. Public `change-log` maps to source `admin/changeLog`; view
@@ -98,6 +98,12 @@ The React moderation section entry exports `HilosModerationPage`,
 `/base`, `/admin-views` and lazy section boundaries remain separate.
 Angular's APF `/admin/moderation` entry exports the same three page names,
 with a `context` input; its Add, Edit and Delete forms stay internal to Rules.
+
+Angular's APF `/admin/integrations` entry exports the standalone
+`HilosIntegrationsPage` and `HilosIntegrationsSecretsPage`, each with a required
+`context` input. The packaging smoke checks that the section owns both
+implementations and that `/admin-views` retains its 29 lazy defaults. Projects
+load Integrations through their own lazy wrappers.
 
 The dependency graph is acyclic: sections use base/shared/protocol code;
 `/admin-views` creates `lazyPage` descriptors with dynamic imports of the
@@ -132,7 +138,7 @@ Angular uses real ng-packagr/APF secondary entries. Its required primary input,
 `src/apf-primary.ts`, contains only `export {}` and is internal, not a public
 entry. After ng-packagr generates the APF, `bin/finalize-apf.mjs` removes `.`
 and root `main`/`module`/`types`/`typings` metadata from `dist/package.json`.
-It validates the source-declared 23 runtime subpaths plus `./package.json`,
+It validates the source-declared 24 runtime subpaths plus `./package.json`,
 their `types`/`default` targets and both shipped style assets in `dist/src`.
 FESM2022 modules and implementation compiler maps remain. The thin `src/base.ts`
 forwards to `src/base/index.ts` so the APF compilation has one source root and one

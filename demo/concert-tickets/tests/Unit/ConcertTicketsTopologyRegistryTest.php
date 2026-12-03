@@ -62,6 +62,8 @@ use Demo\ConcertTickets\Pages\Hilos\AboutPage;
 use Demo\ConcertTickets\Pages\Hilos\DashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\LicensePage;
 use Demo\ConcertTickets\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\ConcertTickets\Pages\Hilos\PrivacyPage;
 use Demo\ConcertTickets\Pages\Hilos\ProfileNotificationsPage;
 use Demo\ConcertTickets\Pages\Hilos\SettingsPage;
@@ -124,6 +126,7 @@ use Hilos\Pages\Moderation\DTO\HilosModerationRuleAddActionDTO;
 use Hilos\Pages\Moderation\DTO\HilosModerationRuleDeleteActionDTO;
 use Hilos\Pages\Moderation\DTO\HilosModerationRuleUpdateActionDTO;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
 use Hilos\Constants\SignalTypeConstants;
@@ -427,6 +430,8 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ModerationKindPage::PAGE => ModerationKindPage::class,
             ModerationKindRulesPage::PAGE => ModerationKindRulesPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+            IntegrationsPage::PAGE => IntegrationsPage::class,
+            IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
             ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
             ProfilePage::PAGE => ProfilePage::class,
             ProfileSignInPage::PAGE => ProfileSignInPage::class,
@@ -444,6 +449,25 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             LicensePage::PAGE => LicensePage::class,
             LicenseDependenciesPage::PAGE => LicenseDependenciesPage::class,
         ], Hilos::PAGES);
+    }
+
+    public function testIntegrationsPagesUseTheIndexAgentAndServiceKeysTable(): void
+    {
+        foreach ([IntegrationsPage::class, IntegrationsSecretsPage::class] as $page) {
+            self::assertSame($page, Hilos::PAGES[$page::PAGE]);
+            self::assertSame(AgentType::HILOS_INDEX, $page::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[$page::PAGE]);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[ConcertTicketsTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertSame(
+            [ConcertTicketsTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
     }
 
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
@@ -972,6 +996,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ConcertTicketsTableContext::hilosAppearanceSettings => HilosAppearanceSettingsTable::class,
             ConcertTicketsTableContext::hilosUsers => HilosUsersTable::class,
             ConcertTicketsTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            ConcertTicketsTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
             ConcertTicketsTableContext::hilosTermsHistory => HilosTermsHistoryTable::class,
             ConcertTicketsTableContext::hilosPrivacyHistory => HilosPrivacyHistoryTable::class,
             ConcertTicketsTableContext::hilosAnalyticsActions => HilosAnalyticsActionsTable::class,
@@ -1012,6 +1037,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             SettingsPage::PAGE,
             AppearancePage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
+            IntegrationsSecretsPage::PAGE,
             UsersPage::PAGE,
             UserPage::PAGE,
             ChangeLogFeedPage::PAGE,

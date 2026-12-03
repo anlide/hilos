@@ -163,6 +163,41 @@ describe('TableViewportController', () => {
     controller.dispose()
   })
 
+  it('keeps waiting for a viewport requested while the previous window is applied', () => {
+    vi.useFakeTimers()
+    const { controller, sent, open } = makeController()
+    open([{ rowKey: 'a', slots: {} }], 1)
+    const revision = controller.appliedWindowRevision.get()
+    controller.refresh()
+    const stop = subscribeSignal(controller.rows, (rows) => {
+      if (rows[0]?.rowKey === 'b' && sent.length === 1) controller.refresh()
+    })
+
+    controller.ingestWindow(
+      [{ rowKey: 'b', slots: {} }],
+      3,
+      true,
+      null,
+      null,
+      10,
+      0,
+      sent[0]!.requestId,
+    )
+    stop()
+
+    const next = sent[1]!.requestId
+    expect(controller.acceptsWindowResponse(next)).toBe(true)
+    expect(controller.hasPendingWindowRequest).toBe(true)
+    expect(controller.appliedWindowRevision.get()).toBe(revision + 1)
+    expect(controller.frame.footer.get().totalCount).toBe(3)
+    vi.runOnlyPendingTimers()
+    expect(controller.frame.body.get()).toBe('loading')
+    controller.ingestWindow([], 0, true, null, null, 10, 0, next)
+    expect(controller.hasPendingWindowRequest).toBe(false)
+    expect(controller.lastAppliedWindowRequestId.get()).toBe(next)
+    controller.dispose()
+  })
+
   it('ends old epochs without replay and keeps request identities unique across resets and mounts', () => {
     vi.useFakeTimers()
     const { controller, sent, open } = makeController()
@@ -6551,6 +6586,7 @@ describe('TableViewportController', () => {
       total: 11,
     })
 
+    controller.resetWindowRequests()
     open([{ rowKey: 'a', slots: {} }], 1, true, null, null, [
       { scope: 'bulk', progressKey: 'delete-40', current: 12, total: 40 },
     ])
@@ -6560,6 +6596,16 @@ describe('TableViewportController', () => {
     expect(controller.progress.bulk.get()?.progressKey).toBe('delete-40')
     expect(controller.progress.table.get()).toBeNull()
     expect(controller.progress.rows.get().size).toBe(0)
+
+    controller.ingestWindow(
+      [{ rowKey: 'a', slots: {} }],
+      1,
+      true,
+      null,
+      null,
+      10,
+    )
+    expect(controller.progress.bulk.get()?.progressKey).toBe('delete-40')
 
     open([{ rowKey: 'a', slots: {} }], 1, true, null, null)
     expect(controller.progress.bulk.get()).toBeNull()

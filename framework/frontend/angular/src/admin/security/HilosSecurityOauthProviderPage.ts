@@ -4,12 +4,10 @@
 // tables are global, so the core headless presets their provider filter from the
 // route and the server narrows both windows to it (createHilosOAuthProviderFields /
 // createHilosOAuthProviderSummary). A provider the project does not declare narrows
-// them to nothing, and the page says "provider not found". Each field shows its
-// effective value and where it comes from and can be edited or reset to env / the
-// recipe — the ↺ asks first, in a confirm dialog built like the settings orphan
-// delete; the client secret is write-only — shown as set / not set, never read back,
-// and its dialog always opens empty: it replaces, it does not show. The provider's
-// recipe is shown as reference, without actions. The context arrives via input and
+// them to nothing, and the page says "provider not found". Client ID and Scope
+// show their effective values and sources and can be edited or reset to env or
+// the recipe. The Client secret shows its status and source and links to Service
+// keys. The provider's recipe is shown as reference. The context arrives via input and
 // carries core signals, so an effect binds both tables once it is bound and mirrors
 // the provider's own row into Angular signals. Writes are tracked actions
 // (createHilosSecurityOauthActions): the value redraws from the reactive table after
@@ -18,9 +16,7 @@
 // (rules-and-violations.md section E) — and the modal holds its row in focus and
 // merges against it through the shared row-edit helper (rowEdit.ts,
 // conflict-resolution.md), saying what happened elsewhere on one line of room
-// held in advance (HilosEditNotice). The secret never reads back, so its live
-// value is always empty: there is nothing to merge, and the dialog only says when
-// the row is gone. Bootstrap classes only (styling-rules.md).
+// held in advance (HilosEditNotice). Bootstrap classes only (styling-rules.md).
 import {
   ChangeDetectionStrategy,
   Component,
@@ -30,7 +26,12 @@ import {
   input,
   signal,
 } from '@angular/core'
-import { HilosPages, computedSignal, hilosRowEditIdle } from '@hilos/core/base'
+import {
+  HilosPages,
+  computedSignal,
+  hilosRoutedPages,
+  hilosRowEditIdle,
+} from '@hilos/core/base'
 import {
   createHilosOAuthProviderFields,
   createHilosOAuthProviderSummary,
@@ -56,6 +57,7 @@ import {
   HilosAdminPage,
   HilosEditNotice,
   HilosHideable,
+  HilosLink,
   HilosModal,
   HilosTableCell,
   HilosViewportTable,
@@ -73,15 +75,6 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
   default: 'Default',
 }
 
-/** What the reset dialog shows as the value now; the secret never reads back. */
-function resetNowText(row: HilosOAuthFieldRow): string {
-  if (row.secret) {
-    return row.setState ? 'Set' : 'Not set'
-  }
-
-  return hilosOauthFieldDisplayValue(row.value)
-}
-
 /** The framework OAuth provider page: one provider's fields table and its recipe. */
 @Component({
   selector: 'hilos-security-oauth-provider-page',
@@ -92,6 +85,7 @@ function resetNowText(row: HilosOAuthFieldRow): string {
     HilosActionReason,
     HilosEditNotice,
     HilosHideable,
+    HilosLink,
     HilosModal,
     HilosTableCell,
     HilosViewportTable,
@@ -130,6 +124,10 @@ function resetNowText(row: HilosOAuthFieldRow): string {
               >
                 {{ row.setState ? 'Set' : 'Not set' }}
               </span>
+              {{ ' ' }}
+              <span class="small text-body-secondary"
+                >· kept in Integrations</span
+              >
             } @else {
               <span [attr.data-id]="'hilos-oauth-field-value-' + row.field">
                 {{ displayValue(row.value) }}
@@ -144,37 +142,49 @@ function resetNowText(row: HilosOAuthFieldRow): string {
             </span>
           </ng-template>
           <ng-template hilosTableCell="actions" let-row>
-            <button
-              type="button"
-              class="btn btn-sm btn-outline-primary"
-              [title]="row.secret ? 'Replace' : 'Edit'"
-              [attr.aria-label]="
-                (row.secret ? 'Replace' : 'Edit') + ' ' + row.label
-              "
-              [attr.data-id]="'hilos-oauth-field-edit-' + row.field"
-              (click)="openEdit(row)"
-            >
-              <i
-                [class]="row.secret ? 'bi bi-key' : 'bi bi-pencil'"
-                aria-hidden="true"
-              ></i>
-            </button>
-            <button
-              hilosActionReason
-              [reason]="resetReason(row)"
-              data-id="hilos-action-reason"
-            ></button>
-            <button
-              type="button"
-              class="btn btn-sm btn-outline-secondary"
-              title="Reset to default"
-              aria-label="Reset to default"
-              [disabled]="!canReset(row)"
-              [attr.data-id]="'hilos-oauth-field-reset-' + row.field"
-              (click)="openReset(row)"
-            >
-              <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
-            </button>
+            @if (row.secret) {
+              @if (integrationsSecretsPath(); as path) {
+                <a
+                  hilosLink
+                  [hilosLink]="path"
+                  class="btn btn-sm btn-outline-secondary text-nowrap"
+                  [attr.data-id]="'hilos-oauth-field-integrations-' + row.field"
+                >
+                  <i
+                    class="bi bi-box-arrow-up-right me-1"
+                    aria-hidden="true"
+                  ></i>
+                  Integrations
+                </a>
+              }
+            } @else {
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-primary"
+                title="Edit"
+                [attr.aria-label]="'Edit ' + row.label"
+                [attr.data-id]="'hilos-oauth-field-edit-' + row.field"
+                (click)="openEdit(row)"
+              >
+                <i class="bi bi-pencil" aria-hidden="true"></i>
+              </button>
+              <button
+                hilosActionReason
+                [reason]="resetReason(row)"
+                data-id="hilos-action-reason"
+              ></button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                title="Reset to default"
+                aria-label="Reset to default"
+                [disabled]="!canReset(row)"
+                [attr.data-id]="'hilos-oauth-field-reset-' + row.field"
+                (click)="openReset(row)"
+              >
+                <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
+              </button>
+            }
           </ng-template>
         </hilos-viewport-table>
 
@@ -245,19 +255,14 @@ function resetNowText(row: HilosOAuthFieldRow): string {
             </label>
             <input
               id="hilos-oauth-field-input"
-              [type]="row.secret ? 'password' : 'text'"
-              [attr.autocomplete]="row.secret ? 'new-password' : 'off'"
+              type="text"
+              autocomplete="off"
               class="form-control"
               data-id="hilos-oauth-field-input"
               data-autofocus
               [value]="editValue()"
               (input)="onValueInput($event)"
             />
-            @if (row.secret) {
-              <p class="form-text mb-0">
-                The current secret is never shown. What you enter replaces it.
-              </p>
-            }
             <hilos-edit-notice
               [kind]="editNotice()"
               [text]="editNoticeText()"
@@ -320,22 +325,18 @@ function resetNowText(row: HilosOAuthFieldRow): string {
           <dl class="row mb-0">
             <dt class="col-4">Now</dt>
             <dd class="col-8 text-break" data-id="hilos-oauth-field-reset-now">
-              {{ resetNowText(row) }}
+              {{ displayValue(row.value) }}
             </dd>
             <dt class="col-4">Back to</dt>
             <dd
               class="col-8 text-break"
               data-id="hilos-oauth-field-reset-default"
             >
-              @if (row.secret) {
-                {{ row.defaultSetState ? 'Set' : 'Not set' }}
-              } @else {
-                <hilos-hideable [value]="row.defaultValue">
-                  <ng-template let-value>
-                    {{ displayValue(value) }}
-                  </ng-template>
-                </hilos-hideable>
-              }
+              <hilos-hideable [value]="row.defaultValue">
+                <ng-template let-value>
+                  {{ displayValue(value) }}
+                </ng-template>
+              </hilos-hideable>
               <span
                 class="badge text-bg-secondary-subtle text-secondary-emphasis ms-2"
               >
@@ -395,6 +396,12 @@ export class HilosSecurityOauthProviderPage {
   protected readonly page = HilosPages.SECURITY_OAUTH_PROVIDER
 
   private readonly router = inject(HILOS_ROUTER, { optional: true })
+  private readonly routedPages = hilosSignal(hilosRoutedPages)
+  protected readonly integrationsSecretsPath = computed(() =>
+    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
+      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+      : undefined,
+  )
 
   // Both tables follow the full key restored from the route name. Navigation
   // sets their provider filter again and asks the server for its windows.
@@ -439,8 +446,7 @@ export class HilosSecurityOauthProviderPage {
   )
 
   // Edit dialog: one field of the provider, as the core window has it; this view
-  // binds the input through mirrors of the session's signals. The secret's dialog
-  // always opens empty and forgets what was typed when it closes.
+  // binds the input through mirrors of the session's signals.
   protected readonly editor = computed(() =>
     createHilosOauthProviderFieldEdit(this.fields().controller, this.actions()),
   )
@@ -461,9 +467,7 @@ export class HilosSecurityOauthProviderPage {
   protected readonly editTitle = computed(() => {
     const row = this.editRow()
 
-    return row
-      ? `${row.secret ? 'Replace' : 'Edit'} · ${row.label}`
-      : 'Edit field'
+    return row ? `Edit · ${row.label}` : 'Edit field'
   })
   protected readonly editNotice = computed(
     () => this.live().notice?.kind ?? null,
@@ -498,8 +502,7 @@ export class HilosSecurityOauthProviderPage {
 
     return row ? `Reset · ${row.label}` : 'Reset field'
   })
-  // A provider without both its client id and its secret is not offered at
-  // sign-in, so resetting either of them may take the provider off the sign-in page.
+  // Resetting the client id may take a configured provider off the sign-in page.
   protected readonly resetStopsSignIn = computed(() => {
     const row = this.resetShown()
 
@@ -507,7 +510,7 @@ export class HilosSecurityOauthProviderPage {
       !this.resetGone() &&
       this.provider()?.configured === true &&
       row !== null &&
-      (row.field === 'client_id' || row.field === 'client_secret') &&
+      row.field === 'client_id' &&
       !row.defaultSetState
     )
   })
@@ -556,11 +559,6 @@ export class HilosSecurityOauthProviderPage {
 
   /** Human-readable effective value of an ordinary field; nothing reads as a dash. */
   protected readonly displayValue = hilosOauthFieldDisplayValue
-
-  /** What the reset dialog shows as the value now; the secret never reads back. */
-  protected resetNowText(row: HilosOAuthFieldRow): string {
-    return resetNowText(row)
-  }
 
   protected openReset(row: HilosOAuthFieldRow): void {
     // Flush pending and take the row into focus; a row that is gone declines to

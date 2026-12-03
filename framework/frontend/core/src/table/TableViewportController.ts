@@ -1831,6 +1831,11 @@ export class TableViewportController<R> implements TableWindowSink {
     return this.appliedWindowRevisionSignal
   }
 
+  /** Whether the current viewport request still awaits its matching outcome. */
+  get hasPendingWindowRequest(): boolean {
+    return this.windowRequestPending
+  }
+
   /** A no-id snapshot remains authoritative; only the latest outstanding tracked id answers an ask. */
   acceptsWindowResponse(requestId?: string): boolean {
     return (

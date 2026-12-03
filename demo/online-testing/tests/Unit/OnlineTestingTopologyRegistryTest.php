@@ -129,6 +129,8 @@ use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\OnlineTesting\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\OnlineTesting\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\OnlineTesting\Pages\Hilos\Logs\LogsViewPage;
 use Demo\OnlineTesting\Pages\Hilos\Logs\LogsWorkersPage;
@@ -236,6 +238,7 @@ use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
 use Hilos\Constants\SignalTypeConstants;
@@ -732,6 +735,8 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
             CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
             CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+            IntegrationsPage::PAGE => IntegrationsPage::class,
+            IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
             ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
             ProfilePage::PAGE => ProfilePage::class,
             ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -974,6 +979,25 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
             Hilos::getPageSignalAgentRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_STATUS_WRITE_DONE]);
         self::assertSame(HandoverAnswerSignalData::class,
             Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_STATUS_WRITE_DONE]);
+    }
+
+    public function testIntegrationsPagesUseTheIndexAgentAndServiceKeysTable(): void
+    {
+        foreach ([IntegrationsPage::class, IntegrationsSecretsPage::class] as $page) {
+            self::assertSame($page, Hilos::PAGES[$page::PAGE]);
+            self::assertSame(AgentType::HILOS_INDEX, $page::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[$page::PAGE]);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[OnlineTestingTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertSame(
+            [OnlineTestingTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
     }
 
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
@@ -1621,6 +1645,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
             OnlineTestingTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
             OnlineTestingTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
             OnlineTestingTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            OnlineTestingTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
             OnlineTestingTableContext::hilosI18nLanguageNames => HilosI18nLanguageNamesTable::class,
             OnlineTestingTableContext::hilosI18nCountryNames => HilosI18nCountryNamesTable::class,
             OnlineTestingTableContext::hilosI18nLanguageLocales => HilosI18nLanguageLocalesTable::class,
@@ -1676,6 +1701,7 @@ final class OnlineTestingTopologyRegistryTest extends TestCase
             CommunicationsPage::PAGE,
             CommunicationsChannelConfigurationPage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
+            IntegrationsSecretsPage::PAGE,
             UsersPage::PAGE,
             UserPage::PAGE,
             LanguagesListPage::PAGE,

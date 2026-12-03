@@ -146,6 +146,8 @@ use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\Polls\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Polls\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\Polls\Pages\Hilos\Daemon\DaemonPage;
 use Demo\Polls\Pages\Hilos\Daemon\DaemonPlacementPage;
@@ -266,6 +268,7 @@ use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
@@ -1125,6 +1128,25 @@ final class PollsTopologyRegistryTest extends TestCase
             Hilos::getPageSignalDtoRoutes()[SignalTypeConstants::AGENT_SIGNAL][HilosSignalConstants::HILOS_STATUS_WRITE_DONE]);
     }
 
+    public function testIntegrationsPagesUseTheIndexAgentAndServiceKeysTable(): void
+    {
+        foreach ([IntegrationsPage::class, IntegrationsSecretsPage::class] as $page) {
+            self::assertSame($page, Hilos::PAGES[$page::PAGE]);
+            self::assertSame(AgentType::HILOS_INDEX, $page::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[$page::PAGE]);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[PollsTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertSame(
+            [PollsTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
+    }
+
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
     {
         $this->assertSame(array_keys(Hilos::PAGES), array_keys(Hilos::getPageRoutes()));
@@ -1769,6 +1791,7 @@ final class PollsTopologyRegistryTest extends TestCase
             PollsTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
             PollsTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
             PollsTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            PollsTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
             PollsTableContext::hilosSecurityOauthProviders => HilosSecurityOAuthProvidersTable::class,
             PollsTableContext::hilosSecurityOauthProviderFields => HilosSecurityOAuthProviderFieldsTable::class,
             PollsTableContext::hilosSecurityOauthRedirect => HilosSecurityOAuthRedirectTable::class,
@@ -1844,6 +1867,7 @@ final class PollsTopologyRegistryTest extends TestCase
                 CommunicationsPage::PAGE,
                 CommunicationsChannelConfigurationPage::PAGE,
                 CommunicationsDeliveriesPage::PAGE,
+                IntegrationsSecretsPage::PAGE,
                 SecurityOAuthPage::PAGE,
                 SecurityOAuthProviderPage::PAGE,
                 SecuritySignInMethodsPage::PAGE,

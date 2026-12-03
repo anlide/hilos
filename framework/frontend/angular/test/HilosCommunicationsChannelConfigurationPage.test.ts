@@ -12,6 +12,7 @@ import {
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
+  createPageViewState,
   createSignal,
   pageIdentity,
   resolveHilosPath,
@@ -26,7 +27,7 @@ import type {
 } from '@hilos/core/base'
 import type { HilosCommunicationsContext } from '@hilos/core/admin/communications'
 import { HIDDEN_VALUE } from '@hilos/core/base'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosCommunicationsChannelConfigurationPage } from '../src/admin/communications/HilosCommunicationsChannelConfigurationPage.js'
 import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
@@ -34,7 +35,7 @@ import { HILOS_ROUTER } from '../src/hilosRouterToken.js'
 const TABLE = 'hilosCommunicationsChannelFields'
 const ROW_KEY = 'notifications.channel.sms.from'
 
-function router(scopes: ScopeManager): HilosRouter {
+function router(scopes: ScopeManager, resolveSecrets = true): HilosRouter {
   return {
     currentRoute: createSignal<PageRouteMatch>({
       page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
@@ -48,12 +49,14 @@ function router(scopes: ScopeManager): HilosRouter {
     pageIdentity: pageIdentity(scopes),
     dashboardSections: createSignal(undefined),
     resolvePath: (page, params) =>
-      resolveHilosPath(page as HilosPageKey, params),
+      page === HilosPages.INTEGRATIONS_SECRETS && !resolveSecrets
+        ? undefined
+        : resolveHilosPath(page as HilosPageKey, params),
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -159,7 +162,10 @@ function seededContext(initial: FieldSlot[]): {
     const data = {
       page: HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION,
       tableKey: TABLE,
-      rows: rows.map((field) => ({ rowKey: ROW_KEY, slots: { field } })),
+      rows: rows.map((field) => ({
+        rowKey: `notifications.channel.${field.channel}.${field.field}`,
+        slots: { field },
+      })),
       totalCount: rows.length,
       totalExact: true,
       firstAnchor: null,
@@ -313,9 +319,10 @@ function seededContext(initial: FieldSlot[]): {
 /** Mount the page on the seeded rows. */
 function mountPage(
   context: HilosCommunicationsContext,
+  nav = router(context.scopes),
 ): ComponentFixture<HilosCommunicationsChannelConfigurationPage> {
   TestBed.configureTestingModule({
-    providers: [{ provide: HILOS_ROUTER, useValue: router(context.scopes) }],
+    providers: [{ provide: HILOS_ROUTER, useValue: nav }],
   })
   const fixture = TestBed.createComponent(
     HilosCommunicationsChannelConfigurationPage,
@@ -963,6 +970,69 @@ describe('HilosCommunicationsChannelConfigurationPage in the admin view mode', (
       },
     }
   }
+
+  it.each([true, false])(
+    'shows both secret statuses to a viewer (resolves=%s)',
+    (resolves) => {
+      bindSession().handshake(null, true)
+      const { context, sent } = seededContext([
+        {
+          ...fromField(null, 'env'),
+          field: 'api_key',
+          label: 'API key',
+          secret: true,
+          editable: false,
+        },
+        {
+          ...fromField(null, 'default'),
+          field: 'signing_secret',
+          label: 'Signing secret',
+          secret: true,
+          editable: false,
+        },
+        { ...fromField('+1000'), value: { _hidden: true } },
+      ])
+      const nav = router(context.scopes, resolves)
+      const outlet = createPageViewState(nav)
+      outlet.setPages({ [HilosPages.INTEGRATIONS_SECRETS]: true })
+      releases.push(outlet.dispose)
+      const fixture = mountPage(context, nav)
+      const root = fixture.nativeElement as HTMLElement
+      const rows = root.querySelectorAll('table tbody tr')
+      expect(rows).toHaveLength(3)
+      const path = resolveHilosPath(HilosPages.INTEGRATIONS_SECRETS)
+
+      for (const [index, status] of ['Set in env', 'Not set'].entries()) {
+        const row = rows[index]!
+        expect(row.textContent?.replace(/\s+/g, ' ')).toContain(
+          `${status} · kept in Integrations`,
+        )
+        expect(row.querySelector('button')).toBeNull()
+        const link = row.querySelector('a')
+        if (resolves) {
+          expect(link?.getAttribute('href')).toBe(path)
+          expect(link?.getAttribute('aria-disabled')).toBeNull()
+          expect(link?.textContent?.trim()).toBe('Integrations')
+          expect(link?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
+            'true',
+          )
+          link!.click()
+        } else {
+          expect(link).toBeNull()
+        }
+      }
+
+      if (resolves) {
+        expect(nav.navigate).toHaveBeenCalledTimes(2)
+        expect(nav.navigate).toHaveBeenCalledWith(path)
+      } else {
+        expect(nav.navigate).not.toHaveBeenCalled()
+      }
+      expect(editButton(fixture).disabled).toBe(false)
+      expect(resetButton(fixture).disabled).toBe(false)
+      expect(sent).toEqual([])
+    },
+  )
 
   it('a viewer opens a field edit, sees the hidden mark instead of an input, and closes via Cancel', () => {
     const { handshake } = bindSession()

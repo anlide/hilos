@@ -1966,11 +1966,23 @@ the sign-in method disappears without navigation. This checks button
 availability through the live page update. The external OAuth journey remains
 in `oauth.spec.ts`.
 
-`admin-reset-default.spec.ts` moves the existing GitHub reset-to-env proof from
-Security to Service keys: it previews without exposing the value, confirms the
-reset, checks the updated row and the reason beside the disabled reset control.
-It remains the one proof of this GitHub reset; the Client ID, Scope, callback
-and SMTP host reset checks stay in place.
+Tasks' `admin-reset-default.spec.ts` moves its GitHub reset-to-env proof from
+Security to Service keys. It previews the source, confirms the reset, and checks
+the updated row and the reason beside the disabled reset control. The Client ID,
+Scope, callback and SMTP host reset checks stay in place.
+
+Polls' `integrations.spec.ts` is the Angular browser carrier. It opens Overview
+from the dashboard, reconciles its counts with the Service keys table, filters
+by Source and applies a change from another tab of the same administrator via
+Show/Apply. It sets and replaces the GitHub secret, checks that the editor opens
+empty and that incoming WebSocket frames and the DOM after submission omit the
+secret, then verifies the reset to From env and the disabled reset explanation.
+The test-only provider has no environment fallback. Setting its key adds the
+sign-in method to an open guest page. Reset warns that the method will disappear,
+returns the key to Not set and removes the method without a reload. The spec
+checks the reason beside the disabled reset control on that row too. Angular's
+Security and Communications links to Service keys have component coverage and
+separate manual acceptance.
 
 The provider state is restored after each borrowed fixture, with cleanup
 registered before mutation. Scenarios that enter a secret disable tracing, and

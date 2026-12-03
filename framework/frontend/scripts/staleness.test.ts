@@ -251,6 +251,7 @@ function completedAngular(): void {
     'admin/daemon',
     'admin/dashboard',
     'admin/i18n',
+    'admin/integrations',
     'admin/legal',
     'admin/logs',
     'admin/maintenance',

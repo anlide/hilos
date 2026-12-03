@@ -1,11 +1,14 @@
 import { z } from 'zod'
-import { type HilosConnection } from '../../connection/HilosConnection.js'
+import {
+  captureCurrentSocket,
+  type HilosConnection,
+} from '../../connection/HilosConnection.js'
 import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../connection/actionLifecycle.js'
 import { HilosPages } from '../../routing/hilosPages.js'
-import { type ScopeManager } from '../../state/ScopeManager.js'
+import { type Scope, type ScopeManager } from '../../state/ScopeManager.js'
 import { subscribeSignal } from '../../state/signal.js'
 import { bindTableViewport } from '../../subscription/bindTableViewport.js'
 import {
@@ -176,9 +179,14 @@ export function createHilosIntegrationsServiceKeyActions(
 /**
  * Bind the service keys viewport, leaving the opening order to the server.
  * The SDK view will mount this controller when the Service keys tab is built.
+ *
+ * @param context The connection, scopes and actions for this view.
+ * @param onViewportSent Invalidates the reset preview on handoff and opts into
+ * refreshing the window when a declined send supersedes an unanswered request.
  */
 export function createHilosIntegrationsServiceKeysTable(
   context: HilosIntegrationsServiceKeysContext,
+  onViewportSent?: () => void,
 ): {
   readonly controller: TableViewportController<HilosServiceKeyRow>
   start(): void
@@ -231,11 +239,63 @@ export function createHilosIntegrationsServiceKeysTable(
       cellClass: 'text-end text-nowrap',
     },
   ]
+  let scope: Scope | undefined
+  let disposed = false
+  let sentRequestId: string | undefined
+  let queuedRefresh: (() => void) | undefined
+  const ownsScope = () =>
+    !disposed && scope?.key === page && scopes.page() === scope
+
   const controller = new TableViewportController<HilosServiceKeyRow>({
     resolve: (row) =>
       serviceKeyRowSchema.parse(row.slots[INTEGRATIONS_SERVICE_KEY_SLOT]),
-    sendViewport: (descriptor) =>
-      connection.sendTableViewport(page, tableKey, descriptor),
+    sendViewport: (descriptor) => {
+      const ownsSocket = onViewportSent && connection[captureCurrentSocket]()
+      const sent = connection.sendTableViewport(page, tableKey, descriptor)
+      const { requestId } = descriptor
+      if (
+        onViewportSent === undefined ||
+        !ownsScope() ||
+        !ownsSocket?.() ||
+        requestId === undefined ||
+        !controller.acceptsWindowResponse(requestId)
+      ) {
+        return
+      }
+
+      if (sent) {
+        sentRequestId = requestId
+        queuedRefresh = undefined
+        onViewportSent()
+        return
+      }
+
+      // The server may have installed the preceding ask, whose reply we no longer match.
+      if (
+        sentRequestId !== undefined &&
+        sentRequestId !== controller.lastAppliedWindowRequestId.get()
+      ) {
+        const refresh = () => {
+          if (queuedRefresh !== refresh) return
+          queuedRefresh = undefined
+          if (
+            ownsScope() &&
+            ownsSocket() &&
+            connection.state === 'connected' &&
+            !connection.protectedMode.active &&
+            !controller.hasPendingWindowRequest &&
+            controller.lastAppliedWindowRequestId.get() === null
+          ) {
+            controller.refresh()
+          }
+        }
+        queuedRefresh = refresh
+        queueMicrotask(refresh)
+      }
+      // Cancel only this unsent ask. A declined recovery has no preceding handoff to retry.
+      sentRequestId = undefined
+      controller.resetWindowRequests()
+    },
     sendRendered: (rendered) =>
       connection.sendTableRendered(page, tableKey, rendered),
     sendFacets: (facets) => connection.sendTableFacets(page, tableKey, facets),
@@ -270,12 +330,19 @@ export function createHilosIntegrationsServiceKeysTable(
     },
   })
 
+  const offAppliedWindow =
+    onViewportSent &&
+    subscribeSignal(controller.appliedWindowRevision, () => {
+      if (controller.hasPendingWindowRequest) return
+      sentRequestId = undefined
+      queuedRefresh = undefined
+    })
   let offScope: (() => void) | undefined
   let offViewport: (() => void) | undefined
-  let disposed = false
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    offAppliedWindow?.()
     offScope?.()
     offViewport?.()
     controller.dispose()
@@ -285,7 +352,7 @@ export function createHilosIntegrationsServiceKeysTable(
     controller,
     start() {
       if (disposed || offScope !== undefined) return
-      const scope = scopes.page()
+      scope = scopes.page()
       // Stop observing the old rows before the binder sees the replacement scope.
       offScope = subscribeSignal({ get: () => scopes.page() }, (current) => {
         if (current !== scope) dispose()

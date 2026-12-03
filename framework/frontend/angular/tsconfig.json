@@ -16,6 +16,9 @@
       "@hilos/angular/admin/daemon": ["./src/admin/daemon/index.ts"],
       "@hilos/angular/admin/dashboard": ["./src/admin/dashboard/index.ts"],
       "@hilos/angular/admin/i18n": ["./src/admin/i18n/index.ts"],
+      "@hilos/angular/admin/integrations": [
+        "./src/admin/integrations/index.ts"
+      ],
       "@hilos/angular/admin/legal": ["./src/admin/legal/index.ts"],
       "@hilos/angular/admin/logs": ["./src/admin/logs/index.ts"],
       "@hilos/angular/admin/maintenance": ["./src/admin/maintenance/index.ts"],

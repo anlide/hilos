@@ -3,20 +3,21 @@
 // field's modal holds its row in focus, reloads a pristine edit when the value
 // changes elsewhere, shows the conflict chrome without Merge on a changed one and
 // answers Keep mine / Take theirs, and locks save as "Deleted" when the row goes.
-// The secret's modal opens empty, keeps save locked until something is typed,
-// and only ever says the row is gone. The ↺ resets a field only through a
-// confirm dialog (HIL-1147). In the admin view mode a viewer finds Save and
-// Reset disabled, naming the view-mode strip, and the server's refusal stays in
-// the modal; an admin on the node keeps both.
+// The Client secret shows its status and links to Service keys. The ↺ resets
+// an ordinary field through a confirm dialog (HIL-1147). In the admin view
+// mode a viewer finds Save and Reset disabled, naming the view-mode strip.
 import { TestBed, type ComponentFixture } from '@angular/core/testing'
 import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
+  HIDDEN_VALUE,
   HilosPages,
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
+  createPageViewState,
   createSignal,
+  resolveHilosPath,
 } from '@hilos/core/base'
 import type {
   Hideable,
@@ -27,8 +28,6 @@ import type {
   TableViewportController,
 } from '@hilos/core/base'
 import type { HilosSecurityOauthContext } from '@hilos/core/admin/security'
-import { HIDDEN_VALUE } from '@hilos/core/base'
-
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { HilosSecurityOauthProviderPage } from '../src/admin/security/HilosSecurityOauthProviderPage.js'
@@ -49,7 +48,7 @@ const FIELD_LABEL: Record<string, string> = {
   scope: 'Scope',
 }
 
-function router(): HilosRouter {
+function router(resolveSecrets = false): HilosRouter {
   return {
     currentRoute: createSignal<PageRouteMatch>({
       page: HilosPages.SECURITY_OAUTH_PROVIDER,
@@ -62,12 +61,15 @@ function router(): HilosRouter {
     pageLoading: createSignal(false),
     pageIdentity: createSignal(undefined),
     dashboardSections: createSignal(undefined),
-    resolvePath: () => undefined,
+    resolvePath: (page) =>
+      resolveSecrets && page === HilosPages.INTEGRATIONS_SECRETS
+        ? resolveHilosPath(HilosPages.INTEGRATIONS_SECRETS)
+        : undefined,
     clearPageError: () => {},
     denyCurrentPage: () => {},
     awaitPageAnswer: () => {},
     onLeave: () => () => {},
-    navigate: () => {},
+    navigate: vi.fn(),
     replacePath: () => {},
     start: () => {},
     stop: () => {},
@@ -96,7 +98,7 @@ function fieldSlot(
     secret,
     value: secret ? null : value,
     source,
-    setState: secret ? true : value !== null && value !== '',
+    setState: secret ? source !== 'default' : value !== null && value !== '',
     defaultValue:
       fallback.defaultValue !== undefined
         ? fallback.defaultValue
@@ -124,7 +126,7 @@ const PROVIDER_SLOT: Record<string, unknown> = {
 
 function seededContext(
   clientId: string | null,
-  secretDefaultSetState = false,
+  secretSet = true,
 ): {
   context: HilosSecurityOauthContext
   pushUpdate: (
@@ -156,9 +158,7 @@ function seededContext(
     [CLIENT_ID_KEY, fieldSlot('client_id', clientId)],
     [
       SECRET_KEY,
-      fieldSlot('client_secret', null, 'db', {
-        defaultSetState: secretDefaultSetState,
-      }),
+      fieldSlot('client_secret', null, secretSet ? 'db' : 'default'),
     ],
     [SCOPE_KEY, fieldSlot('scope', 'read:user')],
   ])
@@ -367,6 +367,20 @@ function typeDraft(fixture: ComponentFixture<unknown>, text: string): void {
   fixture.detectChanges()
 }
 
+function mountPage(
+  context: HilosSecurityOauthContext,
+  nav = router(),
+): ComponentFixture<HilosSecurityOauthProviderPage> {
+  TestBed.configureTestingModule({
+    providers: [{ provide: HILOS_ROUTER, useValue: nav }],
+  })
+  const fixture = TestBed.createComponent(HilosSecurityOauthProviderPage)
+  fixture.componentRef.setInput('context', context)
+  fixture.detectChanges()
+
+  return fixture
+}
+
 /**
  * Mount the page and open the modal of one field. The row's controls stand in
  * the document twice — the table and the narrow-screen card — so the button is
@@ -374,14 +388,9 @@ function typeDraft(fixture: ComponentFixture<unknown>, text: string): void {
  */
 function openModal(
   context: HilosSecurityOauthContext,
-  field: 'client_id' | 'client_secret',
+  field: 'client_id' | 'scope',
 ): ComponentFixture<HilosSecurityOauthProviderPage> {
-  TestBed.configureTestingModule({
-    providers: [{ provide: HILOS_ROUTER, useValue: router() }],
-  })
-  const fixture = TestBed.createComponent(HilosSecurityOauthProviderPage)
-  fixture.componentRef.setInput('context', context)
-  fixture.detectChanges()
+  const fixture = mountPage(context)
   ;(fixture.nativeElement as HTMLElement)
     .querySelector<HTMLElement>(
       `table [data-id="hilos-oauth-field-edit-${field}"]`,
@@ -393,15 +402,22 @@ function openModal(
 }
 
 describe('HilosSecurityOauthProviderPage field modal', () => {
-  it('opens on the live value with save locked and the message line empty', () => {
-    const { context, focus } = seededContext('Iv1.a')
-    const fixture = openModal(context, 'client_id')
+  it.each([
+    { field: 'client_id', value: 'Iv1.a', key: CLIENT_ID_KEY },
+    { field: 'scope', value: 'read:user', key: SCOPE_KEY },
+  ] as const)(
+    'opens $field on the live value with save locked and the message line empty',
+    ({ field, value, key }) => {
+      const { context, focus } = seededContext('Iv1.a')
+      const fixture = openModal(context, field)
 
-    expect(valueInput(fixture).value).toBe('Iv1.a')
-    expect(saveButton(fixture).disabled).toBe(true)
-    expect(notice(fixture)).toBeNull()
-    expect(focus).toEqual([CLIENT_ID_KEY])
-  })
+      expect(valueInput(fixture).type).toBe('text')
+      expect(valueInput(fixture).value).toBe(value)
+      expect(saveButton(fixture).disabled).toBe(true)
+      expect(notice(fixture)).toBeNull()
+      expect(focus).toEqual([key])
+    },
+  )
 
   it('sends nothing on Enter while a conflict stands', () => {
     const { context, pushUpdate, sent } = seededContext('Iv1.a')
@@ -573,67 +589,7 @@ describe('HilosSecurityOauthProviderPage field modal', () => {
   })
 })
 
-describe('HilosSecurityOauthProviderPage secret modal', () => {
-  it('opens empty with save locked, and a typed secret opens save and sends', () => {
-    const { context, sent, focus } = seededContext('Iv1.a')
-    const fixture = openModal(context, 'client_secret')
-
-    expect(focus).toEqual([SECRET_KEY])
-    expect(valueInput(fixture).value).toBe('')
-    expect(saveButton(fixture).disabled).toBe(true)
-    expect(el(fixture, 'conflict-badge')).toBeNull()
-
-    typeDraft(fixture, 's3cret')
-    expect(saveButton(fixture).disabled).toBe(false)
-    saveButton(fixture).click()
-    fixture.detectChanges()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]?.payload).toMatchObject({
-      field: 'client_secret',
-      value: 's3cret',
-    })
-  })
-
-  it('sends nothing on Enter while the input is empty', () => {
-    const { context, sent } = seededContext('Iv1.a')
-    const fixture = openModal(context, 'client_secret')
-
-    valueInput(fixture).form?.dispatchEvent(
-      new Event('submit', { cancelable: true }),
-    )
-    fixture.detectChanges()
-
-    expect(sent).toHaveLength(0)
-  })
-
-  it('says only that the row is gone, and locks save as Deleted', () => {
-    const { context, pushRemove } = seededContext('Iv1.a')
-    const fixture = openModal(context, 'client_secret')
-    typeDraft(fixture, 's3cret')
-    pushRemove(SECRET_KEY)
-    fixture.detectChanges()
-
-    expect(notice(fixture)?.textContent).toContain('Deleted elsewhere')
-    expect(saveButton(fixture).textContent?.trim()).toBe('Deleted')
-    expect(saveButton(fixture).disabled).toBe(true)
-    expect(el(fixture, 'conflict-badge')).toBeNull()
-  })
-})
-
 describe('HilosSecurityOauthProviderPage reset dialog', () => {
-  function mountPage(
-    context: HilosSecurityOauthContext,
-  ): ComponentFixture<HilosSecurityOauthProviderPage> {
-    TestBed.configureTestingModule({
-      providers: [{ provide: HILOS_ROUTER, useValue: router() }],
-    })
-    const fixture = TestBed.createComponent(HilosSecurityOauthProviderPage)
-    fixture.componentRef.setInput('context', context)
-    fixture.detectChanges()
-
-    return fixture
-  }
-
   function resetButton(
     fixture: ComponentFixture<unknown>,
     field: string,
@@ -657,7 +613,7 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
 
   function openReset(
     context: HilosSecurityOauthContext,
-    field: 'client_id' | 'client_secret' | 'scope',
+    field: 'client_id' | 'scope',
   ): ComponentFixture<HilosSecurityOauthProviderPage> {
     const fixture = mountPage(context)
     resetButton(fixture, field).click()
@@ -760,38 +716,6 @@ describe('HilosSecurityOauthProviderPage reset dialog', () => {
         '[data-id="hilos-hidden"]',
       ),
     ).not.toBeNull()
-  })
-
-  it('shows the secret as set, never its value', () => {
-    const { context } = seededContext('Iv1.a')
-    const fixture = openReset(context, 'client_secret')
-
-    expect(
-      el(fixture, 'hilos-oauth-field-reset-now')?.textContent?.trim(),
-    ).toBe('Set')
-    expect(el(fixture, 'hilos-oauth-field-reset-signin')).not.toBeNull()
-    expect(
-      el(fixture, 'hilos-oauth-field-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('Not set Default')
-    expect(
-      el(fixture, 'hilos-oauth-field-reset-default')?.textContent,
-    ).not.toContain('Iv1.a')
-  })
-
-  it('shows a configured secret fallback only as Set', () => {
-    const { context } = seededContext('Iv1.a', true)
-    const fixture = openReset(context, 'client_secret')
-
-    expect(
-      el(fixture, 'hilos-oauth-field-reset-default')
-        ?.textContent?.replace(/\s+/g, ' ')
-        .trim(),
-    ).toBe('Set Default')
-    expect(
-      el(fixture, 'hilos-oauth-field-reset-default')?.textContent,
-    ).not.toContain('Iv1.a')
   })
 
   it('says nothing of sign-in when resetting the scope', () => {
@@ -1083,22 +1007,9 @@ describe('HilosSecurityOauthProviderPage in the admin view mode', () => {
     }
   }
 
-  function mountPage(
-    context: HilosSecurityOauthContext,
-  ): ComponentFixture<HilosSecurityOauthProviderPage> {
-    TestBed.configureTestingModule({
-      providers: [{ provide: HILOS_ROUTER, useValue: router() }],
-    })
-    const fixture = TestBed.createComponent(HilosSecurityOauthProviderPage)
-    fixture.componentRef.setInput('context', context)
-    fixture.detectChanges()
-
-    return fixture
-  }
-
   function resetButton(
     fixture: ComponentFixture<unknown>,
-    field: 'client_id' | 'client_secret' | 'scope',
+    field: 'client_id' | 'scope',
   ): HTMLButtonElement {
     return (fixture.nativeElement as HTMLElement).querySelector(
       `table [data-id="hilos-oauth-field-reset-${field}"]`,
@@ -1116,6 +1027,46 @@ describe('HilosSecurityOauthProviderPage in the admin view mode', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     fixture.detectChanges()
   }
+
+  it.each([
+    { resolves: true, set: true, status: 'Set', source: 'Set in admin' },
+    { resolves: false, set: false, status: 'Not set', source: 'Default' },
+  ])(
+    'shows $status for Client secret without write controls (resolves=$resolves)',
+    ({ resolves, set, status, source }) => {
+      const { context, sent } = seededContext('Iv1.a', set)
+      bindSession(context.scopes).handshake(null, true)
+      const nav = router(resolves)
+      const outlet = createPageViewState(nav)
+      outlet.setPages({ [HilosPages.INTEGRATIONS_SECRETS]: true })
+      releases.push(outlet.dispose)
+      const fixture = mountPage(context, nav)
+      const value = el(fixture, 'hilos-oauth-field-value-client_secret')!
+      const row = value.closest('tr')!
+      expect(value.textContent?.trim()).toBe(status)
+      expect(row.textContent).toContain('· kept in Integrations')
+      expect(row.textContent).toContain(source)
+      expect(row.querySelector('button')).toBeNull()
+      expect(el(fixture, 'hilos-oauth-field-input')).toBeNull()
+
+      const link = row.querySelector('a')
+      if (resolves) {
+        const path = resolveHilosPath(HilosPages.INTEGRATIONS_SECRETS)
+        expect(link?.getAttribute('href')).toBe(path)
+        expect(link?.getAttribute('aria-disabled')).toBeNull()
+        expect(link?.textContent?.trim()).toBe('Integrations')
+        expect(link?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
+          'true',
+        )
+        link!.click()
+        expect(nav.navigate).toHaveBeenCalledWith(path)
+      } else {
+        expect(link).toBeNull()
+      }
+      expect(el(fixture, 'modal')).toBeNull()
+      expect(sent).toEqual([])
+    },
+  )
 
   it('a viewer opens field edit and finds Save disabled with the mode strip reference', async () => {
     const { context, sent, answer } = seededContext('Iv1.a')

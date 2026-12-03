@@ -39,6 +39,8 @@ use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\OnlineTesting\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\OnlineTesting\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\OnlineTesting\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\OnlineTesting\Pages\Hilos\DashboardPage;
 use Demo\OnlineTesting\Pages\Hilos\AnalyticsPage;
@@ -182,6 +184,7 @@ use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\OnlineTesting\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
@@ -317,6 +320,8 @@ final class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -515,6 +520,7 @@ final class Hilos extends HilosFacade
         OnlineTestingTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         OnlineTestingTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         OnlineTestingTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        OnlineTestingTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         OnlineTestingTableContext::hilosI18nLanguageNames => HilosI18nLanguageNamesTable::class,
         OnlineTestingTableContext::hilosI18nCountryNames => HilosI18nCountryNamesTable::class,
         OnlineTestingTableContext::hilosI18nLanguageLocales => HilosI18nLanguageLocalesTable::class,
@@ -682,6 +688,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             OnlineTestingTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            OnlineTestingTableContext::hilosIntegrationsServiceKeys => [],
         ],
         UsersPage::PAGE => [
             OnlineTestingTableContext::hilosUsers => [],

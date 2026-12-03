@@ -30,7 +30,7 @@ for (const [subpath, target] of Object.entries(manifest.exports)) {
   entries.set(name, target.default.replace(/^\.\//, ''))
   typeFiles.set(name, target.types)
 }
-assert.equal(entries.size, 23)
+assert.equal(entries.size, 24)
 for (const name of ['@hilos/angular', '@hilos/core']) {
   assert.throws(
     () => import.meta.resolve(name),
@@ -51,6 +51,7 @@ const { HilosAnalyticsPage } = await loadEntry('@hilos/angular/admin/analytics')
 const { HilosDashboardPage } = await loadEntry('@hilos/angular/admin/dashboard')
 const { HilosSettingsPage } = await loadEntry('@hilos/angular/admin/settings')
 const moderation = await loadEntry('@hilos/angular/admin/moderation')
+const integrations = await loadEntry('@hilos/angular/admin/integrations')
 const status = await loadEntry('@hilos/angular/admin/status')
 const publicStatus = await loadEntry('@hilos/angular/status')
 assert.deepEqual(Object.keys(status).sort(), [
@@ -98,6 +99,16 @@ for (const name of [
 ]) {
   assert.equal(name in base, false)
   assert.equal(name in moderation, false)
+}
+assert.deepEqual(Object.keys(integrations).sort(), [
+  'HilosIntegrationsPage',
+  'HilosIntegrationsSecretsPage',
+])
+for (const [name, component] of Object.entries(integrations)) {
+  assert.ok(component.ɵcmp, `Real Angular page: ${name}`)
+  assert.equal(component.ɵcmp.standalone, true)
+  assert.ok(component.ɵcmp.inputs.context, `Required context: ${name}`)
+  assert.equal(name in base, false)
 }
 assert.equal(typeof base.HilosTableEmptyState, 'function')
 assert.notEqual(base.HilosTableText, undefined, 'HilosTableText')
@@ -426,6 +437,14 @@ for (const name of [
     entries.get('@hilos/angular/admin/moderation'),
   )
 }
+const integrationsName = entries.get('@hilos/angular/admin/integrations')
+for (const name of Object.keys(integrations)) {
+  assert.equal(
+    owners.get(`src/admin/integrations/${name}.ts`),
+    integrationsName,
+  )
+}
+assert.ok(!graph.get(metadataName).dynamicImports.includes(integrationsName))
 for (const name of Object.keys(status)) {
   assert.equal(owners.get(`src/admin/status/${name}.ts`), statusName)
 }
@@ -503,5 +522,5 @@ assert.ok(
   'Bootstrap RTL margin utilities must be shipped',
 )
 console.log(
-  'Angular dist: 23 APF entries, admin/public Status exports and compiled closures, moderation pages, base ownership, internal table image, acyclic graph, 29 lazy defaults and singleton injection verified',
+  'Angular dist: 24 APF entries, admin/public Status exports and compiled closures, moderation and integrations pages, base ownership, internal table image, acyclic graph, 29 lazy defaults and singleton injection verified',
 )

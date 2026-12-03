@@ -57,6 +57,8 @@ use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogTablePage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
 use Demo\ConcertTickets\Pages\Hilos\ChangeLog\ChangeLogTableTriggersPage;
 use Demo\ConcertTickets\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\ConcertTickets\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\ConcertTickets\Pages\Hilos\DashboardPage;
 use Demo\ConcertTickets\Pages\Hilos\AnalyticsPage;
 use Demo\ConcertTickets\Pages\Hilos\Analytics\BrowserSessionsPage;
@@ -183,6 +185,7 @@ use Hilos\Tables\Moderation\HilosModerationRulesTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserPhotoBrowserTable;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
@@ -248,6 +251,8 @@ final class Hilos extends HilosFacade
         ModerationKindPage::PAGE => ModerationKindPage::class,
         ModerationKindRulesPage::PAGE => ModerationKindRulesPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileSignInPage::PAGE => ProfileSignInPage::class,
@@ -425,6 +430,7 @@ final class Hilos extends HilosFacade
         ConcertTicketsTableContext::hilosAppearanceSettings => HilosAppearanceSettingsTable::class,
         ConcertTicketsTableContext::hilosUsers => HilosUsersTable::class,
         ConcertTicketsTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        ConcertTicketsTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         ConcertTicketsTableContext::hilosTermsHistory => HilosTermsHistoryTable::class,
         ConcertTicketsTableContext::hilosPrivacyHistory => HilosPrivacyHistoryTable::class,
         ConcertTicketsTableContext::hilosAnalyticsActions => HilosAnalyticsActionsTable::class,
@@ -535,6 +541,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             ConcertTicketsTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            ConcertTicketsTableContext::hilosIntegrationsServiceKeys => [],
         ],
         UsersPage::PAGE => [
             ConcertTicketsTableContext::hilosUsers => [],

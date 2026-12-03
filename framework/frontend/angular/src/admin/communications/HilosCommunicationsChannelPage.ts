@@ -98,7 +98,7 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
               <div class="small text-body-secondary">
                 {{
                   channel.secretFieldCount
-                    ? channel.secretFieldCount + ' secret, set in env only'
+                    ? channel.secretFieldCount + ' secret, kept in Integrations'
                     : 'no secrets'
                 }}
               </div>

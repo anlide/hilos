@@ -65,6 +65,8 @@ use Demo\Preferans\Pages\Hilos\AboutPage;
 use Demo\Preferans\Pages\Hilos\DashboardPage;
 use Demo\Preferans\Pages\Hilos\LicensePage;
 use Demo\Preferans\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\Preferans\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Preferans\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Preferans\Pages\Hilos\PrivacyPage;
 use Demo\Preferans\Pages\Hilos\ProfileNotificationsPage;
 use Demo\Preferans\Pages\Hilos\SettingsPage;
@@ -96,6 +98,10 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\CLI\CliManager;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
@@ -129,6 +135,7 @@ use Hilos\Pages\Appearance\DTO\HilosAppearanceDefaultThemeSetActionDTO;
 use Hilos\Pages\Appearance\DTO\HilosAppearanceThemeSwitchingSetActionDTO;
 use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\DeliveryChannelSettings;
 use Hilos\Constants\SignalTypeConstants;
@@ -311,6 +318,8 @@ final class PreferansTopologyRegistryTest extends TestCase
             CountryDetailPage::PAGE => CountryDetailPage::class,
             CountryNamesPage::PAGE => CountryNamesPage::class,
             CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+            IntegrationsPage::PAGE => IntegrationsPage::class,
+            IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
             ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
             ProfilePage::PAGE => ProfilePage::class,
             ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -324,6 +333,25 @@ final class PreferansTopologyRegistryTest extends TestCase
             LicensePage::PAGE => LicensePage::class,
             LicenseDependenciesPage::PAGE => LicenseDependenciesPage::class,
         ], Hilos::PAGES);
+    }
+
+    public function testIntegrationsPagesUseTheIndexAgentAndServiceKeysTable(): void
+    {
+        foreach ([IntegrationsPage::class, IntegrationsSecretsPage::class] as $page) {
+            self::assertSame($page, Hilos::PAGES[$page::PAGE]);
+            self::assertSame(AgentType::HILOS_INDEX, $page::SUBSCRIPTION_AGENT_TYPE);
+            self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[$page::PAGE]);
+        }
+
+        self::assertSame(
+            HilosIntegrationsServiceKeysTable::class,
+            Hilos::TABLES[PreferansTableContext::hilosIntegrationsServiceKeys],
+        );
+        self::assertSame(
+            [PreferansTableContext::hilosIntegrationsServiceKeys => []],
+            Hilos::PAGE_TABLES[IntegrationsSecretsPage::PAGE],
+        );
+        self::assertArrayNotHasKey(IntegrationsPage::PAGE, Hilos::PAGE_TABLES);
     }
 
     public function testComputedPageRoutesCoverEveryRegisteredPage(): void
@@ -374,6 +402,8 @@ final class PreferansTopologyRegistryTest extends TestCase
         $this->assertSame([
             AgentType::PREFERANS,
             AgentType::HILOS_INDEX,
+            HilosAgentType::HILOS_DAEMON_NODE,
+            HilosAgentType::HILOS_DAEMON_COLLECTOR,
             AgentType::HILOS_ANALYTICS,
             HilosAgentType::HILOS_ANALYTICS_JOURNAL,
             HilosAgentType::HILOS_ANALYTICS_WRITER,
@@ -386,6 +416,18 @@ final class PreferansTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_USERS_LIBRARY,
             HilosAgentType::HILOS_MAIL,
         ], array_keys(Hilos::AGENTS));
+
+        $node = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_NODE];
+        $this->assertSame(DaemonNodeAgent::class, AgentRegistry::workerClass($node));
+        $this->assertSame(DaemonNodeAgentDaemon::class, AgentRegistry::daemonClass($node));
+        $this->assertSame(AgentScope::NODE, AgentRegistry::scope($node));
+
+        $collector = Hilos::AGENTS[HilosAgentType::HILOS_DAEMON_COLLECTOR];
+        $this->assertSame(DaemonCollectorAgent::class, AgentRegistry::workerClass($collector));
+        $this->assertSame(DaemonCollectorAgentDaemon::class, AgentRegistry::daemonClass($collector));
+        $this->assertSame(AgentScope::CLUSTER, AgentRegistry::scope($collector));
+        $this->assertSame(AgentPlacement::POLICY, AgentRegistry::placement($collector));
+        $this->assertFalse(AgentRegistry::requiresIndex($collector));
     }
 
     /** The i18n section and five detail pages route to one placed framework library. */
@@ -523,6 +565,17 @@ final class PreferansTopologyRegistryTest extends TestCase
                 HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => HilosAgentType::HILOS_INDEX,
                 HilosSignalConstants::MAINTENANCE_AGENT_PASS => HilosAgentType::HILOS_INDEX,
                 HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
+                HilosSignalConstants::DAEMON_MASTER_PROCESS_ROSTER => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_MASTER_CRON => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_MASTER_STANDING => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_MASTER_HTTP => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_MASTER_MEASUREMENTS => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_AGENT_CRON => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_MASTER_REPORT_NOW => HilosAgentType::HILOS_DAEMON_NODE,
+                HilosSignalConstants::DAEMON_NODE_PICTURE_REPORT => HilosAgentType::HILOS_DAEMON_COLLECTOR,
+                HilosSignalConstants::DAEMON_PICTURE_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
+                HilosSignalConstants::STATUS_DAEMON_PICTURE_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
+                HilosSignalConstants::INTEGRATIONS_ENV_WATCH => HilosAgentType::HILOS_DAEMON_COLLECTOR,
                 HilosSignalConstants::ANALYTICS_JOURNAL_APPEND => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
                 HilosSignalConstants::ANALYTICS_JOURNAL_READ => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
                 HilosSignalConstants::ANALYTICS_JOURNAL_LOADED => HilosAgentType::HILOS_ANALYTICS_JOURNAL,
@@ -856,6 +909,7 @@ final class PreferansTopologyRegistryTest extends TestCase
             PreferansTableContext::hilosAppearanceSettings => HilosAppearanceSettingsTable::class,
             PreferansTableContext::hilosUsers => HilosUsersTable::class,
             PreferansTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+            PreferansTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
             PreferansTableContext::hilosTermsHistory => HilosTermsHistoryTable::class,
             PreferansTableContext::hilosPrivacyHistory => HilosPrivacyHistoryTable::class,
             PreferansTableContext::hilosI18nLanguageNames => HilosI18nLanguageNamesTable::class,
@@ -880,6 +934,7 @@ final class PreferansTopologyRegistryTest extends TestCase
             SettingsPage::PAGE,
             AppearancePage::PAGE,
             CommunicationsDeliveriesPage::PAGE,
+            IntegrationsSecretsPage::PAGE,
             UsersPage::PAGE,
             UserPage::PAGE,
             LanguagesListPage::PAGE,

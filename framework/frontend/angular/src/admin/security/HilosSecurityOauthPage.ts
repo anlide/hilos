@@ -3,8 +3,8 @@
 // with the one return address every provider redirects back to above it. One row per
 // provider the project declares (built from its provider directory, not a hardcoded
 // list): whether it can sign anyone in, where its client id comes from, whether a
-// secret is in force, and a link to its configuration page. The tables, the row
-// view-models and the round-trips are the core headless's
+// secret is in force, and links to Service keys and the provider's configuration
+// page. The tables, the row view-models and the round-trips are the core headless's
 // (createHilosOAuthProvidersTable / createHilosOAuthRedirect /
 // createHilosSecurityOauthActions); this view owns only the markup, so a project
 // mounts it by passing its HilosSecurityOauthContext. The context arrives via input
@@ -23,11 +23,13 @@ import {
   Component,
   computed,
   effect,
+  inject,
   input,
   signal,
 } from '@angular/core'
 import {
   HilosPages,
+  hilosRoutedPages,
   resolveHilosPath,
   hilosRowEditIdle,
 } from '@hilos/core/base'
@@ -61,6 +63,8 @@ import {
   HilosTableCell,
   HilosViewportTable,
   LoadingButton,
+  HILOS_ROUTER,
+  hilosSignal,
   mirrorHilosSignal,
   createHilosTrackedAction,
 } from '@hilos/angular/base'
@@ -178,6 +182,20 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
           <span class="text-body-secondary fst-italic">
             {{ row.secretSet ? 'Set' : 'Not set' }}
           </span>
+          @if (integrationsSecretsPath(); as path) {
+            <div class="small">
+              <a
+                hilosLink
+                [hilosLink]="path"
+                class="text-decoration-none"
+                [attr.data-id]="
+                  'hilos-oauth-provider-integrations-' + row.providerKey
+                "
+              >
+                in Integrations
+              </a>
+            </div>
+          }
         </ng-template>
         <ng-template hilosTableCell="actions" let-row>
           <a
@@ -350,6 +368,14 @@ export class HilosSecurityOauthPage {
   readonly context = input.required<HilosSecurityOauthContext>()
 
   protected readonly page = HilosPages.SECURITY_OAUTH
+
+  private readonly router = inject(HILOS_ROUTER, { optional: true })
+  private readonly routedPages = hilosSignal(hilosRoutedPages)
+  protected readonly integrationsSecretsPath = computed(() =>
+    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
+      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+      : undefined,
+  )
 
   protected readonly providers = computed(() =>
     createHilosOAuthProvidersTable(this.context()),

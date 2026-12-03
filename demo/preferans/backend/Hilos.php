@@ -32,6 +32,8 @@ use Demo\Preferans\Legal\PreferansLegalCatalog;
 use Demo\Preferans\Notification\PreferansDeliveryChannelRegistry;
 use Demo\Preferans\Pages\Hilos\AboutPage;
 use Demo\Preferans\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\Preferans\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Preferans\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Preferans\Pages\Hilos\DashboardPage;
 use Demo\Preferans\Pages\Hilos\AnalyticsPage;
 use Demo\Preferans\Pages\Hilos\Analytics\BrowserSessionsPage;
@@ -67,6 +69,10 @@ use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\Daemon\DaemonCollectorAgentDaemon;
+use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
+use Hilos\Core\Agent\Hilos\DaemonCollectorAgent;
+use Hilos\Core\Agent\Hilos\DaemonNodeAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
@@ -104,6 +110,7 @@ use Hilos\Tables\Legal\HilosTermsHistoryTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Appearance\HilosAppearanceSettingsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 
@@ -145,6 +152,8 @@ final class Hilos extends HilosFacade
         CountryDetailPage::PAGE => CountryDetailPage::class,
         CountryNamesPage::PAGE => CountryNamesPage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         ProfileNotificationsPage::PAGE => ProfileNotificationsPage::class,
         ProfilePage::PAGE => ProfilePage::class,
         ProfileDataPage::PAGE => ProfileDataPage::class,
@@ -172,6 +181,16 @@ final class Hilos extends HilosFacade
         DemoHilosAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAgent::class,
             AgentRegistryKey::DAEMON => DemoHilosAgentDaemon::class,
+        ],
+        DaemonNodeAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonNodeAgent::class,
+            AgentRegistryKey::DAEMON => DaemonNodeAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        DaemonCollectorAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
+            AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         DemoHilosAnalyticsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => DemoHilosAnalyticsAgent::class,
@@ -237,6 +256,7 @@ final class Hilos extends HilosFacade
         PreferansTableContext::hilosAppearanceSettings => HilosAppearanceSettingsTable::class,
         PreferansTableContext::hilosUsers => HilosUsersTable::class,
         PreferansTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        PreferansTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         PreferansTableContext::hilosTermsHistory => HilosTermsHistoryTable::class,
         PreferansTableContext::hilosPrivacyHistory => HilosPrivacyHistoryTable::class,
         PreferansTableContext::hilosI18nLanguageNames => HilosI18nLanguageNamesTable::class,
@@ -314,6 +334,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             PreferansTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            PreferansTableContext::hilosIntegrationsServiceKeys => [],
         ],
         UsersPage::PAGE => [
             PreferansTableContext::hilosUsers => [],

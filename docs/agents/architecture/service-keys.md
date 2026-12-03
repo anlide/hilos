@@ -174,14 +174,14 @@ state. For OAuth, the owner compares the offered sign-in methods before
 and after the write and sends the changed set to all connections.
 
 Administrators set or replace a key only in Integrations after Security
-retires the old write path (not in the code yet — HIL-2451). The shared Vue and
-React Integrations dialog is write-only: it offers “Set” for an unset key and
-“Replace” for a configured key. It names the consumer and opens with an empty
-password field. The dialog closes on the write acknowledgement.
+retires the old write path (not in the code yet — HIL-2451). The Integrations
+dialog in Vue, React and Angular is write-only: it offers “Set” for an unset
+key and “Replace” for a configured key. It names the consumer and opens with
+an empty password field. The dialog closes on the write acknowledgement.
 Security's client secret write remains available to frontends that still use
 it during the move to Integrations.
 
-For “Set here”, ↺ opens the shared Integrations reset dialog in Vue and React.
+For “Set here”, ↺ opens the Integrations reset dialog in all three SDKs.
 It shows “Current” and “After reset”, each with its source. The owner resolves the
 preview without the stored override. An OAuth client secret falls back to
 “From env” when its declared environment variable supplies a non-empty
@@ -204,30 +204,29 @@ Once its frontend moves to Integrations, a section that uses a key shows
 its state, links to the Service keys tab in Integrations
 (`/hilos/integrations/secrets`) as a whole without a row address or search
 state, and removes its set, replace and reset dialogs. Administrators find
-the key using the tab's search. For OAuth, the move is HIL-2446 in Vue,
-HIL-2448 in React and HIL-2449 in Angular. The Security server keeps
-accepting the old client secret writes and resets for frontends still using
-them. Close both paths after frontend parity (not in the code yet — HIL-2451).
+the key using the tab's search. Vue, React and Angular have moved their OAuth
+client secret controls. The move landed in HIL-2446 for Vue and HIL-2448 for
+React. The Security server still accepts the old client secret writes and
+resets. Close both paths after frontend parity (not in the code yet — HIL-2451).
 
 - In Security, the provider's Client secret row shows “Set / Not set · kept
   in Integrations” with a link to the Service keys tab in Integrations. The
-  provider list's Secret column links to the Service keys tab in Vue and React.
+  provider list's Secret column links to the same tab.
 - In Communications, a secret channel field shows “Set in env / Not set ·
   kept in Integrations” with a link to the Service keys tab in Integrations.
-  The Fields tile reads “N secret, kept in Integrations” in Vue and React.
-
-React applies both moves in HIL-2448.
-Apply both in Angular (not in the code yet — HIL-2449).
+  The Fields tile reads “N secret, kept in Integrations”.
 
 ## The Integrations Section
 
 Integrations is a framework-owned section with an Overview in
 `binance-btc-tracker`, `chat`, `pmd` and `roblox-game-server`.
 React mounts both pages in `tasks`, `solar-system-model`, `ecommerce-shop` and
-`file-gallery-manager`.
+`file-gallery-manager`. Angular mounts both pages in `polls`, `online-testing`,
+`concert-tickets` and `preferans`.
 `hilos-website` does not register the page. Follow
-[Mode 1](admin-features.md). There is no `Hilos::FEATURES` line. The dashboard
-card comes from the page catalog, and Overview shows the Service keys tile.
+[Mode 1](admin-features.md) and the [activation recipe](admin-feature-scaffold.md#integrations--the-integrations-section).
+There is no `Hilos::FEATURES` line. The dashboard card comes from the page
+catalog, and Overview shows the Service keys tile.
 
 OAuth client secrets are the only settable keys today. A secret saved in
 Integrations or through Security during the move has the **Set here** source.

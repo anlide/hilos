@@ -84,6 +84,8 @@ use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelConfigurationPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsChannelFramePage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsDeliveriesPage;
+use Demo\Polls\Pages\Hilos\Integrations\IntegrationsPage;
+use Demo\Polls\Pages\Hilos\Integrations\IntegrationsSecretsPage;
 use Demo\Polls\Pages\Hilos\Communications\CommunicationsPage;
 use Demo\Polls\Pages\Hilos\DashboardPage;
 use Demo\Polls\Pages\Hilos\AnalyticsPage;
@@ -215,6 +217,7 @@ use Hilos\Sms\Delivery\SmsDeliveryChannelAgentDaemon;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
+use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
 use Hilos\Tables\Logs\HilosLogKeysTable;
 use Hilos\Tables\Logs\HilosLogNodesTable;
 use Hilos\Tables\Logs\HilosLogRotationsTable;
@@ -381,6 +384,8 @@ final class Hilos extends HilosFacade
         CommunicationsChannelConfigurationPage::PAGE => CommunicationsChannelConfigurationPage::class,
         CommunicationsChannelFramePage::PAGE => CommunicationsChannelFramePage::class,
         CommunicationsDeliveriesPage::PAGE => CommunicationsDeliveriesPage::class,
+        IntegrationsPage::PAGE => IntegrationsPage::class,
+        IntegrationsSecretsPage::PAGE => IntegrationsSecretsPage::class,
         MaintenancePage::PAGE => MaintenancePage::class,
         MaintenanceCirclePage::PAGE => MaintenanceCirclePage::class,
         MaintenanceNodesPage::PAGE => MaintenanceNodesPage::class,
@@ -627,6 +632,7 @@ final class Hilos extends HilosFacade
         PollsTableContext::hilosCommunicationsChannels => HilosCommunicationsChannelsTable::class,
         PollsTableContext::hilosCommunicationsChannelFields => HilosCommunicationsChannelFieldsTable::class,
         PollsTableContext::hilosNotificationDeliveries => HilosNotificationDeliveriesTable::class,
+        PollsTableContext::hilosIntegrationsServiceKeys => HilosIntegrationsServiceKeysTable::class,
         PollsTableContext::hilosSecurityOauthProviders => HilosSecurityOAuthProvidersTable::class,
         PollsTableContext::hilosSecurityOauthProviderFields => HilosSecurityOAuthProviderFieldsTable::class,
         PollsTableContext::hilosSecurityOauthRedirect => HilosSecurityOAuthRedirectTable::class,
@@ -842,6 +848,9 @@ final class Hilos extends HilosFacade
         ],
         CommunicationsDeliveriesPage::PAGE => [
             PollsTableContext::hilosNotificationDeliveries => [],
+        ],
+        IntegrationsSecretsPage::PAGE => [
+            PollsTableContext::hilosIntegrationsServiceKeys => [],
         ],
         SecurityOAuthPage::PAGE => [
             PollsTableContext::hilosSecurityOauthRedirect => [],

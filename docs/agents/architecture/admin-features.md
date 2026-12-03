@@ -142,15 +142,12 @@ does not read its mirror or wait for `page_response`.
 
 Integrations is a Mode-1 section that the project activates. The framework owns
 the catalog to which the project contributes its service keys.
-It provides the Service keys table.
-It also owns the Vue and React dialogs and the actions to set or replace a key.
-Reset has its own Vue and React dialog and framework actions for reading details
-and confirming the reset.
-Sections that use a key point to Service keys in Integrations as each frontend
-moves there. For OAuth, that is HIL-2446 in Vue, HIL-2448 in React and HIL-2449
-in Angular. Security and Communications point to Service keys in Vue and React;
-Angular's OAuth move remains HIL-2449. Security accepts the old client secret writes and resets until
-the server closes those paths after frontend parity (not in the code yet — HIL-2451).
+It provides the Service keys table, the Vue, React and Angular dialogs, and
+the actions to set or replace a key, read reset details and confirm a reset.
+Security and Communications point to Service keys in all three SDKs. The OAuth
+move landed in HIL-2446 for Vue and HIL-2448 for React. Security still accepts
+the old client secret writes and resets until the server closes those paths
+(not in the code yet — HIL-2451).
 See [service-keys.md](service-keys.md).
 
 The project must NOT copy the table query, the catalog-merge, the value-source
@@ -414,13 +411,9 @@ final class AppBrowserContext extends BrowserContext
 
 The frontend is already graduated: headless controllers are agnostic in
 `@hilos/core/admin/*`, the views live in the SDK view packages, and a project
-mounts them with a thin context. Two follow-ups are tracked, not done here:
-
-- Integrations, Security OAuth and Communications views are available in Vue
-  and React; Angular still needs its corresponding port before its demos can
-  show these pages;
-- the project context binding is the frontend twin of the backend collection
-  binding above.
+mounts them with a thin context. Integrations, Security OAuth and Communications
+views are available in Vue, React and Angular. The project context binding
+serves the same role on the frontend as the backend collection binding above.
 
 See [frontend/sdk-packaging.md](../frontend/sdk-packaging.md) and
 [frontend/page-module-structure.md](../frontend/page-module-structure.md).

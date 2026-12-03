@@ -1,0 +1,5 @@
+{
+  "main": "../../dist/fesm2022/hilos-angular-admin-integrations.mjs",
+  "module": "../../dist/fesm2022/hilos-angular-admin-integrations.mjs",
+  "types": "../../dist/types/hilos-angular-admin-integrations.d.ts"
+}
