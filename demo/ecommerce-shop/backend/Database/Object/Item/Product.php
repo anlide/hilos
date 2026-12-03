@@ -19,6 +19,7 @@ use Hilos\Database\Object\Item\Object_;
  * @property int $categoryId
  * @property string $kind Value of the kind column, one of ProductKind
  * @property int $price Price in kopecks
+ * @property-read int $stockUnits Held total until the owner receives the trigger update. Use storedStockUnits() for the current total.
  * @property string $description
  * @property int $pictureFileId
  * @property string $slug
@@ -35,6 +36,7 @@ final class Product extends Object_
     public const string categoryId = 'categoryId';
     public const string kind = 'kind';
     public const string price = 'price';
+    public const string stockUnits = 'stockUnits';
     public const string description = 'description';
     public const string pictureFileId = 'pictureFileId';
     public const string slug = 'slug';
@@ -44,7 +46,7 @@ final class Product extends Object_
     /**
      * Returns the value of a product object property by name.
      *
-     * @param string $property Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt, createdAt)
+     * @param string $property Property name (id, name, categoryId, kind, price, stockUnits, description, pictureFileId, slug, changedAt, createdAt)
      * @return mixed Property value or parent method result
      * @throws DatabaseException If entity or collection access fails
      */
@@ -56,6 +58,7 @@ final class Product extends Object_
             self::categoryId => $this->entity->category_id,
             self::kind => $this->entity->kind,
             self::price => $this->entity->price,
+            self::stockUnits => $this->entity->stock_units,
             self::description => $this->entity->description,
             self::pictureFileId => $this->entity->picture_file_id,
             self::slug => $this->entity->slug,
@@ -101,6 +104,7 @@ final class Product extends Object_
             self::categoryId => $this->entity->category_id,
             self::kind => $this->entity->kind,
             self::price => $this->entity->price,
+            self::stockUnits => $this->entity->stock_units,
             self::description => $this->entity->description,
             self::pictureFileId => $this->entity->picture_file_id,
             self::slug => $this->entity->slug,

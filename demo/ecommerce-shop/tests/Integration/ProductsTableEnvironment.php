@@ -9,6 +9,7 @@ use Demo\EcommerceShop\Constants\ProductKind;
 use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -30,6 +31,8 @@ use Hilos\Utils\Helpers\RandomHelper;
  */
 abstract class ProductsTableEnvironment extends StockLibraryEnvironment
 {
+    use ProjectTriggers;
+
     private ?ProductsLibraryAgent $products = null;
 
     /**
@@ -39,6 +42,7 @@ abstract class ProductsTableEnvironment extends StockLibraryEnvironment
     protected function prepareIntegrationEnvironment(): void
     {
         parent::prepareIntegrationEnvironment();
+        $this->installProjectTriggers();
         $this->products = new ProductsLibraryAgent();
         OwnershipDeclaration::claimAll($this->products);
         $this->asProductsLibrary($this->products->onStart(...));
@@ -58,12 +62,16 @@ abstract class ProductsTableEnvironment extends StockLibraryEnvironment
     /** Releases the products library's claim, then the stock library's claim and frame. */
     protected function releaseIntegrationEnvironment(): void
     {
-        if ($this->products !== null) {
-            TruthSourceRegistry::unregisterAgent($this->products->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->products->getId()));
-            $this->products = null;
+        try {
+            if ($this->products !== null) {
+                TruthSourceRegistry::unregisterAgent($this->products->getId());
+                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->products->getId()));
+                $this->products = null;
+            }
+            parent::releaseIntegrationEnvironment();
+        } finally {
+            $this->releaseProjectTriggers();
         }
-        parent::releaseIntegrationEnvironment();
     }
 
     /**

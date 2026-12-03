@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Tables\Product;
 
+use Demo\EcommerceShop\Browser\EcommerceShopBrowserContext;
 use Demo\EcommerceShop\Browser\EcommerceShopBrowserSource;
 use Demo\EcommerceShop\Constants\ProductAvailability;
 use Demo\EcommerceShop\Constants\ProductKind;
-use Demo\EcommerceShop\Database\DTO\ProductStockTotals;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
+use Demo\EcommerceShop\Database\Entity\Item\ProductWarehouseStock as EntityProductWarehouseStock;
 use Demo\EcommerceShop\Database\Object\Item\Category as ObjectCategory;
 use Demo\EcommerceShop\Database\Object\Item\Product as ObjectProduct;
 use Demo\EcommerceShop\Database\Object\Item\ProductWarehouseStock as ObjectProductWarehouseStock;
@@ -38,6 +39,7 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableFacetTally;
+use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\CollectionNotFullyLoadedException;
 use Hilos\Database\Exception\View\CollectionNotManualException;
@@ -46,7 +48,8 @@ use Hilos\Files\HilosFiles;
 
 /**
  * The shop's products, recently changed first, each with its category, its units in the
- * warehouses and how much of it there is to sell.
+ * warehouses and how much of it there is to sell. Stock triggers maintain product.stock_units.
+ * The table reads the stored total because the library can still hold an earlier value.
  *
  * The catalog is read whole from the products library, which holds the set, and is filtered by
  * category, kind and availability, searched by name and ordered in memory; every filter counts
@@ -153,10 +156,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @param SourceChange $change Source change that may affect this table
      * @return ?TableRowMutationDTO Product row mutation, or null when the change does not affect this table
      * @throws DatabaseException When the product, its category, its stock rows or its warehouse cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      */
     public function buildMutationForSourceEvent(SourceChange $change): ?TableRowMutationDTO
     {
@@ -171,24 +173,20 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
         if (!isset(Hilos::$db->products[(int) $change->sourceId])) {
             return null;
         }
-        $product = Hilos::$db->products[(int) $change->sourceId];
+        $row = $this->rowOfProduct(Hilos::$db->products[(int) $change->sourceId]);
 
-        return $this->mutation($change->mutationType, $product->id, $this->rowOfProduct($product));
+        return $row === null ? null : $this->mutation($change->mutationType, $row->id, $row);
     }
 
     /**
-     * A product fact redraws that product; a stock row, a warehouse or a category redraws every product it bears on.
-     *
-     * A stock row names its product in the current row, the fact's row and its previous row, in
-     * either row vocabulary: a deleted row names it only in the fact. A renamed warehouse
-     * redraws the unique pieces it keeps, the only rows that show its name; a renamed category
-     * redraws its products. A created warehouse or category keeps nothing yet, and only an empty
-     * one can be deleted, so neither redraws anything. The products of one fact are redrawn
-     * from one read of their stock rows, each product once.
+     * A stock fact redraws the products named by storage, the worker and the writer. A renamed
+     * or deleted warehouse redraws unique pieces linked by stored or held stock rows. A renamed
+     * category redraws its products. Each affected product is redrawn once.
      *
      * @param SourceChange $change Source fact from the products, their stock rows, the warehouses or the categories
      * @return list<TableRowMutationDTO> Current product rows, without duplicates or vanished products
      * @throws DatabaseException When a product, a category, a warehouse or a stock row cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
      * @throws ObjectGetIdStringNotImplementedException If a matched row's Object does not implement getIdString()
@@ -205,15 +203,16 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
             return $mutation === null ? [] : [$mutation];
         }
         if ($change->sourceKey === EcommerceShopDbContext::productWarehouseStocks) {
-            return $this->updatesOf(ProductFacts::productsOfStockFact($change));
+            return $this->updatesOf($this->productsById($this->productIdsOfStockFact($change)));
         }
-        if ($change->mutationType !== TableMutationType::Update) {
-            return [];
+        if ($change->sourceKey === EcommerceShopDbContext::warehouses
+            && in_array($change->mutationType, [TableMutationType::Update, TableMutationType::Delete], true)
+        ) {
+            $ids = Hilos::$db->productWarehouseStocks->knownProductIdsForWarehouse((int) $change->sourceId);
+
+            return $this->updatesOf($this->productsById($ids, uniqueOnly: true));
         }
-        if ($change->sourceKey === EcommerceShopDbContext::warehouses) {
-            return $this->updatesOf($this->uniquePiecesIn((int) $change->sourceId));
-        }
-        if ($change->sourceKey === EcommerceShopDbContext::categories) {
+        if ($change->sourceKey === EcommerceShopDbContext::categories && $change->mutationType === TableMutationType::Update) {
             return $this->updatesOf(
                 iterator_to_array(
                     Hilos::$db->products->whereColumnIs(ObjectProduct::categoryId, (int) $change->sourceId),
@@ -241,9 +240,7 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
     }
 
     /**
-     * The six stored fields are columns of product and the two names columns of category and
-     * warehouse, none of them personal. The picture's address, the units and the availability
-     * are computed, nonpersonal facts.
+     * The product fields, category and warehouse names, picture address and availability are nonpersonal.
      *
      * @return array<string, WireField> Row field to where it comes from
      */
@@ -276,10 +273,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @return array<string, array{any: TableFacetCountDTO, options: array<array-key, TableFacetCountDTO>}> Counts of the
      *     category, kind and availability options that were asked about
      * @throws DatabaseException When the products, their categories, stock rows or warehouses cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      * @throws CollectionNotFullyLoadedException When this process does not hold the whole catalog
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
@@ -309,23 +305,23 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @param TableQueryDTO $query Window query whose search and filters describe the set
      * @return ?bool Whether the product is in the set; this table always knows
      * @throws DatabaseException When the product, its category, its stock rows or its warehouse cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
      */
     public function containsRow(string|int $rowKey, TableQueryDTO $query): ?bool
     {
         $product = ProductFacts::productOfKey($rowKey);
-        if ($product === null) {
+        $row = $product === null ? null : $this->rowOfProduct($product);
+        if ($row === null) {
             return false;
         }
 
         return $this->containsRowInMemory(
-            $this->narrow([$this->rowOfProduct($product)->toArray()], $query),
-            $product->id,
+            $this->narrow([$row->toArray()], $query),
+            $row->id,
             $this->scopeSearch($query),
         );
     }
@@ -336,10 +332,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @param string|int $rowKey Decimal product id
      * @return ?AbstractTableRow The product's row, or null when no product holds the key
      * @throws DatabaseException When the product, its category, its stock rows or its warehouse cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      */
     public function findRow(string|int $rowKey): ?AbstractTableRow
     {
@@ -354,10 +349,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @param TableQueryDTO $query Window query, its search already scoped
      * @return TableSnapshotDTO Products window
      * @throws DatabaseException When the products, their categories, stock rows or warehouses cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      * @throws CollectionNotFullyLoadedException When this process does not hold the whole catalog
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
@@ -406,56 +400,76 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      *
      * @return list<array<string, mixed>> Product row payloads
      * @throws DatabaseException When the products, their categories, stock rows or warehouses cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      * @throws CollectionNotFullyLoadedException When this process does not hold the whole catalog
      */
     private function allRows(): array
     {
-        $products = iterator_to_array(Hilos::$db->products, false);
-        $totals = Hilos::$db->productWarehouseStocks->totalsOfProducts(
-            ...array_map(static fn(Product $product): int => $product->id, $products),
-        );
-
         return array_map(
-            fn(Product $product): array => $this->rowFromProduct($product, $totals->of($product->id))->toArray(),
-            $products,
+            static fn(ProductTableRow $row): array => $row->toArray(),
+            $this->rowsOf(iterator_to_array(Hilos::$db->products, false)),
         );
     }
 
     /**
      * @param Product $product Product to project
-     * @return ProductTableRow The product with the totals of its own stock rows
+     * @return ?ProductTableRow The product with its stored units, or null if its row has gone
      * @throws DatabaseException When its category, its stock rows or its warehouse cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      */
-    private function rowOfProduct(Product $product): ProductTableRow
+    private function rowOfProduct(Product $product): ?ProductTableRow
     {
-        return $this->rowFromProduct(
-            $product,
-            Hilos::$db->productWarehouseStocks->totalsOfProducts($product->id)->of($product->id),
-        );
+        return $this->rowsOf([$product])[0] ?? null;
     }
 
     /**
-     * Projects one product with the totals of its stock rows.
+     * Reads the stored units in one batch and looks up warehouses only for placed unique pieces.
      *
+     * @param list<Product> $products Products in catalog or mutation order
+     * @return list<ProductTableRow> Rows for products still in the database, in the same order
+     * @throws DatabaseException When products, categories, stock rows or warehouses cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
+     * @throws LogicException When a collection is not configured
+     * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
+     */
+    private function rowsOf(array $products): array
+    {
+        $units = Hilos::$db->products->storedStockUnits(...array_map(static fn(Product $product): int => $product->id, $products));
+        $placedIds = [];
+        foreach ($products as $product) {
+            if ($product->kind === ProductKind::UNIQUE && ($units[$product->id] ?? 0) > 0) {
+                $placedIds[] = $product->id;
+            }
+        }
+
+        $warehouseIds = Hilos::$db->productWarehouseStocks->storedSingleWarehouseIdsOfProducts(...$placedIds);
+        $rows = [];
+        foreach ($products as $product) {
+            if (isset($units[$product->id])) {
+                $rows[] = $this->rowFromProduct($product, $units[$product->id], $warehouseIds[$product->id] ?? null);
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
      * The category and the warehouse are read by key without a fallback: the database refuses to
      * remove a category or a warehouse a product still names.
      *
      * @param Product $product Product to project
-     * @param ProductStockTotals $totals Totals of the product's stock rows
+     * @param int $units Stored product.stock_units
+     * @param ?int $warehouseId Warehouse keeping a placed unique piece
      * @return ProductTableRow The product as the table shows it
      * @throws DatabaseException When its category or its warehouse cannot be read
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
      */
-    private function rowFromProduct(Product $product, ProductStockTotals $totals): ProductTableRow
+    private function rowFromProduct(Product $product, int $units, ?int $warehouseId): ProductTableRow
     {
         return new ProductTableRow(
             id: $product->id,
@@ -465,11 +479,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
             categoryName: Hilos::$db->categories[$product->categoryId]->name,
             kind: $product->kind->value,
             price: $product->price,
-            units: $totals->unitCount,
-            warehouseName: $product->kind === ProductKind::UNIQUE && $totals->warehouseId !== null
-                ? Hilos::$db->warehouses[$totals->warehouseId]->name
-                : null,
-            availability: ProductAvailability::of($product->kind, $totals->unitCount)->value,
+            units: $units,
+            warehouseName: $warehouseId === null ? null : Hilos::$db->warehouses[$warehouseId]->name,
+            availability: ProductAvailability::of($product->kind, $units)->value,
             changedAt: $product->changedAt,
         );
     }
@@ -480,51 +492,66 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * @param list<Product> $products Products to redraw, each at most once
      * @return list<TableRowMutationDTO> One update per product
      * @throws DatabaseException When their categories, stock rows or warehouses cannot be read
+     * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
      */
     private function updatesOf(array $products): array
     {
-        $totals = Hilos::$db->productWarehouseStocks->totalsOfProducts(
-            ...array_map(static fn(Product $product): int => $product->id, $products),
-        );
-
         return array_map(
-            fn(Product $product): TableRowMutationDTO => $this->mutation(
-                TableMutationType::Update,
-                $product->id,
-                $this->rowFromProduct($product, $totals->of($product->id)),
-            ),
-            $products,
+            fn(ProductTableRow $row): TableRowMutationDTO => $this->mutation(TableMutationType::Update, $row->id, $row),
+            $this->rowsOf($products),
         );
     }
 
     /**
-     * The unique pieces one warehouse keeps, each once.
-     *
-     * @param int $warehouseId Id of the warehouse
-     * @return list<Product> Unique pieces with a stock row in the warehouse
-     * @throws DatabaseException When a stock row or a product cannot be read
-     * @throws LogicException When a collection is not configured
-     * @throws InvalidArgumentException When a loaded item has the wrong type
-     * @throws ObjectGetIdStringNotImplementedException If a stock row's Object does not implement getIdString()
-     * @throws CollectionNotManualException When a stock row is rejected by a non-manual collection
+     * @param SourceChange $change Stock row fact being delivered
+     * @return list<int> Candidate keys from the stored row, both mirrors and both fact vocabularies
+     * @throws DatabaseException When the stock row cannot be read
+     * @throws InvalidArgumentException When the Entity lookup rejects the query
+     * @throws ObjectCollectionNullException When the backing stock collection is unavailable
      */
-    private function uniquePiecesIn(int $warehouseId): array
+    private function productIdsOfStockFact(SourceChange $change): array
     {
-        $products = [];
-        foreach (Hilos::$db->productWarehouseStocks->whereColumnIs(ObjectProductWarehouseStock::warehouseId, $warehouseId) as $stock) {
-            if (isset(Hilos::$db->products[$stock->productId]) && !isset($products[$stock->productId])) {
-                $product = Hilos::$db->products[$stock->productId];
-                if ($product->kind === ProductKind::UNIQUE) {
-                    $products[$stock->productId] = $product;
+        $stockId = (int) $change->sourceId;
+        $ids = match ($change->mutationType) {
+            TableMutationType::Create, TableMutationType::Update => Hilos::$db->productWarehouseStocks->knownProductIdsAtStockKey($stockId),
+            default => [],
+        };
+        if (Hilos::$browser instanceof EcommerceShopBrowserContext) {
+            array_push($ids, ...Hilos::$browser->removedStockProductIds($stockId));
+        }
+        foreach ([$change->row, $change->previous] as $row) {
+            foreach ([EntityProductWarehouseStock::product_id, ObjectProductWarehouseStock::productId] as $field) {
+                $id = $row[$field] ?? null;
+                if ((is_int($id) || (is_string($id) && ctype_digit($id))) && (int) $id > 0) {
+                    $ids[] = (int) $id;
                 }
             }
         }
 
-        return array_values($products);
+        return $ids;
+    }
+
+    /**
+     * @param list<int> $ids Product keys from storage, held stock and the source fact
+     * @param bool $uniqueOnly Whether only pieces showing a warehouse name are needed
+     * @return list<Product> Existing products to project once
+     * @throws DatabaseException When a product cannot be read
+     * @throws LogicException When a collection is not configured
+     * @throws InvalidArgumentException When a loaded item has the wrong type
+     */
+    private function productsById(array $ids, bool $uniqueOnly = false): array
+    {
+        $products = [];
+        foreach (array_unique($ids) as $id) {
+            $product = Hilos::$db->products[$id] ?? null;
+            if ($product !== null && (!$uniqueOnly || $product->kind === ProductKind::UNIQUE)) {
+                $products[] = $product;
+            }
+        }
+
+        return $products;
     }
 
     /**

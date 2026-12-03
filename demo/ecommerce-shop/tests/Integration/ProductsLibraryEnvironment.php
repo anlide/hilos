@@ -7,6 +7,7 @@ namespace Demo\EcommerceShop\Tests\Integration;
 use Demo\EcommerceShop\Agents\ProductsLibraryAgent;
 use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -19,6 +20,7 @@ use Hilos\Testing\RollbackIntegrationTestCase;
 abstract class ProductsLibraryEnvironment extends RollbackIntegrationTestCase
 {
     use EmptyCatalog;
+    use ProjectTriggers;
 
     private ?ProductsLibraryAgent $library = null;
     private ?int $executionToken = null;
@@ -33,6 +35,7 @@ abstract class ProductsLibraryEnvironment extends RollbackIntegrationTestCase
     protected function prepareIntegrationEnvironment(): void
     {
         Database::initialize(initHilos: Hilos::$db === null);
+        $this->installProjectTriggers();
         Hilos::$db->forgetLoadedDataForTest();
         $this->library = new ProductsLibraryAgent();
         OwnershipDeclaration::claimAll($this->library);
@@ -54,14 +57,18 @@ abstract class ProductsLibraryEnvironment extends RollbackIntegrationTestCase
     /** Releases the library's claim and restores the caller after the harness rolls back. */
     protected function releaseIntegrationEnvironment(): void
     {
-        if ($this->library !== null) {
-            TruthSourceRegistry::unregisterAgent($this->library->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->library->getId()));
-            $this->library = null;
-        }
-        if ($this->executionToken !== null) {
-            ExecutionContext::pop($this->executionToken);
-            $this->executionToken = null;
+        try {
+            if ($this->library !== null) {
+                TruthSourceRegistry::unregisterAgent($this->library->getId());
+                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->library->getId()));
+                $this->library = null;
+            }
+            if ($this->executionToken !== null) {
+                ExecutionContext::pop($this->executionToken);
+                $this->executionToken = null;
+            }
+        } finally {
+            $this->releaseProjectTriggers();
         }
     }
 }

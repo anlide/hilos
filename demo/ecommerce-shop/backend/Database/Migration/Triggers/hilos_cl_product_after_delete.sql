@@ -1,4 +1,4 @@
--- valid from migration #135
+-- valid from migration #139
 CREATE TRIGGER `hilos_cl_product_after_delete` AFTER DELETE ON `product`
 FOR EACH ROW BEGIN
     DECLARE v_created_at BIGINT;
@@ -35,6 +35,11 @@ FOR EACH ROW BEGIN
     INSERT INTO {{change_log_database}}.`hilos_change_log_change`
         (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
         VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`price` AS CHAR), NULL);
+    INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'stock_units');
+    SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'stock_units');
+    INSERT INTO {{change_log_database}}.`hilos_change_log_change`
+        (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
+        VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`stock_units` AS CHAR), NULL);
     INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'description');
     SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'description');
     INSERT INTO {{change_log_database}}.`hilos_change_log_change`

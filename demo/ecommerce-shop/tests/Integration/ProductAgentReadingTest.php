@@ -10,6 +10,7 @@ use Demo\EcommerceShop\Constants\ProductKind;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\ShopFront\ProductReading;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Source\Interest\SourceConsumer;
@@ -29,6 +30,8 @@ use ReflectionProperty;
  */
 abstract class ProductAgentEnvironment extends StockLibraryEnvironment
 {
+    use ProjectTriggers;
+
     private ?ProductsLibraryAgent $products = null;
     private ?EcommerceShopDbContext $reader = null;
 
@@ -36,6 +39,7 @@ abstract class ProductAgentEnvironment extends StockLibraryEnvironment
     protected function prepareIntegrationEnvironment(): void
     {
         parent::prepareIntegrationEnvironment();
+        $this->installProjectTriggers();
         $this->products = new ProductsLibraryAgent();
         OwnershipDeclaration::claimAll($this->products);
         $this->reader = self::readingContext();
@@ -56,13 +60,17 @@ abstract class ProductAgentEnvironment extends StockLibraryEnvironment
     /** Releases the products library's claim, then the stock library's environment. */
     protected function releaseIntegrationEnvironment(): void
     {
-        $this->reader = null;
-        if ($this->products !== null) {
-            TruthSourceRegistry::unregisterAgent($this->products->getId());
-            SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->products->getId()));
-            $this->products = null;
+        try {
+            $this->reader = null;
+            if ($this->products !== null) {
+                TruthSourceRegistry::unregisterAgent($this->products->getId());
+                SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($this->products->getId()));
+                $this->products = null;
+            }
+            parent::releaseIntegrationEnvironment();
+        } finally {
+            $this->releaseProjectTriggers();
         }
-        parent::releaseIntegrationEnvironment();
     }
 
     /**

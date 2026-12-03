@@ -46,6 +46,21 @@ final class Products extends DbCollection
     }
 
     /**
+     * Reads the trigger-maintained total while the product owner still holds an earlier value.
+     *
+     * @param int ...$productIds Product primary keys
+     * @return array<int, int> Stored units keyed by product id, omitting missing products
+     * @throws DatabaseException When the stored products cannot be read
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When the entity collection class is not configured
+     * @throws ObjectCollectionNullException When the backing collection is unavailable
+     */
+    public function storedStockUnits(int ...$productIds): array
+    {
+        return $this->objectCollection->storedStockUnits(...$productIds);
+    }
+
+    /**
      * Reads the product's slug only if its stored row still belongs to the category.
      *
      * @param int $productId Product primary key

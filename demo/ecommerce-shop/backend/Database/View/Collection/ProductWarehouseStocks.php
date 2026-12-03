@@ -13,6 +13,7 @@ use Demo\EcommerceShop\Database\Object\Item\ProductWarehouseStock as ObjectProdu
 use Demo\EcommerceShop\Database\View\Item\ProductWarehouseStock;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\View\CollectionNotManualException;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
@@ -59,6 +60,44 @@ final class ProductWarehouseStocks extends DbCollection
     public function storedUnitsOfProducts(int ...$productIds): array
     {
         return $this->objectCollection->storedUnitsOfProducts(...$productIds);
+    }
+
+    /**
+     * @param int ...$productIds Product primary keys
+     * @return array<int, int> Warehouse IDs keyed by product ID for products with exactly one stored stock row
+     * @throws DatabaseException When the stock rows cannot be read
+     * @throws InvalidArgumentException When the Entity query is invalid
+     * @throws LogicException When the entity collection class is not configured
+     * @throws ObjectCollectionNullException When the backing collection is unavailable
+     */
+    public function storedSingleWarehouseIdsOfProducts(int ...$productIds): array
+    {
+        return $this->objectCollection->storedSingleWarehouseIdsOfProducts(...$productIds);
+    }
+
+    /**
+     * @param int $stockId Primary key of the changed stock row
+     * @return list<int> Distinct product keys held by this worker or stored at the stock key
+     * @throws DatabaseException When the stock row cannot be read
+     * @throws InvalidArgumentException When the Entity lookup rejects the query
+     * @throws ObjectCollectionNullException When the backing collection is unavailable
+     */
+    public function knownProductIdsAtStockKey(int $stockId): array
+    {
+        return $this->objectCollection->knownProductIdsAtStockKey($stockId);
+    }
+
+    /**
+     * @param int $warehouseId Warehouse primary key
+     * @return list<int> Owners of stock keys linked to this warehouse in storage or in this worker
+     * @throws DatabaseException When the stock rows cannot be read
+     * @throws InvalidArgumentException When the Entity query is invalid
+     * @throws LogicException When the entity collection class is not configured
+     * @throws ObjectCollectionNullException When the backing collection is unavailable
+     */
+    public function knownProductIdsForWarehouse(int $warehouseId): array
+    {
+        return $this->objectCollection->knownProductIdsForWarehouse($warehouseId);
     }
 
     /**

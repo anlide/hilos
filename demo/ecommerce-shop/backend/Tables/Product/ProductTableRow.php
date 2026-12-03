@@ -12,9 +12,9 @@ use Hilos\Core\Table\Row\AbstractTableRow;
  * Backend row payload for the products table: one product of the shop's catalog and what the warehouses keep of it.
  *
  * {@see pictureUrl} is the address of the small copy of the product's picture, {@see categoryName}
- * the name of its category, and {@see units}, {@see warehouseName} and {@see availability} are
- * read from the product's stock rows, not stored. {@see changedAt} draws no column: it orders the
- * table and places the window's anchors.
+ * the name of its category. {@see units} comes from product.stock_units and determines
+ * {@see availability} together with the kind. A placed unique piece names its warehouse in
+ * {@see warehouseName}. {@see changedAt} orders the table and places the window's anchors.
  */
 final class ProductTableRow extends AbstractTableRow
 {
@@ -38,7 +38,7 @@ final class ProductTableRow extends AbstractTableRow
      * @param string $categoryName Name of the product's category
      * @param string $kind Kind of the product, a ProductKind value
      * @param int $price Price in kopecks
-     * @param int $units Stock item: its units in all warehouses; unique piece: 1 in a warehouse, 0 not placed
+     * @param int $units Total across warehouses stored in product.stock_units
      * @param ?string $warehouseName Warehouse keeping the unique piece; null for a stock item and a piece not placed
      * @param string $availability How much there is to sell, a ProductAvailability value
      * @param int $changedAt Moment of the product's last edit, epoch milliseconds

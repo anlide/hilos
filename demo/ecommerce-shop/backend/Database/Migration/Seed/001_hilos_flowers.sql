@@ -5,6 +5,7 @@
 -- old catalog picture registry rows. Saved vouchers, history under its original catalog IDs, and uploaded files on
 -- disk remain. The pictures lie in the directory beside this file, under the stored names of
 -- their rows, and the seed command puts them into the files storage after this SQL.
+-- The seed sums warehouse stock itself because it runs before startup installs the triggers.
 -- With the checks off the database cascades nothing, so the copies of a picture go by hand.
 
 SET FOREIGN_KEY_CHECKS = 0;
@@ -338,3 +339,11 @@ INSERT INTO `product_warehouse_stock` (`product_id`, `warehouse_id`, `units`) VA
 (29, 2, 150),
 (29, 3, 100),
 (30, 3, 1);
+
+UPDATE `product`
+LEFT JOIN (
+    SELECT `product_id`, SUM(`units`) AS `total`
+    FROM `product_warehouse_stock`
+    GROUP BY `product_id`
+) AS `stock` ON `stock`.`product_id` = `product`.`id`
+SET `product`.`stock_units` = COALESCE(`stock`.`total`, 0);

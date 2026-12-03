@@ -20,6 +20,8 @@ use Demo\EcommerceShop\Tables\Product\ProductsTable;
 use Demo\EcommerceShop\Tables\Product\ProductTableRow;
 use Hilos\AdminViewMode\ViewerFields;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Table\DTO\TableFacetCountDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableRowMutationDTO;
@@ -28,6 +30,7 @@ use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Database\DbSyncApplicator;
 use Hilos\Files\HilosFiles;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Utils\Helpers\RandomHelper;
@@ -243,7 +246,7 @@ final class ProductsTableTest extends ProductsTableEnvironment
         );
     }
 
-    /** The totals are found by a query on the products, not read whole, and the table shows them as the holder of the stock would. */
+    /** The table reads the trigger's stored total even while the product and previously read stock rows are stale. */
     public function testTheTotalsComeFromAQueryWhereTheStockIsNotHeld(): void
     {
         $tag = RandomHelper::hex(8);
@@ -254,6 +257,7 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $vase = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Blue vase", 450_000, 2_000);
         $seeds = self::productIn($roses, ProductKind::STOCK, "{$tag} Seeds", 3_000, 3_000);
         self::holdCatalog();
+        $heldBulbs = Hilos::$db->products[$bulbs];
         Database::sql(
             'INSERT INTO product_warehouse_stock (product_id, warehouse_id, units) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)',
             [$bulbs, $kyiv, 4, $bulbs, $lviv, 3, $vase, $lviv, 1],
@@ -271,10 +275,18 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::assertEquals(new ProductStockTotals(0, null, 0), $totals->of($seeds));
         self::assertCount(0, Hilos::$db->productWarehouseStocks->totalsOfProducts());
 
+        Database::sql('UPDATE product_warehouse_stock SET units = ? WHERE product_id = ? AND warehouse_id = ?', [1, $bulbs, $kyiv]);
+        $stored = Hilos::$db->products->storedStockUnits($bulbs, $vase, $seeds);
+        self::assertSame(4, $stored[$bulbs]);
+        self::assertSame(1, $stored[$vase]);
+        self::assertSame(0, $stored[$seeds]);
+        self::assertSame([], Hilos::$db->products->storedStockUnits());
+
         $table = new ProductsTable();
 
-        self::assertSame(self::row($bulbs, "{$tag} Roses", 7, null, ProductAvailability::IN_STOCK), $table->findRow($bulbs)?->toArray());
+        self::assertSame(self::row($bulbs, "{$tag} Roses", 4, null, ProductAvailability::LOW), $table->findRow($bulbs)?->toArray());
         self::assertSame(self::row($vase, "{$tag} Roses", 1, "{$tag} Lviv", ProductAvailability::FREE), $table->findRow($vase)?->toArray());
+        self::assertSame(0, $heldBulbs->stockUnits);
     }
 
     /** Units put in, changed and taken away to zero each redraw their product with its units and availability. */
@@ -361,6 +373,152 @@ final class ProductsTableTest extends ProductsTableEnvironment
             [[TableMutationType::Update, $vase, self::row($vase, "{$tag} Roses", 1, "{$tag} Lviv", ProductAvailability::FREE)]],
             self::described($moved),
         );
+    }
+
+    /** A unique piece names its warehouse when its sole stored row holds more than one unit. */
+    public function testTheWarehouseOfAUniquePieceDependsOnTheNumberOfStockRows(): void
+    {
+        $category = self::category('Vases');
+        $piece = self::product(ProductKind::UNIQUE, $category);
+        self::stock($piece, self::warehouse('Kyiv'), 2);
+        self::holdCatalog();
+        $table = new ProductsTable();
+        $query = new TableQueryDTO();
+        self::assertSame([self::row($piece, 'Vases', 2, 'Kyiv', ProductAvailability::FREE)], self::payloads($table->getPage($query)->rows));
+
+        self::stock($piece, self::warehouse('Lviv'), 1);
+        self::assertSame([self::row($piece, 'Vases', 3, null, ProductAvailability::FREE)], self::payloads($table->getPage($query)->rows));
+    }
+
+    /** The next window and a warehouse rename follow a moved stock row while its old product is still held. */
+    public function testTheWindowFollowsAStoredStockRowMovedBetweenPieces(): void
+    {
+        $category = self::category('Vases');
+        $first = self::productIn($category, ProductKind::UNIQUE, 'Blue vase', 500, 2_000);
+        $second = self::productIn($category, ProductKind::UNIQUE, 'Red vase', 500, 1_000);
+        $kyiv = self::warehouse('Kyiv');
+        $lviv = self::warehouse('Lviv');
+        self::stock($first, $kyiv, 1);
+        self::holdCatalog();
+        $table = new ProductsTable();
+        $query = new TableQueryDTO(sort: $table->defaultSort());
+        self::assertSame([
+            self::row($first, 'Vases', 1, 'Kyiv', ProductAvailability::FREE),
+            self::row($second, 'Vases', 0, null, ProductAvailability::NOT_PLACED),
+        ], self::payloads($table->getPage($query)->rows));
+
+        $stocks = Hilos::$db->productWarehouseStocks;
+        $held = $stocks->whereColumnIs(ObjectProductWarehouseStock::productId, $first)->first();
+        self::assertNotNull($held);
+        self::assertSame($first, $held->productId);
+        $stockRows = $stocks->getObjectCollection();
+        self::assertNotNull($stockRows);
+        self::assertFalse($stockRows->isAllLoaded());
+        Database::sql('UPDATE product_warehouse_stock SET product_id = ?, warehouse_id = ? WHERE id = ?', [$second, $lviv, $held->id]);
+        self::assertSame([
+            self::row($first, 'Vases', 0, null, ProductAvailability::NOT_PLACED),
+            self::row($second, 'Vases', 1, 'Lviv', ProductAvailability::FREE),
+        ], self::payloads($table->getPage($query)->rows));
+        self::assertSame($first, $held->productId);
+
+        Database::sql('UPDATE warehouse SET name = ? WHERE id = ?', ['Rynok', $lviv]);
+        $rename = new DbSyncUpdatedSignalData(
+            EcommerceShopDbContext::warehouses,
+            (string)$lviv,
+            [EntityWarehouse::name => 'Rynok'],
+            previous: [EntityWarehouse::name => 'Lviv'],
+        );
+        self::assertTrue(DbSyncApplicator::applyUpdated($rename)->accepted);
+        $renamed = $table->buildMutationsForSourceEvent(SourceChange::dbUpdated(
+            $rename->collectionKey,
+            $rename->idString,
+            $rename->row,
+            previous: $rename->previous,
+        ));
+        self::assertSame(
+            [
+                [TableMutationType::Update, $second, self::row($second, 'Vases', 1, 'Rynok', ProductAvailability::FREE)],
+                [TableMutationType::Update, $first, self::row($first, 'Vases', 0, null, ProductAvailability::NOT_PLACED)],
+            ],
+            self::described($renamed),
+        );
+        self::assertSame($first, $held->productId);
+    }
+
+    /** A delayed creation and a units-only edit both redraw the worker's old product and the current owner. */
+    public function testStockFactsAfterAStoredTransferRedrawBothProducts(): void
+    {
+        $category = self::category('Seeds');
+        $first = self::productIn($category, ProductKind::STOCK, 'Tulips', 500, 2_000);
+        $second = self::productIn($category, ProductKind::STOCK, 'Roses', 500, 1_000);
+        self::productIn($category, ProductKind::STOCK, 'Marigolds', 500, 1_000);
+        $warehouse = self::warehouse();
+        self::holdCatalog();
+        $stocks = Hilos::$db->productWarehouseStocks;
+        $stocks->getObjectCollection()->preloadAll();
+        $stocks->actions->setUnits($first, $warehouse, 1);
+        $row = self::storedStock($first, $warehouse);
+        $stockId = (string) $row[EntityProductWarehouseStock::id];
+        $key = EcommerceShopDbContext::productWarehouseStocks;
+        Database::sql('UPDATE product_warehouse_stock SET product_id = ? WHERE id = ?', [$second, $stockId]);
+
+        $table = new ProductsTable();
+        $empty = [TableMutationType::Update, $first, self::row($first, 'Seeds', 0, null, ProductAvailability::OUT_OF_STOCK)];
+        self::assertTrue(DbSyncApplicator::applyCreated(new DbSyncCreatedSignalData($key, $stockId, $row))->accepted);
+        self::assertSame([
+            $empty,
+            [TableMutationType::Update, $second, self::row($second, 'Seeds', 1, null, ProductAvailability::LOW)],
+        ], self::described($table->buildMutationsForSourceEvent(SourceChange::dbCreated($key, $stockId, $row))));
+
+        $stocks->actions->setUnitsFrom($first, $warehouse, 1, 9);
+        $diff = [EntityProductWarehouseStock::units => 9];
+        $previous = [EntityProductWarehouseStock::units => 1];
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData($key, $stockId, $diff, previous: $previous))->accepted);
+        $expected = [
+            $empty,
+            [TableMutationType::Update, $second, self::row($second, 'Seeds', 9, null, ProductAvailability::IN_STOCK)],
+        ];
+        self::assertSame($expected, self::described($table->buildMutationsForSourceEvent(
+            SourceChange::dbUpdated($key, $stockId, $diff, previous: $previous),
+        )));
+
+        $stocks->actions->setUnitsFrom($first, $warehouse, 9, 0);
+        $afterDelete = [
+            $empty,
+            [TableMutationType::Update, $second, self::row($second, 'Seeds', 0, null, ProductAvailability::OUT_OF_STOCK)],
+        ];
+        // Grouping a create with a delete can leave both the Entity and Object fields in row.
+        $named = [EntityProductWarehouseStock::product_id => (string) $first, ObjectProductWarehouseStock::productId => $second];
+        self::assertSame($afterDelete, self::described($table->buildMutationsForSourceEvent(SourceChange::dbDeleted($key, $stockId, $named))));
+        // A delayed update can still identify both owners after the keyed row has disappeared.
+        self::assertSame($afterDelete, self::described($table->buildMutationsForSourceEvent(
+            SourceChange::dbUpdated($key, $stockId, [ObjectProductWarehouseStock::productId => $first], previous: $named),
+        )));
+    }
+
+    /** The placement writer changes only the warehouse on a stock key moved to another piece. */
+    public function testAPlacementDiffAfterATransferRedrawsBothPieces(): void
+    {
+        $category = self::category('Vases');
+        $first = self::productIn($category, ProductKind::UNIQUE, 'Blue vase', 500, 2_000);
+        $second = self::productIn($category, ProductKind::UNIQUE, 'Red vase', 500, 1_000);
+        $kyiv = self::warehouse('Kyiv');
+        $lviv = self::warehouse('Lviv');
+        self::holdCatalog();
+        $stocks = Hilos::$db->productWarehouseStocks;
+        $stocks->getObjectCollection()->preloadAll();
+        $stocks->actions->place($first, $kyiv);
+        $stockId = (string) self::storedStock($first, $kyiv)[EntityProductWarehouseStock::id];
+        Database::sql('UPDATE product_warehouse_stock SET product_id = ? WHERE id = ?', [$second, $stockId]);
+        $stocks->actions->placeFrom($first, $kyiv, $lviv);
+        $key = EcommerceShopDbContext::productWarehouseStocks;
+        $diff = [EntityProductWarehouseStock::warehouse_id => $lviv];
+        $previous = [EntityProductWarehouseStock::warehouse_id => $kyiv];
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData($key, $stockId, $diff, previous: $previous))->accepted);
+        self::assertSame([
+            [TableMutationType::Update, $first, self::row($first, 'Vases', 0, null, ProductAvailability::NOT_PLACED)],
+            [TableMutationType::Update, $second, self::row($second, 'Vases', 1, 'Lviv', ProductAvailability::FREE)],
+        ], self::described(new ProductsTable()->buildMutationsForSourceEvent(SourceChange::dbUpdated($key, $stockId, $diff, previous: $previous))));
     }
 
     /** A stock fact naming a product that is gone redraws nothing, in either shape. */

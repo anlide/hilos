@@ -79,6 +79,12 @@ final class EcommerceShopBrowserContext extends BrowserContext
     /** @var array<int, ?int> Changed stock key to product key, null for sparse updates needing a lookup */
     private array $changedStock = [];
 
+    /** @var ?SourceChange Membership loss observed while the worker applies the incoming stock delete */
+    private ?SourceChange $removedStock = null;
+
+    /** @var array<int, array<int, true>> Local owners matched to recorded stock deletes for this flush */
+    private array $removedStockProducts = [];
+
     /** @var array<int, true> Changed category keys until this flush */
     private array $changedCategories = [];
 
@@ -107,6 +113,23 @@ final class EcommerceShopBrowserContext extends BrowserContext
     private WeakMap $unresolvedProductPages;
 
     /**
+     * @param SourceChange $change Local membership snapshot from applying a remote stock delete
+     */
+    public function rememberRemovedStock(SourceChange $change): void
+    {
+        $this->removedStock = $change;
+    }
+
+    /**
+     * @param int $stockId Stock key whose recorded delete is being delivered
+     * @return list<int> Owners this worker held at removal, shared by every products window
+     */
+    public function removedStockProductIds(int $stockId): array
+    {
+        return array_keys($this->removedStockProducts[$stockId] ?? []);
+    }
+
+    /**
      * Records an applied browser source fact and indexes the changes that may affect a product card.
      *
      * @param SourceChange $change Source fact to dispatch on the next browser flush
@@ -114,6 +137,8 @@ final class EcommerceShopBrowserContext extends BrowserContext
     public function record(SourceChange $change): void
     {
         parent::record($change);
+        $removed = $this->removedStock;
+        $this->removedStock = null;
         if ($change->kind !== SourceChange::KIND_DB) {
             return;
         }
@@ -129,6 +154,12 @@ final class EcommerceShopBrowserContext extends BrowserContext
         } elseif ($change->sourceKey === EcommerceShopDbContext::categories && $mutation === TableMutationType::Update) {
             $this->changedCategories[$id] = true;
         } elseif ($change->sourceKey === EcommerceShopDbContext::productWarehouseStocks) {
+            if ($mutation === TableMutationType::Delete && $removed?->sourceId === $change->sourceId) {
+                $heldId = $this->productIdOfStockFact($removed);
+                if ($heldId !== null) {
+                    $this->removedStockProducts[$id][$heldId] = true;
+                }
+            }
             $productId = $this->productIdOfStockFact($change);
             if ($productId !== null || ($mutation === TableMutationType::Update && !isset($this->changedStock[$id]))) {
                 $this->changedStock[$id] = $productId;
@@ -154,6 +185,8 @@ final class EcommerceShopBrowserContext extends BrowserContext
         try {
             return parent::flushToSignalRouter();
         } finally {
+            $this->removedStock = null;
+            $this->removedStockProducts = [];
             $this->productCartCounts = null;
             $this->productReadings = null;
             $this->productPageAddresses = null;

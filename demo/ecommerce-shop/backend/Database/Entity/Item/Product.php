@@ -27,6 +27,7 @@ final class Product extends Entity
     public const string category_id = 'category_id';
     public const string kind = 'kind';
     public const string price = 'price';
+    public const string stock_units = 'stock_units';
     public const string description = 'description';
     public const string picture_file_id = 'picture_file_id';
     public const string slug = 'slug';
@@ -44,6 +45,7 @@ final class Product extends Entity
         self::category_id,
         self::kind,
         self::price,
+        self::stock_units,
         self::description,
         self::picture_file_id,
         self::slug,
@@ -60,6 +62,7 @@ final class Product extends Entity
         self::category_id => PhpType::INTEGER->value,
         self::kind => PhpType::STRING->value,
         self::price => PhpType::INTEGER->value,
+        self::stock_units => PhpType::INTEGER->value,
         self::description => PhpType::STRING->value,
         self::picture_file_id => PhpType::INTEGER->value,
         self::slug => PhpType::STRING->value,
@@ -96,6 +99,7 @@ final class Product extends Entity
         self::category_id,
         self::kind,
         self::price,
+        self::stock_units,
         self::description,
         self::picture_file_id,
         self::slug,
@@ -109,6 +113,7 @@ final class Product extends Entity
     public int $category_id;
     public string $kind;
     public int $price;
+    public int $stock_units;
     public string $description;
     public int $picture_file_id;
     public string $slug;

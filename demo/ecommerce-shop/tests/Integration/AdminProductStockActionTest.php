@@ -6,6 +6,7 @@ namespace Demo\EcommerceShop\Tests\Integration;
 
 use Demo\EcommerceShop\Agents\StockLibraryAgent;
 use Demo\EcommerceShop\Browser\Data\AdminProductBrowserData;
+use Demo\EcommerceShop\Browser\RemovedStockSubscriber;
 use Demo\EcommerceShop\Agents\ProductsLibraryAgent;
 use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
 use Demo\EcommerceShop\Core\Agent\EcommerceShopAgentManager;
@@ -25,6 +26,7 @@ use Demo\EcommerceShop\Pages\DTO\AdminProductPageSubscribeParams;
 use Demo\EcommerceShop\Pages\DTO\ProductStockSetUnitsActionDTO;
 use Demo\EcommerceShop\Tables\ProductStock\ProductStockTable;
 use Demo\EcommerceShop\Tables\ProductStock\ProductStockTableRow;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\AgentInterface;
@@ -66,6 +68,7 @@ use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\DatabaseNames;
+use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
 use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Fs\FsPath;
@@ -83,7 +86,9 @@ use RuntimeException;
  */
 final class AdminProductStockActionTest extends IntegrationTestCase
 {
+    use AdminProductsWindow;
     use CatalogFixtureRows;
+    use ProjectTriggers;
 
     private const string ACTION = EcommerceShopSignalConstants::PRODUCT_STOCK_SET_UNITS;
     private const string ADMIN_KEY = 'stock-edit-admin';
@@ -250,6 +255,51 @@ final class AdminProductStockActionTest extends IntegrationTestCase
     private function rememberStockKey(string $id): void
     {
         $this->stockKeys[$id] = json_encode([(int)$id], JSON_THROW_ON_ERROR);
+    }
+
+    /** Each open window loses the unit it showed when the writer and receiver knew different owners of the deleted key. */
+    public function testAStockDeletionRepairsBothAdminProductsWindows(): void
+    {
+        $writer = Hilos::$db;
+        $reader = new EcommerceShopDbContext();
+        $reader->configure();
+        $this->installProjectTriggers();
+        try {
+            $writer->products->getObjectCollection()->preloadAll();
+            $setUnits = fn (int $from, int $to) => $this->underAgent($this->stockLibrary, fn () =>
+                $writer->productWarehouseStocks->actions->setUnitsFrom($this->productId, $this->warehouseId, $from, $to));
+            $setUnits(0, 1);
+            $stock = $writer->productWarehouseStocks->whereColumnIs(ObjectProductWarehouseStock::productId, $this->productId)->first();
+            self::assertNotNull($stock);
+            $stockId = (string) $stock->id;
+            $this->rememberStockKey($stockId);
+            $this->subscribeProductsWindow(self::ADMIN_KEY);
+
+            Database::sql('UPDATE product_warehouse_stock SET product_id = ? WHERE id = ?', [$this->otherProductId, $stockId]);
+            Hilos::$db = $reader;
+            $reader->products->getObjectCollection()->preloadAll();
+            self::assertSame($this->otherProductId, $reader->productWarehouseStocks[$stockId]->productId);
+            $this->subscribeProductsWindow(self::VISITOR_KEY);
+
+            Hilos::$db = $writer;
+            $setUnits(1, 0);
+            $delete = self::nextFrame()?->data;
+            self::assertInstanceOf(DbSyncDeletedSignalData::class, $delete);
+            self::assertSame($this->productId, $delete->row[ObjectProductWarehouseStock::productId]);
+            self::assertSame($stockId, $delete->idString);
+
+            Hilos::$db = $reader;
+            SourceChangeBus::subscribe(new RemovedStockSubscriber());
+            self::assertTrue(DbSyncApplicator::applyDeleted($delete, skipSelfBroadcastCheck: false)->accepted);
+            Hilos::$browser->record(SourceChange::dbDeleted($delete->collectionKey, $stockId, $delete->row));
+            $this->assertProductWindowDeltas([
+                self::ADMIN_KEY => [$this->productId => [0, null, 'out_of_stock']],
+                self::VISITOR_KEY => [$this->otherProductId => [0, null, 'out_of_stock']],
+            ]);
+        } finally {
+            Hilos::$db = $writer;
+            $this->releaseProjectTriggers();
+        }
     }
 
     /** Create, repeat, increase and remove stock through the admin connection, keeping its live views current. */

@@ -4,22 +4,19 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Tests\Integration;
 
-use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Demo\EcommerceShop\Database\Database;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
-use Hilos\Database\ChangeLog\JournalTriggerFiles;
-use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
 use Hilos\Database\MigrationClaimHolder;
 use Hilos\Database\Schema\JournalCoverageGuard;
@@ -29,8 +26,6 @@ use Hilos\HilosException;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\TriggerCatalog;
-use Hilos\Tests\Fixtures\TriggerSourceState;
-use ReflectionProperty;
 
 /**
  * Exercises this demo's actual schema and committed generated triggers on its test stand.
@@ -39,16 +34,13 @@ use ReflectionProperty;
  */
 final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
 {
+    use ProjectTriggers;
+
     private const string KEY_PREFIX = 'journal.activation.hil1453.';
 
     private const array JOURNAL_SCHEMA_TABLES = [
         'hilos_change_log', 'hilos_change_log_batch', 'hilos_change_log_batch_return_chunk', 'hilos_change_log_change', 'hilos_change_log_field',
         'hilos_change_log_receipt', 'hilos_change_log_table', 'hilos_change_log_value',
-    ];
-
-    private const array JOURNAL_CLEANUP_ORDER = [
-        'hilos_change_log_value', 'hilos_change_log_change', 'hilos_change_log',
-        'hilos_change_log_receipt', 'hilos_change_log_field', 'hilos_change_log_table',
     ];
 
     private const array JOURNALED_TABLES = [
@@ -63,72 +55,19 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
         'warehouse',
     ];
 
-    /** @var array<string, int> Journal row high water marks before the case */
-    private array $baseline = [];
-
-    /** @var list<array<string, mixed>>|null Original catalog once this fixture starts changing triggers */
-    private ?array $originalTriggers = null;
-
-    /** @var ?int Caller connection restored at the end of the case */
-    private ?int $originalIndex = null;
-
-    private ?TriggerSourceState $source = null;
-
-    /** @var list<array{ReflectionProperty, mixed}> Previous migration track */
-    private array $track = [];
-
     /** @throws HilosException When the real databases or generated triggers cannot be prepared */
     protected function setUp(): void
     {
         parent::setUp();
-        $this->originalIndex = Database::getCurrentIndex();
-        $this->source = new TriggerSourceState();
-        foreach ([
-            new ReflectionProperty(Migration::class, 'migrationListPath'),
-            new ReflectionProperty(Migration::class, 'migrationName'),
-        ] as $property) {
-            $this->track[] = [$property, $property->getValue()];
-        }
-        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
-        Migration::setMigrationName('Schema');
-        JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
-            $this->baseline[$table] = (int)Database::sql(
-                "SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`",
-                tryReconnect: false,
-            )->field('id');
-        }
-        $this->originalTriggers = TriggerCatalog::read();
-        self::installTriggers();
+        $this->installProjectTriggers();
     }
 
     /** @throws HilosException When fixture cleanup or restoring the original triggers fails */
     protected function tearDown(): void
     {
-        $steps = [];
-        if ($this->originalTriggers !== null) {
-            $steps[] = $this->removeFixtureRows(...);
-            $steps[] = fn () => TriggerCatalog::replace($this->originalTriggers);
-        }
-        if ($this->originalIndex !== null) {
-            $steps[] = fn () => Database::useConnection($this->originalIndex);
-        }
-        foreach ($this->track as [$property, $value]) {
-            $steps[] = static fn () => $property->setValue(null, $value);
-        }
-        $steps[] = parent::tearDown(...);
-
-        $restored = false;
         FixtureCleanup::run(
-            static function () use ($steps, &$restored): void {
-                FixtureCleanup::run(...$steps);
-                $restored = true;
-            },
-            function () use (&$restored): void {
-                $this->source?->restore($restored);
-            },
+            fn () => $this->releaseProjectTriggers($this->removeFixtureRows(...)),
+            parent::tearDown(...),
         );
     }
 
@@ -184,6 +123,9 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
                 $names[] = 'hilos_cl_' . $table . '_after_' . $event;
             }
         }
+        $names[] = 'shop_product_stock_units_after_delete';
+        $names[] = 'shop_product_stock_units_after_insert';
+        $names[] = 'shop_product_stock_units_after_update';
         self::assertSame($names, array_column($first, 'TRIGGER_NAME'));
         self::installTriggers();
         // CREATED is included: re-creating a matching body would not count as an untouched repeat.
@@ -296,11 +238,11 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
         Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)', [$key, 'string', 'first']);
     }
 
-    /** Removes fixture rows and journal entries in their foreign-key order. */
+    /** Removes the settings written by the fixture. */
     private function removeFixtureRows(): void
     {
         $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
-        $steps = [
+        FixtureCleanup::run(
             static fn () => Database::transactionRollback($index),
             static fn () => Database::setJournalReceiptId(null),
             static fn () => TriggerCatalog::replace([]),
@@ -310,42 +252,6 @@ final class ChangeLogActivationIntegrationTest extends IntegrationTestCase
                 tryReconnect: false,
                 index: $index,
             ),
-        ];
-        foreach ($this->baseline as $table => $id) {
-            $steps[] = static function () use ($table, $id, $index): void {
-                $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-                Database::sqlRun("DELETE FROM {$database}.`{$table}` WHERE `id` > ?", [$id], tryReconnect: false, index: $index);
-            };
-        }
-        FixtureCleanup::run(...$steps);
-    }
-
-    /**
-     * @param (Closure(): void)|null $apply Override used to simulate an installation failure
-     * @param (Closure(MigrationClaimHolder): void)|null $release Override used to simulate a release failure
-     * @throws HilosException When the primary rollout claim or trigger installer fails
-     */
-    private static function installTriggers(?Closure $apply = null, ?Closure $release = null): void
-    {
-        $index = Database::getCurrentIndex();
-        $holder = null;
-        FixtureCleanup::run(
-            static function () use ($index, &$holder, $apply): void {
-                Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-                $claim = MigrationClaimHolder::process();
-                MigrationClaim::take($claim);
-                $holder = $claim;
-
-                Database::useConnection($index);
-                ($apply ?? JournalTriggerInstaller::apply(...))();
-            },
-            static function () use (&$holder, $release): void {
-                if ($holder !== null) {
-                    Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-                    ($release ?? MigrationClaim::release(...))($holder);
-                }
-            },
-            static fn () => Database::useConnection($index),
         );
     }
 

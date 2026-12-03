@@ -24,8 +24,6 @@ use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
-use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
@@ -33,28 +31,28 @@ use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\ActionViewModeException;
 use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Page\PageAccessGate;
-use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
-use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
-use Hilos\Core\Table\TableConstants;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Files\HilosFiles;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Utils\Helpers\RandomHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 
 /** The products page and its actions under the products library and the admin gate. */
 #[IntegrationTest]
 final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
 {
+    use AdminProductsWindow;
+
     private const string GUEST_KEY = 'admin-products-guest';
 
     private int $categoryPosition;
@@ -86,7 +84,7 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
     public function testAViewerSeesTheProductAndCategoriesWithEveryFieldShown(): void
     {
         foreach ([self::GUEST_KEY, self::VISITOR_KEY] as $acceptKey) {
-            $payload = $this->subscribe($acceptKey)[0][PageResponseSignalData::payload];
+            $payload = $this->subscribeProductsWindow($acceptKey)[0][PageResponseSignalData::payload];
             $slot = self::slotFor(
                 $payload[PagePayload::windows][EcommerceShopTableContext::products][TableWindowSignalData::rows],
                 PagePayload::rowKey,
@@ -128,7 +126,7 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
     /** An administrator is sent the page without a single mark. */
     public function testAnAdminIsSentThePageWithoutASingleMark(): void
     {
-        $payloads = $this->subscribe(self::ADMIN_KEY);
+        $payloads = $this->subscribeProductsWindow(self::ADMIN_KEY);
 
         self::assertArrayHasKey(EcommerceShopTableContext::products, $payloads[0][PageResponseSignalData::payload][PagePayload::windows]);
         self::assertArrayHasKey(
@@ -151,7 +149,7 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
     /** A category rename reaches the subscribed viewer as a list item update. */
     public function testACategoryRenameReachesTheSubscribedViewer(): void
     {
-        $this->subscribe(self::GUEST_KEY);
+        $this->subscribeProductsWindow(self::GUEST_KEY);
         Database::sql('UPDATE category SET name = ? WHERE id = ?', ['Renamed category', $this->categoryId]);
         $row = Database::sql('SELECT * FROM category WHERE id = ?', [$this->categoryId])->rows()[0];
         // A worker applies DB sync to held rows before handing its fact to the browser.
@@ -185,6 +183,60 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
             ObjectCategory::name => 'Renamed category',
             ObjectCategory::position => $this->categoryPosition,
         ], self::slotFor($updates[0][PagePayload::items], PagePayload::itemKey, $this->categoryId, EcommerceShopDbContext::categories));
+    }
+
+    /**
+     * @param string $event Warehouse fact arriving after the stock row moved between products and warehouses
+     */
+    #[TestWith(['rename destination'])]
+    #[TestWith(['rename source'])]
+    #[TestWith(['delete source'])]
+    public function testWarehouseFactsRepairOnlyChangedRowsInEachWindow(string $event): void
+    {
+        $create = fn (string $name): int => Hilos::$db->products->actions->create(
+            $name, $this->categoryId, ProductKind::UNIQUE, 500, 'Glazed vase', self::pictureFile(),
+        )->id;
+        $first = $this->asProductsLibrary(fn (): int => $create('Blue vase'));
+        $second = $this->asProductsLibrary(fn (): int => $create('Red vase'));
+        $old = self::warehouse('Kyiv');
+        $new = self::warehouse('Lviv');
+        self::stock($first, $old, 1);
+        $stockId = Database::lastInsertId();
+        self::assertSame($first, Hilos::$db->productWarehouseStocks[$stockId]->productId);
+        $this->subscribeProductsWindow(self::GUEST_KEY);
+        Database::sql('UPDATE product_warehouse_stock SET product_id = ?, warehouse_id = ? WHERE id = ?', [$second, $new, $stockId]);
+        $this->subscribeProductsWindow(self::ADMIN_KEY);
+
+        $key = EcommerceShopDbContext::warehouses;
+        if ($event === 'delete source') {
+            $row = Hilos::$db->warehouses[$old]->toArray();
+            Database::sql('DELETE FROM warehouse WHERE id = ?', [$old]);
+            self::assertTrue(DbSyncApplicator::applyDeleted(new DbSyncDeletedSignalData($key, (string) $old, $row))->accepted);
+            $fact = SourceChange::dbDeleted($key, (string) $old, $row);
+        } else {
+            $warehouse = $event === 'rename destination' ? $new : $old;
+            $previous = ['name' => Hilos::$db->warehouses[$warehouse]->name];
+            $row = ['name' => 'Rynok'];
+            Database::sql('UPDATE warehouse SET name = ? WHERE id = ?', ['Rynok', $warehouse]);
+            self::assertTrue(DbSyncApplicator::applyUpdated(
+                new DbSyncUpdatedSignalData(
+                    $key,
+                    (string) $warehouse,
+                    $row,
+                    previous: $previous,
+                ),
+            )->accepted);
+            $fact = SourceChange::dbUpdated($key, (string) $warehouse, $row, previous: $previous);
+        }
+        Hilos::$browser->record($fact);
+        $warehouseName = $event === 'rename destination' ? 'Rynok' : 'Lviv';
+        $expected = [
+            self::GUEST_KEY => [$first => [0, null, 'not_placed'], $second => [1, $warehouseName, 'free']],
+        ];
+        if ($event === 'rename destination') {
+            $expected[self::ADMIN_KEY] = [$second => [1, 'Rynok', 'free']];
+        }
+        $this->assertProductWindowDeltas($expected);
     }
 
     /** Two outstanding picture publications acknowledge the right requests even when answered in reverse order. */
@@ -303,7 +355,7 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
         );
         self::assertSame([], Database::sql('SELECT id FROM product_warehouse_stock WHERE product_id = ?', [$id])->rows());
 
-        $page = $this->subscribe(self::ADMIN_KEY)[0][PageResponseSignalData::payload];
+        $page = $this->subscribeProductsWindow(self::ADMIN_KEY)[0][PageResponseSignalData::payload];
         $slot = self::slotFor(
             $page[PagePayload::windows][EcommerceShopTableContext::products][TableWindowSignalData::rows],
             PagePayload::rowKey,
@@ -468,39 +520,6 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
         self::assertTrue($replies[0]->isOk());
 
         return $replies[0]->payload;
-    }
-
-    /**
-     * Subscribes one connection with an open products window and reads the one page answer.
-     *
-     * @param string $acceptKey Subscribing connection
-     * @return list<array<string, mixed>> Wire arrays of the page answers, exactly one
-     */
-    private function subscribe(string $acceptKey): array
-    {
-        while (Hilos::$sr->getNextQueuedSignal() !== null) {
-        }
-        $windows = [EcommerceShopTableContext::products => new TableWindowDescriptorDTO(limit: TableConstants::NO_LIMIT)];
-        Hilos::$sr->subscribeToPage(
-            AdminProductsPage::PAGE,
-            new WebSocketPageSubscribeSignalDTO($acceptKey, AdminProductsPage::PAGE, [], $windows),
-        );
-        Hilos::$sr->reportTableWindows($acceptKey, $windows);
-        ExecutionContext::run(new ExecutionFrame(acceptKey: $acceptKey), function () use ($acceptKey): void {
-            new AdminProductsPage($this->library)->onSubscribe($acceptKey, new PageRouteParams([]));
-        });
-
-        $payloads = [];
-        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
-                self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
-                $payloads[] = $signal->data->data->toArray();
-            }
-        }
-        self::assertCount(1, $payloads);
-
-        return $payloads;
     }
 
     /**

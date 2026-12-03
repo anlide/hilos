@@ -1,4 +1,4 @@
--- valid from migration #138
+-- valid from migration #139
 CREATE TRIGGER `hilos_cl_product_after_update` AFTER UPDATE ON `product`
 FOR EACH ROW BEGIN
     DECLARE v_created_at BIGINT;
@@ -39,6 +39,11 @@ FOR EACH ROW BEGIN
         INSERT INTO {{change_log_database}}.`hilos_change_log_change`
             (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
             VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`price` AS CHAR), NULL);
+        INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'stock_units');
+        SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'stock_units');
+        INSERT INTO {{change_log_database}}.`hilos_change_log_change`
+            (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`)
+            VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 0, CAST(OLD.`stock_units` AS CHAR), NULL);
         INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'description');
         SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'description');
         INSERT INTO {{change_log_database}}.`hilos_change_log_change`
@@ -66,7 +71,7 @@ FOR EACH ROW BEGIN
             (`created_at`, `receipt_id`, `table_id`, `record_key`, `record_key_hash`, `mutation_type`)
             VALUES (v_created_at, @hilos_receipt, v_table_id, v_record_key, UNHEX(SHA2(v_record_key, 256)), 'create');
         SET v_log_id = LAST_INSERT_ID();
-    ELSEIF NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (OLD.`category_id` <=> NEW.`category_id`) OR NOT (BINARY OLD.`kind` <=> BINARY NEW.`kind`) OR NOT (OLD.`price` <=> NEW.`price`) OR NOT (BINARY OLD.`description` <=> BINARY NEW.`description`) OR NOT (OLD.`picture_file_id` <=> NEW.`picture_file_id`) OR NOT (BINARY OLD.`slug` <=> BINARY NEW.`slug`) OR NOT (OLD.`created_at` <=> NEW.`created_at`) THEN
+    ELSEIF NOT (BINARY OLD.`name` <=> BINARY NEW.`name`) OR NOT (OLD.`category_id` <=> NEW.`category_id`) OR NOT (BINARY OLD.`kind` <=> BINARY NEW.`kind`) OR NOT (OLD.`price` <=> NEW.`price`) OR NOT (OLD.`stock_units` <=> NEW.`stock_units`) OR NOT (BINARY OLD.`description` <=> BINARY NEW.`description`) OR NOT (OLD.`picture_file_id` <=> NEW.`picture_file_id`) OR NOT (BINARY OLD.`slug` <=> BINARY NEW.`slug`) OR NOT (OLD.`created_at` <=> NEW.`created_at`) THEN
         IF BINARY JSON_VALUE(@hilos_cl_custom_update, '$.schema') = BINARY DATABASE() AND BINARY JSON_VALUE(@hilos_cl_custom_update, '$.table') = BINARY 'product' THEN
             SET v_custom_update = @hilos_cl_custom_update;
         END IF;
@@ -113,6 +118,13 @@ FOR EACH ROW BEGIN
             INSERT INTO {{change_log_database}}.`hilos_change_log_change`
                 (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)
                 VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 1, CAST(OLD.`price` AS CHAR), CAST(NEW.`price` AS CHAR), COALESCE(IF(FIND_IN_SET(BINARY 'price', BINARY JSON_VALUE(v_custom_before, '$.columns')), JSON_VALUE(v_custom_before, '$.name'), NULL), IF(FIND_IN_SET(BINARY 'price', BINARY JSON_VALUE(v_custom_update, '$.columns')), JSON_VALUE(v_custom_update, '$.name'), NULL)));
+        END IF;
+        IF NOT (OLD.`stock_units` <=> NEW.`stock_units`) THEN
+            INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'stock_units');
+            SET v_field_id = (SELECT df_lookup.`id` FROM {{change_log_database}}.`hilos_change_log_field` AS df_lookup WHERE df_lookup.`table_id` = v_table_id AND df_lookup.`name` = 'stock_units');
+            INSERT INTO {{change_log_database}}.`hilos_change_log_change`
+                (`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`, `custom_trigger_name`)
+                VALUES (v_created_at, v_log_id, v_field_id, 'inline', 1, 1, CAST(OLD.`stock_units` AS CHAR), CAST(NEW.`stock_units` AS CHAR), COALESCE(IF(FIND_IN_SET(BINARY 'stock_units', BINARY JSON_VALUE(v_custom_before, '$.columns')), JSON_VALUE(v_custom_before, '$.name'), NULL), IF(FIND_IN_SET(BINARY 'stock_units', BINARY JSON_VALUE(v_custom_update, '$.columns')), JSON_VALUE(v_custom_update, '$.name'), NULL)));
         END IF;
         IF NOT (BINARY OLD.`description` <=> BINARY NEW.`description`) THEN
             INSERT IGNORE INTO {{change_log_database}}.`hilos_change_log_field` (`table_id`, `name`) VALUES (v_table_id, 'description');

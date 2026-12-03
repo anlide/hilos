@@ -11,6 +11,7 @@ use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Object\CatalogPictureUsage;
 use Demo\EcommerceShop\Hilos;
+use Demo\EcommerceShop\Tests\Fixtures\ProjectTriggers;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -19,6 +20,7 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseNames;
 use Hilos\Files\FileVisibility;
 use Hilos\Files\HilosFiles;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Utils\Helpers\RandomHelper;
 use mysqli;
 use mysqli_result;
@@ -37,6 +39,8 @@ use RuntimeException;
  */
 final class ProductPictureFilesTest extends IntegrationTestCase
 {
+    use ProjectTriggers;
+
     private const string TEST_AGENT_ID = 'test-agent';
 
     private HilosFiles $door;
@@ -74,6 +78,10 @@ final class ProductPictureFilesTest extends IntegrationTestCase
         TruthSourceRegistry::register(HilosDbContext::files, TruthSourceKeys::all(), self::TEST_AGENT_ID);
         $this->productsBefore = (int)Database::sql('SELECT COALESCE(MAX(id), 0) AS last FROM product')->field('last');
         $this->addressesBefore = (int)Database::sql('SELECT COALESCE(MAX(id), 0) AS last FROM product_slug')->field('last');
+        $door = Hilos::$files;
+        self::assertNotNull($door);
+        $this->door = $door;
+        $this->installProjectTriggers();
         $this->categoryId = $this->category();
         Hilos::$db->forgetLoadedDataForTest();
         $products = Hilos::$db->products->getObjectCollection();
@@ -83,9 +91,6 @@ final class ProductPictureFilesTest extends IntegrationTestCase
         $products->preloadAll();
         $addresses->preloadAll();
 
-        $door = Hilos::$files;
-        self::assertNotNull($door);
-        $this->door = $door;
         $this->recorder = new class ($door->storage) extends HilosFiles {
             /** @var list<array{string, list<int>, bool}> Each call: its name, its files, and whether a transaction was open */
             public array $calls = [];
@@ -113,10 +118,23 @@ final class ProductPictureFilesTest extends IntegrationTestCase
      */
     protected function tearDown(): void
     {
+        FixtureCleanup::run(
+            fn () => $this->releaseProjectTriggers($this->removeFixtureRows(...)),
+            parent::tearDown(...),
+        );
+    }
+
+    /** Removes the case's catalog rows before the trigger fixture restores the journal. */
+    private function removeFixtureRows(): void
+    {
         Hilos::$files = $this->door;
         Database::sql('DELETE FROM product_slug WHERE id > ?', [$this->addressesBefore]);
         Database::sql('DELETE FROM product WHERE id > ?', [$this->productsBefore]);
-        foreach ([$this->categoryId, ...$this->extraCategoryIds] as $id) {
+        $categories = $this->extraCategoryIds;
+        if (isset($this->categoryId)) {
+            $categories[] = $this->categoryId;
+        }
+        foreach ($categories as $id) {
             Database::sql('DELETE FROM category_slug WHERE category_id = ?', [$id]);
             Database::sql('DELETE FROM category WHERE id = ?', [$id]);
         }
@@ -124,7 +142,6 @@ final class ProductPictureFilesTest extends IntegrationTestCase
             Database::sql('DELETE FROM hilos_file WHERE id = ?', [$fileId]);
         }
         Hilos::$db->forgetLoadedDataForTest();
-        parent::tearDown();
     }
 
     /** A new product binds its picture once, after the commit. */

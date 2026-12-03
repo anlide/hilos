@@ -157,7 +157,7 @@ final class HilosFlowersSeedTest extends HilosFlowersSeedEnvironment
         $out = [];
         foreach (self::CATALOG as $productNames) {
             foreach ($productNames as $name) {
-                $product = Database::sql('SELECT id, kind FROM product WHERE name = ?', [$name])->rows()[0];
+                $product = Database::sql('SELECT id, kind, stock_units FROM product WHERE name = ?', [$name])->rows()[0];
                 $units = array_map(
                     intval(...),
                     array_column(
@@ -165,6 +165,7 @@ final class HilosFlowersSeedTest extends HilosFlowersSeedEnvironment
                         'units',
                     ),
                 );
+                self::assertSame(array_sum($units), (int)$product['stock_units'], $name);
                 if ($product['kind'] === ProductKind::UNIQUE->value) {
                     self::assertSame([1], $units, $name);
                 } elseif ($units === []) {

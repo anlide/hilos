@@ -104,6 +104,11 @@ final class HilosFlowersSeedRerunTest extends TestCase
             self::assertSame([], Database::sql('SELECT id FROM user_product_cart')->rows(), 'Account cart after rerun');
             self::assertSame([], Database::sql('SELECT id FROM shop_guest_cart_transfer')->rows(), 'Transfers after rerun');
             self::assertSame($catalog, Database::sql('SELECT id, name FROM product ORDER BY id')->rows());
+            self::assertSame([], Database::sql(
+                'SELECT p.name, p.stock_units, COALESCE(SUM(s.units), 0) AS expected_units FROM product p '
+                . 'LEFT JOIN product_warehouse_stock s ON s.product_id = p.id '
+                . 'GROUP BY p.id, p.name, p.stock_units HAVING p.stock_units <> expected_units',
+            )->rows(), 'Products with an incorrect stock total after reseeding');
             self::assertSame('BOUQUET10', Database::sql('SELECT code FROM voucher WHERE id = ?', [$voucherId])->field('code'));
             self::assertSame(
                 (string)$voucherId,

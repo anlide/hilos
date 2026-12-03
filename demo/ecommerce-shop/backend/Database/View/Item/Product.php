@@ -28,6 +28,7 @@ use JsonException;
  * @property-read int $categoryId
  * @property-read ProductKind $kind
  * @property-read int $price Price in kopecks
+ * @property-read int $stockUnits Held total until the owner receives the trigger update. Use storedStockUnits() for the current total.
  * @property-read string $description
  * @property-read int $pictureFileId
  * @property-read string $slug
@@ -40,7 +41,8 @@ final class Product extends DbItem
     /**
      * Property getter (read-only access).
      *
-     * @param string $name Property name (id, name, categoryId, kind, price, description, pictureFileId, slug, changedAt, createdAt, actions)
+     * @param string $name Property name
+     *     (id, name, categoryId, kind, price, stockUnits, description, pictureFileId, slug, changedAt, createdAt, actions)
      * @return int|string|ProductKind|ProductActions|null Property value or actions
      * @throws PropertyNotFoundException If property does not exist
      * @throws ActionsClassException If item actions class is invalid or not configured
@@ -54,6 +56,7 @@ final class Product extends DbItem
             ObjectProduct::categoryId => $this->_object->categoryId,
             ObjectProduct::kind => ProductKind::from($this->_object->kind),
             ObjectProduct::price => $this->_object->price,
+            ObjectProduct::stockUnits => $this->_object->stockUnits,
             ObjectProduct::description => $this->_object->description,
             ObjectProduct::pictureFileId => $this->_object->pictureFileId,
             ObjectProduct::slug => $this->_object->slug,

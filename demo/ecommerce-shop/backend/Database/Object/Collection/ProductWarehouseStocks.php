@@ -61,6 +61,75 @@ final class ProductWarehouseStocks extends Objects
     }
 
     /**
+     * @param int ...$productIds Product primary keys
+     * @return array<int, int> Warehouse IDs keyed by product ID for products with exactly one stored stock row
+     * @throws DatabaseException When the stock rows cannot be read
+     * @throws InvalidArgumentException When the Entity query is invalid
+     * @throws LogicException When the entity collection class is not configured
+     */
+    public function storedSingleWarehouseIdsOfProducts(int ...$productIds): array
+    {
+        $warehouseIds = [];
+        foreach ($this->readStoredByColumn(EntityProductWarehouseStock::product_id, ...$productIds) as $stock) {
+            $warehouseIds[$stock->product_id] = array_key_exists($stock->product_id, $warehouseIds) ? null : $stock->warehouse_id;
+        }
+
+        return array_filter($warehouseIds, static fn (?int $warehouseId): bool => $warehouseId !== null);
+    }
+
+    /**
+     * @param int $stockId Primary key of the changed stock row
+     * @return list<int> Distinct product keys held by this worker or stored at the stock key
+     * @throws DatabaseException When the stock row cannot be read
+     * @throws InvalidArgumentException When the Entity lookup rejects the query
+     */
+    public function knownProductIdsAtStockKey(int $stockId): array
+    {
+        $held = ($this->objects[$stockId] ?? null)?->productId;
+        $stored = EntityProductWarehouseStock::getById($stockId)?->product_id;
+        $productIds = [];
+        foreach ([$held, $stored] as $productId) {
+            if ($productId !== null) {
+                $productIds[$productId] = true;
+            }
+        }
+
+        return array_keys($productIds);
+    }
+
+    /**
+     * @param int $warehouseId Warehouse primary key
+     * @return list<int> Owners of stock keys linked to this warehouse in storage or in this worker
+     * @throws DatabaseException When the stock rows cannot be read
+     * @throws InvalidArgumentException When the Entity query is invalid
+     * @throws LogicException When the entity collection class is not configured
+     */
+    public function knownProductIdsForWarehouse(int $warehouseId): array
+    {
+        $productIds = [];
+        $storedKeys = [];
+        foreach ($this->readStoredByColumn(EntityProductWarehouseStock::warehouse_id, $warehouseId) as $stock) {
+            $storedKeys[$stock->id] = true;
+            $productIds[$stock->product_id] = true;
+        }
+
+        $movedKeys = [];
+        foreach ($this->objects as $stockId => $held) {
+            if (isset($storedKeys[$stockId])) {
+                $productIds[$held->productId] = true;
+            } elseif ($held->warehouseId === $warehouseId) {
+                $productIds[$held->productId] = true;
+                $movedKeys[] = $stockId;
+            }
+        }
+        foreach ($this->readStoredByColumn(EntityProductWarehouseStock::id, ...$movedKeys) as $stock) {
+            $productIds[$stock->product_id] = true;
+        }
+
+        return array_keys($productIds);
+    }
+
+    /**
      * Reads a held stock key directly or uses the Entity's keyed query without hydrating the Object collection.
      *
      * @param int $stockId Primary key of the changed warehouse stock row

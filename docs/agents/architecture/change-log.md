@@ -1457,8 +1457,10 @@ in step with the owners of the rows they touch through five safeguards listed in
 [A Substituted Row Is Read Back](#a-substituted-row-is-read-back) and
 [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
 Chat installs `chat_bot_message_count` to count each bot's messages.
-The ecommerce-shop demo uses one to keep a product's stock across its
-warehouses (not in the code yet — HIL-2423).
+The ecommerce-shop demo installs `shop_product_stock_units_after_insert`,
+`shop_product_stock_units_after_update` and `shop_product_stock_units_after_delete`
+on `product_warehouse_stock` to maintain each product's total across warehouses
+in `product.stock_units`.
 
 ### The File And Its Header
 
@@ -1784,8 +1786,15 @@ and announcement timing.
   have no messages. This runs before the new trigger files are installed.
   The Bots page shows that initial count. The first new message a bot sends
   adds one and journals the increment under its `bot_message` receipt.
-- In ecommerce-shop, backfill the column a custom trigger maintains in the
-  migration that adds it, then let the trigger maintain it (not in the code yet — HIL-2423).
+- Ecommerce-shop migration 139 fills `product.stock_units` with the sum of each
+  product's warehouse units, using zero for a product with no stock rows.
+  The catalog seed recomputes the totals after inserting its stock rows because
+  seeding runs before startup installs the triggers. The admin products table
+  reads the stored column for units and availability so it sees a stock change
+  before the product owner receives the updated row. An ORM stock-row change
+  redraws the affected product in an open table. A direct SQL stock write
+  updates the total for the next read. The table names the warehouse of a
+  unique piece when its total is positive and it has exactly one stored stock row.
 
 ### What Custom Triggers Leave Out
 

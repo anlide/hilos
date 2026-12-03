@@ -46,6 +46,25 @@ final class Products extends Objects
     }
 
     /**
+     * Reads the trigger-maintained total while the product owner still holds an earlier value.
+     *
+     * @param int ...$productIds Product primary keys
+     * @return array<int, int> Stored units keyed by product id, omitting missing products
+     * @throws DatabaseException When the stored products cannot be read
+     * @throws InvalidArgumentException When the entity column is invalid
+     * @throws LogicException When the entity collection class is not configured
+     */
+    public function storedStockUnits(int ...$productIds): array
+    {
+        $units = [];
+        foreach ($this->readStoredByColumn(EntityProduct::id, ...$productIds) as $id => $product) {
+            $units[$id] = $product->stock_units;
+        }
+
+        return $units;
+    }
+
+    /**
      * Reads the current category and slug together without refreshing the local product mirror.
      *
      * @param int $productId Product primary key
