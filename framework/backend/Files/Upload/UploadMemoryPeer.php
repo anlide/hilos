@@ -67,7 +67,7 @@ final class UploadMemoryPeer
     /** @return bool Whether new windows may still be acquired on this incarnation */
     public function isOpen(): bool
     {
-        return !$this->closed && !$this->link->shouldClose() && !$this->link->isDraining();
+        return !$this->closed && !$this->link->shouldClose() && !$this->link->isReplaced();
     }
 
     /** @return bool Whether the dead link has no source payload obligations left */
@@ -191,7 +191,7 @@ final class UploadMemoryPeer
         $grant->remainingBytes = $remainingBytes;
         $grant->canceled = $remainingBytes === 0;
         if (!$this->closed) {
-            // This exact link owns the grant; a draining link must never reroute it.
+            // This exact link owns the grant; a replaced link drops the release rather than reroute it.
             $this->link->sendEncodedFrame((new PeerUploadReleaseDTO($grant->id, $remainingBytes))->toJson());
         }
         if ($grant->canceled) {

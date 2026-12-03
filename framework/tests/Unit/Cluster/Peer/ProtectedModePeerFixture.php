@@ -9,8 +9,9 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -85,10 +86,10 @@ trait ProtectedModePeerFixture
      * @param PeerServer $server Server accepting the peer
      * @param string $nodeId Remote authenticated identity
      * @param NodeRole $role Remote cluster role
-     * @param bool $ready Whether to finish authentication or leave a candidate
+     * @param bool $hello Whether the peer says hello, or the accepted link stays in its handshake
      * @return array{PeerLink, Socket} Peer link and its far socket
      */
-    private function protectedModePeerLink(PeerServer $server, string $nodeId, NodeRole $role, bool $ready = true): array
+    private function protectedModePeerLink(PeerServer $server, string $nodeId, NodeRole $role, bool $hello = true): array
     {
         $pair = [];
         $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -107,28 +108,64 @@ trait ProtectedModePeerFixture
             $server->addClient($link);
             $server->attachClient($link);
         }, null, PeerServer::class)();
-        socket_write($far, new PeerHelloDTO(
+        if (!$hello) {
+            $this->assertNull($link->remoteIdentity());
+            return [$link, $far];
+        }
+        socket_write($far, $this->protectedModePeerHello($nodeId, $role, PeerTestStart::SAME, $this->peerSession->claimFor($server, $nodeId)));
+        $link->read();
+        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
+        $this->assertSame($role, $link->remoteIdentity()?->role);
+
+        return [$link, $far];
+    }
+
+    /**
+     * A certified candidate that is not active yet: the peer comes back with a new start while the link of its
+     * previous start still works, and the close of that link waits for a later cleanup turn, so the fresh session
+     * holds its activation behind it.
+     *
+     * @param PeerServer $server Server accepting the peer
+     * @param string $nodeId Remote authenticated identity
+     * @param NodeRole $role Remote cluster role
+     * @return array{PeerLink, Socket} Held candidate link and its far socket
+     */
+    private function protectedModeHeldCandidate(PeerServer $server, string $nodeId, NodeRole $role): array
+    {
+        $this->protectedModePeerLink($server, $nodeId, $role);
+        $turn = PeerCleanup::STEPS_PER_TURN;
+        $server->startPeerCleanup(static function () use (&$turn): bool {
+            return --$turn > 0;
+        });
+        [$link, $far] = $this->protectedModePeerLink($server, $nodeId, $role, hello: false);
+        socket_write($far, $this->protectedModePeerHello($nodeId, $role, PeerTestStart::RESTARTED, null));
+        $link->read();
+        $this->assertSame($nodeId, $link->candidateIdentity()?->nodeId);
+        $this->assertNull($link->remoteIdentity());
+
+        return [$link, $far];
+    }
+
+    /**
+     * @param string $nodeId Remote authenticated identity
+     * @param NodeRole $role Remote cluster role
+     * @param string $start Remote master start
+     * @param ?PeerHandshakeSession $session Session the hello claims
+     * @return string Hello line as the peer writes it
+     */
+    private function protectedModePeerHello(string $nodeId, NodeRole $role, string $start, ?PeerHandshakeSession $session): string
+    {
+        return new PeerHelloDTO(
             PeerProtocol::VERSION,
             $nodeId,
             'Node ' . $nodeId,
             $role,
             [],
             PeerTestMarkers::onWire(),
-            PeerTestStart::SAME,
+            $start,
             null,
-            session: $this->peerSession->claimFor($server, $nodeId),
-        )->toJson() . "\n");
-        $link->read();
-        if (!$ready) {
-            $this->assertNull($link->remoteIdentity());
-            return [$link, $far];
-        }
-        socket_write($far, new PeerReadyDTO(false)->toJson() . "\n");
-        $link->read();
-        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
-        $this->assertSame($role, $link->remoteIdentity()?->role);
-
-        return [$link, $far];
+            session: $session,
+        )->toJson() . "\n";
     }
 
     /**

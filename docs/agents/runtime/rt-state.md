@@ -418,7 +418,7 @@ link's own `WorkerClient::sendAgentStart()`, `sendRtStaleness()` and
 
 Everything else goes at once on either end, and may reach the other end first:
 transport control - ping and pong, heartbeat and votes, the clock, membership and a
-node's leave, the drain marker; the stream's own frames - an RT snapshot is an
+node's leave; the stream's own frames - an RT snapshot is an
 operation of the stream, cut when the stream takes it, and so already in its turn;
 the requests and queries for a snapshot (`PeerRtSnapshotRequestDTO`,
 `PeerRtSnapshotQueryDTO`) and the announcement of what a node reads; snapshots with
@@ -443,34 +443,24 @@ out again in the order the old link carried them (`PeerSession::attach()`), and 
 stream goes on where it stood: a write or a snapshot already begun is not begun
 again, and no snapshot is canceled or sent in its stead. A frame waiting behind a
 write not yet out waits in the session's stream, with a writer or without one, and
-only the end of the session surrenders it (`PeerServer::onSessionEnded()`). Without
-a successor, drain releases the waiting frames before its end marker and ends the
-waits for the stream's answers. The budgeted portion of an upload keeps its own
-count of the link's bytes.
+only the end of the session surrenders it (`PeerServer::onSessionEnded()`). The waits
+for the stream's answers end the same way: neither a replacement nor the close of the
+replaced link ends one. The budgeted portion of an upload keeps its own count of the
+link's bytes.
 
-The receiving side is fenced too. A node parses no frame of the new connection until
-the old one has read its end marker or closed (`PeerLink::holdIncomingBehind()`,
-`PeerServer::activateCandidate()`). Under the fence the new connection still reads its
-socket, and the bytes it reads keep its own wait for silence from running out; what it
-sends goes out as usual, but none of its frames is parsed - no RT stream part, signal,
-status or service frame such as a ping or a heartbeat - so the peer gets no answer on
-it, not even a pong, until the fence lifts. The frames wait in its buffer.
-So what the old connection carried applies before what the new one carries, once,
-and a frame that waited behind a write is handled after it: by the old end marker
-everything the old connection carried stands in the master's effect queue ahead of
-whatever the new one parses once the fence lifts - the same queue that keeps the order
+The receiving side needs no fence of its own. The replaced connection parses nothing
+more (`PeerLink::markReplaced()`): what it had read and not parsed, and whatever it
+reads after, is dropped. What it carried and the node had not taken comes again on the
+new connection - the session's numbered frames from the position the handshake names,
+the RT stream's parts not answered yet by the stream's own repeat - in the order the
+old one carried it and ahead of anything new, and the receiver answers a repeat of what
+it already took instead of applying it twice. So what the old connection carried
+applies before what the new one carries, once, and a frame that waited behind a write
+is handled after it: what the old connection parsed already stands in the master's
+effect queue ahead of whatever the new one parses - the same queue that keeps the order
 on one connection. As on one connection, a signal is not promised ahead of the next
 write: a pump already queued in that queue takes a write that came after the signal.
-The fence lasts while the old connection reads what the peer put into it before the
-marker, and if it falls silent, until its silence timeout. As on one connection, a long
-tail delays everything behind it, a ping and a heartbeat included.
-A replacement of a fenced replacement waits behind it, so the whole chain keeps the
-order. An old connection that closes without its marker lifts the fence: what it had
-not read of the RT stream and of the session's numbered frames comes again on the new
-connection, in the order the old one carried it, and the receiver answers a repeat of
-what it already took instead of applying it twice. A marker refused as out of place
-lifts nothing. The fence is not set when there was no old connection, when its marker
-was parsed before the new one became active, or when it is already closing.
+An unnumbered frame the old connection had not parsed is lost, as its class allows.
 
 What names an agent keeps its order too. A master writing to a worker puts what it
 writes for an agent a waiting frame names - its stop, the answer to its protected-mode

@@ -7246,11 +7246,8 @@ abstract class DaemonManager extends BaseManager implements
      * The walk goes to the session the node had when the hand-over was asked for
      * ({@see PeerServer::nodeSessionGuard()}). A replacement of the session's link does not break it:
      * the areas and the answer go into the session's RT stream, which carries on to the new link and
-     * keeps their turn. A walk whose session ended or stood without a link meanwhile skips what is
-     * left and leaves this node owing the node, while it is linked, a hand-over of everything it
-     * reads: the node's repeat of its announcement on the new link is answered behind it
-     * ({@see PeerServer::noteRtHandOverOwed()}). A walk asked for earlier is ahead of that repeat in
-     * this master's FIFO.
+     * keeps their turn. A walk whose session ended or stood without a link meanwhile drops what is
+     * left and records nothing: the next link of the node hands everything over on its handshake.
      *
      * Protected for the reason {@see broadcastRtSyncToPeers()} is: it is how a subclass sees
      * what this node hands over.
@@ -7275,52 +7272,31 @@ abstract class DaemonManager extends BaseManager implements
         $route = $mesh instanceof PeerServer ? $mesh->nodeSessionGuard($nodeId) : static fn(): bool => true;
         $mesh = WeakReference::create($mesh);
         $claims = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $routeLost = static function () use ($mesh, $nodeId): void {
-            $server = $mesh->get();
-            if ($server instanceof PeerServer) {
-                $server->noteRtHandOverOwed($nodeId);
-            }
-        };
         $work = static function (SignalDispatch $dispatch) use (
-            $mesh, $claims, $nodeId, $route, $routeLost, $onlyCollectionKeys, $answering,
+            $mesh, $claims, $nodeId, $route, $onlyCollectionKeys, $answering,
         ): Generator {
             yield;
-            if ($mesh->get() === null) {
-                return;
-            }
-            if (!$route()) {
-                $routeLost();
-
+            if ($mesh->get() === null || !$route()) {
                 return;
             }
             $stream = static function (string $collectionKey, RtSnapshotScope $scope, bool $partialOwner) use (
                 $mesh,
                 $nodeId,
                 $route,
-                $routeLost,
                 $onlyCollectionKeys,
                 $dispatch,
             ): void {
                 if (($onlyCollectionKeys !== null && !in_array($collectionKey, $onlyCollectionKeys, true))
-                    || !self::isHandedOverInSnapshot($collectionKey) || $scope->isEmpty()) {
+                    || !self::isHandedOverInSnapshot($collectionKey) || $scope->isEmpty() || !$route()) {
                     return;
                 }
-                if ($route()) {
-                    $mesh->get()?->streamRtSnapshotToNode($nodeId, $collectionKey, $scope, $partialOwner, $dispatch);
-                } else {
-                    $routeLost();
-                }
+                $mesh->get()?->streamRtSnapshotToNode($nodeId, $collectionKey, $scope, $partialOwner, $dispatch);
             };
             if ($onlyCollectionKeys !== []) {
                 yield from self::streamOwnedRtAreas($claims, $stream);
             }
-            if ($answering === null) {
-                return;
-            }
-            if ($route()) {
+            if ($answering !== null && $route()) {
                 $mesh->get()?->sendSourceInterestAnswered($nodeId, $answering);
-            } else {
-                $routeLost();
             }
         };
         $this->dispatchSourceWork($work, $origin);

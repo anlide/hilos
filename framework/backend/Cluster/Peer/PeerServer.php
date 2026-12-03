@@ -194,10 +194,12 @@ use WeakMap;
  * existing cluster, and — driven by a {@see ConnectionPolicy}, full mesh by
  * default — every peer learned through gossip, so two nodes that only know each
  * other transitively still raise a direct link. Both directions become framed
- * {@see PeerLink} connections that exchange hello/welcome, then ready/ack before
- * gossip membership. A replacement moves no RT stream: the stream and the frames waiting behind its
- * writes are the node session's ({@see PeerNodeSession}), and its new writer carries them on from the
- * same place; bytes already queued on the old socket drain there before it closes.
+ * {@see PeerLink} connections that exchange hello/welcome before gossip membership; the
+ * accepting node decides on the hello which of two links to a peer is kept, and the welcome carries it.
+ * A replacement moves no RT stream: the stream and the frames waiting behind its writes are the node
+ * session's ({@see PeerNodeSession}), and its new writer carries them on from the same place; bytes still
+ * queued on the old socket are dropped, and the session sends its numbered frames again on the new one
+ * ({@see PeerLink::markReplaced()}).
  * Every socket operation here is non-blocking, so the master
  * loop is never stalled. The server owns the membership side effects: it merges
  * peers into the master registry and fans out roster/announce gossip so every
@@ -322,7 +324,7 @@ final class PeerServer extends AbstractTlsServer implements
     /** Generation captured with the addressed roster slot. */
     private ?PeerNodeSession $deliverySession = null;
 
-    /** @var array<string, PeerLink> Certified links awaiting a ready verdict, one per remote node */
+    /** @var array<string, PeerLink> Certified links awaiting activation, one per remote node */
     private array $candidateLinks = [];
 
     /** @var array<string, PeerNodeSession> Sessions held by this master, indexed by certified node id */
@@ -443,23 +445,6 @@ final class PeerServer extends AbstractTlsServer implements
      * would otherwise filter every database frame away from this node.
      */
     private array $announcedDbInterest = [];
-
-    /**
-     * @var array<string, true> Linked nodes this node owes a hand-over of everything they read
-     *      ({@see self::noteRtHandOverOwed()}): a hand-over to them found the session it was asked in gone.
-     *      The node's repeat of its announcement on the new link takes the debt
-     *      ({@see self::answeredCollections()}). Framework-first: process-local state of this master's
-     *      links, as {@see $announcedInterestNumber} is; only this server reads it, and it dies with the
-     *      process.
-     */
-    private array $rtHandOversOwed = [];
-
-    /**
-     * @var array<string, true> Nodes whose link was replaced and whose first announcement on the new link has
-     *      not arrived yet: that one repeats what the node read on the old link ({@see self::activateCandidate()}).
-     *      Process-local like {@see $rtHandOversOwed}.
-     */
-    private array $interestRepeatsDue = [];
 
     /**
      * @param string $host Host to bind the peer listener
@@ -1418,6 +1403,13 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
 
+        // One handshake of this node's own to a node at a time. Two dials of this node to the same peer - a seed
+        // and the node itself - woken together would both offer the session they hold, and each end would keep
+        // the link it read last. This dial waits for the other one's outcome, which wakes it ({@see wakeNodeDials()}).
+        if ($dial->remoteNodeId !== null && $this->hasDialInProgressTo($dial->remoteNodeId)) {
+            return;
+        }
+
         if ($now >= $dial->nextAttemptAt) {
             $this->beginDial($dial, $now);
         } else {
@@ -1620,6 +1612,10 @@ final class PeerServer extends AbstractTlsServer implements
         $dial->nextAttemptAt = $now + self::DIAL_RETRY_INTERVAL_SEC;
         if (!$this->preparingShutdown) {
             $this->armDialDeadline($dial, $dial->nextAttemptAt);
+            // Another dial of this node to the same peer may be waiting for this attempt's outcome.
+            if ($dial->remoteNodeId !== null) {
+                $this->wakeNodeDials($dial->remoteNodeId);
+            }
         }
     }
 
@@ -1695,10 +1691,6 @@ final class PeerServer extends AbstractTlsServer implements
         // Only the peer's router row thaws here. Its replicas remain marked until a snapshot,
         // delta, or holder offer confirms them; the hand-over is requested just below.
         Hilos::$cluster?->rtSyncSink()?->noteNodeReachable($remote->nodeId);
-
-        // A fresh link hands everything over here, so neither a repeat nor a hand-over owed to a
-        // replaced link is owed any more.
-        unset($this->interestRepeatsDue[$remote->nodeId], $this->rtHandOversOwed[$remote->nodeId]);
         Hilos::$cluster?->rtSyncSink()?->handOverRtSnapshots($remote->nodeId);
 
         // And ask the peer for the collections this node holds nothing of (HIL-823). The
@@ -1834,52 +1826,65 @@ final class PeerServer extends AbstractTlsServer implements
         return $this->activeLinkToNode($nodeId) !== null;
     }
 
-    /** @param string $nodeId Remote node id */
-    public function hasPendingCandidateFor(string $nodeId): bool
-    {
-        return isset($this->candidateLinks[$nodeId]);
-    }
-
     /**
-     * @param string $nodeId Remote node id whose candidate sent a control frame out of order
-     * @throws EventLoopException When the rejected candidate's silence deadline cannot be armed
-     */
-    public function rejectCandidateFor(string $nodeId): void
-    {
-        ($this->candidateLinks[$nodeId] ?? null)?->discardAsDuplicate();
-    }
-
-    /** @param string $nodeId Remote node id */
-    public function allowOldLinkDrain(string $nodeId): void
-    {
-        $this->activeLinkToNode($nodeId)?->allowPeerDrain();
-    }
-
-    /**
-     * Decides whether a candidate wins once the dialer has reported its old route.
+     * The accepting node's verdict on the hello: whether a candidate becomes the working link. The session plan
+     * must still apply, and the candidate must not give way to the link that stands ({@see self::candidateGivesWay()}).
+     * The dialing node applies the same rule to its own state on the welcome.
      *
      * @param PeerLink $link Candidate link
      * @param string $nodeId Remote node id
-     * @param bool $remoteHasActiveLink Whether the dialer has an old working route
      * @return bool Whether the candidate should become active
      */
-    public function shouldKeepCandidate(PeerLink $link, string $nodeId, bool $remoteHasActiveLink): bool
+    public function shouldKeepCandidate(PeerLink $link, string $nodeId): bool
     {
-        if (!$this->canApplySession($link, $nodeId)) {
-            return false;
-        }
-        if (!$remoteHasActiveLink || !$this->hasActiveLinkToNode($nodeId)) {
-            return true;
-        }
-
-        return $link->isDialer() === PeerProtocol::dialedLinkWinsTieBreak($this->localIdentity->nodeId, $nodeId);
+        return $this->canApplySession($link, $nodeId) && !$this->candidateGivesWay($link, $nodeId);
     }
 
     /**
-     * A fresh session retires the old working and draining links before the peer joins.
+     * Judges the candidate against the links that stand to the same start of the peer - the working link and another
+     * live candidate - and against this node's own dial. Against a link of the other dialer, the one dialed by the
+     * smaller node id wins ({@see PeerProtocol::dialedLinkWinsTieBreak()}); a candidate dialed by the larger id also
+     * gives way to a dial of this node's own to the peer in progress, dialed by the smaller id. Against a link of the
+     * same dialer, the candidate wins only by resuming their session. A node keeps one handshake of its own to a peer
+     * at a time ({@see self::driveDial()}), yet a seed whose peer is not known yet still dials beside it, and a dial
+     * may start while the previous link's activation waits; such a second hello offers a fresh session in place of
+     * the one the first link works for, and it is refused. A kept welcome on such a link, against the dialing node's
+     * own working link, is taken: the accepting node would have refused it had it still held that link, so the link
+     * is lost and the new session ends the old one. A link to an earlier start of the peer counts for nothing: that
+     * process is gone, and the new start ends its session. The dialing node applies the accepting node's rule to its
+     * own state, so the pair keeps the same link without a third round of frames.
+     *
+     * @param PeerLink $link Candidate link with its session plan
+     * @param string $nodeId Remote node id
+     * @return bool Whether the candidate gives way to the link that stands
+     */
+    public function candidateGivesWay(PeerLink $link, string $nodeId): bool
+    {
+        $dialedWins = PeerProtocol::dialedLinkWinsTieBreak($this->localIdentity->nodeId, $nodeId);
+        $bySmaller = $link->isDialer() === $dialedWins;
+        $resumes = $link->sessionPlan()?->resume === true;
+        $working = $this->activeLinkToNode($nodeId);
+        $candidate = $this->candidateLinks[$nodeId] ?? null;
+        $liveCandidate = $candidate?->candidateIdentity() !== null && !$candidate->shouldClose() ? $candidate : null;
+        foreach ([$working, $liveCandidate] as $standing) {
+            if ($standing === null || $standing === $link || $standing->remoteStart() !== $link->remoteStart()) {
+                continue;
+            }
+            $sameDialer = $standing->isDialer() === $link->isDialer();
+            $lostByThePeer = $sameDialer && $link->isDialer() && $standing === $working;
+            if ($sameDialer ? !$resumes && !$lostByThePeer : !$bySmaller) {
+                return true;
+            }
+        }
+
+        return !$bySmaller && $dialedWins && $this->hasDialInProgressTo($nodeId);
+    }
+
+    /**
+     * A fresh session retires the old working and replaced links before the peer joins.
      * Cleanup failures are reported against the old link that raised them.
-     * On same-session replacement, unfinished writes transfer and input waits for the old link's drain or close.
-     * A drain callback failure reaches the caller after the duplicate's activation cleanup.
+     * On same-session replacement the old link is marked replaced: it parses and writes nothing more, and the
+     * session sends what it was to carry again on the new link ({@see self::finishActivation()}).
      *
      * @param PeerLink $link Candidate link
      * @param NodeIdentity $remote Certified remote identity
@@ -1935,7 +1940,6 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $start = $link->remoteStart();
         $old = $this->activeLinkToNode($remote->nodeId);
-        $predecessor = $old ?? ($plan->resume ? $this->sessions[$remote->nodeId]->lastReader : null);
         $failure = null;
         try {
             $link->activate($remote);
@@ -1953,13 +1957,12 @@ final class PeerServer extends AbstractTlsServer implements
             if ($dial !== null) {
                 $dial->linkActivated = true;
             }
-            if ($predecessor !== null) {
-                try {
-                    $link->holdIncomingBehind($predecessor);
-                    $old?->beginDrain($link);
-                } catch (Throwable $raised) {
-                    $failure = $raised;
-                }
+            // The side that dialed the winner switches last and closes the old link; the other side switched
+            // first and waits for that close or its own silence deadline. Neither close is a departure.
+            try {
+                $old?->markReplaced(close: $link->isDialer());
+            } catch (Throwable $raised) {
+                $failure = $raised;
             }
             $this->wakeNodeDials($remote->nodeId);
             if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
@@ -1982,22 +1985,19 @@ final class PeerServer extends AbstractTlsServer implements
             // Confirm the current socket set on the winning link, including an empty set.
             Hilos::$cluster?->clientSignalSink()?->handOverConnections($remote->nodeId);
             // The old transport's pending inbound report is canceled by its exact source guard.
-            // Both writers therefore announce their last complete pair afresh after ready/ack,
+            // Both writers therefore announce their last complete pair afresh after the handshake,
             // including an empty pair. The node's repeat arriving here is answered as an ordinary
-            // announcement ({@see self::answeredCollections()}): the replacement lost nothing the node
-            // was to read. The RT stream is the session's and went on to this link when it became the
-            // writer - its unanswered parts sent again among the frames replayed, its unfinished writes
-            // and snapshots continued from where they stood, the frames and answers waiting behind them
-            // still in their turn. Only a hand-over that found its session gone leaves a debt the repeat
-            // takes ({@see self::noteRtHandOverOwed()}).
-            $this->interestRepeatsDue[$remote->nodeId] = true;
+            // announcement: the replacement lost nothing the node was to read. The RT stream is the
+            // session's and went on to this link when it became the writer - its unanswered parts sent
+            // again among the frames replayed, its unfinished writes and snapshots continued from where
+            // they stood, the frames and answers waiting behind them still in their turn.
             $link->sendFrame(new PeerSourceInterestDTO(
                 $this->localIdentity->nodeId,
                 $this->announcedRtInterest,
                 $this->announcedDbInterest,
                 $this->announcedInterestNumber,
             ));
-            // A new transport refreshes claims still queued against its donor.
+            // A new transport refreshes claims still queued against the link it replaced.
             if (Hilos::$cluster?->rtClaimSink() !== null) {
                 $link->sendFrame(new PeerRtClaimsQueryDTO());
             }
@@ -2012,7 +2012,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param PeerLink $link Candidate awaiting the ready decision
+     * @param PeerLink $link Candidate awaiting the decision on the hello
      * @param string $nodeId Certified peer on the candidate
      * @return bool Whether the plan still names a live session and a possible receive position
      */
@@ -2134,7 +2134,7 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Takes the waits for the answers of an ending session's RT stream out of the session and hands them to the
      * master's cleanup pass. A session ends on many stacks, and most of them are not its own: a send that
-     * overflowed the resend buffer, a sender, a fan-out or a candidate's ready decision that found the disconnect
+     * overflowed the resend buffer, a sender, a fan-out or a candidate's decision on the hello that found the disconnect
      * window run out, the window's timer, the read that retires the previous session of a restarted node, the
      * close of a silent link. The facts behind the waits are a placement's: one of them told there would run in
      * the middle of that send, fan-out or read, and its failure would leave through a call that neither declares
@@ -2846,7 +2846,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Candidate and draining streams cannot contribute diagnostics or membership.
+     * Candidate and replaced links cannot contribute diagnostics or membership.
      * Publication follows the link/consensus pass, so it uses that pass's recognized leader.
      *
      * @param PeerLink $link Authenticated sender link
@@ -3238,7 +3238,7 @@ final class PeerServer extends AbstractTlsServer implements
     public function activeReHydrateLink(PeerNodeSession $peer): ?PeerLink
     {
         $link = $this->activeLinkToNode($peer->nodeId);
-        return $link !== null && $peer->link() === $link && !$link->isDraining() ? $link : null;
+        return $link !== null && $peer->link() === $link ? $link : null;
     }
 
     /** @return list<string> Working authenticated slaves only */
@@ -3645,7 +3645,7 @@ final class PeerServer extends AbstractTlsServer implements
      * of its rows and the quorum stay as they were meanwhile, and only the end of the session departs the node
      * ({@see self::onSessionEnded()}). A node that announced its own leave is not waited for: the close of its writer ends
      * its session at once ({@see PeerSessionEndReason::Left}). A master preparing to stop waits for no session: it arms no
-     * deadline, and its own closes end none. Candidate and draining-link closes leave the session as it is.
+     * deadline, and its own closes end none. Candidate and replaced-link closes leave the session as it is.
      *
      * @param PeerLink $link Link that closed
      * @throws RandomException When the end of a leaving node's session meets an entropy refusal in a departure observer
@@ -3657,7 +3657,9 @@ final class PeerServer extends AbstractTlsServer implements
         try {
             $dial = $this->dialForLink($link);
             $dial?->ready?->markReady();
-            $nodeId = $link->remoteIdentity()?->nodeId ?? $dial?->remoteNodeId;
+            // A seed's link knows its peer by the certificate before the welcome names it: the node's other dial
+            // waits for this link while it awaits the welcome ({@see hasDialInProgressTo()}).
+            $nodeId = $link->remoteIdentity()?->nodeId ?? ($link->isDialer() ? $this->dialedNodeId($link) : null);
             if ($nodeId !== null) {
                 $this->wakeNodeDials($nodeId);
             }
@@ -3680,7 +3682,6 @@ final class PeerServer extends AbstractTlsServer implements
         foreach ($this->candidateLinks as $nodeId => $candidate) {
             if ($candidate === $link) {
                 unset($this->candidateLinks[$nodeId]);
-                $this->activeLinkToNode($nodeId)?->cancelPeerDrain();
             }
         }
 
@@ -3853,7 +3854,6 @@ final class PeerServer extends AbstractTlsServer implements
         // A departure withdraws collection interest even when the session can still resume.
         // The peer announces what it reads again on its next handshake.
         $this->nodeReaderMap->release($identity->nodeId);
-        unset($this->rtHandOversOwed[$identity->nodeId], $this->interestRepeatsDue[$identity->nodeId]);
 
         Hilos::$cluster?->notifyNodeLeft(ClusterNode::fromIdentity($identity, false, $now));
     }
@@ -3993,13 +3993,11 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param string $nodeId Receiver identity captured by ordered acquisition
-     * @return ?PeerLink Current real incarnation, or null while unlinked/draining
+     * @return ?PeerLink Current real incarnation, or null while unlinked
      */
     public function uploadLinkToNode(string $nodeId): ?PeerLink
     {
-        $link = $this->activeLinkToNode($nodeId);
-
-        return $link !== null && !$link->isDraining() ? $link : null;
+        return $this->activeLinkToNode($nodeId);
     }
 
     /**
@@ -4140,7 +4138,7 @@ final class PeerServer extends AbstractTlsServer implements
         string $nodeId, PeerDTO $frame, ?string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
     ): bool {
         $link = $this->activeLinkToNode($nodeId);
-        if ($link === null || $link->isDraining()) {
+        if ($link === null) {
             $held = $this->sessions[$nodeId] ?? null;
             if ($this->peerOwnersRetired || $held === null || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)
                 || !$frame->frameDelivery()->isNumbered()) {
@@ -4499,22 +4497,6 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Notes that this node owes a linked node a hand-over of everything it reads: a hand-over to it found
-     * the session it was asked in gone ({@see DaemonManager::sendRtSnapshotsToNode()}). The node's repeat
-     * of its announcement on the new link takes the debt ({@see self::answeredCollections()}). A
-     * replacement of the link owes nothing by itself: the RT stream is the session's and loses nothing on
-     * it. A node with no working link is owed nothing: its next link hands everything over on its handshake.
-     *
-     * @param string $nodeId Node owed the hand-over
-     */
-    public function noteRtHandOverOwed(string $nodeId): void
-    {
-        if ($this->hasActiveLinkToNode($nodeId)) {
-            $this->rtHandOversOwed[$nodeId] = true;
-        }
-    }
-
-    /**
      * Asks a node for one more snapshot of an RT collection through its live session, whichever link
      * writes for it now ({@see PeerNodeSession::requestRtSnapshotAgain()}).
      *
@@ -4526,31 +4508,6 @@ final class PeerServer extends AbstractTlsServer implements
     public function requestRtSnapshotAgain(string $nodeId, string $collectionKey, bool $byLiveChange): bool
     {
         return ($this->sessions[$nodeId] ?? null)?->requestRtSnapshotAgain($collectionKey, $byLiveChange) ?? false;
-    }
-
-    /**
-     * Names the RT collections whose areas this node hands over before it answers a linked node's
-     * announcement: the ones the announcement added - or, for the first announcement on a link that
-     * replaced another, everything it names when this node owes the node a hand-over
-     * ({@see self::noteRtHandOverOwed()}). That one repeats the node's interest and adds nothing by now;
-     * what the hand-over that lost its session was to carry this node does not know the collections of,
-     * so it hands over all of them, as a handshake does. Owing nothing, the repeat is answered as an
-     * ordinary announcement: the session's RT stream carried on across the replacement, and what the old
-     * link was to bring reaches the node on the new one.
-     *
-     * @param PeerSourceInterestDTO $frame Announcement being answered
-     * @param list<string> $added RT collections it added to what that node reads
-     * @return list<string> RT collections whose areas go ahead of the answer
-     */
-    private function answeredCollections(PeerSourceInterestDTO $frame, array $added): array
-    {
-        if (!isset($this->interestRepeatsDue[$frame->nodeId])) {
-            return $added;
-        }
-        $owed = isset($this->rtHandOversOwed[$frame->nodeId]);
-        unset($this->interestRepeatsDue[$frame->nodeId], $this->rtHandOversOwed[$frame->nodeId]);
-
-        return $owed ? $frame->rtCollections : $added;
     }
 
     /** @param Closure(Closure(SignalDispatch): Generator<int, void>): void $deliver Exact master's existing guarded source FIFO */
@@ -5543,7 +5500,7 @@ final class PeerServer extends AbstractTlsServer implements
     private function advancePageReleases(string $nodeId): void
     {
         $link = $this->activeLinkToNode($nodeId);
-        if ($this->peerOwnersRetired || $link === null || $link->isDraining()) {
+        if ($this->peerOwnersRetired || $link === null) {
             return;
         }
         $deliveryId = isset($this->pageReleases[$nodeId]) ? array_key_first($this->pageReleases[$nodeId]) : null;
@@ -5814,7 +5771,7 @@ final class PeerServer extends AbstractTlsServer implements
             if ($isCurrent() && $owner !== null) {
                 Hilos::$cluster?->rtSyncSink()?->answerSourceInterest(
                     $frame->nodeId,
-                    $owner->answeredCollections($frame, $added[SourceChange::KIND_RT]),
+                    $added[SourceChange::KIND_RT],
                     $frame->announcement,
                     $dispatch,
                 );
@@ -5833,7 +5790,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->nodeReaderMap->note($frame->nodeId, SourceChange::KIND_DB, $frame->dbCollections);
         $added = $this->nodeReaderMap->note($frame->nodeId, SourceChange::KIND_RT, $frame->rtCollections);
-        Hilos::$cluster?->rtSyncSink()?->answerSourceInterest($frame->nodeId, $this->answeredCollections($frame, $added), $frame->announcement);
+        Hilos::$cluster?->rtSyncSink()?->answerSourceInterest($frame->nodeId, $added, $frame->announcement);
     }
 
     /**
@@ -6098,7 +6055,30 @@ final class PeerServer extends AbstractTlsServer implements
         return null;
     }
 
-    /** @param string $nodeId Peer whose link or membership fact changed */
+    /**
+     * A dial is this node's own until it is welcomed: still connecting to a known target, or a dialed link whose
+     * target is known - a dial to a known node, or the name in the peer's certificate on a seed.
+     *
+     * @param string $nodeId Remote node id
+     * @return bool Whether this node is dialing the peer
+     */
+    private function hasDialInProgressTo(string $nodeId): bool
+    {
+        foreach ($this->allDials() as $dial) {
+            if ($dial->connecting && $dial->remoteNodeId === $nodeId) {
+                return true;
+            }
+        }
+        foreach ($this->getClients() as $client) {
+            if ($client instanceof PeerLink && $client->awaitsWelcome() && $this->dialedNodeId($client) === $nodeId) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @param string $nodeId Peer whose link, dial attempt or membership fact changed */
     private function wakeNodeDials(string $nodeId): void
     {
         ($this->peerDials[$nodeId] ?? null)?->ready?->markReady();
@@ -6110,7 +6090,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Returns the sole working link, excluding closing and draining connections.
+     * Returns the sole working link, excluding closing connections and the links it replaced.
      *
      * @param string $nodeId Remote node id
      * @return ?PeerLink Working link or null

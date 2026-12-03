@@ -17,16 +17,14 @@ use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerDrainDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
@@ -1903,8 +1901,8 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * The actual ready/ack switch goes on with a queued or partially emitted write on the new socket, in the
-     * same stream: the part the old socket already carried is written again as it was cut, behind the ready ack,
+     * The actual switch on hello and welcome goes on with a queued or partially emitted write on the new socket, in
+     * the same stream: the part the old socket already carried is written again as it was cut, behind the welcome,
      * and the write continues behind it without beginning again. The receiving master and reading worker apply
      * its original data once, before the next write.
      *
@@ -1928,7 +1926,9 @@ final class RtSyncStreamTransportTest extends TestCase
         if ($partial) {
             $this->assertFalse($oldParts[0]->frame->final);
         }
-        $new = $this->replacementPair($a, $b, true, [...$oldParts, $this->interestAt('node-b', 1)]);
+        $new = $this->replacementPair($a, $b, true, [...$oldParts, $this->interestAt('node-b', 1)], $partial
+            ? [$this->interestAt('node-a', 1), $this->answerOf($stream, 1, 0, RtSyncStreamStatus::Next), new PeerSessionAckDTO(1)]
+            : null);
         $this->assertSame($stream, $new[1][0]->rtSyncStream(), 'The stream is the session\'s: the replacement opened no other');
         $old[1][0]->close();
         $old[0][0]->close();
@@ -1958,9 +1958,8 @@ final class RtSyncStreamTransportTest extends TestCase
     /**
      * A wholly sent old final W0 - still on its socket, or accepted and partway through decode - applies on the
      * master's own FIFO before W1, taken before the replacement, its waiting signal F1 and the new W2, once each.
-     * W0 is not answered yet, so the new link carries it again ahead of the rest; the new link parses nothing
-     * until the old one read the peer's drain marker, as on one connection, and the repeat of what the old link
-     * brought is not applied a second time. The worker sees exactly [W0, W1, F1, W2] when W2 arrives after F1 was
+     * W0 is not answered yet, so the new link carries it again ahead of the rest; the replaced link parses nothing
+     * more, and the repeat of what it brought is not applied a second time. The worker sees exactly [W0, W1, F1, W2] when W2 arrives after F1 was
      * handled; with W2 in the same read, F1 still follows W1.
      *
      * @param bool $accepted Whether the old final is accepted and partway through decode
@@ -1999,19 +1998,12 @@ final class RtSyncStreamTransportTest extends TestCase
             }
             $this->drain($stream);
             $this->assertSame(
-                $late ? [PeerRtSyncStreamDTO::class, PeerSignalDTO::class]
-                    : [PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class],
+                $late ? [PeerSessionAckDTO::class, PeerRtSyncStreamDTO::class, PeerSignalDTO::class]
+                    : [PeerSessionAckDTO::class, PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class],
                 array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($new[1], $new[0])),
-                'W1, F1 and W2 follow the W0 written again behind the ready ack',
+                'W1, F1 and W2 follow the W0 written again behind the welcome',
             );
             $this->dispatchToReader(3);
-            $this->assertNotContains(DaemonAgentMessageDTO::class, $this->reader->received,
-                'Before the old link read the peer\'s drain marker, the worker got no F1');
-            $this->assertSame($accepted ? [0] : [], $this->deliveredValues(), 'and no W1 either');
-
-            $this->relayReplacement($old[1], $old[0]);
-            $new[0][0]->read();
-            $this->dispatchToReader($late ? 2 : 3);
             if ($late) {
                 $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, DaemonAgentMessageDTO::class],
                     $this->reader->received, 'F1 was parsed and handled after W1');
@@ -2031,8 +2023,7 @@ final class RtSyncStreamTransportTest extends TestCase
                     DaemonAgentMessageDTO::class, WorkerRtSyncStreamDTO::class,
                 ], $this->reader->received, 'The worker gets W0, W1, F1, W2, as on one connection');
             }
-            $this->relayReplacement($old[0], $old[1]);
-            $new[1][0]->read();
+            $this->dispatchToReader(4);
             $this->relayReplacement($new[0], $new[1]);
             $this->assertTrue($stream->isIdle(), 'Every write is answered on the new link, W0 for both of its copies');
         } finally {
@@ -2109,182 +2100,9 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * A third link activated while the second still waits behind the first parses nothing until the second read
-     * the peer's drain marker, and the second reads it only once the first read its own: row-1 applies as 0, 1, 2
-     * once each, and F1, which waited behind W1, reaches the worker after it. Each new link is handed what is not
-     * answered yet again, in the order the links before it carried it: W0 on the second, W0 and W1 on the third.
-     */
-    public function testAReplacementOfAHeldReplacementWaitsForTheWholeChain(): void
-    {
-        $loop = new EventLoop();
-        try {
-            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
-            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
-            [$a, $b, $old] = $this->replacementServers();
-            $this->reader->received = [];
-            $a->setRtSyncStreamWake($this->master->wakeRtSyncStream(...));
-            $b->setRtSyncStreamWake(static function (): void {
-            });
-            $stream = $old[1][0]->rtSyncStream();
-            $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['value' => 0]), 'node-b');
-            $first = $this->wholeFinal($old[1]);
-            $this->assertSame(strlen(self::wire($first)), socket_write($old[0][1], self::wire($first)));
-            $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 1], previous: ['value' => 0]), 'node-b');
-            $old[1][0]->sendFrame($this->signalToReader());
-            $middle = $this->replacementPair($a, $b, true, [$first, $this->interestAt('node-b', 1)]);
-            $this->drain($stream);
-            $carried = $this->relayReplacement($middle[1], $middle[0]);
-            $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $carried));
-            $latest = $this->replacementPair($a, $b, true, [
-                $first,
-                $this->interestAt('node-b', 1),
-                $carried[0],
-                PeerSessionEnvelope::numbered(2, 0, $this->signalToReader()->toJson()),
-                $this->interestAt('node-b', 3),
-            ], [$this->interestAt('node-a', 1), $this->interestAt('node-a', 2)]);
-            $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 2], previous: ['value' => 1]), 'node-b');
-            $this->drain($stream);
-            $this->assertSame([PeerRtSyncStreamDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($latest[1], $latest[0])));
-            $this->dispatchToReader(4);
-            $this->assertSame([], $this->reader->received, 'Neither replacement parses before the first link read the marker');
-
-            $this->assertSame([PeerDrainDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($middle[1], $middle[0])));
-            $latest[0][0]->read();
-            $this->dispatchToReader(4);
-            $this->assertSame([], $this->reader->received, 'The second link holds its own marker while it waits for the first');
-
-            $this->relayReplacement($old[1], $old[0]);
-            $middle[0][0]->read();
-            $latest[0][0]->read();
-            $this->dispatchToReader(4);
-            $this->assertSame([0, 1, 2], $this->deliveredValues(), 'W0, W1 and W2 apply in the order sent, once each');
-            $this->assertCount(4, $this->reader->received, 'Nothing reaches the worker twice: no copy of W0 or W1 is applied again');
-            $this->assertGreaterThanOrEqual(2, array_search(DaemonAgentMessageDTO::class, $this->reader->received, true),
-                'F1 never reaches the worker before W1');
-        } finally {
-            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
-            $loop->close();
-        }
-    }
-
-    /**
-     * The middle link closes with the first one still open: the newest link parses nothing until the first read
-     * the peer's drain marker, so W1 is applied behind the old final W0. W0 is written again on every link that
-     * takes the session over, and its copy read once W0 applied is answered and not applied.
-     *
-     * @param bool $redial Whether the writer closes before the third link resumes the session
-     */
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testClosingTheMiddleLinkKeepsTheNewestReaderBehindTheOldFinal(bool $redial): void
-    {
-        [$a, $b, $old] = $this->replacementServers();
-        $a->setRtSyncStreamWake(static function (): void {
-        });
-        $b->setRtSyncStreamWake(static function (): void {
-        });
-        $stream = $old[1][0]->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['value' => 0]), 'node-b');
-        $final = $this->wholeFinal($old[1]);
-        $this->assertSame(strlen(self::wire($final)), socket_write($old[0][1], self::wire($final)));
-        $middle = $this->replacementPair($a, $b, true, [$final, $this->interestAt('node-b', 1)]);
-        $this->relayReplacement($old[0], $old[1], [new PeerDrainDTO()]);
-        $middle[1][0]->read();
-        if ($redial) {
-            $a->dropClient($middle[0][0]);
-            $b->dropClient($middle[1][0]);
-            $this->assertSame([], $a->activeLinkSnapshot());
-            $latest = $this->replacementPair($a, $b, false, [], [$final, $this->interestAt('node-b', 1, 1)]);
-        } else {
-            $latest = $this->replacementPair($a, $b, true,
-                [$final, $this->interestAt('node-b', 1, 1), $this->interestAt('node-b', 2, 1)], [$this->interestAt('node-a', 2)]);
-        }
-        $this->assertSame($old[0][0]->sessionPlan()->id, $latest[0][0]->sessionPlan()->id);
-        $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 1], previous: ['value' => 0]), 'node-b');
-        $this->drain($stream);
-        $this->relayReplacement($latest[1], $latest[0]);
-        if (!$redial) {
-            $a->dropClient($middle[0][0]);
-            $b->dropClient($middle[1][0]);
-        }
-        $donor = WeakReference::create($middle[0][0]);
-        unset($middle);
-        gc_collect_cycles();
-        $this->assertNull($donor->get());
-        $latest[0][0]->read();
-        $this->assertFalse($latest[0][0]->rtSyncStream()->isReading(), 'W1 waits unparsed while W0 can still arrive on the first socket');
-
-        $this->relayReplacement($old[1], $old[0], [new PeerDrainDTO()]);
-        $this->drain($old[0][0]->rtSyncStream());
-        $this->master->drain();
-        $this->deliverToReader();
-        $this->assertSame([0], $this->deliveredValues());
-        $latest[0][0]->read();
-        $this->drain($latest[0][0]->rtSyncStream());
-        $this->master->drain();
-        $this->deliverToReader();
-        $this->assertSame([0, 1], $this->deliveredValues(), 'The copy of W0 the newest link brought is not applied again');
-        $a->dropClient($old[0][0]);
-        $this->assertSame(['node-b' => $latest[0][0]], $a->activeLinkSnapshot());
-        $latest[1][0]->read();
-        $this->relayReplacement($latest[0], $latest[1]);
-        $this->assertTrue($stream->isIdle(), 'Both writes are answered on the newest link');
-    }
-
-    /**
-     * The old link breaks without the peer's drain marker - a reset, a timeout: its close lifts the hold, so what
-     * the new link carries reaches the worker and is answered. W0, lost on the broken socket, is not lost with it:
-     * not answered, it is written again on the new link, ahead of W1, F1 and the new W2, and applied first.
-     */
-    public function testAnOldLinkBrokenWithoutItsMarkerReleasesTheReplacementOnClose(): void
-    {
-        $loop = new EventLoop();
-        try {
-            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
-            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
-            [$a, $b, $old] = $this->replacementServers();
-            $this->reader->received = [];
-            $a->setRtSyncStreamWake($this->master->wakeRtSyncStream(...));
-            $b->setRtSyncStreamWake(static function (): void {
-            });
-            $stream = $old[1][0]->rtSyncStream();
-            $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['value' => 0]), 'node-b');
-            $lost = $this->wholeFinal($old[1]);
-            $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 1], previous: ['value' => 0]), 'node-b');
-            $old[1][0]->sendFrame($this->signalToReader());
-            $new = $this->replacementPair($a, $b, true, [$lost, $this->interestAt('node-b', 1)]);
-            $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 2], previous: ['value' => 1]), 'node-b');
-            $this->drain($stream);
-            $sent = $this->relayReplacement($new[1], $new[0]);
-            $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $sent), 'W1, F1 and W2 follow the W0 written again');
-            $this->dispatchToReader(4);
-            $this->assertSame([], $this->reader->received, 'The new link waits for the old one');
-
-            $a->dropClient($old[0][0]);
-            $b->dropClient($old[1][0]);
-            $new[0][0]->read();
-            $new[1][0]->read();
-            $this->dispatchToReader(4);
-            $this->assertSame([0, 1, 2], $this->deliveredValues(), 'The W0 lost on the old socket arrives on the new one and applies first');
-            $this->assertCount(4, $this->reader->received, 'Nothing reaches the worker twice');
-            $this->assertGreaterThanOrEqual(2, array_search(DaemonAgentMessageDTO::class, $this->reader->received, true),
-                'F1 never reaches the worker before W1');
-            $this->relayReplacement($new[0], $new[1]);
-            $this->assertTrue($stream->isIdle(), 'Nothing hangs: the new link answered every write');
-        } finally {
-            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
-            $loop->close();
-        }
-    }
-
-    /**
      * A replacement ends no wait for answers. A write sent whole whose answer was lost with the old link is
-     * written again on the new one; the receiver, which applied it, gives the same closing answer again, and that
-     * ends its wait. A wait that also covers a write cut on the old link holds until that write is answered on the
+     * written again on the new one; the receiver, which applied it, gives the same closing answer again as soon as
+     * the new link reads it, and that ends its wait. A wait that also covers a write cut on the old link holds until that write is answered on the
      * new one, and a write taken later extends neither.
      */
     public function testReplacementEndsNoWaitAndTheAnswerGivenAgainEndsTheWaitOfAWriteSentWhole(): void
@@ -2312,24 +2130,19 @@ final class RtSyncStreamTransportTest extends TestCase
         $session->afterRtWritesAnswered(static function () use (&$told): void {
             $told[] = 'mixed';
         });
-        $new = $this->replacementPair($a, $b, true, [$sent, $oldParts[0], $this->interestAt('node-b', 1)]);
+        // Each frame written again is answered again, the write applied before the replacement with the same closing answer.
+        $new = $this->replacementPair($a, $b, true, [$sent, $oldParts[0], $this->interestAt('node-b', 1)], [
+            $this->interestAt('node-a', 1),
+            $oldAnswers[0],
+            $this->answerOf($stream, 2, 0, RtSyncStreamStatus::Next),
+            new PeerSessionAckDTO(1),
+        ]);
+        $this->assertSame(['sent only'], $told, 'The answer given again ends the wait of the write sent whole, and no other');
         $old[1][0]->close();
         $old[0][0]->close();
         $new[0][0]->read();
         $new[1][0]->read();
-        $this->assertSame([], $told, 'Neither the replacement nor the close of the old link ends a wait');
-
-        $new[0][0]->write();
-        $again = array_values(array_filter($this->wireDtos($new[0][1]),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO));
-        $this->assertCount(2, $again, 'Each frame written again is answered again');
-        $this->assertEquals($oldAnswers[0], $again[0], 'The write applied before the replacement gets the same closing answer');
-        $this->assertSame([2, 0, RtSyncStreamStatus::Next], [$again[1]->frame->sequence, $again[1]->frame->part, $again[1]->frame->status]);
-        $this->assertSame(strlen(self::wire($again[0])), socket_write($new[1][1], self::wire($again[0])));
-        $new[1][0]->read();
-        $this->assertSame(['sent only'], $told, 'The answer given again ends the wait of the write sent whole');
-        $this->assertSame(strlen(self::wire($again[1])), socket_write($new[1][1], self::wire($again[1])));
-        $new[1][0]->read();
+        $this->assertSame(['sent only'], $told, 'The close of the old link ends no wait');
 
         $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'later', ['value' => 3]), 'node-b');
         $this->drain($stream);
@@ -2358,86 +2171,11 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * F1 keeps its W1 boundary rather than waiting for W2/W3. The frames waiting behind the writes and the counts
-     * of the agents they name are the session's: they survive the collection of the link they were sent on, and
-     * later stop/restart frames follow the signal on the link that replaced it.
-     *
-     * @param bool $packed Whether fan-out supplies the packed frame
+     * Two replacements on hello and welcome carry a partial write on in one stream: each new link is handed the part not
+     * answered yet again, as it was cut, and the write never begins again. Neither replacement ends its waits: the
+     * answer the third link brings ends them, once, and the replaced links are collected.
      */
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function testReplacementRoutesWaitingFramesAndAgentFifoWithoutRetainingTheDonor(bool $packed): void
-    {
-        [$a, $b, $old] = $this->replacementServers();
-        $b->setRtSyncStreamWake(static function (): void {
-        });
-        $donor = $old[1][0];
-        $stream = $donor->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['owner' => null]), 'node-b');
-        $signal = $this->signalToReader();
-        if ($packed) {
-            $donor->sendPackedFrame($signal, $signal->toJson());
-        } else {
-            $donor->sendFrame($signal);
-        }
-        $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-2',
-            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-        $donor->sendFrame(PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null));
-        $secondSignal = new PeerSignalDTO('node-b', 'node-a', RtSyncStreamTransportTestAgent::AGENT_TYPE, 'other', $signal->signal);
-        $donor->sendFrame($secondSignal);
-        $new = $this->replacementPair($a, $b, true);
-        $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-3', ['owner' => null]), 'node-b');
-        $stop = new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-4');
-        $restart = new PeerAgentRestartDTO('cid-1', 'node-b', RtSyncStreamTransportTestAgent::AGENT_TYPE, null, null, false);
-        $secondStop = new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, 'other', 0, 'stop-5');
-        $donor->sendPackedFrame($stop, $stop->toJson());
-        $donor->sendFrame($restart);
-        $donor->sendFrame($secondStop);
-        $new[1][0]->sendFrame(new PeerPingDTO());
-        $new[1][0]->sendFrame(new PeerHeartbeatDTO(1, 'node-b', true));
-        $new[1][0]->write();
-        $this->assertSame([PeerPingDTO::class, PeerHeartbeatDTO::class], $this->wireFrames($new[1][1]),
-            'Control frames bypass the writes the session still has to send');
-        $this->assertSame([PeerDrainDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($old[1], $old[0])));
-        $new[0][0]->read();
-        $weak = WeakReference::create($donor);
-        $b->dropClient($donor);
-        unset($donor, $old[1]);
-        gc_collect_cycles();
-        $this->assertNull($weak->get(), 'The frames waiting on the session retain its current writer, never the closed donor');
-        $new[1][0]->read();
-
-        $this->drain($stream);
-        $first = $this->relayReplacement($new[1], $new[0]);
-        $this->assertSame([PeerSessionAckDTO::class, PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $first));
-        $this->assertEquals(new PeerSessionAckDTO(1), $first[0]);
-        $this->assertFalse($first[3]->frame->final, 'F1 is already out while W2 still awaits credit');
-        $this->assertSame($signal->toJson(), $first[2]->toJson());
-        $this->drain($new[0][0]->rtSyncStream());
-        $this->master->drain();
-        $this->deliverToReader();
-        $this->relayReplacement($new[0], $new[1]);
-        $this->drain($stream);
-        $new[1][0]->write();
-        $last = $this->wireDtos($new[1][1]);
-        $this->assertSame(
-            [PeerRtSyncStreamDTO::class, PeerAgentStatusDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class,
-                PeerStopAgentDTO::class, PeerAgentRestartDTO::class, PeerStopAgentDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $last),
-        );
-        $this->assertSame($secondSignal->toJson(), $last[2]->toJson());
-        $this->assertSame($secondStop->toJson(), $last[6]->toJson(), 'Each agent keeps its own waiting count after the switch');
-        $this->assertSame([2, 3], [$last[0]->frame->sequence, $last[3]->frame->sequence]);
-    }
-
-    /**
-     * Two ready/ack replacements carry a partial write on in one stream: each new link is handed the part not
-     * answered yet again, as it was cut, the write never begins again, and its waits and the frame behind it
-     * outlive both collected donors.
-     */
-    public function testRepeatedReplacementCarriesAPartialWriteAndItsWaitsPastCollectedDonors(): void
+    public function testRepeatedReplacementCarriesAPartialWriteAndItsWaitsPastCollectedReplacedLinks(): void
     {
         [$a, $b, $old] = $this->replacementServers();
         $b->setRtSyncStreamWake(static function (): void {
@@ -2455,47 +2193,40 @@ final class RtSyncStreamTransportTest extends TestCase
         $old[1][0]->write();
         [$firstPart] = $this->wireDtos($old[1][1]);
         $this->assertFalse($firstPart->frame->final);
-        $middle = $this->replacementPair($a, $b, true, [$firstPart, $this->interestAt('node-b', 1)]);
+        $middle = $this->replacementPair($a, $b, true, [$firstPart, $this->interestAt('node-b', 1)],
+            [$this->interestAt('node-a', 1), $this->answerOf($stream, 1, 0, RtSyncStreamStatus::Next), new PeerSessionAckDTO(1)]);
         $this->drain($stream);
         $middle[1][0]->write();
-        $this->assertSame([], $this->wireFrames($middle[1][1]), 'Only the part kept went out again: without its credit the write stands');
-        $latest = $this->replacementPair($a, $b, true,
-            [$firstPart, $this->interestAt('node-b', 1), $this->interestAt('node-b', 2)],
-            [$this->interestAt('node-a', 1), $this->interestAt('node-a', 2)]);
+        $lost = $this->wireDtos($middle[1][1]);
+        $this->assertSame([PeerSessionAckDTO::class, PeerRtSyncStreamDTO::class, PeerSignalDTO::class],
+            array_map(static fn (PeerDTO $frame): string => $frame::class, $lost), 'With its credit the write goes on, lost on its way');
+        $this->assertSame([$firstPart->frame->streamId, 1, 1, true],
+            [$lost[1]->frame->streamId, $lost[1]->frame->sequence, $lost[1]->frame->part, $lost[1]->frame->final]);
         $late = 0;
         $session->afterRtWritesAnswered(static function () use (&$late): void {
             ++$late;
         });
-        $this->assertSame([0, 0], [$told, $late]);
-        $this->relayReplacement($old[1], $old[0]);
-        $middle[0][0]->read();
-        $this->relayReplacement($middle[1], $middle[0]);
-        $latest[0][0]->read();
+        $this->assertSame([0, 0], [$told, $late], 'The replacement ends no wait');
+        // The third link carries the write on from its second part, in the stream the first one opened, and the
+        // frame behind it; the peer answers the write as soon as it reads that part.
+        $latest = $this->replacementPair($a, $b, true,
+            [$lost[1], PeerSessionEnvelope::numbered(2, 1, $lost[2]->toJson()), $this->interestAt('node-b', 3, 1)],
+            [$this->interestAt('node-a', 2, 1), $this->answerOf($stream, 1, 1, RtSyncStreamStatus::Applied), new PeerSessionAckDTO(3)]);
+        $this->assertSame([1, 1], [$told, $late], 'The answer ends both waits, once');
         $firstWeak = WeakReference::create($old[1][0]);
         $secondWeak = WeakReference::create($middle[1][0]);
         $b->dropClient($old[1][0]);
         $b->dropClient($middle[1][0]);
         $this->assertNotContains($old[1][0], $b->getClients());
         $this->assertNotContains($middle[1][0], $b->getClients());
-        $this->assertSame([0, 0], [$told, $late], 'Closing both donors ends no wait');
+        $this->assertSame([1, 1], [$told, $late], 'Closing both replaced links tells no wait again');
         unset($old[1], $middle[1]);
         gc_collect_cycles();
         $this->assertNull($firstWeak->get());
         $this->assertNull($secondWeak->get());
-        $latest[1][0]->read();
-        $this->relayReplacement($latest[0], $latest[1]);
-        $this->drain($stream);
-        $sent = array_values(array_filter($this->relayReplacement($latest[1], $latest[0]),
-            static fn (PeerDTO $frame): bool => !$frame instanceof PeerSessionAckDTO));
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $sent));
-        $this->assertSame([$firstPart->frame->streamId, 1, 1, true],
-            [$sent[0]->frame->streamId, $sent[0]->frame->sequence, $sent[0]->frame->part, $sent[0]->frame->final],
-            'The third link carries the write on from its second part, in the stream the first one opened');
         $this->drain($latest[0][0]->rtSyncStream());
         $this->master->drain();
         $this->deliverToReader();
-        $this->relayReplacement($latest[0], $latest[1]);
         $this->assertSame(['write row-1'], $this->reader->applied);
         $this->assertSame($row, RtRowValues::nativeMap($this->reader->delivered[0]->row));
         $this->assertSame([1, 1], [$told, $late]);
@@ -2539,8 +2270,9 @@ final class RtSyncStreamTransportTest extends TestCase
         });
         unset($obligation);
         $middle = $this->replacementPair($a, $b, true);
-        $latest = $this->replacementPair($a, $b, true,
-            [$this->interestAt('node-b', 1), $this->interestAt('node-b', 2)], [$this->interestAt('node-a', 1), $this->interestAt('node-a', 2)]);
+        // Each node read the other's first announcement on the middle link: the latest carries the second ones alone.
+        $latest = $this->replacementPair($a, $b, true, [$this->interestAt('node-b', 2, 1)],
+            [$this->interestAt('node-a', 2, 1), new PeerSessionAckDTO(2)]);
         $session->afterRtWritesAnswered(static function () use (&$told): void {
             $told[] = 'late';
         });
@@ -2582,51 +2314,6 @@ final class RtSyncStreamTransportTest extends TestCase
         gc_collect_cycles();
         $this->assertNull($currentWeak->get(), 'Neither the ended session nor a frame that waited in it retains the closed socket');
         $this->assertSame([], $this->reader->applied, 'The end of a session cannot turn an unfinished write into delivery');
-    }
-
-    /**
-     * Replacing an idle link holds no wait, and the link that replaced it carries the session's one stream: a
-     * write taken through the old link's handle goes out on the new link alone.
-     */
-    public function testAnEmptyReplacementHoldsNoWaitAndKeepsTheSessionsStream(): void
-    {
-        [$a, $b, $old] = $this->replacementServers();
-        $new = $this->replacementPair($a, $b, true);
-        $told = 0;
-        $b->afterRtWritesAnswered(static function () use (&$told): void {
-            ++$told;
-        });
-        $this->assertSame(1, $told, 'Nothing was taken, so nothing is waited for');
-        $this->assertSame($old[1][0]->nodeSession(), $new[1][0]->nodeSession());
-        $this->assertSame($old[1][0]->rtSyncStream(), $new[1][0]->rtSyncStream(), 'Every link of the session carries its one stream');
-        $old[1][0]->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['owner' => null]), 'node-b');
-        $b->afterRtWritesAnswered(static function () use (&$told): void {
-            ++$told;
-        });
-        $this->assertSame(1, $told, 'The write is taken, and not answered');
-        $old[1][0]->write();
-        $this->assertSame([PeerDrainDTO::class], $this->wireFrames($old[1][1]), 'The replaced link carries its drain marker and no part');
-        $new[1][0]->write();
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($new[1][1]), 'The write goes out on the session\'s writer');
-    }
-
-    /** A final drain without a successor still releases waiting frames before its marker and ends answer waits. */
-    public function testAFinalDrainReleasesWaitingFramesAndEndsItsAnswers(): void
-    {
-        [, $there, $socket] = $this->peerLinks();
-        $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
-            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-        $there->sendFrame($this->signalToReader());
-        $there->sendFrame(PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null));
-        $told = 0;
-        $there->nodeSession()->afterRtWritesAnswered(static function () use (&$told): void {
-            ++$told;
-        });
-        $there->beginDrain();
-        $there->write();
-        $this->assertSame(1, $told);
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerAgentStatusDTO::class, PeerDrainDTO::class],
-            $this->wireFrames($socket));
     }
 
     /**
@@ -2745,7 +2432,7 @@ final class RtSyncStreamTransportTest extends TestCase
         $placement->noteAgentStopped($agentType, null);
         $this->answerRtWrite($links['node-c']);
         $this->answerRtWrite($links['node-d']);
-        $new = $this->replacementPair($a, $b, true, [$this->interestAt('node-b', 2)], [$this->interestAt('node-a', 1, 1)]);
+        $new = $this->replacementPair($a, $b, true, [$this->interestAt('node-b', 2)], [$this->interestAt('node-a', 1, 1), new PeerSessionAckDTO(2)]);
         $late = 0;
         $session->afterRtWritesAnswered(static function () use (&$late): void {
             ++$late;
@@ -2766,11 +2453,9 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->master->drain();
         $new[0][0]->write();
         $answers = $this->wireDtos($new[0][1]);
-        $this->assertCount(3, $answers);
-        $this->assertEquals(new PeerSessionAckDTO(2), $answers[0]);
-        $this->assertSame([1, 2], [$answers[1]->frame->sequence, $answers[2]->frame->sequence]);
-        $bytes = self::wire($answers[0]) . self::wire($answers[1]);
-        $this->assertSame(strlen($bytes), socket_write($new[1][1], $bytes));
+        $this->assertCount(2, $answers);
+        $this->assertSame([1, 2], [$answers[0]->frame->sequence, $answers[1]->frame->sequence]);
+        $this->assertSame(strlen(self::wire($answers[0])), socket_write($new[1][1], self::wire($answers[0])));
         $new[1][0]->read();
         $this->assertSame([1, 1], [$answered, $late], 'The later unacknowledged write does not extend the earlier waits');
         $stopped = PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null);
@@ -2778,44 +2463,12 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * A wait on a link beginning its final drain raises - the fact behind it failed: the drain still goes on, so
-     * the linked node is told the route ends, the session's other waits are told all the same, and the failure
-     * reaches the one who began the drain.
-     */
-    public function testAWaitThatRaisesAsItsLinkBeginsToDrainStillTellsTheLinkedNode(): void
-    {
-        [$remote, $links, $farEnds] = $this->threePeerLinks();
-        $failure = new EventLoopException('The fact behind the wait failed');
-        $told = [];
-        $links['node-d']->nodeSession()->afterRtWritesAnswered(static function () use ($failure, &$told): void {
-            $told[] = 'raises';
-            throw $failure;
-        });
-        $remote->afterRtWritesAnswered(static function () use (&$told): void {
-            $told[] = 'every session';
-        });
-        $this->answerRtWrite($links['node-a']);
-        $this->answerRtWrite($links['node-c']);
-
-        try {
-            $links['node-d']->beginDrain();
-            $this->fail('The failure of the wait is not silenced');
-        } catch (EventLoopException $raised) {
-            $this->assertSame($failure, $raised, 'The failure reaches the one who began the drain');
-        }
-        $this->assertSame(['raises', 'every session'], $told, 'The draining link\'s other wait is told all the same');
-
-        $links['node-d']->write();
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerDrainDTO::class], $this->wireFrames($farEnds['node-d']),
-            'The linked node is told the route ends all the same, behind the write already out');
-    }
-
-    /**
      * A managed stop tells the leader that the instance is gone only once the peer applied the instance's last
      * write - also when the link to that peer is replaced right behind the write. The report waits on the session
      * with the peer, and neither the replacement nor the close of the replaced link ends that wait. The write, not
      * answered, is written again on the new link, and the report follows its answer whatever became of the first
-     * copy: the peer applied it and the answer was lost with the old link, so the copy is answered again; the peer
+     * copy: the peer applied it and the answer was lost with the old link, so the copy is answered again as soon as
+     * the new link reads it; the peer
      * accepted it and had not applied it, so the copy brings nothing and the one answer comes once the write
      * applied; the peer never read it, so the copy on the new link is the first it reads.
      *
@@ -2886,31 +2539,103 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertSame([], $this->writtenBy($links['node-c'], $farEnds['node-c']),
                 'The last write of the instance is not answered: the leader hears nothing');
 
-            $new = $this->replacementPair($a, $b, true, [$write, $this->interestAt('node-b', 1)]);
-            $this->assertSame([], $this->writtenBy($links['node-c'], $farEnds['node-c']), 'The replacement of the link ends no wait');
+            // Only a write the peer applied is answered when its copy arrives, and as it was answered.
+            $new = $this->replacementPair($a, $b, true, [$write, $this->interestAt('node-b', 1)],
+                [$this->interestAt('node-a', 1), ...$lost, new PeerSessionAckDTO(1)]);
+            $heard = $this->writtenBy($links['node-c'], $farEnds['node-c']);
             $old[1][0]->close();
             $old[0][0]->close();
             $new[0][0]->read();
             $new[1][0]->read();
-            $this->assertSame([], $this->writtenBy($links['node-c'], $farEnds['node-c']), 'nor does the close of the replaced link');
-
-            $this->drain($new[0][0]->rtSyncStream());
-            $answers = array_values(array_filter($this->relayReplacement($new[0], $new[1]),
-                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO));
-            $this->assertEquals($lost, $answers, 'Only a write the peer applied is answered when its copy arrives, and as it was answered');
+            $this->assertSame([], $this->writtenBy($links['node-c'], $farEnds['node-c']), 'The close of the replaced link ends no wait');
             if ($fate !== 'applied') {
+                $this->assertSame([], $heard, 'nor does the replacement');
+                $this->drain($new[0][0]->rtSyncStream());
+                $this->assertSame([], array_values(array_filter($this->relayReplacement($new[0], $new[1]),
+                    static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO)));
                 $this->assertSame([], $this->reader->applied);
                 $this->assertSame([], $this->writtenBy($links['node-c'], $farEnds['node-c']),
                     'The peer has not applied the write: the leader hears nothing');
                 $this->dispatchToReader(1);
                 $this->relayReplacement($new[0], $new[1]);
+                $heard = $this->writtenBy($links['node-c'], $farEnds['node-c']);
             }
             $this->assertSame(['write last'], $this->reader->applied, 'The peer applied the write once, whichever link brought it');
             $this->assertCount(1, $this->reader->received, 'and its copy did not reach the worker');
-            $heard = $this->writtenBy($links['node-c'], $farEnds['node-c']);
             $this->assertCount(1, $heard, 'The leader hears of the stop once, behind the answer to the write');
             $this->assertSame($stop->stoppedStatus()->toJson(), $heard[0]->toJson());
             $this->assertTrue($stream->isIdle());
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    /**
+     * A follower that answers to the old term and has no consensus of its own learns the new term only from its
+     * leader's placement query. The leader packs that query into the working link, and the link is replaced and
+     * closed before the query leaves it; the replacing link lives on. The node session sends the query again on
+     * the new link, so the follower answers it there, takes the leader's refusal of its claim in the new term and
+     * lets the leader's stop take the conflicting instance down - while a late refusal of the old term is still
+     * turned away.
+     */
+    public function testAQueryOfANewTermLostWithAReplacedLinkIsSentAgainSoTheFollowerTakesTheLeadersRefusal(): void
+    {
+        $loop = new EventLoop();
+        try {
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerRtSyncSink($this->master);
+            $leader = $this->replacementServer('node-a');
+            $follower = $this->replacementServer('node-b');
+            $old = $this->replacementPair($leader, $follower, false);
+            $placement = new ClusterPlacement('node-b', $follower, $this->master->worker);
+            new ReflectionProperty(PeerServer::class, 'placement')->setValue($follower, $placement);
+            $this->assertTrue($leader->sendToNode('node-b', new PeerPlacementQueryDTO('term-7', 7)));
+            $this->relayReplacement($old[0], $old[1]);
+            $this->relayReplacement($old[1], $old[0]);
+            $this->assertTrue($placement->acceptsLeaderCommand('node-a', 7), 'The follower answers to the old term');
+
+            $agentType = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+            $order = new PlacementId('node-a', 7, 1);
+            [, $sourceLink] = $this->link(1);
+            $agent = new RtSyncStreamTransportTestAgent();
+            $agent->setWorkerClient($sourceLink);
+            $this->master->getAgentManagerDaemon()->addAgent($agentType, $agent, 1, false);
+            new ReflectionProperty(ClusterPlacement::class, 'hosted')->setValue($placement, [
+                $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $order),
+            ]);
+
+            $query = new PeerPlacementQueryDTO('term-8', 8);
+            $this->assertTrue($leader->sendToNode('node-b', $query), 'The query is packed into the working link');
+            $this->assertFalse($placement->acceptsLeaderCommand('node-a', 8), 'The follower does not know the new term yet');
+            $new =$this->replacementPair($leader, $follower, true, [$this->interestAt('node-b', 2, 1)],
+                [PeerSessionEnvelope::numbered(2, 1, $query->toJson()), $this->interestAt('node-a', 3, 1), new PeerSessionAckDTO(2)]);
+            $this->assertTrue($old[0][0]->isReplaced());
+            $this->assertSame([], $this->writtenBy($old[0][0], $old[0][1]), 'The replaced link closes with the query unsent');
+            $old[0][0]->close();
+            $old[1][0]->close();
+            $reports = array_values(array_filter($this->relayReplacement($new[1], $new[0]),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementReportDTO));
+            $this->assertCount(1, $reports, 'The follower answers the query the session sent again');
+            $this->assertSame('term-8', $reports[0]->queryId);
+
+            Hilos::$cluster->registerRtClaimSink($this->master);
+            $refusal = static fn (int $term): PeerRtClaimRefusedDTO => new PeerRtClaimRefusedDTO(
+                self::COLLECTION, [], $agentType, null, $agentType, 'node-a', self::WRITER, $term);
+            $this->assertTrue($leader->sendToNode('node-b', $refusal(7)));
+            $this->relayReplacement($new[0], $new[1]);
+            $this->assertTrue($this->master->worker->allowsPlacementRecovery($agentType, null),
+                'A late refusal of the old term is still turned away');
+            $this->assertFalse($sourceLink->awaitsStopReport($agentType));
+
+            $this->assertTrue($leader->sendToNode('node-b', $refusal(8)));
+            $this->assertTrue($leader->sendToNode('node-b', new PeerStopAgentDTO($agentType, null, 8, 'stop-8', $order)));
+            $this->relayReplacement($new[0], $new[1]);
+            $this->assertFalse($this->master->worker->allowsPlacementRecovery($agentType, null),
+                'The follower takes the refusal of the new term');
+            $this->assertTrue($sourceLink->awaitsStopReport($agentType), 'and the stop of the new term takes the conflicting instance down');
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
             $loop->close();
@@ -2957,9 +2682,10 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param PeerServer $a First owner
      * @param PeerServer $b Second owner
      * @param bool $replacement Whether A dials the preferred replacement
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $acceptorFrames Exactly what follows the ready ack: the session's frames
+     * @param ?list<PeerDTO|PeerSessionEnvelope> $acceptorFrames Exactly what follows the welcome: the session's frames
      *        sent again, the RT parts not answered yet among them, and the bootstrap
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $dialerFrames The same of the dialer, once it read the ready ack
+     * @param ?list<PeerDTO|PeerSessionEnvelope> $dialerFrames The same of the dialer, once it read the welcome: its
+     *        bootstrap, then its answers to what it read behind the welcome, which the new link parses at once
      * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Endpoints with relay sockets
      */
     private function replacementPair(
@@ -2974,14 +2700,26 @@ final class RtSyncStreamTransportTest extends TestCase
         [$dialer, $acceptor] = $replacement ? [$first, $second] : [$second, $first];
         $dialer[0]->startHandshake();
         $this->assertInstanceOf(PeerHelloDTO::class, $this->relayReplacement($dialer, $acceptor)[0]);
-        $this->assertInstanceOf(PeerWelcomeDTO::class, $this->relayReplacement($acceptor, $dialer)[0]);
-        $this->assertEquals([new PeerReadyDTO($replacement)], $this->relayReplacement($dialer, $acceptor));
         $acceptorFrames ??= $replacement ? [$this->interestAt('node-b', 1)] : [];
-        $dialerFrames ??= $replacement ? [$this->interestAt('node-a', 1)] : [];
-        $this->relayReplacement($acceptor, $dialer, [new PeerReadyAckDTO(true), ...$acceptorFrames]);
+        $dialerFrames ??= $replacement ? [$this->interestAt('node-a', 1), new PeerSessionAckDTO(1)] : [];
+        $welcome = $this->relayReplacement($acceptor, $dialer, $acceptorFrames, behindWelcome: true)[0];
+        $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+        $this->assertTrue($welcome->keepNew);
         $this->relayReplacement($dialer, $acceptor, $dialerFrames);
 
         return [$first, $second];
+    }
+
+    /**
+     * @param RtSyncStreamChannel $stream Stream whose write is answered
+     * @param int $sequence Answered write
+     * @param int $part Answered part
+     * @param RtSyncStreamStatus $status Answer
+     * @return PeerRtSyncStreamDTO The answer as the reading node sends it
+     */
+    private function answerOf(RtSyncStreamChannel $stream, int $sequence, int $part, RtSyncStreamStatus $status): PeerRtSyncStreamDTO
+    {
+        return new PeerRtSyncStreamDTO(RtSyncStreamFrame::ack($stream->streamId, $sequence, $part, $status));
     }
 
     /**
@@ -3021,9 +2759,10 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param array{PeerLink, Socket} $from Sending endpoint
      * @param array{PeerLink, Socket} $to Actual receiving parser
      * @param ?list<PeerDTO|PeerSessionEnvelope> $expected Complete expected wire sequence, including session positions
+     * @param bool $behindWelcome Whether the sequence is expected behind a welcome, which the caller checks itself
      * @return list<PeerDTO> Frames delivered byte for byte
      */
-    private function relayReplacement(array $from, array $to, ?array $expected = null): array
+    private function relayReplacement(array $from, array $to, ?array $expected = null, bool $behindWelcome = false): array
     {
         $from[0]->write();
         $bytes = '';
@@ -3038,7 +2777,8 @@ final class RtSyncStreamTransportTest extends TestCase
         $lines = array_values(array_filter(explode("\n", $bytes), static fn (string $line): bool => $line !== ''));
         if ($expected !== null) {
             $this->assertSame(array_map(static fn (PeerDTO|PeerSessionEnvelope $frame): string =>
-                $frame instanceof PeerDTO ? $frame->toJson() : PeerSessionWire::line($frame), $expected), $lines);
+                $frame instanceof PeerDTO ? $frame->toJson() : PeerSessionWire::line($frame), $expected),
+                $behindWelcome ? array_slice($lines, 1) : $lines);
         }
         return array_map(PeerDTO::fromWire(...), $lines);
     }

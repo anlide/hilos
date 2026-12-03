@@ -186,14 +186,14 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['p1 cut', 'p1 a>b peer_ping', 'b closed p1', 'a closed p1'], array_slice($this->network->journal(), $beforeCut));
     }
 
-    /** The withheld welcome neither finishes the handshake nor keeps run spinning. */
+    /** The withheld welcome keeps the dialer out of the link the acceptor took on the hello, and does not keep run spinning. */
     public function testHoldAndReleaseOneDirectionOfTheHandshake(): void
     {
         $pipe = $this->network->link('a', 'b');
         $pipe->hold('b');
         $this->network->run();
         self::assertSame([], $this->neighbors('a'));
-        self::assertSame([], $this->neighbors('b'));
+        self::assertSame(['a'], $this->neighbors('b'));
         self::assertSame(['p1 open a>b', 'p1 a>b peer_hello'], $this->network->journal());
 
         $pipe->release('b');

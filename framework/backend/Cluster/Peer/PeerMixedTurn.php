@@ -31,7 +31,6 @@ final class PeerMixedTurn
     /** @var array<int, array{int, int}> Payload offset and length of individually paced frames */
     private array $oversized = [];
     public private(set) int $ordinaryBytes = 0;
-    public private(set) int $lastRawEnd = 0;
 
     /** @param PeerCleanup $cleanup Master responsible for discarded turns */
     public function __construct(private readonly PeerCleanup $cleanup)
@@ -79,10 +78,7 @@ final class PeerMixedTurn
         $this->ack = $ack;
         $this->numberedCount = $count;
         $this->numberedBytes = $bytes;
-        [$this->lineCount, $before, $payloadBytes, $rawBytes] = $this->lines->boundary($refused);
-        if ($this->lineCount > 0) {
-            $this->lastRawEnd = $position + $rawBytes + $this->wireBytes(0, min($before, $count), min($payloadBytes, $bytes));
-        }
+        [$this->lineCount, $rawBytes] = $this->lines->boundary($refused);
         $size = $rawBytes + $this->wireBytes(0, $count, $bytes);
         $this->ordinaryBytes = $size;
         if ($first === 0) {

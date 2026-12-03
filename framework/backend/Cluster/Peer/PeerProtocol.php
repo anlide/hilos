@@ -50,11 +50,13 @@ namespace Hilos\Cluster\Peer;
  *      session (HIL-2356).
  * 36 — a request carries requestId and deadlineAtMs and is answered once by peer_request_outcome;
  *      the placement verdict travels as its reply (HIL-2359).
+ * 37 — peer_ready, peer_ready_ack and peer_drain are gone; peer_welcome carries keepNew, the acceptor's verdict on a
+ *      duplicate link (HIL-2357).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 36;
+    public const int VERSION = 37;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

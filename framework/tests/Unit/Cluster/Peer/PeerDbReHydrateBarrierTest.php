@@ -12,7 +12,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -272,13 +271,12 @@ final class PeerDbReHydrateBarrierTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         )->toJson() . "\n");
         $link->read();
-        socket_write($pair[1], (new PeerReadyAckDTO(true))->toJson() . "\n");
-        $link->read();
 
-        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'The ready ack must complete the handshake');
+        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'The welcome must complete the handshake');
 
         return $link;
     }

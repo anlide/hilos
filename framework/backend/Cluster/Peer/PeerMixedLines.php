@@ -11,7 +11,7 @@ final class PeerMixedLines
 {
     /** @var array<int, list<int|string>> A string is one line. An integer is run bytes, preceded by a negative count for a multi-frame run. */
     private array $blocks = [];
-    /** @var array<int, array{int, int, int}> Numbered count, payload bytes and ordinary wire bytes before a block */
+    /** @var array<int, array{int, int}> Numbered count and ordinary wire bytes before a block */
     private array $starts = [];
     private int $numbered = 0;
     private int $bytes = 0;
@@ -30,7 +30,7 @@ final class PeerMixedLines
     public function append(string $line, int $numbered, int $bytes): void
     {
         $block = intdiv($this->count, PeerPayloadSpan::BLOCK_FRAMES);
-        $this->starts[$block] ??= [$this->numbered, $this->bytes, $this->rawBytes];
+        $this->starts[$block] ??= [$this->numbered, $this->rawBytes];
         $run = $numbered - $this->numbered;
         if ($run > 1) {
             $this->blocks[$block][] = -$run;
@@ -47,12 +47,12 @@ final class PeerMixedLines
 
     /**
      * @param ?int $refused First refused numbered offset
-     * @return array{int, int, int, int} Allowed lines, preceding numbered frames and bytes, and their ordinary wire bytes
+     * @return array{int, int} Allowed lines and their ordinary wire bytes
      */
     public function boundary(?int $refused): array
     {
         if ($refused === null || $this->numbered <= $refused) {
-            return [$this->count, $this->numbered, $this->bytes, $this->rawBytes];
+            return [$this->count, $this->rawBytes];
         }
         $low = 0;
         $high = count($this->starts);
@@ -64,7 +64,7 @@ final class PeerMixedLines
                 $high = $middle;
             }
         }
-        [$before, $bytes, $raw] = $this->starts[$low];
+        [$before, $raw] = $this->starts[$low];
         $lines = $low * PeerPayloadSpan::BLOCK_FRAMES;
         $block = $this->blocks[$low];
         $slots = count($block);
@@ -80,9 +80,12 @@ final class PeerMixedLines
                 break;
             }
             $before += $frames;
-            $bytes += $entry < 0 ? $block[++$slot] : $entry;
+            if ($entry < 0) {
+                // A multi-frame run keeps its bytes in the next slot.
+                ++$slot;
+            }
         }
-        return [$lines, $before, $bytes, $raw];
+        return [$lines, $raw];
     }
 
     /** @return array{int, int, string} Positions and payload bytes before the next ordinary line, and that line */

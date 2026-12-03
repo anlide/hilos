@@ -11,7 +11,6 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -334,7 +333,6 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
                 PeerTestStart::SAME,
                 null,
             ),
-            new PeerReadyDTO(false),
             new PeerProtectedModeNodeReportDTO('verifying', 7, ['node-a', 'node-b'], ['node-a'], 'node-a'),
         ] as $frame) {
             socket_write($far, $frame->toJson() . "\n");

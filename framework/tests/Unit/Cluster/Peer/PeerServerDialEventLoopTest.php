@@ -204,6 +204,54 @@ final class PeerServerDialEventLoopTest extends TestCase
         $this->assertTrue($dial->connecting, 'a lost inbound route releases its suppressed seed without a tick');
     }
 
+    /**
+     * A seed and the node's own dial both reach node-b, and the link node-b works over closes while its session
+     * lives on: both dials wake at once, yet one handshake goes at a time. The other dial waits while the first
+     * connects and while its link awaits the welcome, even when woken, and dials once that link closes unwelcomed.
+     */
+    public function testTwoDialsOfOneNodeWokenTogetherHandshakeOneAtATime(): void
+    {
+        [$working, $dials] = $this->twoDialsToNodeB($this->address($this->fixture->listen()));
+
+        $server = $this->server;
+        $server->dropClient($working);
+        $this->loop->tick();
+        [$first, $waiting] = $this->inFlight($dials[0]) ? $dials : array_reverse($dials);
+        $this->assertTrue($this->inFlight($first));
+        $this->assertFalse($this->inFlight($waiting), 'the second dial of the node waits for the first one');
+        $this->assertNull($waiting->socket);
+
+        for ($pass = 0; $pass < 3 && $first->link === null; ++$pass) {
+            $this->loop->tick();
+        }
+        $this->assertTrue($first->link?->awaitsWelcome());
+        $waiting->ready->markReady();
+        $this->loop->tick();
+        $this->assertFalse($this->inFlight($waiting), 'a link awaiting its welcome holds the node\'s other dial');
+
+        $server->dropClient($first->link);
+        $this->loop->tick();
+        $this->assertTrue($this->inFlight($waiting), 'the first dial\'s outcome releases the other one');
+    }
+
+    /** A refused connect is an outcome too: the node's other dial, waiting for it, dials next. */
+    public function testARefusedDialReleasesTheOtherDialOfItsNode(): void
+    {
+        $reserved = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+        $this->sockets[] = $reserved;
+        $this->assertTrue(socket_bind($reserved, '127.0.0.1', 0));
+        [$working, $dials] = $this->twoDialsToNodeB($this->address($reserved));
+
+        $this->server->dropClient($working);
+        for ($pass = 0; $pass < 8; ++$pass) {
+            $this->loop->tick();
+        }
+        foreach ($dials as $dial) {
+            $this->assertFalse($this->inFlight($dial));
+            $this->assertGreaterThan(self::now(), $dial->nextAttemptAt, 'each dial was refused once and waits for its retry');
+        }
+    }
+
     /** Shutdown owns cancellation even if a completion was already queued. */
     public function testShutdownCancelsPendingAndQueuedCompletionAndForbidsRebind(): void
     {
@@ -427,6 +475,47 @@ final class PeerServerDialEventLoopTest extends TestCase
     private function seedDial(): PeerDial
     {
         return new ReflectionProperty($this->server, 'seedDials')->getValue($this->server)[0];
+    }
+
+    /**
+     * Opens node-b's two dials - the seed, named by an earlier handshake, and the node's own - and suppresses both
+     * behind a link node-b works over.
+     *
+     * @param PeerAddress $address Address of node-b, as a seed and as it advertises itself
+     * @return array{0: PeerLink, 1: list<PeerDial>} Working link, and the seed and the node's own dial
+     */
+    private function twoDialsToNodeB(PeerAddress $address): array
+    {
+        $registry = Hilos::$cluster->registry();
+        $remote = NodeIdentity::of('node-b', 'Remote', NodeRole::Master, [], $address);
+        $registry->mergeMembership($remote, microtime(true));
+        $server = $this->makeServer([$address]);
+        $server->attachEventLoop($this->loop);
+        $seed = $this->seedDial();
+        $seed->remoteNodeId = 'node-b';
+        $working = $this->plainLink();
+        $working->activate($remote);
+        new ReflectionMethod($server, 'addClient')->invoke($server, $working);
+        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $working);
+        $server->onHandshakeComplete($working, $remote);
+        for ($pass = 0; $pass < 3; ++$pass) {
+            $this->loop->tick();
+        }
+        $dials = [$seed, new ReflectionProperty($server, 'peerDials')->getValue($server)['node-b']];
+        foreach ($dials as $dial) {
+            $this->assertFalse($this->inFlight($dial), 'the working link suppresses both dials');
+            $this->assertNull($dial->socket);
+        }
+        return [$working, $dials];
+    }
+
+    /**
+     * @param PeerDial $dial Target to inspect
+     * @return bool Whether the dial connects or holds its own link
+     */
+    private function inFlight(PeerDial $dial): bool
+    {
+        return $dial->connecting || $dial->link !== null;
     }
 
     /** @return PeerLink Bare source for membership facts; authentication is covered by the peer TLS cases */

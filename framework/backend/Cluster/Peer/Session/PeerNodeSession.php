@@ -31,7 +31,8 @@ use WeakMap;
 use WeakReference;
 
 /**
- * One node session with a single writer and, during replacement, overlapping readers.
+ * One node session with a single writer. A link the writer replaced parses nothing more; what it was still to bring
+ * the node sends again on the new one.
  *
  * The session is the host of the ordinary RT stream to its node, both directions: this node's writes
  * out, and the node's in, each applied only as that node's own. The stream is opened on its first use
@@ -59,7 +60,6 @@ final class PeerNodeSession
     public readonly WeakMap $deferredReplies;
     /** Last identity certified by a writer, kept across a cut for broadcast filters. */
     public private(set) ?NodeIdentity $identity = null;
-    public private(set) ?PeerLink $lastReader = null;
     /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
     public ?float $disconnectDeadline = null;
     public ?EventLoopTimer $disconnectTimer = null;
@@ -127,7 +127,7 @@ final class PeerNodeSession
 
     /**
      * The master is leaving and has no successor transport for this session: its RT stream takes no more
-     * and the waits for its answers end, as on a final drain ({@see self::closeRtSyncStream()}). The frames
+     * and the waits for its answers end ({@see self::closeRtSyncStream()}). The frames
      * still waiting behind the stream's writes are the server's to surrender first
      * ({@see self::takeUnsentTurns()}).
      *
@@ -142,7 +142,6 @@ final class PeerNodeSession
             $this->session->retire();
             $this->releaseDeferredReplies();
             $this->link = null;
-            $this->lastReader = null;
             while (($link = $this->boundLink()) !== null) {
                 $link->releaseSessionBinding();
             }
@@ -411,35 +410,6 @@ final class PeerNodeSession
     }
 
     /**
-     * The session's writer drains with no successor to carry the rest: every frame still waiting behind
-     * the stream's writes is written at once, in the order it was queued
-     * ({@see RtSyncStreamChannel::releaseWaiting()}), and the waits for the stream's answers end. The waits
-     * are told even when a frame's write raises; the first failure reaches the caller.
-     *
-     * @throws Throwable First failure of a released frame or of a wait told its answers will not come
-     */
-    public function drainRtSyncStream(): void
-    {
-        if ($this->rtSyncStream === null) {
-            return;
-        }
-        $failure = null;
-        try {
-            $this->rtSyncStream->releaseWaiting();
-        } catch (Throwable $raised) {
-            $failure = $raised;
-        }
-        try {
-            $this->rtSyncStream->endAnswerWaits();
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
-        if ($failure !== null) {
-            throw $failure;
-        }
-    }
-
-    /**
      * Takes the frames still waiting for their turn behind the stream's writes, for the owner to
      * surrender once the session is over or the master leaves ({@see RtSyncStreamChannel::takeUnsentWrites()}):
      * no writer will carry them.
@@ -526,17 +496,6 @@ final class PeerNodeSession
         return $links;
     }
 
-    /**
-     * @param PeerLink $link Reader whose inbound ended
-     * @param ?PeerLink $previous Reader still holding its input
-     */
-    public function releaseReader(PeerLink $link, ?PeerLink $previous): void
-    {
-        if ($this->lastReader === $link) {
-            $this->lastReader = $previous;
-        }
-    }
-
     /** @param PeerSessionBinding $binding Exact membership released by the closing transport */
     public function removeBinding(PeerSessionBinding $binding): void
     {
@@ -603,7 +562,6 @@ final class PeerNodeSession
         $this->link = $link;
         $this->identity = $link->remoteIdentity();
         $link->bindSession($this);
-        $this->lastReader = $link;
         return true;
     }
 

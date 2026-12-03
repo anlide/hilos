@@ -469,15 +469,16 @@ not answered is written again there, a write or a snapshot already begun is neit
 begun again nor canceled, and the answer behind a snapshot comes behind it. The
 node repeats its announcement on the new link, and the repeat is answered as an
 ordinary announcement: the replacement lost nothing the node was to read, and a
-second hand-over would only repeat what was delivered. Only a hand-over that found
-the session it was asked in ended, or left without a link at any moment since it
-was asked, leaves this node owing the node
-(`PeerServer::noteRtHandOverOwed()`): then the repeat is answered
-behind a hand-over of everything it names, as a handshake does. A snapshot this
+second hand-over would only repeat what was delivered. A hand-over whose session
+ended, or stood without a link, since it was asked drops what is left of its walk
+and records nothing (`DaemonManager::sendRtSnapshotsToNode()`): the next link of
+the node hands everything over on its handshake. A snapshot this
 node is reading goes on when the link it came on closes - its rest comes on the
 session's next link - and only the end of the session gives it up, its staging
-canceled then. Application between the two incoming connections is still ordered
-by the receiving fence ([rt-state.md](rt-state.md#what-waits-behind-the-writes)).
+canceled then. Between the two incoming connections nothing is applied twice or out
+of turn: the replaced connection parses nothing more, and what it carried comes again
+on the new one ahead of anything new
+([rt-state.md](rt-state.md#what-waits-behind-the-writes)).
 A snapshot canceled here and asked for again - through the node's session, on
 whichever link writes for it now - keeps its node awaited once more: the same
 list is announced again under the next number, behind the request, and the wait ends with the

@@ -14,7 +14,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -854,8 +853,6 @@ final class PeerServerRtHandOverTest extends TestCase
             null,
         );
         socket_write($far, $hello->toJson() . "\n");
-        $link->read();
-        socket_write($far, (new PeerReadyDTO(false))->toJson() . "\n");
         $link->read();
     }
 

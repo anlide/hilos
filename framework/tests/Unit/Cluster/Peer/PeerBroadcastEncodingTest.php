@@ -25,7 +25,6 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
@@ -916,8 +915,6 @@ final class PeerBroadcastEncodingTest extends TestCase
             null,
             session: $this->peerSession->claimFor($server, $nodeId),
         ))->toJson() . "\n");
-        $link->read();
-        socket_write($far, (new PeerReadyDTO(false))->toJson() . "\n");
         $link->read();
 
         return [$link, $far];

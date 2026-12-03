@@ -12,8 +12,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
@@ -222,6 +220,9 @@ final class PeerLinkCertificateNameTest extends TestCase
             ];
             if ($withSession) {
                 $wire['session'] = PeerTestSession::fresh()->toArray();
+                if ($dialer) {
+                    $wire[PeerWelcomeDTO::FIELD_KEEP_NEW] = true;
+                }
             }
             $this->assertNotFalse(socket_write($far, json_encode($wire, JSON_THROW_ON_ERROR) . "\n"));
             $link->read();
@@ -244,16 +245,13 @@ final class PeerLinkCertificateNameTest extends TestCase
 
         $this->deliver($far, $this->hello(self::REMOTE_NODE));
         $link->read();
-        $this->assertSame('Node ' . self::REMOTE_NODE, $link->candidateIdentity()?->name);
+        $this->assertSame('Node ' . self::REMOTE_NODE, $link->remoteIdentity()?->name);
         $link->write();
         $wire = socket_read($far, 65536, PHP_BINARY_READ);
         $this->assertIsString($wire);
-        $welcome = PeerDTO::fromWire(trim($wire));
+        $welcome = PeerDTO::fromWire(strtok($wire, "\n"));
         $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
         $this->assertSame('Node ' . self::LOCAL_NODE, $welcome->name);
-        $this->deliver($far, new PeerReadyDTO(false));
-        $link->read();
-
         $this->assertFalse($link->shouldClose());
         $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
         $this->assertSame('Node ' . self::REMOTE_NODE, $link->remoteIdentity()?->name);
@@ -290,6 +288,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -333,10 +332,9 @@ final class PeerLinkCertificateNameTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
-        $welcomed->read();
-        $this->deliver($welcomedFar, new PeerReadyAckDTO(true));
         $welcomed->read();
         $this->assertNotNull($welcomed->remoteIdentity());
         $this->assertSame('Node ' . self::REMOTE_NODE, $welcomed->remoteIdentity()->name);
@@ -435,7 +433,7 @@ final class PeerLinkCertificateNameTest extends TestCase
         $link->write();
         $wire = socket_read($far, 65536, PHP_BINARY_READ);
         $this->assertIsString($wire);
-        $frame = PeerDTO::fromWire(trim($wire));
+        $frame = PeerDTO::fromWire(strtok($wire, "\n"));
         $this->assertInstanceOf($dialer ? PeerHelloDTO::class : PeerWelcomeDTO::class, $frame);
         $this->assertSame(PeerProtocol::VERSION, $frame->protocolVersion);
         $this->assertSame(self::LOCAL_NODE, $frame->nodeId);
@@ -448,7 +446,7 @@ final class PeerLinkCertificateNameTest extends TestCase
     }
 
     /**
-     * Delivers only the handshake and ready verdict to a neighbor that already learned the rename.
+     * Delivers only the handshake to a neighbor that already learned the rename.
      *
      * @param PeerHelloDTO|PeerWelcomeDTO $frame Actual serialized handshake of the renamed node
      */
@@ -468,9 +466,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             new NamedPeerTestTransport($near, self::LOCAL_NODE));
         $this->deliver($far, $frame);
         $link->read();
-        $this->assertSame('Renamed node', $link->candidateIdentity()?->name);
-        $this->deliver($far, $frame instanceof PeerHelloDTO ? new PeerReadyDTO(false) : new PeerReadyAckDTO(true));
-        $link->read();
+        $this->assertSame('Renamed node', $link->remoteIdentity()?->name);
 
         $this->assertFalse($link->shouldClose());
         $this->assertSame('Renamed node', $link->remoteIdentity()?->name);

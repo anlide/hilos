@@ -80,8 +80,9 @@ interface PlacementMesh
      * registered; later writes do not extend that boundary. A cut or a replacement of a session's link ends
      * no wait: the session's stream goes on on the next link, and its answers come there. The end of the
      * session bounds it; no timer does. A ready callback's failure follows the other ready waits and
-     * cleanup. This is a barrier on answers; the order of application across the two connections is held
-     * by the receiving fence ({@see PeerLink::holdIncomingBehind()}).
+     * cleanup. This is a barrier on answers; the order of application across a replacement is the session's:
+     * the replaced link parses nothing more ({@see PeerLink::markReplaced()}), and its numbered frames come
+     * again on the new one.
      *
      * @param Closure(): void $then Told the RT writes are answered
      */

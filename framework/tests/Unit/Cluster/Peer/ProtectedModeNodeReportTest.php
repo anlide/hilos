@@ -12,10 +12,10 @@ use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerDrainDTO;
+use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -173,7 +173,7 @@ final class ProtectedModeNodeReportTest extends TestCase
         $this->assertCount(2, $recorder->updates);
     }
 
-    public function testReplacementDiscardsOldReportAndDrainingCloseCannotEraseTheNewOne(): void
+    public function testReplacementDiscardsOldReportAndReplacedCloseCannotEraseTheNewOne(): void
     {
         $server = $this->server();
         [$old, $oldFar] = $this->link($server, 'node-b');
@@ -187,8 +187,7 @@ final class ProtectedModeNodeReportTest extends TestCase
         $this->tick($server, 102.0);
         $this->assertNull($this->rows()[1]['phase']);
 
-        // The new link parses nothing until the old one has read the peer's drain marker.
-        $this->feed($old, $oldFar, new PeerDrainDTO());
+        // The new link parses at once; the replaced one parses nothing more.
         $this->feed($new, $newFar, new PeerProtectedModeNodeReportDTO('active', 7, ['node-b'], [], 'node-b'));
         $server->onLinkClosed($old);
         $server->removeClient($old);
@@ -253,13 +252,18 @@ final class ProtectedModeNodeReportTest extends TestCase
     public function testCandidatesAndRejectedForeignHandshakesCannotCreateRowsOrReports(): void
     {
         $server = $this->server();
-        [$candidate] = $this->link($server, 'candidate', ready: false);
+        [$candidate] = $this->link($server, 'candidate', hello: false);
         $server->onProtectedModeNodeReportReceived($candidate, $this->leaderReport());
-        [$foreign, $far] = $this->link($server, 'foreign', ready: false, certifiedName: 'another-authority');
+        $held = $this->heldCandidate($server, 'held');
+        $server->onProtectedModeNodeReportReceived($held, $this->leaderReport());
+        [$foreign, $far] = $this->link($server, 'foreign', certifiedName: 'another-authority');
         $server->onProtectedModeNodeReportReceived($foreign, $this->leaderReport());
         $this->tick($server, 100.0);
         $this->assertNull($foreign->remoteIdentity());
-        $this->assertSame(['node-a'], array_column($this->rows(), 'nodeId'));
+        // The held node is known from its earlier start; its candidate added no report to that row.
+        $this->assertSame(['held', 'node-a'], array_column($this->rows(), 'nodeId'));
+        $this->assertNull($this->rows()[0]['phase']);
+        $this->assertSame('silent', $this->rows()[0]['reportState']);
     }
 
     public function testChangedReportsQuietTicksPeriodicRepairAndNewMasterLinks(): void
@@ -357,7 +361,7 @@ final class ProtectedModeNodeReportTest extends TestCase
      * @param PeerServer $server Owning server
      * @param string $nodeId Remote hello identity
      * @param NodeRole $role Remote role
-     * @param bool $ready Whether to complete the ready handshake
+     * @param bool $hello Whether the peer says hello, or the accepted link stays in its handshake
      * @param ?string $certifiedName Test transport's authenticated certificate identity
      * @return array{PeerLink, Socket} Link and remote socket
      */
@@ -365,7 +369,7 @@ final class ProtectedModeNodeReportTest extends TestCase
         PeerServer $server,
         string $nodeId,
         NodeRole $role = NodeRole::Master,
-        bool $ready = true,
+        bool $hello = true,
         ?string $certifiedName = null,
     ): array {
         $pair = [];
@@ -380,22 +384,59 @@ final class ProtectedModeNodeReportTest extends TestCase
             $server->addClient($link);
             $server->attachClient($link);
         }, null, PeerServer::class)();
-        $this->feed($link, $far, new PeerHelloDTO(
+        if (!$hello) {
+            return [$link, $far];
+        }
+        $this->feed($link, $far, $this->hello($nodeId, $role, PeerTestStart::SAME, $this->peerSession->claimFor($server, $nodeId)));
+        if ($certifiedName === null) {
+            $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
+        }
+        return [$link, $far];
+    }
+
+    /**
+     * A certified candidate that is not active yet: the peer comes back with a new start while the link of its
+     * previous start still works, and the close of that link waits for a later cleanup turn, so the fresh session
+     * holds its activation behind it.
+     *
+     * @param PeerServer $server Owning server
+     * @param string $nodeId Remote hello identity
+     * @return PeerLink Held candidate link
+     */
+    private function heldCandidate(PeerServer $server, string $nodeId): PeerLink
+    {
+        $this->link($server, $nodeId);
+        $turn = PeerCleanup::STEPS_PER_TURN;
+        $server->startPeerCleanup(static function () use (&$turn): bool {
+            return --$turn > 0;
+        });
+        [$link, $far] = $this->link($server, $nodeId, hello: false);
+        $this->feed($link, $far, $this->hello($nodeId, NodeRole::Master, PeerTestStart::RESTARTED, null));
+        $this->assertSame($nodeId, $link->candidateIdentity()?->nodeId);
+        $this->assertNull($link->remoteIdentity());
+        return $link;
+    }
+
+    /**
+     * @param string $nodeId Remote hello identity
+     * @param NodeRole $role Remote role
+     * @param string $start Remote master start
+     * @param ?PeerHandshakeSession $session Session the hello claims
+     * @return PeerHelloDTO Hello as the peer sends it
+     */
+    private function hello(string $nodeId, NodeRole $role, string $start, ?PeerHandshakeSession $session): PeerHelloDTO
+    {
+        return new PeerHelloDTO(
             PeerProtocol::VERSION,
             $nodeId,
             'Node ' . $nodeId,
             $role,
             [],
             PeerTestMarkers::onWire(),
-            PeerTestStart::SAME,
+            $start,
             null,
-            session: $this->peerSession->claimFor($server, $nodeId),
-        ));
-        if ($ready) {
-            $this->feed($link, $far, new PeerReadyDTO(false));
-            $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId);
-        }
-        return [$link, $far];
+            session: $session,
+        );
     }
 
     /**

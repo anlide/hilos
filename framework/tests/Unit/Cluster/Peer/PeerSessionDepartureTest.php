@@ -32,7 +32,8 @@ use Throwable;
 
 /**
  * A node is judged by its session, not by one connection: the session waits while any link of the node's start is
- * heard, and the side that dialed a fallen working link calls again inside that wait. Only the end of the session
+ * heard - a replaced one only by what it heard before it was replaced - and the side that dialed a fallen working
+ * link calls again inside that wait. Only the end of the session
  * departs the node - once, whatever the reason - and a master preparing to stop departs nobody by its own closes.
  * The departure is the session owner's: a timer or a sender that ended the session carries on past a failed departure
  * observer, which is reported, and only an entropy refusal reaches it.
@@ -204,46 +205,47 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertSame([], $this->unreachable);
     }
 
-    public function testInputOnACandidateAfterTheWriterClosedMovesTheDeadline(): void
+    public function testInputOnAReplacedLinkAfterTheWriterClosedMovesNoDeadline(): void
     {
-        $this->network->link('b', 'a');
+        $first = $this->network->link('b', 'a');
         $this->network->run();
         $held = $this->session('a', 'b');
-        $writer = $held->link();
-        // The welcome stays in flight, so the second connection waits on 'a' as the node's candidate.
-        $pending = $this->network->link('b', 'a');
-        $pending->hold('a');
+        $replaced = $held->link();
+        // The welcome stays in flight: 'a' took the second connection as the session's writer on its hello, and 'b'
+        // still writes over the first one, which 'a' reads no more.
+        $this->network->link('b', 'a')->hold('a');
         $this->network->run();
-        $candidate = $this->candidate('a', 'b');
+        $writer = $held->link();
+        self::assertTrue($replaced->isReplaced());
+        self::assertSame($held->remoteStart, $replaced->remoteStart());
         $this->network->within('a', static fn () => $writer->close());
         $deadline = $held->disconnectDeadline;
-        self::assertSame($candidate->silenceDeadline(), $deadline);
+        self::assertSame($writer->silenceDeadline(), $deadline);
 
-        // A blank line is input: it renews the candidate's liveness and parses as nothing.
-        $pending->dialerEnd()->write("\n");
+        // A blank line is input, yet the replaced link parses nothing more: it renews no liveness.
+        $heard = $replaced->lastHeardAt();
+        $first->dialerEnd()->write("\n");
         $this->network->run();
-        self::assertGreaterThan($deadline, $candidate->silenceDeadline());
+        self::assertSame($heard, $replaced->lastHeardAt());
         $check = $this->disconnectCheck($held);
         $check($deadline);
 
-        self::assertNull($held->session->endReason(), 'The node was heard on its start inside the window');
-        self::assertSame($candidate->silenceDeadline(), $held->disconnectDeadline);
-        $check($held->disconnectDeadline);
-        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason(), 'The replaced link kept nothing alive');
     }
 
-    public function testWriterSilenceWhileACandidateOfTheSameStartIsHeardKeepsTheSessionUntilTheCandidateFallsSilent(): void
+    public function testWriterSilenceWhileAReplacedLinkOfTheSameStartWasHeardWaitsUntilItsLastInputRunsOut(): void
     {
         $this->network->link('b', 'a');
         $this->network->run();
         $held = $this->session('a', 'b');
         $this->watchDeparture();
-        $writer = $held->link();
-        // The welcome stays in flight, so the second connection waits on 'a' as the node's candidate.
+        $replaced = $held->link();
+        // The welcome stays in flight: 'a' took the second connection as the session's writer on its hello.
         $this->network->link('b', 'a')->hold('a');
         $this->network->run();
-        $candidate = $this->candidate('a', 'b');
-        self::assertSame($held->remoteStart, $candidate->remoteStart());
+        $writer = $held->link();
+        self::assertTrue($replaced->isReplaced());
+        self::assertSame($held->remoteStart, $replaced->remoteStart());
 
         $this->network->within('a', Closure::bind(function (): void {
             $this->lastHeardAt -= $this->linkTimeoutSec;
@@ -253,9 +255,9 @@ final class PeerSessionDepartureTest extends TestCase
 
         self::assertTrue($writer->closedBySilence());
         self::assertNull($held->link());
-        self::assertNull($held->session->endReason(), 'The candidate of the same start was heard within the timeout');
-        $deadline = $candidate->lastHeardAt() + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
-        self::assertSame($deadline, $held->disconnectDeadline);
+        self::assertNull($held->session->endReason(), 'The replaced link of the same start was heard within the timeout');
+        $deadline = $replaced->lastHeardAt() + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
+        self::assertSame($deadline, $held->disconnectDeadline, 'It counts with what it heard before it was replaced');
 
         $check = $this->disconnectCheck($held);
         $check($deadline - 0.001);
@@ -380,16 +382,6 @@ final class PeerSessionDepartureTest extends TestCase
     private function session(string $node, string $peer): PeerNodeSession
     {
         return Closure::bind(fn (): PeerNodeSession => $this->sessions[$peer], $this->network->server($node), PeerServer::class)();
-    }
-
-    /**
-     * @param string $node Node holding the candidate
-     * @param string $peer Node the candidate connects
-     * @return PeerLink Certified connection awaiting its ready verdict
-     */
-    private function candidate(string $node, string $peer): PeerLink
-    {
-        return Closure::bind(fn (): PeerLink => $this->candidateLinks[$peer], $this->network->server($node), PeerServer::class)();
     }
 
     /**

@@ -12,8 +12,6 @@ use Hilos\Cluster\Peer\DTO\PeerHandshakeDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerMarkers;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -107,8 +105,6 @@ final class PeerLinkMarkerTest extends TestCase
 
         $this->deliver($far, $this->hello(PeerTestMarkers::onWire()));
         $link->read();
-        $this->deliver($far, new PeerReadyDTO(false));
-        $link->read();
 
         $this->assertFalse($link->shouldClose());
         $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
@@ -163,6 +159,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             [PeerMarkers::DATABASE => self::FOREIGN_MARKER],
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -260,20 +257,17 @@ final class PeerLinkMarkerTest extends TestCase
 
         $this->deliver($far, $this->hello($local->values));
         $link->read();
-        $welcome = PeerDTO::fromWire(trim($this->flushAndReadFar($link, $far)));
+        $welcome = PeerDTO::fromWire(strtok($this->flushAndReadFar($link, $far), "\n"));
 
         $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
         $this->assertSame($local->values, $welcome->markers);
-
-        $this->deliver($far, new PeerReadyDTO(false));
-        $link->read();
 
         $this->assertFalse($link->shouldClose());
         $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
         $this->assertContains(self::REMOTE_NODE, $this->registeredNodeIds());
     }
 
-    /** Matching default languages let the dialing side finish the ready exchange. */
+    /** Matching default languages let the dialing side finish the handshake. */
     public function testAWelcomeNamingTheSameDefaultLanguageCompletesTheHandshake(): void
     {
         $local = $this->localWithDefaultLanguage();
@@ -293,10 +287,9 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
-        $link->read();
-        $this->deliver($far, new PeerReadyAckDTO(true));
         $link->read();
 
         $this->assertFalse($link->shouldClose());
@@ -350,6 +343,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -358,7 +352,7 @@ final class PeerLinkMarkerTest extends TestCase
         $this->assertNull($link->remoteIdentity());
         $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         $this->assertFalse($link->closedUnwelcomed(), 'this side refused the welcome; the peer did not close before it');
-        $this->assertSame('', $this->flushAndReadFar($link, $far), 'a refused welcome must not advance to ready');
+        $this->assertSame('', $this->flushAndReadFar($link, $far), 'a refused welcome must not activate the link');
         $this->assertStringContainsString('Peer link dropped: ' . $refusal, $this->log());
     }
 
@@ -371,20 +365,17 @@ final class PeerLinkMarkerTest extends TestCase
 
         $this->deliver($far, $this->hello($local->values));
         $link->read();
-        $welcome = PeerDTO::fromWire(trim($this->flushAndReadFar($link, $far)));
+        $welcome = PeerDTO::fromWire(strtok($this->flushAndReadFar($link, $far), "\n"));
 
         $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
         $this->assertSame($local->values, $welcome->markers);
-
-        $this->deliver($far, new PeerReadyDTO(false));
-        $link->read();
 
         $this->assertFalse($link->shouldClose());
         $this->assertSame(self::REMOTE_NODE, $link->remoteIdentity()?->nodeId);
         $this->assertContains(self::REMOTE_NODE, $this->registeredNodeIds());
     }
 
-    /** Matching project zones let the dialing side finish the ready exchange. */
+    /** Matching project zones let the dialing side finish the handshake. */
     public function testAWelcomeNamingTheSameProjectTimeZoneCompletesTheHandshake(): void
     {
         $local = $this->localWithProjectTimeZone();
@@ -404,10 +395,9 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $local->values,
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
-        $link->read();
-        $this->deliver($far, new PeerReadyAckDTO(true));
         $link->read();
 
         $this->assertFalse($link->shouldClose());
@@ -457,6 +447,7 @@ final class PeerLinkMarkerTest extends TestCase
             [],
             $remoteMarkers,
             PeerTestStart::SAME,
+            keepNew: true,
             session: PeerTestSession::fresh(),
         ));
         $link->read();
@@ -465,7 +456,7 @@ final class PeerLinkMarkerTest extends TestCase
         $this->assertNull($link->remoteIdentity());
         $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         $this->assertFalse($link->closedUnwelcomed(), 'this side refused the welcome; the peer did not close before it');
-        $this->assertSame('', $this->flushAndReadFar($link, $far), 'a refused welcome must not advance to ready');
+        $this->assertSame('', $this->flushAndReadFar($link, $far), 'a refused welcome must not activate the link');
         $this->assertStringContainsString('Peer link dropped: ' . $refusal, $this->log());
     }
 

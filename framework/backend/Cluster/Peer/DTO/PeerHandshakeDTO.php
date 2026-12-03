@@ -20,7 +20,7 @@ use Hilos\Core\Exception\InvalidFormatException;
  * value per master process so a peer can tell a restart from a second link. The term lets
  * masters that all restarted elect above the term a surviving node took orders from.
  * Hello names the session held with the receiver, if any. Welcome names the session
- * the accepting node offers.
+ * the accepting node offers, and carries its verdict on the link ({@see PeerWelcomeDTO::$keepNew}).
  * The concrete classes supply the message type.
  */
 abstract class PeerHandshakeDTO extends PeerDTO
@@ -168,18 +168,53 @@ abstract class PeerHandshakeDTO extends PeerDTO
             throw new PeerTransportException('Peer handshake requires a session object');
         }
 
-        return new static(
-            protocolVersion: $protocolVersion,
-            nodeId: $nodeId,
-            name: $name,
-            role: $role,
-            capabilities: PeerDTO::normalizeCapabilities($capabilities),
-            markers: $markers,
-            start: $start,
-            address: $address === null ? null : PeerAddress::fromString($address),
-            knownTerm: $knownTerm,
-            session: $session === null ? null : PeerHandshakeSession::fromArray($session),
+        return static::restore(
+            $data,
+            $protocolVersion,
+            $nodeId,
+            $name,
+            $role,
+            PeerDTO::normalizeCapabilities($capabilities),
+            $markers,
+            $start,
+            $address === null ? null : PeerAddress::fromString($address),
+            $knownTerm,
+            $session === null ? null : PeerHandshakeSession::fromArray($session),
         );
+    }
+
+    /**
+     * Builds the concrete frame from the fields hello and welcome share. A frame with a field of its own reads
+     * that field from the payload here.
+     *
+     * @param array<string, mixed> $data Frame payload
+     * @param int $protocolVersion Sender peer wire-protocol version
+     * @param string $nodeId Sender self-declared node id
+     * @param string $name Sender readable node name
+     * @param NodeRole $role Sender self-declared role
+     * @param list<string> $capabilities Sender declared capability tags
+     * @param array<string, string> $markers Sender markers, one value per kind ({@see PeerMarkers})
+     * @param string $start Sender's master process start
+     * @param ?PeerAddress $address Sender advertised address, or null when none is advertised
+     * @param int $knownTerm Highest leader term the sender knows, or zero when it knows none
+     * @param ?PeerHandshakeSession $session Session identity and receive cursor, or null on an initial hello
+     * @return static Restored handshake frame
+     * @throws PeerTransportException When a field of the concrete frame is missing or mistyped
+     */
+    protected static function restore(
+        array $data,
+        int $protocolVersion,
+        string $nodeId,
+        string $name,
+        NodeRole $role,
+        array $capabilities,
+        array $markers,
+        string $start,
+        ?PeerAddress $address,
+        int $knownTerm,
+        ?PeerHandshakeSession $session,
+    ): static {
+        return new static($protocolVersion, $nodeId, $name, $role, $capabilities, $markers, $start, $address, $knownTerm, $session);
     }
 
     /** @return bool Whether this handshake must name a session */

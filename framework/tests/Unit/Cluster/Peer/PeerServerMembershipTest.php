@@ -23,7 +23,6 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerDrainDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
@@ -31,8 +30,6 @@ use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerRosterDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerReadyAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -156,8 +153,8 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * When the local node's dial wins the tie-break, a new accepted duplicate is refused
-     * after its welcome and never becomes a second route or a departure.
+     * When the working route is the one the local node dialed - the smaller id - a new accepted duplicate
+     * is refused in its welcome and never becomes a second route or a departure.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
      * @throws HilosException When a frame refuses to become wire input
@@ -168,17 +165,16 @@ final class PeerServerMembershipTest extends TestCase
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-b');
+        [$old, $oldFar] = $this->welcomedTo($server, 'node-b');
         $this->drain($old, $oldFar);
 
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-b');
+        [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-b');
         $this->assertNull($candidate->remoteIdentity());
-        $this->assertSame(['node-b'], $server->linkedNodeIds());
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true));
 
         $candidateFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-        $this->assertInstanceOf(PeerReadyAckDTO::class, $candidateFrames[1]);
-        $this->assertFalse($candidateFrames[1]->keepNew);
+        $this->assertCount(1, $candidateFrames);
+        $this->assertInstanceOf(PeerWelcomeDTO::class, $candidateFrames[0]);
+        $this->assertFalse($candidateFrames[0]->keepNew);
         $this->assertSame(['node-b'], $server->linkedNodeIds());
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame([], $observer->left);
@@ -195,12 +191,11 @@ final class PeerServerMembershipTest extends TestCase
         [$old, $oldFar] = $this->linkTo($server, 'node-0');
         $this->drain($old, $oldFar);
         $claim = $this->peerSession->claimFor($server, 'node-0');
-        [$candidate, $far] = $this->candidateTo($server, 'node-0', new PeerHandshakeSession($claim->id, $claim->receivedThrough + 1));
-        $this->feed($candidate, $far, new PeerReadyDTO(true));
+        [$candidate, $far] = $this->acceptedFrom($server, 'node-0', new PeerHandshakeSession($claim->id, $claim->receivedThrough + 1));
         $frames = $this->framesOf($this->drain($candidate, $far));
-        self::assertCount(2, $frames);
+        self::assertCount(1, $frames);
         self::assertInstanceOf(PeerWelcomeDTO::class, $frames[0]);
-        self::assertEquals(new PeerReadyAckDTO(false), $frames[1]);
+        self::assertFalse($frames[0]->keepNew);
         $this->closeLink($server, $candidate);
         self::assertSame($claim->id, $server->sessionClaimFor('node-0')->id);
         self::assertTrue($server->sendToNode('node-0', new PeerPingDTO('still-active')));
@@ -208,15 +203,15 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * When the remote node's dial wins, old queued frames precede the drain marker and
-     * only the new route carries later frames. Closing the old route is not a leave.
+     * When the remote node's dial wins, what the old route still held is dropped and the session
+     * sends it again on the new route, which carries every later frame. Closing the old route is not a leave.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
      * @throws HilosException When a frame refuses to become wire input
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair under test refuses a frame
      */
-    public function testAnAcceptedDuplicateThatWinsDrainsTheOldRoute(): void
+    public function testAnAcceptedDuplicateThatWinsReplacesTheOldRoute(): void
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
@@ -225,25 +220,25 @@ final class PeerServerMembershipTest extends TestCase
         $this->drain($old, $oldFar);
         $server->onSourceInterestReceived($old, new PeerSourceInterestDTO('node-0', ['unitRows'], [], 1));
         $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
 
         $this->assertTrue($server->sendToNode('node-0', new PeerSourceInterestDTO('node-a', [], [], 1)));
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true));
+        [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-0');
         $this->assertTrue($server->sendToNode('node-0', new PeerSourceInterestDTO('node-a', [], [], 1)));
 
         $oldFrames = $this->framesOf($this->drain($old, $oldFar));
         $newFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-        $this->assertInstanceOf(PeerSourceInterestDTO::class, $oldFrames[0]);
-        $this->assertInstanceOf(PeerDrainDTO::class, $oldFrames[1]);
-        $this->assertInstanceOf(PeerReadyAckDTO::class, $newFrames[1]);
-        $this->assertTrue($newFrames[1]->keepNew);
-        $this->assertEquals($oldFrames[0], $newFrames[2], 'The old frame was queued after the candidate claimed its prefix');
-        $this->assertEquals(new PeerSourceInterestDTO('node-a', ['readRt'], ['readDb'], 1), $newFrames[3]);
-        $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[4]);
-        $this->assertCount(5, $newFrames, 'An online duplicate sends one targeted reader repair without a full hand-over');
+        $this->assertSame([], $oldFrames, 'The replaced route writes nothing more');
+        $this->assertTrue($old->isReplaced());
+        $this->assertFalse($old->shouldClose(), 'The acceptor waits for the dialer to close the old route');
+        $this->assertInstanceOf(PeerWelcomeDTO::class, $newFrames[0]);
+        $this->assertTrue($newFrames[0]->keepNew);
+        $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[1],
+            'The old route\'s frame was queued after the candidate claimed its prefix, and the session sends it again');
+        $this->assertEquals(new PeerSourceInterestDTO('node-a', ['readRt'], ['readDb'], 1), $newFrames[2]);
+        $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[3]);
+        $this->assertCount(4, $newFrames, 'An online duplicate sends one targeted reader repair without a full hand-over');
         $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool => $frame instanceof PeerRosterDTO));
 
-        $this->feed($old, $oldFar, new PeerDrainDTO());
         $this->closeLink($server, $old);
         $this->assertSame(['node-0'], $server->linkedNodeIds());
         $this->assertSame(['node-0'], $observer->joined);
@@ -267,8 +262,8 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * A restarted peer has no old route, so ready(false) can replace the old generation's
-     * still-open socket after its leave. The new handshake must restore membership.
+     * The peer's dial is the smaller id's, so its hello replaces the old generation's still-open
+     * socket after its leave. The new handshake must restore membership.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
      * @throws HilosException When a frame refuses to become wire input
@@ -281,7 +276,7 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * The dialing side must restore the same first-entry transfers when its ready ack wins
+     * The dialing side must restore the same first-entry transfers when its welcome keeps the new link
      * before the leaving generation's queued EOF is read.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
@@ -307,17 +302,15 @@ final class PeerServerMembershipTest extends TestCase
         $observer = $this->registerObserver();
         $server = $this->makeServer();
         $server->announceSourceInterest(['readRt'], ['readDb'], 1);
-        [$old, $oldFar] = $this->linkTo($server, 'node-b');
+        [$old, $oldFar] = $this->welcomedTo($server, 'node-b');
         $this->drain($old, $oldFar);
         $this->feed($old, $oldFar, new PeerNodeLeavingDTO('node-b', false, null));
 
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-b');
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true));
+        [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-b');
         $candidateFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-        $this->assertCount(2, $candidateFrames);
+        $this->assertCount(1, $candidateFrames);
         $this->assertInstanceOf(PeerWelcomeDTO::class, $candidateFrames[0]);
-        $this->assertInstanceOf(PeerReadyAckDTO::class, $candidateFrames[1]);
-        $this->assertFalse($candidateFrames[1]->keepNew);
+        $this->assertFalse($candidateFrames[0]->keepNew);
         $this->assertNull($candidate->remoteIdentity());
         $this->closeLink($server, $candidate);
 
@@ -331,31 +324,28 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * The acceptor can put its drain on the old socket before the dialer reads the ack.
-     * The dialer keeps reading the old socket, then writes its own marker after switching.
+     * The dialer switches on the welcome, last of the two sides, and closes the old route at once: what it still
+     * held for the peer is dropped, and its close is no departure.
      *
      * @throws EnvException When a link cannot read its settings
      * @throws HilosException When a frame refuses to become wire input
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair refuses a frame
      */
-    public function testDialerReadsAnEarlyOldDrainBeforeItsReadyAck(): void
+    public function testADialedDuplicateThatWinsClosesTheOldRouteOnItsWelcome(): void
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
         [$old, $oldFar] = $this->linkTo($server, 'node-b');
         $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->dialedCandidateTo($server, 'node-b');
 
-        $this->feed($old, $oldFar, new PeerDrainDTO());
+        $this->assertTrue($server->sendToNode('node-b', new PeerPingDTO('on-old-route')));
         $this->assertFalse($old->shouldClose());
-        $this->feed($candidate, $candidateFar, new PeerReadyAckDTO(true));
+        [$candidate] = $this->welcomedTo($server, 'node-b');
         $this->assertSame(['node-b'], $server->linkedNodeIds());
-        $this->assertSame([PeerDrainDTO::MESSAGE_TYPE], array_map(
-            static fn(PeerDTO $frame): string => $frame->getType(),
-            $this->framesOf($this->drain($old, $oldFar)),
-        ));
-        $this->assertTrue($old->shouldClose());
+        $this->assertTrue($old->isReplaced());
+        $this->assertTrue($old->shouldClose(), 'The side that dialed the winner closes the old route at once');
+        $this->assertSame([], $this->framesOf($this->drain($old, $oldFar)), 'What the old route still held is dropped');
         $this->closeLink($server, $old);
         $this->assertSame([], $observer->left);
         $this->closeLink($server, $candidate);
@@ -364,148 +354,18 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $observer->left);
     }
 
-    /**
-     * A winning duplicate parses nothing behind its own ready until the old route has read the drain
-     * marker: the frames wait in the order they came, and parsing goes on from where it stopped.
-     */
-    public function testAWinningDuplicateParsesNothingBehindItsReadyUntilTheOldRouteReadsTheMarker(): void
+    /** A winning duplicate holds nothing back: what follows its hello is parsed at once, behind no other route. */
+    public function testAWinningDuplicateParsesWhatFollowsItsHelloAtOnce(): void
     {
         $server = $this->makeServer();
         [$old, $oldFar] = $this->linkTo($server, 'node-0');
         $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
 
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true), new PeerPingDTO('same-read'));
+        [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-0', null, new PeerPingDTO('same-read'));
         $this->feed($candidate, $candidateFar, new PeerPingDTO('later-read'));
-        $this->assertSame([], $this->pongsOf($this->drain($candidate, $candidateFar)), 'Nothing behind the ready is parsed yet');
-
-        $this->feed($old, $oldFar, new PeerDrainDTO());
-        $candidate->read();
         $this->assertSame(['same-read', 'later-read'], $this->pongsOf($this->drain($candidate, $candidateFar)));
-    }
-
-    /**
-     * A dialer that read the old route's drain marker before its ready ack holds nothing back: the
-     * frame behind the ack is parsed at once.
-     */
-    public function testAMarkerReadBeforeTheReadyAckLeavesTheFrameBehindTheAckParsedAtOnce(): void
-    {
-        $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-b');
-        $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->dialedCandidateTo($server, 'node-b');
-
-        $this->feed($old, $oldFar, new PeerDrainDTO());
-        $this->feed($candidate, $candidateFar, new PeerReadyAckDTO(true), new PeerPingDTO('behind-ack'));
-        $this->assertSame(['behind-ack'], $this->pongsOf($this->drain($candidate, $candidateFar)));
-    }
-
-    /** The old route closing without its drain marker lets the new route parse what waited behind it. */
-    public function testTheOldRouteClosingWithoutAMarkerReleasesTheNewRoute(): void
-    {
-        $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-0');
-        $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true), new PeerPingDTO('held'));
-        $this->assertSame([], $this->pongsOf($this->drain($candidate, $candidateFar)));
-
-        $this->closeOwn($server, $old);
-        $candidate->read();
-        $this->assertSame(['held'], $this->pongsOf($this->drain($candidate, $candidateFar)));
-        $this->assertSame(['node-0'], $server->linkedNodeIds());
-    }
-
-    /** The end of the new route's own stream closes it under the hold, without waiting for the old route. */
-    public function testTheNewRouteEndingUnderTheHoldClosesWithoutWaitingForTheOldRoute(): void
-    {
-        $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-0');
-        $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true));
-
-        socket_write($candidateFar, new PeerPingDTO('unread')->toJson() . "\n");
-        socket_shutdown($candidateFar, 1);
-        $candidate->read();
-        $this->assertTrue($candidate->shouldClose(), 'The end of the stream closes the new route');
-        $this->assertFalse($old->shouldClose(), 'The old route has read no marker');
-    }
-
-    /** Bytes the new route reads under the hold renew its liveness, though it parses none of them. */
-    public function testBytesReadUnderTheHoldRenewTheNewRoutesLiveness(): void
-    {
-        $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-0');
-        $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
-        $this->feed($candidate, $candidateFar, new PeerReadyDTO(true));
-        $heard = new ReflectionProperty($candidate, 'lastHeardAt');
-
-        // Silent for longer than the 60 s link timeout set up for every case.
-        $heard->setValue($candidate, $heard->getValue($candidate) - 61);
-        $this->feed($candidate, $candidateFar, new PeerPingDTO('held'));
-        $candidate->onTick();
-        $this->assertFalse($candidate->shouldClose(), 'The held bytes renew the silence');
-        $this->assertSame([], $this->pongsOf($this->drain($candidate, $candidateFar)), 'Renewed, still unparsed');
-
-        $heard->setValue($candidate, $heard->getValue($candidate) - 61);
-        $candidate->onTick();
-        $this->assertTrue($candidate->shouldClose(), 'Without new bytes the same silence closes it');
-        $this->assertFalse($old->shouldClose());
-    }
-
-    /**
-     * A third route replacing a second one that is still held stands behind the second: the second
-     * parses its own drain marker once the first route's marker releases it, and that releases the third.
-     */
-    public function testAChainOfReplacementsIsReleasedInOrder(): void
-    {
-        $server = $this->makeServer();
-        [$first, $firstFar] = $this->linkTo($server, 'node-0');
-        $this->drain($first, $firstFar);
-        [$second, $secondFar] = $this->candidateTo($server, 'node-0');
-        $this->feed($second, $secondFar, new PeerReadyDTO(true), new PeerPingDTO('second'));
-        [$third, $thirdFar] = $this->candidateTo($server, 'node-0');
-        $this->feed($third, $thirdFar, new PeerReadyDTO(true), new PeerPingDTO('third'));
-        $this->feed($second, $secondFar, new PeerDrainDTO());
-        $this->assertSame([], $this->pongsOf($this->drain($second, $secondFar) . $this->drain($third, $thirdFar)));
-
-        $this->feed($first, $firstFar, new PeerDrainDTO());
-        $third->read();
-        $this->assertSame([], $this->pongsOf($this->drain($third, $thirdFar)), 'The third waits behind the second\'s marker');
-        $second->read();
-        $third->read();
-        // The second route drains, so its answer takes the working route ahead of the third's own.
-        $this->assertSame([], $this->pongsOf($this->drain($second, $secondFar)));
-        $this->assertSame(['second', 'third'], $this->pongsOf($this->drain($third, $thirdFar)));
-        $this->assertTrue($second->shouldClose(), 'The second route read its marker and closes once written');
-    }
-
-    /**
-     * A drain before the candidate reaches ready is a protocol error on that candidate;
-     * the old working link is still the node's route and cannot be called a departure.
-     *
-     * @throws EnvException When a link cannot read its settings
-     * @throws HilosException When a frame refuses to become wire input
-     * @throws RandomException When the secure random source refuses a handshake secret
-     * @throws SocketException When a pair refuses a frame
-     */
-    public function testOutOfOrderDrainRejectsTheCandidateWithoutDroppingTheOldRoute(): void
-    {
-        $observer = $this->registerObserver();
-        $server = $this->makeServer();
-        [$old, $oldFar] = $this->linkTo($server, 'node-b');
-        $this->drain($old, $oldFar);
-        [$candidate, $candidateFar] = $this->candidateTo($server, 'node-b');
-
-        $this->feed($old, $oldFar, new PeerDrainDTO());
-        $this->drain($candidate, $candidateFar);
-
-        $this->assertFalse($old->shouldClose());
-        $this->assertTrue($candidate->shouldClose());
-        $this->assertSame(['node-b'], $server->linkedNodeIds());
-        $this->assertSame([], $observer->left);
+        $this->assertTrue($old->isReplaced());
+        $this->assertFalse($old->shouldClose(), 'The acceptor waits for the dialer to close the old route');
     }
 
     /**
@@ -532,8 +392,7 @@ final class PeerServerMembershipTest extends TestCase
         );
         $install($server, $known, $unknown);
 
-        [$candidate, $far] = $this->dialedCandidateTo($server, 'node-0', $known);
-        $this->feed($candidate, $far, new PeerReadyAckDTO(false));
+        [$candidate, $far] = $this->welcomedTo($server, 'node-0', false, $known);
         $this->drain($candidate, $far);
 
         $drive = Closure::bind(
@@ -980,7 +839,8 @@ final class PeerServerMembershipTest extends TestCase
             $observer = $this->registerObserver();
             $server = $this->makeServer();
             $server->announceSourceInterest(['readRt'], ['readDb'], 1);
-            [$old, $oldFar] = $this->linkTo($server, 'node-0');
+            // A dial of the same dialer replaces its working route; an accepted dial of node-0, the smaller id, wins anyway.
+            [$old, $oldFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->linkTo($server, 'node-0');
             $this->drain($old, $oldFar);
 
             $this->feed($old, $oldFar, new PeerNodeLeavingDTO('node-0', false, null));
@@ -991,24 +851,11 @@ final class PeerServerMembershipTest extends TestCase
 
             // The old generation's EOF is queued, but the new socket is handled first.
             $this->assertTrue(socket_shutdown($oldFar, 1));
-            if ($dialer) {
-                [$candidate, $candidateFar] = $this->dialedCandidateTo($server, 'node-0');
-                $readyFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-                $this->assertCount(1, $readyFrames);
-                $this->assertInstanceOf(PeerReadyDTO::class, $readyFrames[0]);
-                $this->assertTrue($readyFrames[0]->hasActiveLink);
-                $this->feed($candidate, $candidateFar, new PeerReadyAckDTO(true));
-            } else {
-                [$candidate, $candidateFar] = $this->candidateTo($server, 'node-0');
-                $welcomeFrames = $this->framesOf($this->drain($candidate, $candidateFar));
-                $this->assertCount(1, $welcomeFrames);
-                $this->assertInstanceOf(PeerWelcomeDTO::class, $welcomeFrames[0]);
-                $this->feed($candidate, $candidateFar, new PeerReadyDTO(false));
-            }
+            [$candidate, $candidateFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->acceptedFrom($server, 'node-0');
 
             $newFrames = $this->framesOf($this->drain($candidate, $candidateFar));
             if (!$dialer) {
-                $this->assertInstanceOf(PeerReadyAckDTO::class, $newFrames[0]);
+                $this->assertInstanceOf(PeerWelcomeDTO::class, $newFrames[0]);
                 $this->assertTrue($newFrames[0]->keepNew);
                 array_shift($newFrames);
             }
@@ -1024,7 +871,7 @@ final class PeerServerMembershipTest extends TestCase
             $this->assertTrue(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertSame(['node-0', 'node-0'], $observer->joined);
             $this->assertSame(['node-0'], $observer->left);
-            $this->assertEquals([new PeerSessionAckDTO(1), new PeerDrainDTO()], $this->framesOf($this->drain($old, $oldFar)));
+            $this->assertSame([], $this->framesOf($this->drain($old, $oldFar)), 'What the replaced route still held is dropped');
 
             $old->read();
             $this->assertTrue($old->shouldClose());
@@ -1089,26 +936,26 @@ final class PeerServerMembershipTest extends TestCase
      */
     private function linkTo(PeerServer $server, string $nodeId): array
     {
-        [$link, $far] = $this->candidateTo($server, $nodeId);
-        $this->feed($link, $far, new PeerReadyDTO(false));
-        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'Ready must complete the handshake');
+        [$link, $far] = $this->acceptedFrom($server, $nodeId);
+        $this->assertSame($nodeId, $link->remoteIdentity()?->nodeId, 'The hello must complete the handshake');
 
         return [$link, $far];
     }
 
     /**
-     * Opens an accepted candidate through hello, before the dialer's ready arrives.
+     * Opens an accepted link through its hello, which decides it: kept and active, or refused and closing.
      *
      * @param PeerServer $server Server the link belongs to
      * @param string $nodeId Certified remote node id
      * @param ?PeerHandshakeSession $claim Explicit claim for cursor validation cases
-     * @return array{PeerLink, Socket} Candidate and far socket
+     * @param PeerDTO ...$following Frames the peer sends behind its hello, in the same read
+     * @return array{PeerLink, Socket} Link and far socket
      * @throws EnvException When the link cannot read its settings
      * @throws HilosException When the hello refuses to become a frame
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When the pair refuses the hello
      */
-    private function candidateTo(PeerServer $server, string $nodeId, ?PeerHandshakeSession $claim = null): array
+    private function acceptedFrom(PeerServer $server, string $nodeId, ?PeerHandshakeSession $claim = null, PeerDTO ...$following): array
     {
         $pair = [];
         $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -1136,24 +983,25 @@ final class PeerServerMembershipTest extends TestCase
             PeerTestStart::SAME,
             null,
             session: $claim ?? $this->peerSession->claimFor($server, $nodeId),
-        ));
+        ), ...$following);
 
         return [$link, $far];
     }
 
     /**
-     * Opens a dialing candidate through its certified welcome, before the ready ack.
+     * Opens a dialing link through its certified welcome, which carries the accepting node's verdict.
      *
      * @param PeerServer $server Owning server
      * @param string $nodeId Certified remote node id
+     * @param bool $keepNew Whether the accepting node keeps the link
      * @param ?PeerDial $dial Configured seed dial, when this link belongs to one
-     * @return array{PeerLink, Socket} Candidate and far socket
+     * @return array{PeerLink, Socket} Link and far socket
      * @throws EnvException When a link cannot read its settings
      * @throws HilosException When the welcome refuses to become a frame
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When the pair refuses the welcome
      */
-    private function dialedCandidateTo(PeerServer $server, string $nodeId, ?PeerDial $dial = null): array
+    private function welcomedTo(PeerServer $server, string $nodeId, bool $keepNew = true, ?PeerDial $dial = null): array
     {
         $pair = [];
         $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -1181,6 +1029,7 @@ final class PeerServerMembershipTest extends TestCase
             [],
             PeerTestMarkers::onWire(),
             PeerTestStart::SAME,
+            $keepNew,
             PeerAddress::fromString('10.0.0.2:8095'),
             session: $this->peerSession->claimFor($server, $nodeId) ?? PeerTestSession::fresh(),
         ));

@@ -6,7 +6,7 @@ namespace Hilos\Cluster\Peer\Session;
 
 use Hilos\Cluster\Peer\PeerLink;
 
-/** Membership of one open transport, including a drained reader awaiting physical close. */
+/** Membership of one open transport, including a replaced link awaiting physical close. */
 final class PeerSessionBinding
 {
     public ?self $previous = null;

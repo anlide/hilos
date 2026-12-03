@@ -18,7 +18,6 @@ use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerDrainDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
@@ -199,7 +198,7 @@ final class ProtectedModePeerFrameTest extends TestCase
 
         $successor = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
         $this->protectedModePeerFrames($successor);
-        // The old socket never writes its Stop or its drain marker.
+        // The old socket never writes its Stop.
         self::assertTrue(socket_shutdown($old[1], STREAM_SHUT_WR));
         $old[0]->read();
         $this->dropProtectedModePeer($server, $old[0]);
@@ -316,8 +315,6 @@ final class ProtectedModePeerFrameTest extends TestCase
             static fn(PeerDTO $frame): bool => $frame instanceof PeerRtClaimsQueryDTO,
         );
         self::assertCount(1, $fresh);
-        socket_write($rejoined[1], (new PeerDrainDTO())->toJson() . "\n");
-        $rejoined[0]->read();
         socket_write($replacement[1], $this->peerSession->lines($replacement[0], $report));
         $replacement[0]->read();
         self::assertFalse($reports[1]());
@@ -366,7 +363,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertTrue($recovery->canceled);
     }
 
-    /** @param bool $replaceLink Whether ready/ack replaces an active route before its inbound drain */
+    /** @param bool $replaceLink Whether a new link replaces the working one before it read the stale commands */
     #[DataProvider('authorityLinks')]
     public function testQueuedCommandsFromTheSameLeaderInAnEarlierTermAreIgnored(bool $replaceLink): void
     {
@@ -411,18 +408,19 @@ final class ProtectedModePeerFrameTest extends TestCase
             $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         }
         $source = $oldLink ?? $peer;
-        socket_write($source[1], $this->peerSession->lines($source[0], $oldRefusal, $oldStop, $oldVerdict));
+        $stale = $this->peerSession->lines($source[0], $oldRefusal, $oldStop, $oldVerdict);
+        socket_write($source[1], $stale);
         $source[0]->read();
+        if ($replaceLink) {
+            // The replaced link parses nothing more; the leader's session sends the same frames again on the new one.
+            socket_write($peer[1], $stale);
+            $peer[0]->read();
+        }
         $server->onTick();
         self::assertTrue($order->equals($placement->localPlacementId('render:9')));
         $address = new ReflectionMethod($placement, 'hostingNode');
         self::assertNull($address->invoke($placement, 'lookup'));
 
-        if ($replaceLink) {
-            socket_write($source[1], new PeerDrainDTO()->toJson() . "\n");
-            $source[0]->read();
-            $this->dropProtectedModePeer($server, $source[0]);
-        }
         $refusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 8);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'current-stop', $order);
         $verdict = new PeerRequestOutcomeDTO(
@@ -666,7 +664,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $slave = $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
-        $candidate = $this->protectedModePeerLink($server, 'candidate', NodeRole::Master, ready: false);
+        $candidate = $this->protectedModePeerLink($server, 'candidate', NodeRole::Master, hello: false);
+        $held = $this->protectedModeHeldCandidate($server, 'held', NodeRole::Master);
         socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
         $leader[0]->read();
         $port = $this->createMock(ProtectedModeCoordinator::class);
@@ -678,6 +677,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             $link->read();
         }
         $server->onProtectedModeSyncReceived($candidate[0], $frame);
+        $server->onProtectedModeSyncReceived($held[0], $frame);
         $this->assertTrue($server->isProtectedModeSyncCurrent('leader', 'sync'));
         $leader[0]->markShouldClose();
         $this->assertFalse($server->isProtectedModeSyncCurrent('leader', 'sync'));
@@ -734,7 +734,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $server = $this->protectedModePeerServer();
         $this->protectedModePeerLink($server, 'master', NodeRole::Master);
         $slave = $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
-        $this->protectedModePeerLink($server, 'candidate', NodeRole::Slave, ready: false);
+        $this->protectedModePeerLink($server, 'candidate', NodeRole::Slave, hello: false);
+        $this->protectedModeHeldCandidate($server, 'held', NodeRole::Slave);
         Hilos::$cluster->registry()->merge(NodeIdentity::of('offline', 'Offline', NodeRole::Slave, []), false, 0.0);
         Hilos::$cluster->registry()->merge(NodeIdentity::of('unlinked', 'Unlinked', NodeRole::Master, []), true, 0.0);
 

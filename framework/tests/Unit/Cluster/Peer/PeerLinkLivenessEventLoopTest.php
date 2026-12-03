@@ -212,35 +212,6 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertNull($link->getSocket());
     }
 
-    /** Partial input preserves the structural scan position while a predecessor holds the next fragments. */
-    public function testFragmentedPingResumesAtItsSavedCursorAfterReaderRelease(): void
-    {
-        [$link, $far] = $this->plain();
-        [$earlier] = $this->plain();
-        $nonce = 'reply with a quote "' . chr(92) . ' [value]';
-        $line = (new PeerPingDTO($nonce))->toJson();
-        $split = strpos($line, chr(92)) + 1;
-        $first = substr($line, 0, $split);
-        socket_write($far, $first);
-        $link->read();
-        $cursor = $this->get($link, 'inputCursor');
-        self::assertSame(strlen($first), $this->get($cursor, 'scan'));
-        self::assertTrue($this->get($cursor, 'escaped'));
-        $link->holdIncomingBehind($earlier);
-        foreach ([substr($line, $split), "\n", (new PeerPingDTO('next'))->toJson() . "\n"] as $part) {
-            socket_write($far, $part);
-            $link->read();
-            self::assertSame($split, $this->get($cursor, 'scan'));
-        }
-        self::assertSame(0, $link->uploadOutboundPosition());
-        $earlier->close();
-        $link->read();
-        $link->write();
-        self::assertSame((new PeerPongDTO($nonce))->toJson() . "\n" . (new PeerPongDTO('next'))->toJson() . "\n", $this->readAvailable($far));
-        self::assertSame(0, $this->get($cursor, 'scan'));
-        self::assertFalse($link->shouldClose());
-    }
-
     /** stopReading discards transport bytes without refreshing silence, including a due pass. */
     public function testStoppedReadingCannotKeepADuplicateAlive(): void
     {
@@ -280,21 +251,22 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         }
     }
 
-    /** Drain disables pings while actual native removal still governs closeOnceWritten. */
-    public function testTlsDrainRetainsSilenceAndWaitsForActualNativeOutput(): void
+    /** A replaced link that waits for the peer's close pings no more, writes nothing and keeps only its silence deadline. */
+    public function testTlsReplacedLinkKeepsOnlyItsSilenceDeadline(): void
     {
         $link = $this->tlsExchangeLink();
         $this->exchange->handshake();
         $link->activate($this->remote());
         $heard = $this->get($link, 'lastHeardAt');
-        $link->beginDrain();
+        $this->assertLessThan($heard + 5.0, $this->timer($link)->getDeadline(), 'A working link is due a ping first');
+        $link->sendFrame(new PeerPongDTO());
+        $link->markReplaced(close: false);
         $this->assertSame($heard + 5.0, $this->timer($link)->getDeadline());
-        $link->closeOnceWritten();
+        $this->assertFalse($link->hasPendingWrite(), 'What the replaced link held for the peer is dropped');
+        $link->sendFrame(new PeerPingDTO());
         $link->write();
-        $this->assertTrue($link->hasPendingWrite());
-        $this->assertFalse($link->shouldClose(), 'native enqueue is not drain');
-        $this->exchange->runUntil(fn(): bool => $link->shouldClose() && $this->exchange->received['dialing'] !== '');
         $this->assertFalse($link->hasPendingWrite());
+        $this->assertFalse($link->shouldClose(), 'The side that switched first waits for the peer to close it');
         $this->assertSame($heard, $this->get($link, 'lastHeardAt'));
     }
 
@@ -331,10 +303,6 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertSame($timer, $this->timer($link));
         $this->assertSame($heard, $this->get($link, 'lastHeardAt'));
         $this->assertFalse($this->server->isReadyToShutdown());
-        $link->beginDrain();
-        $this->assertSame($heard + 5.0, $timer->getDeadline());
-        $link->write();
-        $this->assertTrue($link->hasPendingWrite());
         $this->expire($link);
         for ($pass = 0; $pass < 4; ++$pass) {
             $this->exchange->loop->tick();
@@ -371,7 +339,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertSame(0.0, $this->get($link, 'lastPingAt'));
     }
 
-    /** Old draining closes preserve the new route/report; timeout plus EOF departs exactly once. */
+    /** Replaced-link closes preserve the new route/report; timeout plus EOF departs exactly once. */
     public function testOldRouteAndSimultaneousTimeoutEofUseTheSingleExactDropPath(): void
     {
         $observer = $this->createMock(MembershipObserver::class);
@@ -408,8 +376,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         PeerTestSession::outlast($this->server, 'node-b');
     }
 
-    /** The RT stream is the session's: a write taken through the draining link leaves by the replacement, and the next one follows it there. */
-    public function testAWriteTakenThroughADrainingLinkLeavesByTheReplacementInTheSameStream(): void
+    /** The RT stream is the session's: a write taken through the replaced link leaves by the replacement, and the next one follows it there. */
+    public function testAWriteTakenThroughAReplacedLinkLeavesByTheReplacementInTheSameStream(): void
     {
         [$old, $oldFar] = $this->plain();
         $this->bind($old);
@@ -417,7 +385,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         [$current, $far] = $this->plain();
         $this->bind($current);
         $this->activateCandidate($current);
-        $this->assertTrue($old->isDraining());
+        $this->assertTrue($old->isReplaced());
         $this->assertSame($current->rtSyncStream(), $old->rtSyncStream(), 'Both links reach the one stream of their session');
         $parts = static function (string $bytes): array {
             $frames = $bytes === '' ? [] : array_map(PeerDTO::fromWire(...), explode("\n", rtrim($bytes, "\n")));
@@ -428,7 +396,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $old->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', ['jobsDone' => 1]), 'node-a');
         $old->write();
         $current->write();
-        $this->assertSame([], $parts($this->readAvailable($oldFar)), 'Nothing follows the drain marker on the old route');
+        $this->assertSame([], $parts($this->readAvailable($oldFar)), 'Nothing goes on the replaced route');
         $first = $parts($this->readAvailable($far));
         $this->assertCount(1, $first, 'The write leaves by the session\'s writer');
 

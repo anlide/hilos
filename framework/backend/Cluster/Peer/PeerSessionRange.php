@@ -9,7 +9,7 @@ use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Core\Exception\InvalidArgumentException;
 
-/** One reservation on one master's link. Only the frame already handed to this writer survives a donor receipt here. */
+/** One reservation on one master's link. Only the frame already handed to this writer survives a later receipt here. */
 final class PeerSessionRange
 {
     public private(set) int $skippedBytes = 0;
