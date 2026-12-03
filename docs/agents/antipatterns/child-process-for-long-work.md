@@ -86,7 +86,10 @@ process. They are two different cases, not one exemption:
   `backup:run`, and the class docblock justifies it with *never blocking the
   daemon loop*. The rule refutes exactly that justification: a monopolistic agent
   does not block the daemon loop either, because its worker is its own. The shape
-  stands as debt, named here; rewriting it is not this document's business.
+  stands as debt, named here; rewriting it is not this document's business. New
+  PHP work is not added to it: a full copy with the journal's archive runs the
+  child twice, a dump stage and a pack stage, and the agent places the archive
+  files itself in between, one batch per tick under a declaration.
 - **The restore child — a named exception.** `BackupAgent::onProtectedModeReady()`
   spawns `backup:restore-run` once the node is frozen. A process that replaces the
   database under a live node cannot be the process that holds connections to it,

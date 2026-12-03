@@ -60,10 +60,13 @@ use Hilos\Auth\StepUp\StepUpConfirmations;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\Verification\DTO\CodeDeliverySignalData;
 use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Config\AgentSignalConfigKey;
+use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosLogsAgent;
 use Hilos\Core\Analytics\AnalyticsJournalAgent;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
@@ -3286,6 +3289,28 @@ final class HilosSignalConstants
      * owes no master anything for it. Carried by {@see DeferredNoticesSentSignalData}.
      */
     public const string BACKUP_AGENT_NOTICES_SENT = 'backup_agent_notices_sent';
+
+    /**
+     * {@see BackupAgent} → {@see AbstractHilosChangeLogArchiverAgent}: bring the archive to a whole state for this attempt (HIL-2393).
+     *
+     * A full copy with the journal asks the archive owner before it takes the journal's SQL. The
+     * owner finishes what a crash left moving to the archive or back through its ordinary recovery,
+     * reads the batches afresh and answers {@see self::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED} for
+     * the same attempt. Carried by {@see ChangeLogArchiverPrepareBackupSignalData}.
+     */
+    public const string CHANGE_LOG_ARCHIVER_PREPARE_BACKUP = 'change_log_archiver_prepare_backup';
+
+    /**
+     * {@see AbstractHilosChangeLogArchiverAgent} → {@see BackupAgent}: the archive is ready for the journal's SQL, or stuck (HIL-2393).
+     *
+     * The answer to {@see self::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP}, naming the attempt it answers.
+     * `ready` means no batch is left moving to the archive or back; `stuck` names the first UTC
+     * month the recovery could not bring to a whole state, and the attempt fails with that month.
+     * Delivery is confirmed, the default. A delivered answer is not a snapshot: the backup still
+     * holds the archive boundary and checks the batches itself, and an answer for an attempt it
+     * no longer waits for is ignored. Carried by {@see BackupJournalSnapshotPreparedSignalData}.
+     */
+    public const string BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED = 'backup_agent_journal_snapshot_prepared';
 
     // ── Hilos logs admin: viewer page → the node that owns the files (agent signal) ──
     /**

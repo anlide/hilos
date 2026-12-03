@@ -42,6 +42,7 @@ import {
   createHilosBackupsTable,
   formatBackupDuration,
   formatBackupChecksum,
+  formatBackupJournalArchiveOmission,
   formatBackupOutOfReach,
   formatBackupShipping,
   formatBackupRunCaption,
@@ -52,6 +53,7 @@ import {
   hasRestoreOutcome,
   isBackupChecksumMismatch,
   isBackupShipFailed,
+  isBackupJournalArchiveIncomplete,
   isBackupDeletable,
   isBackupKeepable,
   isBackupMigrationRefused,
@@ -310,6 +312,16 @@ import {
             } @else {
               <span class="badge text-bg-danger">{{ row.status }}</span>
             }
+            @if (isJournalArchiveIncomplete(row)) {
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary ms-1"
+                [attr.data-id]="'hilos-backup-journal-archive-' + row.id"
+                (click)="openJournalArchive(row)"
+              >
+                Journal archive incomplete
+              </button>
+            }
           </div>
         </ng-template>
         <ng-template hilosTableCell="restoreOutcome" let-row>
@@ -525,6 +537,32 @@ import {
           <button
             type="button"
             class="btn btn-secondary"
+            (click)="requestClose()"
+          >
+            Close
+          </button>
+        </ng-template>
+      </hilos-modal>
+
+      <hilos-modal
+        [open]="journalArchiveOpen()"
+        (openChange)="journalArchiveOpen.set($event)"
+        [title]="journalArchiveTitle()"
+        initialFocus="dialog"
+      >
+        <ul class="mb-0" data-id="hilos-backup-journal-archive-months">
+          @for (
+            omission of journalArchiveRow()?.journalArchiveOmissions ?? [];
+            track omission.month
+          ) {
+            <li>{{ formatJournalArchiveOmission(omission) }}</li>
+          }
+        </ul>
+        <ng-template #modalActions let-requestClose="requestClose">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-id="hilos-backup-journal-archive-close"
             (click)="requestClose()"
           >
             Close
@@ -763,6 +801,10 @@ export class HilosBackupPage {
   protected readonly hasRestoreOutcome = hasRestoreOutcome
   protected readonly offersRestore = offersBackupRestore
   protected readonly isShipFailed = isBackupShipFailed
+  protected readonly isJournalArchiveIncomplete =
+    isBackupJournalArchiveIncomplete
+  protected readonly formatJournalArchiveOmission =
+    formatBackupJournalArchiveOmission
   protected readonly isOutOfReach = isBackupOutOfReach
   protected readonly formatOutOfReach = formatBackupOutOfReach
   protected readonly formatNodeLabel = formatHilosNodeLabel
@@ -837,6 +879,19 @@ export class HilosBackupPage {
     const row = this.shipErrorRow()
 
     return row ? `Copy failed · ${row.id}` : 'Copy failed'
+  })
+
+  // Journal archive dialog: the months a completed full copy was published without,
+  // each with why its file was not taken. The status stays success; the button beside
+  // it is what says the copy is short of them.
+  protected readonly journalArchiveOpen = signal(false)
+  protected readonly journalArchiveRow = signal<HilosBackupRow | null>(null)
+  protected readonly journalArchiveTitle = computed(() => {
+    const row = this.journalArchiveRow()
+
+    return row
+      ? `Journal archive incomplete · ${row.id}`
+      : 'Journal archive incomplete'
   })
 
   // Restore dialog: the destructive one. Confirmation is typing the archive's id —
@@ -998,6 +1053,11 @@ export class HilosBackupPage {
   protected openShipError(row: HilosBackupRow): void {
     this.shipErrorRow.set(row)
     this.shipErrorOpen.set(true)
+  }
+
+  protected openJournalArchive(row: HilosBackupRow): void {
+    this.journalArchiveRow.set(row)
+    this.journalArchiveOpen.set(true)
   }
 
   // Authoritative-backend: dispatch the tracked action, close on its `::success`

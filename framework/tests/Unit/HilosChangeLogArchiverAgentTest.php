@@ -4,14 +4,24 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use DateTimeImmutable;
+use Hilos\Backup\Agent\BackupJournalSnapshotOutcome;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Actions\Item\ChangeLogBatchActions;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBusy;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
@@ -30,8 +40,13 @@ use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Collection\ChangeLogBatches;
 use Hilos\Database\View\Item\ChangeLogBatch;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Files\ContentHash;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\Exception\FileReadException;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -50,8 +65,23 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
     private const string CLEANUP_FAILURE = 'Cannot clean up unpublished change log return portions: Not connected to database at index '
         . ChangeLogDatabase::CONNECTION_INDEX;
     private const float PORTION_SECONDS = 120.0;
+    private const string PREPARE_READ = 'archive change log: read moving batches for a backup';
+    private const string REQUEST = '4f2a9c1e';
+    private const string BACKUP = '2026-12-02_031500_full';
+    private const string DATED_BACKUP = '2026-12-02_03-15-00';
+    private const string DATED_BACKUP_START = '2026-12-02 03:15:00 UTC';
+    private const int BACKUP_TIMEOUT = 1800;
 
     private ?HilosDbContext $previousDb;
+
+    private ?EnvAccessor $previousEnv;
+
+    private ?FsContext $previousFs;
+
+    private ?SignalRouter $previousSr;
+
+    /** Real archive directory the boundary's service file lands in. */
+    private string $archive;
 
     /** @var array<int, DatabaseConnectionConfig> Original connection configuration */
     private array $previousConfigurations;
@@ -59,11 +89,18 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
     /** @var array<int, mixed> Original database connections */
     private array $previousConnections;
 
-    /** Give journal readers a schema name and keep startup cleanup away from a live connection. */
+    /** Give journal readers a schema name, keep startup cleanup away from a live connection, and mount a real archive directory. */
     protected function setUp(): void
     {
         parent::setUp();
         $this->previousDb = Hilos::$db;
+        $this->previousEnv = Hilos::$env;
+        $this->previousFs = Hilos::$fs;
+        $this->previousSr = Hilos::$sr;
+        $this->archive = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'hilos-archiver-unit-' . uniqid('', true);
+        Hilos::$fs = new ArchiverUnitFsContext($this->archive);
+        Hilos::$fs->configure();
+        Hilos::$sr = new SignalRouter();
         $configurations = new ReflectionProperty(Database::class, 'configurations');
         $connections = new ReflectionProperty(Database::class, 'connections');
         $this->previousConfigurations = $configurations->getValue();
@@ -82,10 +119,21 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $connections->setValue(null, []);
     }
 
-    /** Restores the database facade and the connection registry for the next test. */
+    /** Restores the facades and the connection registry for the next test, and removes the archive directory. */
     protected function tearDown(): void
     {
+        foreach (is_dir($this->archive) ? scandir($this->archive) : [] as $name) {
+            if (is_file($this->archive . DIRECTORY_SEPARATOR . $name)) {
+                FsPath::delete($this->archive . DIRECTORY_SEPARATOR . $name);
+            }
+        }
+        if (is_dir($this->archive)) {
+            FsPath::removeDirectory($this->archive);
+        }
+        Hilos::$fs = $this->previousFs;
+        Hilos::$sr = $this->previousSr;
         Hilos::$db = $this->previousDb;
+        Hilos::$env = $this->previousEnv;
         (new ReflectionProperty(Database::class, 'configurations'))->setValue(null, $this->previousConfigurations);
         (new ReflectionProperty(Database::class, 'connections'))->setValue(null, $this->previousConnections);
         parent::tearDown();
@@ -214,6 +262,43 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertSame([self::MONTH, $nextMonth, self::MONTH], $agent->attemptedMonths);
     }
 
+    public function testANightlyMonthBehindAHeldBoundaryIsNotAFailureAndClosesThePassUntilTheNextNight(): void
+    {
+        $this->mountBatches();
+        $agent = $this->startNightlyAgent();
+        $nextMonth = '2001-04';
+        $agent->monthsDue = [self::MONTH, $nextMonth];
+        $agent->transferResults[self::MONTH] = ChangeLogArchiveBusy::BoundaryHeld;
+        $held = 'Change log month ' . self::MONTH . ' waits for the archive boundary, retried by the next nightly pass';
+
+        $this->fireNightlyRule($agent);
+        $agent->onTick();
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+        self::assertSame([$held], $agent->warnings);
+        self::assertSame([], $agent->infos);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+
+        // The boundary is free again, yet the closed pass neither lists due months nor attempts one.
+        $agent->transferResults[self::MONTH] = self::batch(self::MONTH, ChangeLogBatchState::Archived, false, 1, entries: 2);
+        $afterHeld = $agent->declarations;
+        $agent->onTick();
+        self::assertSame($afterHeld, $agent->declarations);
+        self::assertSame([self::MONTH], $agent->attemptedMonths);
+        self::assertSame([$held], $agent->warnings);
+        self::assertSame([], $agent->infos);
+
+        $this->fireNightlyRule($agent);
+        $agent->onTick();
+        self::assertSame([self::MONTH, self::MONTH], $agent->attemptedMonths);
+        self::assertSame(['Change log month ' . self::MONTH . ' moved to the archive: 2 entries'], $agent->infos);
+        self::assertSame([$held], $agent->warnings);
+
+        $agent->monthsDue = [$nextMonth];
+        $agent->onTick();
+        self::assertSame([self::MONTH, self::MONTH, $nextMonth], $agent->attemptedMonths);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+    }
+
     public function testChangingRetentionToForeverBetweenMonthsClosesTheNightlyPass(): void
     {
         $this->mountBatches();
@@ -324,6 +409,39 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
             self::CLEANUP_FAILURE,
             'Cannot resume interrupted change log archives for the nightly pass: batch list unavailable',
         ], $agent->errors);
+    }
+
+    public function testRecoveryLeavesMonthsBehindAHeldBoundaryUnfailedUntilTheNextRecovery(): void
+    {
+        $nextMonth = '2001-04';
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(3))->method('interruptedMonths')->willReturn([self::MONTH, $nextMonth]);
+        $read = [];
+        $batches->expects(self::exactly(2))->method('readForTransfer')
+            ->willReturnCallback(static function (string $month) use (&$read): ChangeLogBatch {
+                $read[] = $month;
+                return self::batch($month, ChangeLogBatchState::Archived, false, 1);
+            });
+        $agent = ChangeLogArchiveBoundary::tryHold(fn (): RecordingChangeLogArchiverAgent => $this->startNightlyAgent());
+        self::assertInstanceOf(RecordingChangeLogArchiverAgent::class, $agent);
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->fireNightlyRule($agent)));
+        self::assertSame([], $read);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+        self::assertSame([], $agent->attemptedMonths);
+
+        // The real selection never names a month in transfer: the later tick finds nothing due and closes the pass.
+        $agent->onTick();
+        $agent->monthsDue = ['2001-05'];
+        $agent->onTick();
+        self::assertSame([], $agent->attemptedMonths);
+        self::assertSame([], $read);
+
+        $this->fireNightlyRule($agent);
+        self::assertSame([self::MONTH, $nextMonth], $read);
+        self::assertSame([], $agent->attemptedMonths);
+        self::assertSame([], $agent->infos);
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
     }
 
     /** @return iterable<string, array{bool}> Whether the interrupted batch list itself is refused */
@@ -459,6 +577,235 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willReturn($batch);
 
         self::assertSame($batch, $agent->sendBack(self::MONTH));
+        self::assertSame([], $agent->declarations);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testABackupIsToldReadyWhenNoBatchIsLeftMoving(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturn([]);
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturn([]);
+
+        $this->prepare($agent);
+
+        self::assertSame([
+            [self::TRANSFER_LIST, self::PORTION_SECONDS],
+            [self::RETURN_SCAN, self::PORTION_SECONDS],
+            [self::RETURN_SCAN, self::PORTION_SECONDS],
+            [self::PREPARE_READ, self::PORTION_SECONDS],
+        ], $agent->declarations);
+        $answer = $this->nextAnswer();
+        self::assertSame(self::REQUEST, $answer->requestId);
+        self::assertSame(self::BACKUP, $answer->backupId);
+        self::assertSame(BackupJournalSnapshotOutcome::Ready, $answer->outcome);
+        self::assertNull($answer->month);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testABackupIsToldStuckOnTheMonthWhoseRecoveryCannotReadItsFile(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $message = 'Cannot finish change log archive for ' . self::MONTH . ': file is absent';
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturn([self::MONTH]);
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturn([]);
+        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willThrowException(new FileReadException($message));
+
+        $this->prepare($agent);
+
+        self::assertSame([$message, self::CLEANUP_FAILURE], $agent->errors);
+        $answer = $this->nextAnswer();
+        self::assertSame(self::REQUEST, $answer->requestId);
+        self::assertSame(self::BACKUP, $answer->backupId);
+        self::assertSame(BackupJournalSnapshotOutcome::Stuck, $answer->outcome);
+        self::assertSame(self::MONTH, $answer->month);
+    }
+
+    public function testAStuckAnswerNamesTheEarliestMonthWhoseFileCannotBeReadAndNotAMonthStillSettling(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturn(['2001-05', '2001-04']);
+        $batches->method('interruptedReturnMonths')->willReturn([self::MONTH]);
+        $batches->method('readForTransfer')->willReturnCallback(function (string $month): ChangeLogBatch {
+            if ($month === self::MONTH) {
+                return $this->returningBatchWithoutManifest();
+            }
+            throw new FileReadException("Cannot finish change log archive for {$month}: file is absent");
+        });
+
+        $this->prepare($agent);
+
+        $answer = $this->nextAnswer();
+        self::assertSame(BackupJournalSnapshotOutcome::Stuck, $answer->outcome);
+        self::assertSame('2001-04', $answer->month);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAMonthWhoseFileFailedButThatTheFreshReadFindsSettledIsNotStuck(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturnOnConsecutiveCalls([self::MONTH], []);
+        $batches->method('interruptedReturnMonths')->willReturn([]);
+        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willThrowException(new FileReadException('Cannot finish change log archive for ' . self::MONTH . ': file is absent'));
+
+        $this->prepare($agent);
+
+        $answer = $this->nextAnswer();
+        self::assertSame(BackupJournalSnapshotOutcome::Ready, $answer->outcome);
+        self::assertNull($answer->month);
+    }
+
+    public function testAHeldBoundaryStartsNoRecoveryAndLeavesTheBackupWithoutAnAnswerWhileItsDeadlineIsFar(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturn([self::MONTH]);
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturn([]);
+        $batches->expects(self::never())->method('readForTransfer');
+        $this->mountBackupTimeout();
+        $agent->deadlineCheckMoment = self::momentWithSecondsLeft(1800);
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->prepare($agent, self::DATED_BACKUP)));
+
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+        self::assertSame(['Change log months still moving for backup ' . self::DATED_BACKUP . ', no answer yet: ' . self::MONTH], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAReturnToRetryLaterLeavesTheBackupWithoutAnAnswerWhileItsDeadlineIsFar(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->expects(self::exactly(2))->method('interruptedMonths')->willReturn([]);
+        $batches->expects(self::exactly(2))->method('interruptedReturnMonths')->willReturn([self::MONTH]);
+        $batches->expects(self::once())->method('readForTransfer')->with(self::MONTH)->willReturn($this->returningBatchWithoutManifest());
+        $this->mountBackupTimeout();
+        $agent->deadlineCheckMoment = self::momentWithSecondsLeft(1800);
+
+        $this->prepare($agent, self::DATED_BACKUP);
+
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot verify the published return manifest for ' . self::MONTH . ': Change log batch ' . self::MONTH
+                . ' has no published return manifest',
+        ], $agent->errors);
+        self::assertSame(['Change log months still moving for backup ' . self::DATED_BACKUP . ', no answer yet: ' . self::MONTH], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAMonthStillMovingWithTwoReaskIntervalsLeftBeforeTheDeadlineGetsNoAnswerYet(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturn([self::MONTH]);
+        $batches->method('interruptedReturnMonths')->willReturn([]);
+        $this->mountBackupTimeout();
+        $agent->deadlineCheckMoment = self::momentWithSecondsLeft(60);
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->prepare($agent, self::DATED_BACKUP)));
+
+        self::assertSame([self::CLEANUP_FAILURE], $agent->errors);
+        self::assertSame(['Change log months still moving for backup ' . self::DATED_BACKUP . ', no answer yet: ' . self::MONTH], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAMonthStillMovingWithLessThanTwoReaskIntervalsLeftBeforeTheDeadlineIsStuckOnTheEarliest(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturn(['2001-05']);
+        $batches->method('interruptedReturnMonths')->willReturn([self::MONTH]);
+        $batches->expects(self::never())->method('readForTransfer');
+        $this->mountBackupTimeout();
+        $agent->deadlineCheckMoment = self::momentWithSecondsLeft(45);
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->prepare($agent, self::DATED_BACKUP)));
+
+        $answer = $this->nextAnswer();
+        self::assertSame(self::REQUEST, $answer->requestId);
+        self::assertSame(self::DATED_BACKUP, $answer->backupId);
+        self::assertSame(BackupJournalSnapshotOutcome::Stuck, $answer->outcome);
+        self::assertSame(self::MONTH, $answer->month);
+        self::assertSame([], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAMonthStillMovingForABackupIdThatDatesNoAttemptGetsNoAnswer(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturn([self::MONTH]);
+        $batches->method('interruptedReturnMonths')->willReturn([]);
+        $this->mountBackupTimeout();
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->prepare($agent)));
+
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Backup id ' . self::BACKUP . ' dates no attempt, no answer yet for ' . self::MONTH,
+        ], $agent->errors);
+        self::assertSame([], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAMonthStillMovingWhenTheBackupTimeoutCannotBeReadGetsNoAnswer(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $batches->method('interruptedMonths')->willReturn([self::MONTH]);
+        $batches->method('interruptedReturnMonths')->willReturn([]);
+        Hilos::$env = new EnvAccessor();
+
+        self::assertNull(ChangeLogArchiveBoundary::tryHold(fn () => $this->prepare($agent, self::DATED_BACKUP)));
+
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot read the deadline of backup ' . self::DATED_BACKUP . ', no answer yet for ' . self::MONTH
+                . ": Environment variable '" . EnvConstants::BACKUP_TIMEOUT->name . "' is not in catalog",
+        ], $agent->errors);
+        self::assertSame([], $agent->warnings);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testAFailedFreshReadLeavesTheBackupWithoutAnAnswer(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $batches = $this->mountBatches();
+        $reads = 0;
+        $batches->method('interruptedMonths')->willReturnCallback(static function () use (&$reads): array {
+            if (++$reads > 1) {
+                throw new DatabaseException('journal unavailable');
+            }
+            return [];
+        });
+        $batches->method('interruptedReturnMonths')->willReturn([]);
+
+        $this->prepare($agent);
+
+        self::assertSame([
+            self::CLEANUP_FAILURE,
+            'Cannot read change log batches for backup ' . self::BACKUP . ': journal unavailable',
+        ], $agent->errors);
+        self::assertNull($this->nextAnswer());
+    }
+
+    public function testEveryStateChangeBehindAHeldBoundaryIsNotStartedAndNotAFailure(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $this->mountBatches()->expects(self::never())->method('readForTransfer');
+
+        $outcomes = ChangeLogArchiveBoundary::tryHold(static fn (): array => [
+            $agent->transfer(self::MONTH),
+            $agent->restore(self::MONTH),
+            $agent->sendBack(self::MONTH),
+        ]);
+
+        self::assertSame(array_fill(0, 3, ChangeLogArchiveBusy::BoundaryHeld), $outcomes);
         self::assertSame([], $agent->declarations);
         self::assertSame([], $agent->errors);
     }
@@ -609,6 +956,50 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         return new ChangeLogBatch(ObjectChangeLogBatch::fromEntity($entity));
     }
 
+    /**
+     * @param int $secondsLeft Seconds the attempt {@see self::DATED_BACKUP} has left before its timeout closes it
+     * @return float Unix seconds of the moment at which exactly that much is left
+     */
+    private static function momentWithSecondsLeft(int $secondsLeft): float
+    {
+        return (float)((new DateTimeImmutable(self::DATED_BACKUP_START))->getTimestamp() + self::BACKUP_TIMEOUT - $secondsLeft);
+    }
+
+    /** Lets the owner read the backup timeout the attempts of a case are dated against. */
+    private function mountBackupTimeout(): void
+    {
+        Hilos::$env = new ArchiverUnitEnvAccessor(self::BACKUP_TIMEOUT);
+    }
+
+    /**
+     * @param RecordingChangeLogArchiverAgent $agent Owner asked to prepare the test attempt
+     * @param string $backupId Id of the attempt the owner is asked for
+     */
+    private function prepare(RecordingChangeLogArchiverAgent $agent, string $backupId = self::BACKUP): void
+    {
+        $agent->onSignalAgent(
+            new AgentSignalData(data: new ChangeLogArchiverPrepareBackupSignalData(self::REQUEST, $backupId)),
+            'agent',
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP,
+        );
+    }
+
+    /** @return ?BackupJournalSnapshotPreparedSignalData The next answer the owner queued, or null when there is none */
+    private function nextAnswer(): ?BackupJournalSnapshotPreparedSignalData
+    {
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED) {
+                $answer = $signal->data;
+                self::assertInstanceOf(AgentSignalData::class, $answer);
+                self::assertInstanceOf(BackupJournalSnapshotPreparedSignalData::class, $answer->data);
+
+                return $answer->data;
+            }
+        }
+
+        return null;
+    }
+
     private function startNightlyAgent(): RecordingChangeLogArchiverAgent
     {
         $agent = new RecordingChangeLogArchiverAgent();
@@ -656,11 +1047,17 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     /** @var list<string> Diagnostics emitted by the archive owner */
     public array $errors = [];
 
-    /** @var list<string> Successful transfers logged by the archive owner */
+    /** @var list<string> Successful transfers and held-boundary waits logged by the archive owner */
     public array $infos = [];
+
+    /** @var list<string> Warnings emitted by the archive owner */
+    public array $warnings = [];
 
     /** @var list<CommandReplyDTO> Replies the command handler sent */
     public array $replies = [];
+
+    /** Unix seconds the owner checks a backup's deadline at; a case that reaches the check sets it. */
+    public float $deadlineCheckMoment;
 
     public int $retention = 12;
 
@@ -670,7 +1067,7 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     /** @var list<string> Live past UTC months, oldest first */
     public array $liveMonths = [];
 
-    /** @var array<string, ChangeLogBatch|Throwable> Transfer results by month, with missing results representing empty snapshots */
+    /** @var array<string, ChangeLogBatch|ChangeLogArchiveBusy|Throwable> Transfer results by month; a missing result is an empty snapshot */
     public array $transferResults = [];
 
     /** @var list<string> UTC months attempted by the nightly pass */
@@ -691,19 +1088,19 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
 
     /**
      * @param string $month Past UTC month
-     * @return ?ChangeLogBatch Result returned through the real transfer entry point
+     * @return ChangeLogBatch|ChangeLogArchiveBusy|null Result returned through the real transfer entry point
      */
-    public function transfer(string $month): ?ChangeLogBatch
+    public function transfer(string $month): ChangeLogBatch|ChangeLogArchiveBusy|null
     {
         return parent::transferMonth($month);
     }
 
-    public function restore(string $month): ChangeLogBatch
+    public function restore(string $month): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return $this->returnMonth($month);
     }
 
-    public function sendBack(string $month): ChangeLogBatch
+    public function sendBack(string $month): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return $this->sendMonthBack($month);
     }
@@ -718,6 +1115,12 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     public function registeredCronRules(): array
     {
         return $this->cronRules();
+    }
+
+    /** @return float The moment the case set, in place of the wall clock */
+    protected function deadlineCheckTime(): float
+    {
+        return $this->deadlineCheckMoment;
     }
 
     protected function retentionMonths(): int
@@ -742,7 +1145,7 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
         return $this->liveMonths;
     }
 
-    protected function transferMonth(string $month): ?ChangeLogBatch
+    protected function transferMonth(string $month): ChangeLogBatch|ChangeLogArchiveBusy|null
     {
         $this->attemptedMonths[] = $month;
         $result = $this->transferResults[$month] ?? null;
@@ -767,7 +1170,7 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
         ];
     }
 
-    /** @param string $message Success reported under the agent */
+    /** @param string $message Information reported under the agent */
     protected function logAgentInfo(string $message): void
     {
         $this->infos[] = $message;
@@ -777,5 +1180,52 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     protected function logAgentError(string $message): void
     {
         $this->errors[] = $message;
+    }
+
+    /** @param string $message Warning reported under the agent */
+    protected function logAgentWarning(string $message): void
+    {
+        $this->warnings[] = $message;
+    }
+}
+
+final class ArchiverUnitFsContext extends FsContext
+{
+    /** @param string $archive Temporary archive directory */
+    public function __construct(private readonly string $archive)
+    {
+    }
+
+    /** Registers the archive directory with its production cluster scope. */
+    public function configure(): void
+    {
+        $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, $this->archive, DirectoryScope::CLUSTER);
+    }
+}
+
+final class ArchiverUnitEnvAccessor extends EnvAccessor
+{
+    /** @param int $backupTimeout Seconds an attempt may take, as a project declares them */
+    public function __construct(private readonly int $backupTimeout)
+    {
+        parent::__construct();
+    }
+
+    /**
+     * @param string $key Environment variable name
+     * @return mixed The backup timeout for its key, else the catalog answer
+     */
+    public function effectiveValueFor(string $key): mixed
+    {
+        return $key === EnvConstants::BACKUP_TIMEOUT->name ? $this->backupTimeout : parent::effectiveValueFor($key);
+    }
+
+    /** @return array<string, array<string, mixed>> Framework catalog plus the backup timeout a project declares */
+    protected function getCatalog(): array
+    {
+        return [
+            ...parent::getCatalog(),
+            EnvConstants::BACKUP_TIMEOUT->name => [EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_INTEGER],
+        ];
     }
 }

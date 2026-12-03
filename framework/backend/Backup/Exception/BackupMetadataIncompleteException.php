@@ -14,6 +14,9 @@ use Hilos\Backup\BackupMetadata;
  * A sidecar without them is unreadable in the same sense as malformed JSON, so
  * {@see BackupMetadata::fromArray()} refuses it rather than restoring a record whose prune
  * and delete would quietly miss the file.
+ *
+ * The same refusal covers a field a sidecar does carry but in a form that cannot be read: a
+ * moment, or a journal archive list that is malformed or does not hold together.
  */
 final class BackupMetadataIncompleteException extends BackupException
 {

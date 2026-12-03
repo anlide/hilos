@@ -27,6 +27,9 @@ final class BackupConstants
     /** `--scope` option name shared by the supervisor's argv and the child command parser. */
     public const string SCOPE_OPTION = 'scope';
 
+    /** `--stage` option name: the {@see BackupRunStage} a staged child runs; a run without it does the whole copy. */
+    public const string STAGE_OPTION = 'stage';
+
     /**
      * `--migration-index` option name: the migration level to restore a schema archive at.
      *

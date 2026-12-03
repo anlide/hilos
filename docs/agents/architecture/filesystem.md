@@ -173,6 +173,14 @@ mounted on every node. The volume is the installation's concern; the framework
 does not carry files between nodes (declined at the HIL-303 interview,
 27.09.2026).
 
+The volume must also carry advisory `flock` between the nodes and the CLI
+processes that mount it. Every change of a journal archive batch's state, and
+the full backup's snapshot of the journal, pass one boundary held as such a lock
+in the cluster `change_log_archive` directory
+([change-log.md](change-log.md#the-owner-and-its-directory)). The stands give
+it: their nodes and CLI mount one named volume on one kernel. A volume whose file
+system does not carry `flock` between its clients does not hold that boundary.
+
 The shared volume carries tmp too. Upload chunks are appended there, 64 KiB
 per append, with several round trips to a network volume for each. A canceled
 or abandoned upload lies there until its row goes.

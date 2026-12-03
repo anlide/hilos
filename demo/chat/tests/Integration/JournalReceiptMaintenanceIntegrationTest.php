@@ -12,10 +12,14 @@ use Demo\Chat\Environment\ChatEnvCatalog;
 use Demo\Chat\Hilos;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupCronJob;
+use Hilos\Backup\Agent\BackupJournalSnapshotOutcome;
 use Hilos\Backup\Agent\BackupRunKind;
 use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupSchedule;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\RestoreEnvDecision;
@@ -496,6 +500,7 @@ PHP);
         $this->assertClear();
 
         $this->underAgent($agent, fn () => $agent->startBackup(BackupScope::FULL));
+        $this->answerArchiveOwner();
         self::assertNotNull(self::property($agent, 'childProcess'));
         $this->replaceChild(fn () => $this->writeSetting());
         $this->tickBackup();
@@ -619,6 +624,7 @@ PHP);
         self::assertNull(self::property($agent, 'cronReceiptId'));
         $this->assertClear();
         $this->underAgent($agent, fn () => $agent->startBackup(BackupScope::FULL));
+        $this->answerArchiveOwner();
         $this->replaceChild(fn () => $this->writeSetting());
         $this->tickBackup();
         $this->assertLastReceipt(null);
@@ -680,6 +686,7 @@ PHP);
             $this->environment->values[$key] = $previous;
         }
         $this->underAgent($agent, fn () => $agent->startBackup(BackupScope::FULL));
+        $this->answerArchiveOwner();
         $this->fireBackup($daemon);
         self::assertNull(self::property($agent, 'cronReceiptId'), 'An overlap cannot adopt a manual CREATE');
         $this->replaceChild(fn () => $this->writeSetting());
@@ -875,6 +882,7 @@ PHP);
         self::assertSame([
             $this->directory . '/cli.php', BackupConstants::RUN_COMMAND,
             self::property($agent, 'currentBackupId'), '--scope=full',
+            '--' . BackupConstants::STAGE_OPTION . '=' . BackupRunStage::Dump->value,
         ], $snapshot['argv']);
         self::assertSame(array_values(array_filter(
             array_keys(getenv()), static fn (string $key): bool => str_contains(strtolower($key), 'receipt'),
@@ -1032,7 +1040,11 @@ PHP);
         return $this->backup;
     }
 
-    /** @param bool $daemon Whether to dispatch a real CRON frame or fire the agent's own rule */
+    /**
+     * Fires the schedule; a full attempt it starts gets the archive owner's answer and its child.
+     *
+     * @param bool $daemon Whether to dispatch a real CRON frame or fire the agent's own rule
+     */
     private function fireBackup(bool $daemon): void
     {
         if ($daemon) {
@@ -1047,6 +1059,35 @@ PHP);
             $this->tickBackup();
             self::setProperty($this->backup, 'agentSchedule', []);
         }
+        $this->answerArchiveOwner();
+    }
+
+    /**
+     * Answers ready to the full attempt waiting on the archive owner and runs the tick that spawns its child.
+     *
+     * A full copy of this installation asks the owner before its child (HIL-2393). No owner runs
+     * here, so the case takes the request off the queue and answers it as the owner would. The
+     * request carries the receipt it was sent under, and the owner's dispatch consumes that hold
+     * on delivery. An agent that waits on no answer is left as it is.
+     */
+    private function answerArchiveOwner(): void
+    {
+        if (self::property($this->backup, 'journalSnapshotRequestId') === null) {
+            return;
+        }
+        $frame = $this->nextFrame(HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP);
+        $request = $frame->data->data;
+        self::assertInstanceOf(ChangeLogArchiverPrepareBackupSignalData::class, $request);
+        if ($frame->data->receiptId !== null) {
+            JournalReceiptScope::join($frame->data->receiptId, 'change-log-archiver', static fn () => null);
+        }
+        $this->underAgent($this->backup, fn () => $this->backup->onSignalAgent(
+            new AgentSignalData(new BackupJournalSnapshotPreparedSignalData(
+                $request->requestId, $request->backupId, BackupJournalSnapshotOutcome::Ready, null,
+            )),
+            'change-log-archiver', HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED,
+        ));
+        $this->tickBackup();
     }
 
     /** Runs the actual tick under the production agent's ownership. */

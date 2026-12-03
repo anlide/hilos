@@ -25,6 +25,8 @@ use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\RestoreEnvGuard;
 use Hilos\Backup\RestorePhase;
 use Hilos\Constants\AppEnv;
+use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\TableConstants;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
@@ -34,10 +36,12 @@ use Hilos\Database\ChangeLog\JournalTriggerFile;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerGenerator;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
+use Hilos\Database\Object\Collection\ChangeLogBatches;
 use Hilos\Database\Schema\Schema;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
@@ -325,11 +329,16 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $archivedCounts = $this->journalCounts($historicalTables);
 
         // Label only this test-data dump as production, then return to the test environment.
+        // The level predates the archive's batch list, so the full copy's window finds no batch (HIL-2393).
         $previousEnv = getenv('APP_ENV');
+        $batches = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogBatches);
+        $mounted = $batches->getObjectCollection();
         try {
             putenv('APP_ENV=prod');
+            $batches->setObjectCollection(ChangeLogRestoreBatchesBeforeArchive::initEmpty());
             $archive = new BackupCreator()->create(self::ARCHIVE_ID, BackupScope::FULL);
         } finally {
+            $batches->setObjectCollection($mounted);
             $previousEnv === false ? putenv('APP_ENV') : putenv('APP_ENV=' . $previousEnv);
         }
         $this->assertSame('prod', $archive->env);
@@ -1123,4 +1132,27 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     }
 
 
+}
+
+/**
+ * Batch list of a journal level that predates the archive: there is no batch table to read, so every page is empty.
+ */
+final class ChangeLogRestoreBatchesBeforeArchive extends ChangeLogBatches
+{
+    /**
+     * @param TableQueryDTO $query Query parameters
+     * @return array<string, mixed> An empty page: no objects, an exact count of none, no anchors and no frame
+     */
+    public function queryPage(TableQueryDTO $query): array
+    {
+        return [
+            TableConstants::RESULT_KEY_OBJECTS => [],
+            TableConstants::RESULT_KEY_TOTAL_COUNT => 0,
+            TableConstants::RESULT_KEY_TOTAL_EXACT => true,
+            TableConstants::RESULT_KEY_FIRST_ANCHOR => null,
+            TableConstants::RESULT_KEY_LAST_ANCHOR => null,
+            TableConstants::RESULT_KEY_ROWS_BEFORE => 0,
+            TableConstants::RESULT_KEY_FRAME => null,
+        ];
+    }
 }

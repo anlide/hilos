@@ -20,6 +20,7 @@ use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableProgressScope;
 use Hilos\Backup\BackupChecksumState;
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupShipState;
 use Hilos\Database\Migration;
 use Hilos\Environment\EnvAccessor;
@@ -440,6 +441,8 @@ final class HilosBackupHistoryTableTest extends TestCase
                         HilosBackupTableRow::restoreMigrationNotice => null,
                         HilosBackupTableRow::holderNode => null,
                         HilosBackupTableRow::holderNodeName => null,
+                        // A copy that left no journal archive month out names none.
+                        HilosBackupTableRow::journalArchiveOmissions => [],
                     ],
                 ],
             ],
@@ -608,6 +611,52 @@ final class HilosBackupHistoryTableTest extends TestCase
 
         $this->assertSame('2026-08-16T06:00:00.000000Z', $mutation->row?->shippedAt);
         $this->assertSame('ssh: connect timed out', $mutation->row?->shipError);
+    }
+
+    public function testACopyThatLeftJournalMonthsOutCarriesEachMonthWithItsReasonAndNothingElse(): void
+    {
+        $omissions = [
+            [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'missing'],
+            [BackupJournalArchiveMonthOmission::month => '2026-07', BackupJournalArchiveMonthOmission::reason => 'damaged'],
+        ];
+        $table = $this->table(histories: $this->historiesWith(
+            BackupHistory::fromRow($this->historyRow([BackupHistory::journalArchiveOmissions => $omissions])),
+            BackupHistory::fromRow($this->historyRow([BackupHistory::id => 'b2'])),
+        ));
+
+        $incomplete = $this->storedRowOf($table, 'b1');
+        $complete = $this->storedRowOf($table, 'b2');
+
+        // The status stays the copy's own: the omissions ride beside it.
+        $this->assertTrue($incomplete->finished);
+        $this->assertSame('success', $incomplete->status);
+        $this->assertSame($omissions, $incomplete->toArray()[HilosBackupTableRow::journalArchiveOmissions]);
+        $this->assertSame([], $complete->toArray()[HilosBackupTableRow::journalArchiveOmissions]);
+        $this->assertSame(
+            $incomplete->toArray(),
+            HilosBackupTableRow::fromArray($incomplete->toArray())->toArray(),
+        );
+    }
+
+    public function testAViewerSeesTheJournalMonthsACopyLeftOut(): void
+    {
+        $omissions = [
+            [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'missing'],
+        ];
+        $table = $this->table(histories: $this->historiesWith(
+            BackupHistory::fromRow($this->historyRow([BackupHistory::journalArchiveOmissions => $omissions])),
+        ));
+
+        $this->assertEquals(
+            WireField::notPersonal(),
+            $table->wireFields()[HilosBackupTableRow::journalArchiveOmissions],
+        );
+        $hidden = ViewerFields::hide(
+            $this->storedRowOf($table, 'b1')->toArray(),
+            $table->wireFields(),
+            static fn(string $collection, string $field): bool => false,
+        );
+        $this->assertSame($omissions, $hidden[HilosBackupTableRow::journalArchiveOmissions]);
     }
 
     public function testAReachableRowNamesNoNodeAndAnOutOfReachOneNamesItsHolder(): void
@@ -1426,6 +1475,7 @@ final class HilosBackupHistoryTableTest extends TestCase
             BackupHistory::keep => false,
             BackupHistory::dumpBytes => 0,
             BackupHistory::restoreDurationSeconds => 0,
+            BackupHistory::journalArchiveOmissions => [],
             BackupHistory::reachable => true,
         ];
     }

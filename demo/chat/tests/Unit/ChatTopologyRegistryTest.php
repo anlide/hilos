@@ -325,8 +325,10 @@ use Hilos\Auth\Throttle\DTO\ThrottleSuccessSignalData;
 use Hilos\Auth\Throttle\DTO\ThrottleVerdictSignalData;
 use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
 use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
 use Hilos\Backup\BackupConstants;
@@ -2363,6 +2365,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => HilosAgentType::HILOS_LOGS,
             HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => HilosAgentType::HILOS_DAEMON,
             HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => HilosAgentType::HILOS_LEGAL,
@@ -2373,6 +2376,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => AgentType::HILOS_BACKUP,
             HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => AgentType::HILOS_BACKUP,
             HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => AgentType::HILOS_BACKUP,
+            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => AgentType::HILOS_BACKUP,
             HilosSignalConstants::HILOS_OAUTH_IDENTITY_ADD_DONE => AgentType::HILOS_OAUTH,
             HilosSignalConstants::HILOS_OAUTH_AGENTS_GONE => AgentType::HILOS_OAUTH,
             HilosSignalConstants::HILOS_OAUTH_PENDING => AgentType::HILOS_OAUTH,
@@ -2813,6 +2817,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => ManualMaintenanceDisableSignalData::class,
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => ManualMaintenancePassSignalData::class,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
             HilosSignalConstants::LOGS_CLUSTER_INDEX_PORTION => ClusterLogIndexPortionSignalData::class,
             HilosSignalConstants::DAEMON_CLUSTER_PICTURE_PORTION => DaemonClusterPicturePortionSignalData::class,
             HilosSignalConstants::HILOS_LEGAL_ACCOUNT_OPERATION_STEP => AccountOperationAskSignalData::class,
@@ -2823,6 +2828,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => MaintenanceRestoreControlSignalData::class,
             HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => DeferredSessionsCarriedSignalData::class,
             HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => DeferredNoticesSentSignalData::class,
+            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => BackupJournalSnapshotPreparedSignalData::class,
             HilosSignalConstants::HILOS_OAUTH_IDENTITY_ADD_DONE => UserIdentityAddDoneSignalData::class,
             HilosSignalConstants::HILOS_OAUTH_AGENTS_GONE => AgentsGoneSignalData::class,
             HilosSignalConstants::HILOS_OAUTH_PENDING => OAuthPendingLoginSignalData::class,

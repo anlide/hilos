@@ -6,12 +6,15 @@ namespace Hilos\Runtime\State\Item;
 
 use Generator;
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
+use Hilos\Backup\BackupJournalArchiveOmission;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupShipOutcome;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\BackupVerifyOutcome;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Runtime\Row\BackupHistoryRowCodec;
 use Hilos\Runtime\Row\RtRowIntegerCast;
 use Hilos\Runtime\Row\RtRowKind;
@@ -59,10 +62,17 @@ final class BackupHistory extends RtState
     public const string shipOutcome = 'shipOutcome';
     public const string shipError = 'shipError';
     public const string shipEncryption = 'shipEncryption';
+    public const string journalArchiveOmissions = 'journalArchiveOmissions';
     public const string nodeId = 'nodeId';
     public const string reachable = 'reachable';
 
     private const int MOMENT_MAX_BYTES = 32;
+
+    /** A journal archive month is a YYYY-MM key. */
+    private const int JOURNAL_ARCHIVE_MONTH_MAX_BYTES = 7;
+
+    /** Longest {@see BackupJournalArchiveOmission} value, missing or damaged. */
+    private const int JOURNAL_ARCHIVE_OMISSION_REASON_MAX_BYTES = 7;
 
     /** Fixed row schema, not an index whose size grows with runtime data. */
     private const array FIELD_TYPES = [
@@ -86,6 +96,7 @@ final class BackupHistory extends RtState
         self::shipOutcome => '?text',
         self::shipError => '?text',
         self::shipEncryption => '?text',
+        self::journalArchiveOmissions => 'journalArchiveOmissions',
         self::nodeId => '?text',
         self::reachable => 'bool',
     ];
@@ -112,6 +123,7 @@ final class BackupHistory extends RtState
         self::shipOutcome => null,
         self::shipError => null,
         self::shipEncryption => null,
+        self::journalArchiveOmissions => [],
         self::nodeId => null,
         self::reachable => true,
     ];
@@ -292,6 +304,21 @@ final class BackupHistory extends RtState
         }
     }
 
+    /**
+     * @var list<BackupJournalArchiveMonthOmission> Journal archive months this full copy was published without,
+     *     in month order; empty for a copy that took every file, a copy without the archive and a legacy sidecar.
+     *     The batch list itself stays in the sidecar: the index carries the month and the reason only.
+     */
+    public array $journalArchiveOmissions {
+        get => $this->materializeJournalArchiveOmissions();
+        set {
+            $this->setRowValue(self::journalArchiveOmissions, RtRowValues::fromNative(array_map(
+                static fn(BackupJournalArchiveMonthOmission $omission): array => $omission->toArray(),
+                $value,
+            )));
+        }
+    }
+
     /** Cluster node whose disk holds this archive; null on an installation without clustering. */
     private(set) ?string $nodeId {
         get => ($this->rowValues()[self::nodeId] ?? null)?->toNative();
@@ -321,7 +348,8 @@ final class BackupHistory extends RtState
      * @param BackupMetadata $metadata Sidecar metadata
      * @param ?string $nodeId Node that ran the scan, or null on an installation without clustering
      * @return static Fresh history row
-     * @throws InvalidFormatException When metadata carries an ambiguous or invalid moment
+     * @throws InvalidFormatException When metadata carries an ambiguous or invalid moment, or a journal archive
+     *     month that is not a YYYY-MM month
      */
     public static function fromMetadata(BackupMetadata $metadata, ?string $nodeId): static
     {
@@ -346,6 +374,7 @@ final class BackupHistory extends RtState
         $instance->shipOutcome = $metadata->shipOutcome?->value;
         $instance->shipError = $metadata->shipError;
         $instance->shipEncryption = $metadata->shipEncryption;
+        $instance->journalArchiveOmissions = BackupJournalArchiveMonthOmission::listOf($metadata->journalArchive);
         $instance->nodeId = $nodeId;
         $instance->markRtSyncBaseline();
 
@@ -383,6 +412,7 @@ final class BackupHistory extends RtState
         $instance->shipOutcome = self::optionalString($row, self::shipOutcome);
         $instance->shipError = self::optionalString($row, self::shipError);
         $instance->shipEncryption = self::optionalString($row, self::shipEncryption);
+        $instance->journalArchiveOmissions = self::readJournalArchiveOmissions($row);
         $instance->nodeId = self::optionalString($row, self::nodeId);
         $instance->reachable = self::requireBool($row, self::reachable);
         $instance->markRtSyncBaseline();
@@ -433,6 +463,9 @@ final class BackupHistory extends RtState
         $this->shipOutcome = self::patchOptionalString($diff, self::shipOutcome, $this->shipOutcome);
         $this->shipError = self::patchOptionalString($diff, self::shipError, $this->shipError);
         $this->shipEncryption = self::patchOptionalString($diff, self::shipEncryption, $this->shipEncryption);
+        if (array_key_exists(self::journalArchiveOmissions, $diff)) {
+            $this->journalArchiveOmissions = self::readJournalArchiveOmissions($diff);
+        }
         $this->nodeId = self::patchOptionalString($diff, self::nodeId, $this->nodeId);
         $this->reachable = self::patchBool($diff, self::reachable, $this->reachable);
     }
@@ -534,6 +567,10 @@ final class BackupHistory extends RtState
             self::shipOutcome => $this->shipOutcome,
             self::shipError => $this->shipError,
             self::shipEncryption => $this->shipEncryption,
+            self::journalArchiveOmissions => array_map(
+                static fn(BackupJournalArchiveMonthOmission $omission): array => $omission->toArray(),
+                $this->journalArchiveOmissions,
+            ),
             self::nodeId => $this->nodeId,
             self::reachable => $this->reachable,
         ];
@@ -574,6 +611,10 @@ final class BackupHistory extends RtState
             $reader = $value->reader();
             if ($type === 'connections') {
                 $prepared[$key] = yield from self::prepareConnections($reader);
+                continue;
+            }
+            if ($type === 'journalArchiveOmissions') {
+                $prepared[$key] = yield from self::prepareJournalArchiveOmissions($reader);
                 continue;
             }
             if ($reader->kind() === RtRowKind::Scalar) {
@@ -699,5 +740,127 @@ final class BackupHistory extends RtState
         }
 
         return $connections;
+    }
+
+    /**
+     * Input keys need not form a list, as with the connections: the entries are re-indexed in their order.
+     * A month is checked as a YYYY-MM key and a reason against the closed set; anything else refuses the row
+     * rather than being read as some month or some reason.
+     *
+     * @param RtRowReader $input Array of omission records
+     * @return Generator<int, RtWork, int, RtRowValues> Canonical segmented list
+     * @throws InvalidFormatException When the value or an element is not an array, a month is not a YYYY-MM month,
+     *     or a reason is not one of the closed set
+     * @throws LogicException When a writer lifetime is violated
+     */
+    private static function prepareJournalArchiveOmissions(RtRowReader $input): Generator
+    {
+        if ($input->kind() !== RtRowKind::Map) {
+            throw new InvalidFormatException('Runtime row carries no array under key ' . self::journalArchiveOmissions);
+        }
+        $cursor = $input->entries();
+        $omissions = new RtRowWriter($input->arena(), RtRowRole::Candidate);
+        $position = 0;
+        while (($entry = yield from $cursor->advance()) !== null) {
+            $record = $entry->value->reader();
+            if ($record->kind() !== RtRowKind::Map) {
+                throw new InvalidFormatException(
+                    'Runtime row carries a non-array omission under key ' . self::journalArchiveOmissions,
+                );
+            }
+            $month = yield from self::readOmissionText(
+                $record,
+                BackupJournalArchiveMonthOmission::month,
+                self::JOURNAL_ARCHIVE_MONTH_MAX_BYTES,
+            );
+            ChangeLogMonth::fromString($month);
+            $reason = yield from self::readOmissionText(
+                $record,
+                BackupJournalArchiveMonthOmission::reason,
+                self::JOURNAL_ARCHIVE_OMISSION_REASON_MAX_BYTES,
+            );
+            if (BackupJournalArchiveOmission::tryFrom($reason) === null) {
+                throw new InvalidFormatException(
+                    'Runtime row carries an unknown omission reason under key ' . self::journalArchiveOmissions,
+                );
+            }
+            $writer = new RtRowWriter($input->arena());
+            yield from $writer->write(
+                BackupJournalArchiveMonthOmission::month,
+                yield from RtRowWriter::encode($month, $input->arena()),
+            );
+            yield from $writer->write(
+                BackupJournalArchiveMonthOmission::reason,
+                yield from RtRowWriter::encode($reason, $input->arena()),
+            );
+            yield from $omissions->write($position++, yield from $writer->finish());
+        }
+
+        return yield from $omissions->finish();
+    }
+
+    /**
+     * Reads one bounded text field of an omission record.
+     *
+     * @param RtRowReader $record Omission record
+     * @param string $key Field of the record
+     * @param int $maxBytes Longest value the field's domain has
+     * @return Generator<int, RtWork, int, string> Field text
+     * @throws InvalidFormatException When the field is absent, not text, or longer than its domain allows
+     */
+    private static function readOmissionText(RtRowReader $record, string $key, int $maxBytes): Generator
+    {
+        $field = yield from $record->field($key);
+        if ($field === null) {
+            throw new InvalidFormatException(
+                'Runtime row carries an omission without ' . $key . ' under key ' . self::journalArchiveOmissions,
+            );
+        }
+        $text = yield from $field->reader()->boundedText($maxBytes);
+        $remaining = strlen($text);
+        while ($remaining > 0) {
+            $remaining -= yield new RtWork($remaining);
+        }
+
+        return $text;
+    }
+
+    /**
+     * @return list<BackupJournalArchiveMonthOmission> Explicit application materialization
+     * @throws InvalidFormatException When a stored entry is malformed
+     */
+    private function materializeJournalArchiveOmissions(): array
+    {
+        if (!isset($this->rowValues()[self::journalArchiveOmissions])) {
+            return [];
+        }
+
+        return array_map(
+            BackupJournalArchiveMonthOmission::fromArray(...),
+            $this->rowValues()[self::journalArchiveOmissions]->toNative(),
+        );
+    }
+
+    /**
+     * Reads the journal archive months the copy was published without, a list of objects like the connections.
+     *
+     * @param array<string, mixed> $source Runtime row or diff carrying the key
+     * @return list<BackupJournalArchiveMonthOmission> Omitted months in their order
+     * @throws InvalidFormatException When the key is absent, holds a non-array or a non-array element, or an element
+     *     names no YYYY-MM month or an unknown reason
+     */
+    private static function readJournalArchiveOmissions(array $source): array
+    {
+        $omissions = [];
+        foreach (self::requireArray($source, self::journalArchiveOmissions) as $omissionRow) {
+            if (!is_array($omissionRow)) {
+                throw new InvalidFormatException(
+                    'Runtime row carries a non-array omission under key ' . self::journalArchiveOmissions,
+                );
+            }
+            $omissions[] = BackupJournalArchiveMonthOmission::fromArray($omissionRow);
+        }
+
+        return $omissions;
     }
 }

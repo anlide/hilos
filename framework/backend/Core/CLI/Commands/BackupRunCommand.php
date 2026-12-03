@@ -8,6 +8,7 @@ use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupPhase;
 use Hilos\Backup\BackupProgressMarker;
+use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\Exception\BackupException;
 use Hilos\Constants\ExitCode;
@@ -21,12 +22,17 @@ use Hilos\Core\Process;
  * It needs a full Hilos init (it dumps the configured database connections), so it is
  * not among the init-skipping commands. It returns 0 on success and a non-zero exit
  * code on any failure, which the supervisor reads to record the run's outcome.
+ *
+ * Without `--stage` it does the whole copy. The supervisor drives a full copy with the
+ * journal's archive window in two stages around its own placing of the archive files
+ * ({@see BackupRunStage}); an operator never needs the option.
  */
 final class BackupRunCommand implements CommandInterface
 {
     /** @var list<string> Option names this command reads, without the leading dashes */
     public const array OPTIONS = [
         BackupConstants::SCOPE_OPTION,
+        BackupConstants::STAGE_OPTION,
     ];
 
     /** Default scope when `--scope` is omitted. */
@@ -57,15 +63,19 @@ final class BackupRunCommand implements CommandInterface
     public function getHelp(): string
     {
         return <<<HELP
-Command: backup:run <id> [--scope=full|schema-seed|schema-only]
+Command: backup:run <id> [--scope=full|schema-seed|schema-only] [--stage=dump|pack]
 
 Description:
   Dumps every configured database connection with mysqldump, archives them into
-  <BACKUP_DIR>/<scope>/<id>-<env>-<scope>.tar.gz and writes its JSON sidecar. The
-  run is all-or-nothing: any failure leaves no archive behind and exits non-zero.
+  <BACKUP_DIR>/<scope>/<id>-<env>-<scope>.tar.gz and writes its JSON sidecar. A
+  full copy of an installation with the change log also carries the change log
+  archive files beside the journal's SQL. The run is all-or-nothing: any failure
+  leaves no archive behind and exits non-zero.
 
   Spawned by the backup agent supervisor; run it directly only to create a backup
-  by hand or to debug the engine.
+  by hand or to debug the engine. --stage is the supervisor's: it runs a full
+  copy with the change log in a dump stage and a pack stage, placing the archive
+  files itself in between. Without it the run does the whole copy.
 
 Usage:
   php cli.php backup:run <id> [--scope=full]
@@ -79,7 +89,7 @@ HELP;
     /**
      * Creates one backup and reports success or failure via the exit code.
      *
-     * @param array<string, mixed> $options Parsed options; `--scope` selects the scope
+     * @param array<string, mixed> $options Parsed options; `--scope` selects the scope, `--stage` the stage of a staged copy
      * @param list<string> $args Positional args; $args[0] is the backup id
      * @return int Exit code (0 on success, non-zero on failure)
      */
@@ -101,13 +111,34 @@ HELP;
             return ExitCode::ERROR;
         }
 
+        $stage = null;
+        if (isset($options[BackupConstants::STAGE_OPTION])) {
+            $stageRaw = (string)$options[BackupConstants::STAGE_OPTION];
+            $stage = BackupRunStage::tryFrom($stageRaw);
+            if ($stage === null) {
+                fwrite(STDERR, "Unknown backup stage: {$stageRaw}\n");
+
+                return ExitCode::ERROR;
+            }
+        }
+
+        $onPhase = static function (BackupPhase $phase): void {
+            // Flushed line by line: the pipe buffers, and a phase that arrives when the run is
+            // over is a phase nobody was shown.
+            fwrite(STDOUT, BackupProgressMarker::statement($phase->value));
+            fflush(STDOUT);
+        };
+        $creator = new BackupCreator();
         try {
-            $metadata = new BackupCreator()->create($id, $scope, static function (BackupPhase $phase): void {
-                // Flushed line by line: the pipe buffers, and a phase that arrives when the run is
-                // over is a phase nobody was shown.
-                fwrite(STDOUT, BackupProgressMarker::statement($phase->value));
-                fflush(STDOUT);
-            });
+            if ($stage === BackupRunStage::Dump) {
+                $creator->dumpStage($id, $scope, $onPhase);
+                echo "Backup dumped: {$id}\n";
+
+                return ExitCode::SUCCESS;
+            }
+            $metadata = $stage === BackupRunStage::Pack
+                ? $creator->packStage($id, $scope, $onPhase)
+                : $creator->create($id, $scope, $onPhase);
         } catch (BackupException $e) {
             fwrite(STDERR, 'Backup failed: ' . $e->getMessage() . "\n");
 

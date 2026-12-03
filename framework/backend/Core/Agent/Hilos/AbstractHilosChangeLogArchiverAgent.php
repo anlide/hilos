@@ -4,18 +4,28 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Agent\Hilos;
 
+use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Backup\Agent\BackupJournalSnapshotOutcome;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
+use Hilos\Backup\BackupCreator;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Exception\AgentException;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Daemon\Cron\CronRuleOrigin;
 use Hilos\Core\Daemon\Cron\Exception\CronRuleNameException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBusy;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchForget;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
@@ -63,6 +73,25 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     public const array OWNS_DB = [
         HilosDbContext::changeLogBatches => [TruthSourceOperation::Add, TruthSourceOperation::Update, TruthSourceOperation::Remove],
     ];
+
+    /**
+     * A full backup asks this owner to bring the archive to a whole state before it takes the
+     * journal's SQL (HIL-2393). The owner is one per cluster, so the name maps straight to its payload.
+     */
+    public const array AGENT_SIGNALS = [
+        HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
+    ];
+
+    /** Watchdog label of the fresh batch read that decides the answer to a backup. */
+    private const string PREPARE_BACKUP_READ = 'archive change log: read moving batches for a backup';
+
+    /**
+     * Intervals between two requests of a waiting backup that must be left before its deadline for the owner to stay silent.
+     *
+     * With fewer left, an owner silent now may next be asked too close to the deadline, or past it, for `stuck` to
+     * arrive before the backup's timeout, so a month still moving is named while about one interval is still left.
+     */
+    private const int REASKS_LEFT_TO_STAY_SILENT = 2;
 
     /**
      * The first pass belongs to this agent instance. No other worker reads the flag.
@@ -115,6 +144,39 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 
         if ($this->nightlyPassOpen) {
             $this->transferNextNightlyMonth();
+        }
+    }
+
+    /**
+     * Answers a full backup's request to bring the archive to a whole state, for the attempt it names.
+     *
+     * The worker hands this agent a frame only between two ticks, so no transfer or return of this
+     * owner is open here: the request stands on a month boundary. See {@see self::prepareBackup()}.
+     *
+     * @param AgentSignalData $data Wrapped agent-signal payload
+     * @param string $sender Sender in full, unused
+     * @param string $name Routed agent-signal name
+     * @throws AgentUnknownSignalException When the signal name is not one this agent declares
+     * @throws InvalidAgentSignalPayloadException When the payload is not the one its name promises
+     * @throws InvalidArgumentException When the answer cannot be named
+     * @throws InvalidFormatException When the answer cannot be built from the month the read found
+     * @throws HilosException When the fresh batch read is refused for missing wiring
+     */
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        switch ($name) {
+            case HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP:
+                $prepare = $data->data;
+                if (!$prepare instanceof ChangeLogArchiverPrepareBackupSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ChangeLogArchiverPrepareBackupSignalData::class, $prepare);
+                }
+
+                $this->prepareBackup($prepare);
+
+                return;
+
+            default:
+                throw new AgentUnknownSignalException($name);
         }
     }
 
@@ -220,11 +282,11 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 
     /**
      * @param string $month Past UTC month in YYYY-MM form
-     * @return ?ChangeLogBatch Archived batch, or null when the month has no rows
-     * @throws HilosException When the month, authorization, persistence, or file handling fails
+     * @return ChangeLogBatch|ChangeLogArchiveBusy|null Archived batch, the held archive boundary (try later), or null when the month has no rows
+     * @throws HilosException When the month, authorization, persistence, file handling, or the archive boundary fails
      * @throws Throwable Whatever the transfer raises while executing a portion
      */
-    protected function transferMonth(string $month): ?ChangeLogBatch
+    protected function transferMonth(string $month): ChangeLogBatch|ChangeLogArchiveBusy|null
     {
         return (new ChangeLogBatchTransfer($this->longOperation(...)))->transfer(ChangeLogMonth::fromString($month));
     }
@@ -244,13 +306,13 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 
     /**
      * @param string $month UTC archive month in YYYY-MM form
-     * @return ChangeLogBatch Returned batch with night protection
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Returned batch with night protection, or the held archive boundary (try later)
      * @throws InvalidFormatException When the month key cannot be parsed
      * @throws ValidationException When the month cannot be returned
-     * @throws HilosException When authorization, persistence, or archive configuration fails
+     * @throws HilosException When authorization, persistence, archive configuration, or the archive boundary fails
      * @throws Throwable Any other failure while executing a return portion
      */
-    protected function returnMonth(string $month): ChangeLogBatch
+    protected function returnMonth(string $month): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return (new ChangeLogBatchReturn($this->longOperation(...)))->returnMonth(
             ChangeLogMonth::fromString($month),
@@ -260,15 +322,21 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
 
     /**
      * @param string $month Returned UTC month in YYYY-MM form
-     * @return ChangeLogBatch Returned batch with night protection lifted
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Returned batch with night protection lifted, or the held archive boundary (try later)
      * @throws InvalidFormatException When the month key cannot be parsed
      * @throws ValidationException When the month is not returned
-     * @throws HilosException When authorization or persistence fails
+     * @throws HilosException When authorization, persistence, or the archive boundary fails
      * @throws Throwable Any other failure during the write
      */
-    protected function sendMonthBack(string $month): ChangeLogBatch
+    protected function sendMonthBack(string $month): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return (new ChangeLogBatchReturn())->sendBack(ChangeLogMonth::fromString($month));
+    }
+
+    /** @return float Unix seconds the time left before a backup attempt's deadline is counted from */
+    protected function deadlineCheckTime(): float
+    {
+        return microtime(true);
     }
 
     /** Resumes interrupted transfers and returns in the original startup order. */
@@ -358,6 +426,13 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
+     * Moves one month of the nightly pass, or ends the pass when the archive boundary is held.
+     *
+     * A held boundary is not a failure of the month: the month is neither logged as failed nor counted
+     * as attempted. The pass closes and the next nightly pass tries the month again. There is one
+     * boundary for every month, so the rest of this night waits for the next one too: retention is
+     * counted in months, and an open pass would ask the database again on every tick.
+     *
      * @param string $month Oldest eligible UTC month in YYYY-MM form
      * @throws DbCollectionNotReadableException When this worker cannot read a collection needed for the transfer
      */
@@ -365,6 +440,11 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     {
         try {
             $batch = $this->transferMonth($month);
+            if ($batch === ChangeLogArchiveBusy::BoundaryHeld) {
+                $this->nightlyPassOpen = false;
+                $this->logAgentWarning("Change log month {$month} waits for the archive boundary, retried by the next nightly pass");
+                return;
+            }
             if ($batch !== null) {
                 $this->logAgentInfo("Change log month {$month} moved to the archive: {$batch->entries} entries");
                 return;
@@ -375,5 +455,124 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
             $this->logAgentError("Nightly change log transfer of {$month} failed: {$failure->getMessage()}");
         }
         $this->unmovedMonths[$month] = true;
+    }
+
+    /**
+     * Runs the ordinary recovery of both kinds, then answers the attempt by a fresh read of the batches.
+     *
+     * `ready` when no batch is left moving to the archive or back. `stuck` for a month this recovery
+     * established it cannot finish and the fresh read still finds moving - a transfer whose file
+     * cannot be read - and with the earliest such month when there are several. A month left moving
+     * for any other reason - a boundary another process holds, a return the return machine retries
+     * later, a database that failed for now - gets no answer while the attempt can still wait: the
+     * backup asks again at its pace, so a month that settles meanwhile lets the copy go on. Such a
+     * cause can last, though: a return has no final outcome of its own (one whose file cannot be read
+     * is refused back to `archived`, which is whole), yet its retry can fail the same way on every
+     * pass. So once the attempt is too close to its deadline to ask again, the earliest month still
+     * moving is answered `stuck` ({@see self::monthStuckAtDeadline()}), and the copy fails naming it.
+     * When the fresh read fails the owner logs it and does not answer: a guess either way would be a
+     * lie. Nothing is kept between two requests.
+     *
+     * @param ChangeLogArchiverPrepareBackupSignalData $request Attempt to answer
+     * @throws InvalidArgumentException When the answer cannot be named
+     * @throws InvalidFormatException When the answer cannot be built from the month the read found
+     * @throws HilosException When the fresh batch read is refused for missing wiring
+     */
+    private function prepareBackup(ChangeLogArchiverPrepareBackupSignalData $request): void
+    {
+        $unreadable = [];
+        try {
+            (new ChangeLogBatchTransfer($this->longOperation(...)))->resumeInterrupted(
+                function (FileReadException $failure, string $month) use (&$unreadable): void {
+                    $this->logAgentError($failure->getMessage());
+                    $unreadable[] = $month;
+                },
+            );
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log archives for a backup: ' . $failure->getMessage());
+        }
+
+        try {
+            (new ChangeLogBatchReturn($this->longOperation(...)))->resumeInterrupted(
+                fn (HilosException $failure) => $this->logAgentError($failure->getMessage()),
+            );
+        } catch (Throwable $failure) {
+            $this->logAgentError('Cannot resume interrupted change log returns for a backup: ' . $failure->getMessage());
+        }
+
+        try {
+            $moving = $this->longOperation(
+                self::PREPARE_BACKUP_READ,
+                ChangeLogBatchTransfer::PORTION_SECONDS,
+                static fn (): array => [
+                    ...Hilos::$db->changeLogBatches->interruptedMonths(),
+                    ...Hilos::$db->changeLogBatches->interruptedReturnMonths(),
+                ],
+            );
+        } catch (WiringRefusal $refusal) {
+            throw $refusal;
+        } catch (HilosException $failure) {
+            $this->logAgentError("Cannot read change log batches for backup {$request->backupId}: {$failure->getMessage()}");
+
+            return;
+        }
+
+        $stuck = array_values(array_intersect($unreadable, $moving));
+        sort($stuck);
+        $month = $stuck[0] ?? null;
+        if ($month === null && $moving !== []) {
+            sort($moving);
+            $month = $this->monthStuckAtDeadline($request->backupId, $moving);
+            if ($month === null) {
+                return;
+            }
+        }
+
+        $this->sendToAgent(HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED, new BackupJournalSnapshotPreparedSignalData(
+            $request->requestId,
+            $request->backupId,
+            $month === null ? BackupJournalSnapshotOutcome::Ready : BackupJournalSnapshotOutcome::Stuck,
+            $month,
+        ));
+    }
+
+    /**
+     * Names the month to answer `stuck` with once the attempt can no longer wait for the months still moving.
+     *
+     * The backup asks again every {@see BackupAgent::JOURNAL_SNAPSHOT_REASK_SECONDS} until its own
+     * timeout, counted from the start its id carries ({@see BackupCreator::attemptDeadlineFromId()}).
+     * When fewer than {@see self::REASKS_LEFT_TO_STAY_SILENT} such intervals are left, an owner silent
+     * now may next be asked too close to the deadline, or past it, for `stuck` to arrive before the
+     * backup's timeout. So the earliest month still moving is answered while about one interval is
+     * still left. Otherwise the owner stays silent and logs the months as a warning - a wait, not a
+     * fault. A deadline that cannot be read leaves the owner silent too, with an error: the backup's
+     * timeout still closes the attempt.
+     *
+     * @param string $backupId Id of the attempt, which dates it
+     * @param non-empty-list<string> $moving Months still moving to or from the archive, earliest first
+     * @return ?string Earliest month moving once the deadline is too close to stay silent, or null for no answer
+     */
+    private function monthStuckAtDeadline(string $backupId, array $moving): ?string
+    {
+        $months = implode(', ', $moving);
+        try {
+            $deadline = BackupCreator::attemptDeadlineFromId($backupId);
+        } catch (EnvException $failure) {
+            $this->logAgentError("Cannot read the deadline of backup {$backupId}, no answer yet for {$months}: {$failure->getMessage()}");
+
+            return null;
+        }
+        if ($deadline === null) {
+            $this->logAgentError("Backup id {$backupId} dates no attempt, no answer yet for {$months}");
+
+            return null;
+        }
+        if ($deadline - $this->deadlineCheckTime() >= self::REASKS_LEFT_TO_STAY_SILENT * BackupAgent::JOURNAL_SNAPSHOT_REASK_SECONDS) {
+            $this->logAgentWarning("Change log months still moving for backup {$backupId}, no answer yet: {$months}");
+
+            return null;
+        }
+
+        return $moving[0];
     }
 }

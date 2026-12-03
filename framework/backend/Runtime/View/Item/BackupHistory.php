@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Runtime\View\Item;
 
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Runtime\Exception\Item\RtItemActionsClassException;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
@@ -42,6 +43,8 @@ use Hilos\HilosException;
  * @property-read ?string $shipError Why the last copy attempt failed; null when none has
  * @property-read ?string $shipEncryption Fingerprint of the recipient set the last copy was
  *     encrypted to; null means it left in the clear
+ * @property-read list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Journal archive months this
+ *     full copy was published without, in month order; empty when it took every file or carries no archive
  * @property-read ?string $nodeId Cluster node whose disk holds this archive; null without clustering
  * @property-read bool $reachable Whether the agent that keeps this index can act on the archive
  * @property-read BackupHistoryActions $actions Write operations for this index row
@@ -58,7 +61,8 @@ final class BackupHistory extends RtItem
 
     /**
      * @param string $name Property name
-     * @return string|int|bool|array<int, BackupConnectionMeta>|BackupHistoryActions|null Property value
+     * @return string|int|bool|array<int, BackupConnectionMeta|BackupJournalArchiveMonthOmission>|BackupHistoryActions|null
+     *     Property value
      * @throws RtItemActionsClassException When item actions class is missing or invalid
      * @throws RtItemPropertyNotFoundException When $name is not a declared property
      * @throws HilosException When an inherited getter or an implementation's relation read fails
@@ -86,6 +90,7 @@ final class BackupHistory extends RtItem
             StateBackupHistory::shipOutcome => $this->_state->shipOutcome,
             StateBackupHistory::shipError => $this->_state->shipError,
             StateBackupHistory::shipEncryption => $this->_state->shipEncryption,
+            StateBackupHistory::journalArchiveOmissions => $this->_state->journalArchiveOmissions,
             StateBackupHistory::nodeId => $this->_state->nodeId,
             StateBackupHistory::reachable => $this->_state->reachable,
             RtItem::actions => $this->getItemActions(),

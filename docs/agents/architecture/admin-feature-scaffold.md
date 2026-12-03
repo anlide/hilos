@@ -511,7 +511,9 @@ the archive that was replayed (`restorePhase`, `restoreOutcome`, `restoreFinishe
 reloads later reads instead of the frame. Beside them every stored row carries its
 migration verdict (`restoreMigrationDecision`, `restoreMigrationBehind`,
 `restoreMigrationNotice`) — a property of the archive, not of a run, so it is on all
-of them rather than on the one that was restored.
+of them rather than on the one that was restored. So are the journal archive months a
+full copy was published without (`journalArchiveOmissions`, each a month and its
+reason), read off the copy's sidecar into its history row.
 
 Both runs report progress the same way (HIL-277), and the runtime row carries three
 anchors rather than a number: the current phase, the instant it began, and how long

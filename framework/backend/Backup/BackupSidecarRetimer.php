@@ -87,6 +87,13 @@ final class BackupSidecarRetimer
             sha256: $metadata->sha256,
             verifiedAt: $metadata->verifiedAt,
             verifyOutcome: $metadata->verifyOutcome,
+            restoredAt: $metadata->restoredAt,
+            restoreDurationSeconds: $metadata->restoreDurationSeconds,
+            shippedAt: $metadata->shippedAt,
+            shipOutcome: $metadata->shipOutcome,
+            shipError: $metadata->shipError,
+            shipEncryption: $metadata->shipEncryption,
+            journalArchive: $metadata->journalArchive,
         );
 
         $this->publishAtomically($sidecarPath, $rewritten->toArray());

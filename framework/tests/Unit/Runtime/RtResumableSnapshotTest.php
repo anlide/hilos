@@ -8,6 +8,7 @@ use Generator;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\Throttle\ThrottleScope;
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -712,6 +713,80 @@ final class RtResumableSnapshotTest extends TestCase
         unset($history, $restore, $valid, $badDiff, $patch, $badValues, $refused);
         $this->drain($arena);
         $this->assertSame(0, $arena->retention()->pages);
+    }
+
+    /** The omitted journal archive months restore, export and patch as the legacy reader reads them. */
+    public function testJournalArchiveOmissionsRestoreExportAndPatchLikeTheLegacyReader(): void
+    {
+        $arena = new RtRowArena();
+        $codec = new BackupHistoryRowCodec();
+        $row = $this->row();
+        $row[BackupHistory::journalArchiveOmissions] = [
+            'first' => [BackupJournalArchiveMonthOmission::reason => 'missing', BackupJournalArchiveMonthOmission::month => '2026-03'],
+            'second' => [BackupJournalArchiveMonthOmission::month => '2026-07', BackupJournalArchiveMonthOmission::reason => 'damaged'],
+        ];
+        $incoming = RtRowValues::fromNative($row, $arena);
+        $restore = new RtWorkDriver($codec->restore($incoming->reader()));
+        $this->complete($restore);
+        $history = $restore->result();
+        $expected = BackupHistory::fromRow($row)->toArray();
+        $this->assertSame($expected, $history->toArray());
+        $this->assertSame([
+            [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'missing'],
+            [BackupJournalArchiveMonthOmission::month => '2026-07', BackupJournalArchiveMonthOmission::reason => 'damaged'],
+        ], $expected[BackupHistory::journalArchiveOmissions]);
+
+        $destination = new RtRowArena();
+        $writer = new RtRowWriter($destination, RtRowRole::Wire);
+        $export = new RtWorkDriver((static function () use ($codec, $history, $writer): Generator {
+            yield from $codec->export($history, $writer);
+
+            return yield from $writer->finish();
+        })());
+        $this->complete($export);
+        $this->assertSame($expected, $export->result()->toNative());
+
+        $diff = RtRowValues::fromNative([BackupHistory::journalArchiveOmissions => []], $arena);
+        $this->complete(new RtWorkDriver($codec->patch($history, $diff->reader())));
+        $this->assertSame([], $history->journalArchiveOmissions);
+
+        $lostRow = $this->row();
+        unset($lostRow[BackupHistory::journalArchiveOmissions]);
+        $lostValues = RtRowValues::fromNative($lostRow, $arena);
+        $lost = new RtWorkDriver($codec->restore($lostValues->reader()));
+        try {
+            $this->complete($lost);
+            $this->fail('A row that lost the omissions must be refused, not read as a copy that left nothing out');
+        } catch (InvalidFormatException $exception) {
+            $this->assertStringContainsString(BackupHistory::journalArchiveOmissions, $exception->getMessage());
+            $this->assertTrue($lost->isCanceled());
+        }
+        unset($exception, $lost, $lostValues);
+
+        $before = $history->toArray();
+        foreach (['2026-3' => 'missing', '2026-03' => 'deleted'] as $month => $reason) {
+            $badDiff = RtRowValues::fromNative([
+                BackupHistory::keep => true,
+                BackupHistory::journalArchiveOmissions => [[
+                    BackupJournalArchiveMonthOmission::month => $month,
+                    BackupJournalArchiveMonthOmission::reason => $reason,
+                ]],
+            ], $arena);
+            $patch = new RtWorkDriver($codec->patch($history, $badDiff->reader()));
+            try {
+                $this->complete($patch);
+                $this->fail('An omission naming no YYYY-MM month or an unknown reason must refuse the draft');
+            } catch (InvalidFormatException) {
+                $this->assertTrue($patch->isCanceled());
+            }
+            $this->assertSame($before, $history->toArray());
+        }
+
+        unset($history, $restore, $export, $writer, $incoming, $diff, $badDiff, $patch);
+        $this->drain($arena);
+        $this->drain($destination);
+        $this->assertSame(0, $arena->retention()->physicalBytes);
+        $this->assertSame(0, $destination->retention()->physicalBytes);
     }
 
     /** Cancelling one holder never releases shared pages needed by ordinary delivery. */
@@ -2699,6 +2774,7 @@ final class RtResumableSnapshotTest extends TestCase
             BackupHistory::status => BackupStatus::SUCCESS->value,
             BackupHistory::dumpBytes => 400,
             BackupHistory::restoreDurationSeconds => 0,
+            BackupHistory::journalArchiveOmissions => [],
             BackupHistory::reachable => true,
         ];
     }

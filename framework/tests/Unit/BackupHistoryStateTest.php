@@ -5,15 +5,22 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveFileStatus;
+use Hilos\Backup\BackupJournalArchiveMeta;
+use Hilos\Backup\BackupJournalArchiveMetaBatch;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
+use Hilos\Backup\BackupJournalArchiveOmission;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupShipOutcome;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\BackupVerifyOutcome;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Runtime\State\Collection\BackupHistories;
 use Hilos\Runtime\State\Item\BackupHistory;
 use Hilos\Runtime\State\Item\BackupRuntime;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -311,6 +318,138 @@ final class BackupHistoryStateTest extends TestCase
         $this->assertTrue($single->reachable);
     }
 
+    public function testTheMonthsACopyLeftOutReachTheIndexWithTheirReasonsAndSurviveTheRow(): void
+    {
+        $history = BackupHistory::fromMetadata($this->metadataWithJournalArchive(new BackupJournalArchiveMeta([
+            $this->journalBatch('2026-01', BackupJournalArchiveFileStatus::Included, null),
+            $this->journalBatch('2026-03', BackupJournalArchiveFileStatus::NotTaken, BackupJournalArchiveOmission::Missing),
+            $this->journalBatch('2026-05', BackupJournalArchiveFileStatus::InSql, null, ChangeLogBatchState::Returned),
+            $this->journalBatch('2026-07', BackupJournalArchiveFileStatus::NotTaken, BackupJournalArchiveOmission::Damaged),
+        ])), null);
+
+        // Only the batches the copy did not take, in month order, and nothing of the file but the reason.
+        $expected = [
+            [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'missing'],
+            [BackupJournalArchiveMonthOmission::month => '2026-07', BackupJournalArchiveMonthOmission::reason => 'damaged'],
+        ];
+        $this->assertSame($expected, $history->toArray()[BackupHistory::journalArchiveOmissions]);
+        $this->assertSame('2026-03', $history->journalArchiveOmissions[0]->month);
+        $this->assertSame(BackupJournalArchiveOmission::Damaged, $history->journalArchiveOmissions[1]->reason);
+
+        // The sync row carries them to every other worker.
+        $restored = BackupHistory::fromRow($history->toArray());
+        $this->assertSame($expected, $restored->toArray()[BackupHistory::journalArchiveOmissions]);
+        $this->assertSame($history->toArray(), $restored->toArray());
+    }
+
+    /**
+     * @param BackupScope $scope What the copy captured
+     * @param ?BackupJournalArchiveMeta $journalArchive Batch list of a copy that left no month out
+     */
+    #[DataProvider('copiesThatLeftNoMonthOut')]
+    public function testACopyThatLeftNoMonthOutCarriesAnEmptyList(BackupScope $scope, ?BackupJournalArchiveMeta $journalArchive): void
+    {
+        $history = BackupHistory::fromMetadata($this->metadataWithJournalArchive($journalArchive, $scope), null);
+
+        $this->assertSame([], $history->journalArchiveOmissions);
+        $this->assertSame([], $history->toArray()[BackupHistory::journalArchiveOmissions]);
+    }
+
+    /**
+     * @return array<string, array{BackupScope, ?BackupJournalArchiveMeta}>
+     */
+    public static function copiesThatLeftNoMonthOut(): array
+    {
+        return [
+            'a schema-only copy' => [BackupScope::SCHEMA_ONLY, null],
+            'a schema-seed copy' => [BackupScope::SCHEMA_SEED, null],
+            // An older sidecar, or a copy of an installation without the journal.
+            'a full copy with no list' => [BackupScope::FULL, null],
+            'empty list' => [BackupScope::FULL, new BackupJournalArchiveMeta([])],
+            'every file taken' => [BackupScope::FULL, new BackupJournalArchiveMeta([
+                new BackupJournalArchiveMetaBatch(
+                    '2026-01',
+                    ChangeLogBatchState::Archived,
+                    1,
+                    str_repeat('a1', 32),
+                    BackupJournalArchiveFileStatus::Included,
+                    null,
+                ),
+                new BackupJournalArchiveMetaBatch(
+                    '2026-02',
+                    ChangeLogBatchState::Returned,
+                    1,
+                    null,
+                    BackupJournalArchiveFileStatus::InSql,
+                    null,
+                ),
+            ])],
+        ];
+    }
+
+    public function testARowThatLostTheOmissionsIsRefusedAndNotReadAsACopyThatLeftNothingOut(): void
+    {
+        $row = $this->requiredRow('lost');
+        unset($row[BackupHistory::journalArchiveOmissions]);
+
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage(BackupHistory::journalArchiveOmissions);
+        BackupHistory::fromRow($row);
+    }
+
+    public function testAnInboundDiffReplacesTheOmissionsAndADiffWithoutThemKeepsThem(): void
+    {
+        $row = BackupHistory::fromRow($this->requiredRow('diff'));
+        $omissions = [
+            [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'missing'],
+        ];
+
+        $row->applyDiff([BackupHistory::journalArchiveOmissions => $omissions]);
+        $this->assertSame($omissions, $row->toArray()[BackupHistory::journalArchiveOmissions]);
+
+        $row->applyDiff([BackupHistory::keep => true]);
+        $this->assertSame($omissions, $row->toArray()[BackupHistory::journalArchiveOmissions]);
+
+        $row->applyDiff([BackupHistory::journalArchiveOmissions => []]);
+        $this->assertSame([], $row->journalArchiveOmissions);
+    }
+
+    /**
+     * @param mixed $omissions Value under the key that the row cannot describe
+     */
+    #[DataProvider('omissionsTheRowCannotDescribe')]
+    public function testARowOrDiffWhoseOmissionsTheIndexCannotDescribeIsRefused(mixed $omissions): void
+    {
+        try {
+            BackupHistory::fromRow([...$this->requiredRow('refused'), BackupHistory::journalArchiveOmissions => $omissions]);
+            $this->fail('A row with omissions the index cannot describe must be refused');
+        } catch (InvalidFormatException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $row = BackupHistory::fromRow($this->requiredRow('refused-diff'));
+        $this->expectException(InvalidFormatException::class);
+        $row->applyDiff([BackupHistory::journalArchiveOmissions => $omissions]);
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function omissionsTheRowCannotDescribe(): array
+    {
+        return [
+            'month without its leading zero' => [[
+                [BackupJournalArchiveMonthOmission::month => '2026-3', BackupJournalArchiveMonthOmission::reason => 'missing'],
+            ]],
+            'reason outside the set' => [[
+                [BackupJournalArchiveMonthOmission::month => '2026-03', BackupJournalArchiveMonthOmission::reason => 'deleted'],
+            ]],
+            'month alone' => [[[BackupJournalArchiveMonthOmission::month => '2026-03']]],
+            'month as a bare string' => [['2026-03']],
+            'null instead of the list' => [null],
+        ];
+    }
+
     public function testHistoriesCollectionLookup(): void
     {
         $histories = BackupHistories::init();
@@ -412,8 +551,48 @@ final class BackupHistoryStateTest extends TestCase
             BackupHistory::keep => false,
             BackupHistory::dumpBytes => 0,
             BackupHistory::restoreDurationSeconds => 0,
+            BackupHistory::journalArchiveOmissions => [],
             BackupHistory::reachable => true,
         ];
+    }
+
+    /**
+     * @param ?BackupJournalArchiveMeta $journalArchive Batch list the copy carries, or null for none
+     * @param BackupScope $scope What the copy captured
+     * @return BackupMetadata Successful copy carrying the list
+     */
+    private function metadataWithJournalArchive(
+        ?BackupJournalArchiveMeta $journalArchive,
+        BackupScope $scope = BackupScope::FULL,
+    ): BackupMetadata {
+        return new BackupMetadata(
+            id: 'journal-1',
+            createdAt: '2026-08-16T00:00:00.000000Z',
+            env: 'prod',
+            scope: $scope,
+            connections: [],
+            sizeBytes: 0,
+            durationSeconds: 0,
+            keep: false,
+            status: BackupStatus::SUCCESS,
+            journalArchive: $journalArchive,
+        );
+    }
+
+    /**
+     * @param string $month UTC month of the batch
+     * @param BackupJournalArchiveFileStatus $fileStatus Where the copy keeps the batch's data
+     * @param ?BackupJournalArchiveOmission $omission Why the copy did not take the file, or null
+     * @param ChangeLogBatchState $state Settled state of the batch
+     * @return BackupJournalArchiveMetaBatch Listed batch
+     */
+    private function journalBatch(
+        string $month,
+        BackupJournalArchiveFileStatus $fileStatus,
+        ?BackupJournalArchiveOmission $omission,
+        ChangeLogBatchState $state = ChangeLogBatchState::Archived,
+    ): BackupJournalArchiveMetaBatch {
+        return new BackupJournalArchiveMetaBatch($month, $state, 1, str_repeat('a1', 32), $fileStatus, $omission);
     }
 
     /**

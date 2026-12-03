@@ -58,19 +58,79 @@ final class ChangeLogBatchTransfer
     }
 
     /**
+     * Move the month inside the archive boundary, from its first state read to its last state write.
+     *
+     * A boundary held by another process - a full backup taking the journal's SQL - is answered with
+     * {@see ChangeLogArchiveBusy::BoundaryHeld}: the transfer did not start, the month keeps its state,
+     * and the caller tries again later instead of counting the month as failed.
+     *
      * @param ChangeLogMonth $month Named UTC month to move
-     * @return ?ChangeLogBatch Archived batch, or null for an empty month
+     * @return ChangeLogBatch|ChangeLogArchiveBusy|null Archived batch, the held boundary, or null for an empty month
      * @throws ValidationException When the month cannot be transferred in its current state
-     * @throws HilosException When authorization, persistence or file handling fails
+     * @throws HilosException When authorization, persistence, file handling or the archive boundary fails
      * @throws Throwable Whatever the portion executor raises
      */
-    public function transfer(ChangeLogMonth $month): ?ChangeLogBatch
+    public function transfer(ChangeLogMonth $month): ChangeLogBatch|ChangeLogArchiveBusy|null
     {
         $now = TimeHelper::nowMs();
         if (!$month->isBefore(ChangeLogMonth::current($now))) {
             throw new ValidationException('Only a past month can move to the archive');
         }
 
+        return ChangeLogArchiveBoundary::tryHold(fn (): ?ChangeLogBatch => $this->transferHeld($month, $now));
+    }
+
+    /**
+     * @param ?Closure(FileReadException, string): void $onFileFailure Observer for a batch whose file could not be read, and its month
+     * @param ?Closure(string, Throwable): void $onBatchFailure Nightly observer that lets recovery continue after a batch fails
+     * @return list<string> Interrupted months completed during this call; a month behind a held boundary is not one
+     * @throws HilosException When the list cannot be read or a batch fails without an observer
+     * @throws Throwable When wiring is refused or an executor or observer failure propagates
+     */
+    public function resumeInterrupted(?Closure $onFileFailure = null, ?Closure $onBatchFailure = null): array
+    {
+        $read = $this->executor('archive change log: list interrupted months');
+        $months = $read(static fn (): array => Hilos::$db->changeLogBatches->interruptedMonths());
+        $completed = [];
+        foreach ($months as $key) {
+            try {
+                if ($this->transfer(ChangeLogMonth::fromString($key)) instanceof ChangeLogBatch) {
+                    $completed[] = $key;
+                }
+            } catch (WiringRefusal $refusal) {
+                throw $refusal;
+            } catch (Throwable $failure) {
+                if ($onBatchFailure !== null) {
+                    $onBatchFailure($key, $failure);
+                    continue;
+                }
+                if ($failure instanceof FileReadException) {
+                    if ($onFileFailure === null) {
+                        Logger::error($failure->getMessage());
+                    } else {
+                        $onFileFailure($failure, $key);
+                    }
+                    continue;
+                }
+                if ($failure instanceof HilosException) {
+                    throw new HilosException("Month {$key}: {$failure->getMessage()}", previous: $failure);
+                }
+                throw $failure;
+            }
+        }
+        return $completed;
+    }
+
+    /**
+     * @param ChangeLogMonth $month Named past UTC month to move
+     * @param int $now Write moment in epoch milliseconds
+     * @return ?ChangeLogBatch Archived batch, or null for an empty month
+     * @throws ValidationException When the month cannot be transferred in its current state
+     * @throws HilosException When authorization, persistence or file handling fails
+     * @throws Throwable Whatever the portion executor raises
+     */
+    private function transferHeld(ChangeLogMonth $month, int $now): ?ChangeLogBatch
+    {
         $key = $month->toString();
         $write = $this->executor("archive change log {$key}: write");
         $batch = $write(static fn (): ?ChangeLogBatch => Hilos::$db->changeLogBatches->readForTransfer($key));
@@ -88,47 +148,6 @@ final class ChangeLogBatchTransfer
         }
 
         return $this->publishAndTransfer($month, $batch, $now, $write);
-    }
-
-    /**
-     * @param ?Closure(FileReadException): void $onFileFailure Observer for a batch whose file could not be read
-     * @param ?Closure(string, Throwable): void $onBatchFailure Nightly observer that lets recovery continue after a batch fails
-     * @return list<string> Interrupted months completed during this call
-     * @throws HilosException When the list cannot be read or a batch fails without an observer
-     * @throws Throwable When wiring is refused or an executor or observer failure propagates
-     */
-    public function resumeInterrupted(?Closure $onFileFailure = null, ?Closure $onBatchFailure = null): array
-    {
-        $read = $this->executor('archive change log: list interrupted months');
-        $months = $read(static fn (): array => Hilos::$db->changeLogBatches->interruptedMonths());
-        $completed = [];
-        foreach ($months as $key) {
-            try {
-                if ($this->transfer(ChangeLogMonth::fromString($key)) !== null) {
-                    $completed[] = $key;
-                }
-            } catch (WiringRefusal $refusal) {
-                throw $refusal;
-            } catch (Throwable $failure) {
-                if ($onBatchFailure !== null) {
-                    $onBatchFailure($key, $failure);
-                    continue;
-                }
-                if ($failure instanceof FileReadException) {
-                    if ($onFileFailure === null) {
-                        Logger::error($failure->getMessage());
-                    } else {
-                        $onFileFailure($failure);
-                    }
-                    continue;
-                }
-                if ($failure instanceof HilosException) {
-                    throw new HilosException("Month {$key}: {$failure->getMessage()}", previous: $failure);
-                }
-                throw $failure;
-            }
-        }
-        return $completed;
     }
 
     /**

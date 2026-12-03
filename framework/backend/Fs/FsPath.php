@@ -303,6 +303,53 @@ final class FsPath
     }
 
     /**
+     * Run the callback under an exclusive advisory lock when no other descriptor holds it; never wait.
+     *
+     * One attempt, no sleep: a lock another descriptor holds is an ordinary answer, not a failure, and
+     * the callback does not run. A caller that may wait repeats the attempt itself, in a process where
+     * a pause is allowed. The lock belongs to a private descriptor opened here and closed in `finally`
+     * on every outcome, so the kernel also releases it when the process dies. The descriptor is
+     * close-on-exec: a child the callback starts does not inherit it and cannot outlive the lock.
+     * The lock file is created if absent, never truncated, and retained so all holders lock the same inode.
+     *
+     * @template T
+     * @template H
+     *
+     * @param string $lockPath Absolute lock file path, in an existing writable directory
+     * @param callable(): T $callback Work performed while the lock is held
+     * @param H $whenHeld Answer when another descriptor holds the lock and the callback did not run
+     * @return T|H Whatever the callback returned, or the held answer
+     *
+     * @throws FileWriteException If the lock file cannot be opened or closed, or the lock fails for a reason other than a holder
+     */
+    public static function withExclusiveLockIfFree(string $lockPath, callable $callback, mixed $whenHeld): mixed
+    {
+        // warning-suppressed: false becomes FileWriteException on the next line
+        $handle = @fopen($lockPath, 'ce');
+        if ($handle === false) {
+            throw new FileWriteException("Cannot open lock file: {$lockPath}");
+        }
+
+        try {
+            $held = 0;
+            // warning-suppressed: false becomes FileWriteException below unless another holder is reported
+            if (!@flock($handle, LOCK_EX | LOCK_NB, $held)) {
+                if ($held === 1) {
+                    return $whenHeld;
+                }
+                throw new FileWriteException("Cannot lock file: {$lockPath}");
+            }
+
+            return $callback();
+        } finally {
+            // warning-suppressed: false becomes FileWriteException on the next line
+            if (!@fclose($handle)) {
+                throw new FileWriteException("Cannot close lock file: {$lockPath}");
+            }
+        }
+    }
+
+    /**
      * @param string $sourcePath Absolute source path
      * @param string $targetPath Absolute target path
      *

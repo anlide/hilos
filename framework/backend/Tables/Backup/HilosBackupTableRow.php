@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tables\Backup;
 
 use Hilos\Backup\BackupChecksumState;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupShipState;
 use Hilos\Backup\RestoreMigrationDecision;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -56,6 +57,7 @@ final class HilosBackupTableRow extends AbstractTableRow
     public const string restoreMigrationNotice = 'restoreMigrationNotice';
     public const string holderNode = 'holderNode';
     public const string holderNodeName = 'holderNodeName';
+    public const string journalArchiveOmissions = 'journalArchiveOmissions';
 
     /**
      * @param string $rowKey Stable table row key: the stored backup's id
@@ -92,6 +94,8 @@ final class HilosBackupTableRow extends AbstractTableRow
      * @param ?string $holderNode Node holding this archive, named only when it cannot be reached from
      *     here; null otherwise
      * @param ?string $holderNodeName Current or last known holder name, null when no holder is shown or known
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Journal archive months this full
+     *     copy was published without, each with its reason, in month order; empty for every other copy
      */
     public function __construct(
         public string $rowKey,
@@ -127,6 +131,9 @@ final class HilosBackupTableRow extends AbstractTableRow
         // let a row claim one thing and carry the other.
         public ?string $holderNode = null,
         public ?string $holderNodeName = null,
+        // A list and not words: each month travels with its reason, and only a copy that left a
+        // month out names one - every other row says so by omission.
+        public array $journalArchiveOmissions = [],
     ) {
     }
 
@@ -183,6 +190,10 @@ final class HilosBackupTableRow extends AbstractTableRow
             self::restoreMigrationNotice => $this->restoreMigrationNotice,
             self::holderNode => $this->holderNode,
             self::holderNodeName => $this->holderNodeName,
+            self::journalArchiveOmissions => array_map(
+                static fn(BackupJournalArchiveMonthOmission $omission): array => $omission->toArray(),
+                $this->journalArchiveOmissions,
+            ),
         ];
     }
 
@@ -191,7 +202,8 @@ final class HilosBackupTableRow extends AbstractTableRow
      *
      * @param array<string, mixed> $data Raw row payload
      * @return static Reconstructed backup table row
-     * @throws InvalidFormatException When the payload is missing a field the row is built from
+     * @throws InvalidFormatException When the payload is missing a field the row is built from, or carries a
+     *     journal archive omission that is not an object naming a YYYY-MM month and a known reason
      */
     public static function fromArray(array $data): static
     {
@@ -232,7 +244,28 @@ final class HilosBackupTableRow extends AbstractTableRow
             restoreMigrationNotice: self::optionalString($data, self::restoreMigrationNotice),
             holderNode: self::optionalString($data, self::holderNode),
             holderNodeName: self::optionalString($data, self::holderNodeName),
+            journalArchiveOmissions: self::readJournalArchiveOmissions($data),
         );
+    }
+
+    /**
+     * Reads the journal archive months the copy was published without.
+     *
+     * @param array<string, mixed> $data Raw row payload
+     * @return list<BackupJournalArchiveMonthOmission> Omitted months in their order; empty when the payload names none
+     * @throws InvalidFormatException When the field is not a list of objects naming a YYYY-MM month and a known reason
+     */
+    private static function readJournalArchiveOmissions(array $data): array
+    {
+        $omissions = [];
+        foreach (self::optionalArray($data, self::journalArchiveOmissions) ?? [] as $omission) {
+            if (!is_array($omission)) {
+                throw new InvalidFormatException('Backup row carries a journal archive omission that is not an object');
+            }
+            $omissions[] = BackupJournalArchiveMonthOmission::fromArray($omission);
+        }
+
+        return $omissions;
     }
 
     /**

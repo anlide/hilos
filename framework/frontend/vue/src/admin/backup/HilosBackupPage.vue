@@ -37,6 +37,7 @@ import {
   formatBackupDuration,
   formatBackupProgressLabel,
   formatBackupRunCaption,
+  formatBackupJournalArchiveOmission,
   formatBackupRunTitle,
   formatBackupSize,
   formatRestoreCliCommand,
@@ -50,6 +51,7 @@ import {
   HILOS_BACKUP_SCOPES,
   isBackupChecksumMismatch,
   isBackupShipFailed,
+  isBackupJournalArchiveIncomplete,
   isBackupDeletable,
   isBackupKeepable,
   isBackupMigrationRefused,
@@ -299,6 +301,17 @@ const shipErrorRow = ref<HilosBackupRow | null>(null)
 function openShipError(row: HilosBackupRow): void {
   shipErrorRow.value = row
   shipErrorOpen.value = true
+}
+
+// Journal archive dialog: the months a completed full copy was published without,
+// each with why its file was not taken. The status stays success; the button beside
+// it is what says the copy is short of them.
+const journalArchiveOpen = ref(false)
+const journalArchiveRow = ref<HilosBackupRow | null>(null)
+
+function openJournalArchive(row: HilosBackupRow): void {
+  journalArchiveRow.value = row
+  journalArchiveOpen.value = true
 }
 
 async function submitDelete(): Promise<void> {
@@ -562,6 +575,15 @@ function openOutcome(row: HilosBackupRow): void {
             row.status
           }}</span>
           <span v-else class="badge text-bg-danger">{{ row.status }}</span>
+          <button
+            v-if="isBackupJournalArchiveIncomplete(row)"
+            type="button"
+            class="btn btn-sm btn-outline-secondary ms-1"
+            :data-id="`hilos-backup-journal-archive-${row.id}`"
+            @click="openJournalArchive(row)"
+          >
+            Journal archive incomplete
+          </button>
         </div>
       </template>
       <template #cell-restoreOutcome="{ row }">
@@ -763,6 +785,35 @@ function openOutcome(row: HilosBackupRow): void {
       </HilosHideable>
       <template #actions="{ requestClose }">
         <button type="button" class="btn btn-secondary" @click="requestClose">
+          Close
+        </button>
+      </template>
+    </HilosModal>
+
+    <HilosModal
+      v-model="journalArchiveOpen"
+      :title="
+        journalArchiveRow
+          ? `Journal archive incomplete · ${journalArchiveRow.id}`
+          : 'Journal archive incomplete'
+      "
+      initial-focus="dialog"
+    >
+      <ul class="mb-0" data-id="hilos-backup-journal-archive-months">
+        <li
+          v-for="omission in journalArchiveRow?.journalArchiveOmissions ?? []"
+          :key="omission.month"
+        >
+          {{ formatBackupJournalArchiveOmission(omission) }}
+        </li>
+      </ul>
+      <template #actions="{ requestClose }">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          data-id="hilos-backup-journal-archive-close"
+          @click="requestClose"
+        >
           Close
         </button>
       </template>

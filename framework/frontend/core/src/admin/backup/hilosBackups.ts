@@ -187,6 +187,28 @@ export interface HilosBackupRow {
   readonly holderNode: string | null
   /** Registered holder name, or null when no registry row is known. */
   readonly holderNodeName: string | null
+  /**
+   * Journal archive months this full copy was published without, each with the
+   * reason its file was not taken, in month order. Empty for every copy that left
+   * nothing out — one that took every file, one without the journal archive, and
+   * every schema-only or schema-seed copy. The status stays the copy's own.
+   */
+  readonly journalArchiveOmissions: readonly HilosBackupJournalArchiveOmission[]
+}
+
+/**
+ * Why a full copy did not take the file of one archived journal month, mirroring
+ * the backend BackupJournalArchiveOmission: the file was not there, or its bytes did
+ * not match the digest the journal names for it.
+ */
+export type HilosBackupJournalArchiveOmissionReason = 'missing' | 'damaged'
+
+/** One journal archive month a full copy was published without. */
+export interface HilosBackupJournalArchiveOmission {
+  /** The UTC month as its `YYYY-MM` key — a calendar month, not a moment. */
+  readonly month: string
+  /** Why the copy did not take that month's file. */
+  readonly reason: HilosBackupJournalArchiveOmissionReason
 }
 
 /**
@@ -315,6 +337,15 @@ export const BACKUP_HOLDER_NODE_FIELD = 'holderNode'
 
 /** Row payload key of the holder's registered name. */
 const BACKUP_HOLDER_NODE_NAME_FIELD = 'holderNodeName'
+
+/** Row payload key of the journal archive months the copy was published without. */
+export const BACKUP_JOURNAL_ARCHIVE_OMISSIONS_FIELD = 'journalArchiveOmissions'
+
+/** Key of an omitted month inside one entry of the journal archive omissions. */
+const BACKUP_JOURNAL_ARCHIVE_OMISSION_MONTH_FIELD = 'month'
+
+/** Key of the reason inside one entry of the journal archive omissions. */
+const BACKUP_JOURNAL_ARCHIVE_OMISSION_REASON_FIELD = 'reason'
 
 /** Migration-gate decision that refuses the archive; the only value the views test for. */
 const BACKUP_MIGRATION_REFUSED = 'refuse'
@@ -482,6 +513,36 @@ function toShipState(value: unknown): HilosBackupShipState {
 }
 
 /**
+ * Narrow a raw `journalArchiveOmissions` slot value to the view-model field. A legacy
+ * payload without the key, or anything that is not a list, reads as no omission; an
+ * entry that is not an object naming a month and a known reason is dropped, for the
+ * reason an unknown copy state reads as `none` — a row shows only what it can say.
+ *
+ * @param value The raw `journalArchiveOmissions` value from a payload slot.
+ */
+function toJournalArchiveOmissions(
+  value: unknown,
+): readonly HilosBackupJournalArchiveOmission[] {
+  if (!Array.isArray(value)) return []
+
+  const omissions: HilosBackupJournalArchiveOmission[] = []
+  for (const entry of value) {
+    const record = recordSlot(entry)
+    const month = record?.[BACKUP_JOURNAL_ARCHIVE_OMISSION_MONTH_FIELD]
+    const reason = record?.[BACKUP_JOURNAL_ARCHIVE_OMISSION_REASON_FIELD]
+    if (
+      typeof month === 'string' &&
+      month !== '' &&
+      (reason === 'missing' || reason === 'damaged')
+    ) {
+      omissions.push({ month, reason })
+    }
+  }
+
+  return omissions
+}
+
+/**
  * Narrow a raw optional-text slot value to the view-model field: a non-empty string,
  * or null for anything else. The restore fields are all of this shape — every row but
  * the restored one omits them, and an empty string is the same "nothing happened here".
@@ -563,6 +624,9 @@ export function resolveHilosBackupRow(row: TableRow): HilosBackupRow {
     ),
     holderNode: readStringOrNull(slot, BACKUP_HOLDER_NODE_FIELD),
     holderNodeName: readStringOrNull(slot, BACKUP_HOLDER_NODE_NAME_FIELD),
+    journalArchiveOmissions: toJournalArchiveOmissions(
+      slot[BACKUP_JOURNAL_ARCHIVE_OMISSIONS_FIELD],
+    ),
   }
 }
 
@@ -728,6 +792,33 @@ export function isBackupChecksumMismatch(row: HilosBackupRow): boolean {
  */
 export function isBackupShipFailed(row: HilosBackupRow): boolean {
   return row.shipState === 'failed'
+}
+
+/**
+ * A completed full copy published without one or more journal archive months — the
+ * only status the views mark beside the success badge, with the button that opens the
+ * list of those months. The single source the three share.
+ *
+ * @param row The backup row to test.
+ */
+export function isBackupJournalArchiveIncomplete(row: HilosBackupRow): boolean {
+  return row.finished === true && row.journalArchiveOmissions.length > 0
+}
+
+/**
+ * One line of the journal archive dialog: the month as its `YYYY-MM` key, kept
+ * verbatim — it is a UTC calendar month, not a moment to format for the reader —
+ * and why its file was not taken. Shared by the three views so the list cannot
+ * drift between them.
+ *
+ * @param omission The omitted month to describe.
+ */
+export function formatBackupJournalArchiveOmission(
+  omission: HilosBackupJournalArchiveOmission,
+): string {
+  const cause = omission.reason === 'damaged' ? 'file damaged' : 'file missing'
+
+  return `${omission.month} — Not included (${cause})`
 }
 
 /**
@@ -1070,7 +1161,8 @@ const BACKUPS_COLUMNS: HilosTableColumnOf<HilosBackupRow>[] = [
     key: BACKUP_STATUS_FIELD,
     label: 'Status',
     sortable: true,
-    reads: [BACKUP_FINISHED_FIELD],
+    // The months a completed full copy was published without, behind a button beside the badge.
+    reads: [BACKUP_FINISHED_FIELD, BACKUP_JOURNAL_ARCHIVE_OMISSIONS_FIELD],
   },
   {
     key: BACKUP_RESTORE_OUTCOME_FIELD,

@@ -13,6 +13,7 @@ use Hilos\Backup\Exception\BackupException;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Process;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
@@ -20,11 +21,14 @@ use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Fs\Exception\FilePermissionException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\Runtime\View\Item\BackupHistory;
 use Hilos\Utils\Helpers\UtcMoment;
 use Throwable;
@@ -40,6 +44,14 @@ use Throwable;
  * On success it publishes `<root>/<scope>/<id>-<env>-<scope>.tar.gz` and its
  * `.json` sidecar atomically (temp path in the same directory, then rename), so the
  * read path never scans a half-written archive.
+ *
+ * A copy has three parts: the dump, the placing of the journal's archive files beside the
+ * journal's SQL (a full copy with the archive window only, HIL-2393), and the pack. One process
+ * runs all three in {@see create()}. For a full copy with the window the supervisor runs them in
+ * stages instead - a dump child ({@see dumpStage()}), the placing in its own worker one batch per
+ * tick ({@see journalArchivePlacer()}), a pack child ({@see packStage()}) - because placing is the
+ * framework's own PHP work and does not belong in a child. The stages meet in the attempt's work
+ * directory and its dump file, both under the prefix a failed attempt is swept by.
  *
  * The dumper is hardcoded to mysqldump inline (the project targets MariaDB through its
  * mysqldump-compatible client); the per-connection dump is isolated in {@see dumpConnection()}
@@ -97,6 +109,16 @@ final class BackupCreator
      */
     public const string TEMP_PREFIX = '.tmp-';
 
+    /**
+     * Tails of the attempt's work directory and dump file after `<TEMP_PREFIX><base>`.
+     *
+     * Without a pid, unlike the temp archive and sidecar: the dump child and the pack child of one
+     * attempt are two processes that meet in them. Both stay under the `-` the sweep of a failed
+     * attempt globs by ({@see sweepPartialTemp()}).
+     */
+    private const string ATTEMPT_WORK_SUFFIX = '-attempt.work';
+    private const string ATTEMPT_DUMP_SUFFIX = '-attempt.dump.json';
+
     /** Temp-name discriminators for in-place sidecar rewrites; they keep concurrent rewrites apart. */
     private const string TEMP_KIND_KEEP = 'keep';
     private const string TEMP_KIND_VERIFY = 'verify';
@@ -128,8 +150,26 @@ final class BackupCreator
     /** Seconds left untouched for the publish itself (fsync of a just-written archive is not free). */
     private const int DIGEST_BUDGET_MARGIN_SECONDS = 30;
 
+    /** @var ?Closure(string, string): void Copies an archive file into the work directory; null for {@see FsPath::copy()} */
+    private readonly ?Closure $copyJournalArchiveFile;
+
     /**
-     * Creates one backup: dumps every configured connection, archives, and publishes atomically.
+     * @param ?Closure(string, string): void $copyJournalArchiveFile Copies a journal archive file over a path in the
+     *     work directory, {@see FsPath::copy()} when null; the seam a test names a failing destination through
+     */
+    public function __construct(?Closure $copyJournalArchiveFile = null)
+    {
+        $this->copyJournalArchiveFile = $copyJournalArchiveFile;
+    }
+
+    /**
+     * Creates one backup: dumps every configured connection, places the journal's archive files, archives, and publishes atomically.
+     *
+     * The whole copy in one process: a run by hand, and every copy the backup agent takes without
+     * the journal's archive window. The three parts are the ones the agent runs in stages for a full
+     * copy with the window ({@see dumpStage()}, then the placing it does itself, then
+     * {@see packStage()}): the dump, the placing of the archived batches' files - only when the dump
+     * fixed the window - and the pack.
      *
      * @param string $id Backup id and archive/sidecar base name (a filesystem-safe stem)
      * @param BackupScope $scope What to capture; also the storage subdirectory
@@ -138,10 +178,194 @@ final class BackupCreator
      *     with nobody to tell passes null
      * @return BackupMetadata The published sidecar metadata
      * @throws BackupException When the id or backup directory is invalid
-     * @throws BackupDumpFailedException When a dump, archive, or publish step fails
+     * @throws BackupDumpFailedException When a dump, placing, archive, or publish step fails, or the archive files
+     *     do not fit the free space
      * @throws EnvException When a backup env value is missing or cannot be read as its type
      */
     public function create(string $id, BackupScope $scope, ?Closure $onPhase = null): BackupMetadata
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+        $workDir = self::attemptWorkDir($scopeDir, $base);
+        $startedAt = microtime(true);
+
+        try {
+            $dump = $this->dumpInto($id, $scope, $workDir, $onPhase);
+            if ($dump->journalArchive !== null) {
+                $this->admitPlacement($scope, $dump->journalArchive);
+                $placer = $this->placerIn($dump->journalArchive, $workDir);
+                while ($placer->pendingBatch() !== null) {
+                    $placer->placeNext();
+                }
+                $dump = $dump->withJournalArchiveMeta($placer->meta());
+            }
+
+            return $this->pack($id, $scope, $scopeDir, $base, $dump, $startedAt, $onPhase);
+        } catch (BackupException $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw $e;
+        } catch (Throwable $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw new BackupDumpFailedException('Backup create failed: ' . $e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * Runs the dump stage of a full copy the backup agent drives in stages (HIL-2393).
+     *
+     * Dumps into the attempt's work directory exactly as {@see create()} does and leaves the work
+     * directory where it is, with the dump file beside it: the agent reads the dump from that file,
+     * places the archived batches' files into the work directory, and spawns {@see packStage()}. A
+     * failed dump sweeps what it wrote.
+     *
+     * @param string $id Backup id and archive/sidecar base name (a filesystem-safe stem)
+     * @param BackupScope $scope What to capture; also the storage subdirectory
+     * @param ?Closure(BackupPhase): void $onPhase Observer told as each phase begins
+     * @return BackupDump What the dump produced, as the dump file now carries it
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws BackupDumpFailedException When a dump step fails or the dump file cannot be written
+     * @throws EnvException When a backup env value is missing or cannot be read as its type
+     */
+    public function dumpStage(string $id, BackupScope $scope, ?Closure $onPhase = null): BackupDump
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+
+        try {
+            $dump = $this->dumpInto($id, $scope, self::attemptWorkDir($scopeDir, $base), $onPhase);
+            $this->writeJson(self::attemptDumpFile($scopeDir, $base), $dump->toArray());
+
+            return $dump;
+        } catch (BackupException $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw $e;
+        } catch (Throwable $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw new BackupDumpFailedException('Backup dump failed: ' . $e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * Runs the pack stage of a full copy the backup agent drives in stages (HIL-2393).
+     *
+     * Reads the dump file the dump stage left and the agent completed, packs the work directory as
+     * {@see create()} does, and publishes the copy. The digest budget and the recorded duration
+     * count from the attempt's start, which its id carries, and not from this process's start: the
+     * timeout the agent kills by covers the dump and the placing before it. A failed pack sweeps
+     * the attempt.
+     *
+     * @param string $id Backup id and archive/sidecar base name (a filesystem-safe stem)
+     * @param BackupScope $scope What to capture; also the storage subdirectory
+     * @param ?Closure(BackupPhase): void $onPhase Observer told as each phase begins
+     * @return BackupMetadata The published sidecar metadata
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws BackupDumpFailedException When the dump file is missing or malformed, the archive files were not
+     *     placed, or an archive or publish step fails
+     * @throws EnvException When a backup env value is missing or cannot be read as its type
+     */
+    public function packStage(string $id, BackupScope $scope, ?Closure $onPhase = null): BackupMetadata
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+        $dumpFile = self::attemptDumpFile($scopeDir, $base);
+
+        try {
+            $dump = $this->readDumpFile($dumpFile);
+            // Gone before anything is published, so a copy that is out never leaves it behind.
+            FsPath::delete($dumpFile);
+
+            return $this->pack($id, $scope, $scopeDir, $base, $dump, (float)self::startedFromId($id)->getTimestamp(), $onPhase);
+        } catch (BackupException $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw $e;
+        } catch (Throwable $e) {
+            $this->sweepPartialTemp($scopeDir, $base);
+            throw new BackupDumpFailedException('Backup pack failed: ' . $e->getMessage(), 0, $e);
+        }
+    }
+
+    /**
+     * Reads the dump a staged attempt's dump child left beside its work directory.
+     *
+     * @param string $id Backup id of the attempt
+     * @param BackupScope $scope Scope of the attempt
+     * @return BackupDump What the dump produced
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws BackupDumpFailedException When the dump file is missing or malformed
+     * @throws EnvException When a backup env value is missing or cannot be read as its type
+     */
+    public function readStagedDump(string $id, BackupScope $scope): BackupDump
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+
+        return $this->readDumpFile(
+            self::attemptDumpFile($scopeDir, self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope)),
+        );
+    }
+
+    /**
+     * Writes a staged attempt's dump back beside its work directory, once the archive files are placed.
+     *
+     * @param string $id Backup id of the attempt
+     * @param BackupScope $scope Scope of the attempt
+     * @param BackupDump $dump The dump, carrying the placed batch list
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws BackupDumpFailedException When the dump file cannot be written
+     * @throws EnvException When a backup env value is missing or cannot be read as its type
+     */
+    public function writeStagedDump(string $id, BackupScope $scope, BackupDump $dump): void
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+        $this->writeJson(self::attemptDumpFile($scopeDir, $base), $dump->toArray());
+    }
+
+    /**
+     * Builds the placer of a staged attempt's archive files, over its work directory.
+     *
+     * @param string $id Backup id of the attempt
+     * @param BackupScope $scope Scope of the attempt
+     * @param BackupJournalArchive $window Batch list the attempt's dump fixed
+     * @return BackupJournalArchivePlacer Placer of the window's archived batches
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws DirectoryNotFoundException When the journal's archive directory is not registered
+     * @throws EnvException When a backup env value is missing or cannot be read as its type
+     */
+    public function journalArchivePlacer(string $id, BackupScope $scope, BackupJournalArchive $window): BackupJournalArchivePlacer
+    {
+        $scopeDir = $this->scopeDirFor($id, $scope);
+        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+
+        return $this->placerIn($window, self::attemptWorkDir($scopeDir, $base));
+    }
+
+    /**
+     * The attempt's work directory: one name for both stages, under the prefix a failed run is swept by.
+     *
+     * It carries no pid, because the dump child that fills it and the pack child that archives it are
+     * two processes; {@see sweepPartialTemp()} still finds it by the attempt's base name. Public like
+     * the rest of the storage layout vocabulary: it is where the stages of an attempt meet, and a
+     * reader that stands in for one of them names it from here rather than spelling it again.
+     *
+     * @param string $scopeDir Scope storage directory
+     * @param string $base Archive/sidecar base name of the attempt
+     * @return string Absolute path of the work directory
+     */
+    public static function attemptWorkDir(string $scopeDir, string $base): string
+    {
+        return $scopeDir . '/' . self::TEMP_PREFIX . $base . self::ATTEMPT_WORK_SUFFIX;
+    }
+
+    /**
+     * Validates the id and the storage root, and makes sure the scope's directory exists.
+     *
+     * @param string $id Backup id
+     * @param BackupScope $scope Backup scope; also the storage subdirectory
+     * @return string Absolute path of the scope's storage directory
+     * @throws BackupException When the id or backup directory is invalid
+     * @throws EnvException When the storage root cannot be read
+     */
+    private function scopeDirFor(string $id, BackupScope $scope): string
     {
         if (preg_match(self::ID_PATTERN, $id) !== 1) {
             throw new BackupException("Invalid backup id: {$id}");
@@ -155,100 +379,222 @@ final class BackupCreator
         $scopeDir = $root . '/' . $scope->value;
         $this->ensureDirectory($scopeDir);
 
-        $base = self::archiveBaseName($id, Hilos::$env[EnvConstants::APP_ENV]->string(), $scope);
+        return $scopeDir;
+    }
+
+    /**
+     * The attempt's dump file: beside the work directory and never in it, since all of the work directory is archived.
+     *
+     * @param string $scopeDir Scope storage directory
+     * @param string $base Archive/sidecar base name of the attempt
+     * @return string Absolute path of the dump file
+     */
+    private static function attemptDumpFile(string $scopeDir, string $base): string
+    {
+        return $scopeDir . '/' . self::TEMP_PREFIX . $base . self::ATTEMPT_DUMP_SUFFIX;
+    }
+
+    /**
+     * Dumps every connection into the work directory, telling the observer the phase.
+     *
+     * @param string $id Backup id, which dates the journal window
+     * @param BackupScope $scope Backup scope
+     * @param string $workDir Work directory receiving the sql files
+     * @param ?Closure(BackupPhase): void $onPhase Observer told as the phase begins
+     * @return BackupDump Captured connection metadata and the journal's archive batch list
+     * @throws BackupException When the work directory cannot be created or a reference class cannot be resolved
+     * @throws BackupDumpFailedException When a connection cannot be dumped or stamped, or the journal window refuses the copy
+     * @throws EnvException When the backup timeout the journal window waits by cannot be read
+     * @throws HilosException When the archive boundary or the batch list cannot be read
+     */
+    private function dumpInto(string $id, BackupScope $scope, string $workDir, ?Closure $onPhase): BackupDump
+    {
+        $this->ensureDirectory($workDir);
+        if ($onPhase !== null) {
+            $onPhase(BackupPhase::DUMPING);
+        }
+
+        return $this->dumpAllConnections($id, $scope, $workDir, BackupReferenceRegistry::fromCatalog());
+    }
+
+    /**
+     * Refuses a copy whose archive files will not fit before they are placed, in the words of {@see BackupSpaceGuard}.
+     *
+     * Measured on the storage root, the way the backup agent measures it before a run. A root that
+     * cannot be measured and a policy that cannot be read let the copy go on, as they do there.
+     *
+     * @param BackupScope $scope Scope of the copy
+     * @param BackupJournalArchive $window Batch list whose archived files are about to be placed
+     * @throws BackupDumpFailedException When the files do not fit
+     */
+    private function admitPlacement(BackupScope $scope, BackupJournalArchive $window): void
+    {
+        try {
+            $freeBytes = (int)FsPath::freeSpace(Hilos::$env[EnvConstants::BACKUP_DIR]->string());
+            $decision = new BackupSpaceGuard()->decidePlacement(
+                $freeBytes,
+                $window->archivedBytes(),
+                $scope,
+                BackupSpacePolicy::fromEnv(),
+            );
+        } catch (FsException | EnvException) {
+            return;
+        }
+
+        if (!$decision->allowed) {
+            throw new BackupDumpFailedException($decision->reason ?? 'insufficient free space to place the change log archive');
+        }
+    }
+
+    /**
+     * Builds a placer of the window's archived batches over a work directory.
+     *
+     * @param BackupJournalArchive $window Batch list the dump fixed
+     * @param string $workDir Work directory the files go into
+     * @return BackupJournalArchivePlacer Placer of the window's archived batches
+     * @throws DirectoryNotFoundException When the journal's archive directory is not registered
+     */
+    private function placerIn(BackupJournalArchive $window, string $workDir): BackupJournalArchivePlacer
+    {
+        $archive = (Hilos::$fs ?? throw new DirectoryNotFoundException('FS context is not configured'))
+            ->getDirectory(FsContext::CHANGE_LOG_ARCHIVE);
+
+        return new BackupJournalArchivePlacer($window, $archive->getPath(), $workDir, $this->copyJournalArchiveFile);
+    }
+
+    /**
+     * Packs the work directory and publishes the copy: in-archive metadata, archive, digest, sidecar.
+     *
+     * @param string $id Backup id
+     * @param BackupScope $scope Backup scope
+     * @param string $scopeDir Scope storage directory
+     * @param string $base Archive/sidecar base name
+     * @param BackupDump $dump What the dump produced, with the placed batch list when the dump fixed the window
+     * @param float $startedAt Unix time the attempt started, which the digest budget and the duration count from
+     * @param ?Closure(BackupPhase): void $onPhase Observer told as each phase begins
+     * @return BackupMetadata The published sidecar metadata
+     * @throws BackupException When a declared reference class cannot be resolved to a table
+     * @throws BackupDumpFailedException When the archive files were not placed, or an archive or publish step fails
+     */
+    private function pack(
+        string $id,
+        BackupScope $scope,
+        string $scopeDir,
+        string $base,
+        BackupDump $dump,
+        float $startedAt,
+        ?Closure $onPhase,
+    ): BackupMetadata {
+        $journalArchive = $dump->journalArchiveMeta;
+        if ($dump->journalArchive !== null && $journalArchive === null) {
+            throw new BackupDumpFailedException('the change log archive was not placed into the copy');
+        }
+
+        $workDir = self::attemptWorkDir($scopeDir, $base);
         $tmpStem = $scopeDir . '/' . self::TEMP_PREFIX . $base . '-' . getmypid();
-        $workDir = $tmpStem . '.work';
         $tmpArchive = $tmpStem . self::ARCHIVE_EXTENSION;
         $tmpSidecar = $tmpStem . self::SIDECAR_EXTENSION;
 
-        $startedAt = microtime(true);
+        $warnings = [
+            ...$this->collectWarnings($scope, BackupReferenceRegistry::fromCatalog()),
+            ...($journalArchive?->warnings() ?? []),
+        ];
 
-        $references = BackupReferenceRegistry::fromCatalog();
+        // In-archive metadata copy (size is only known after the archive exists); its
+        // dumpBytes stays 0, exactly as its sizeBytes does, so the in-archive copy is a
+        // stable stub and the true numbers live only in the published sidecar. The journal
+        // archive list and the warnings are the same in both.
+        $inArchiveMeta = $this->buildMetadata(
+            $id,
+            $scope,
+            $dump->connections,
+            0,
+            0,
+            warnings: $warnings,
+            journalArchive: $journalArchive,
+        );
+        $this->writeJson($workDir . '/' . self::METADATA_FILENAME, $inArchiveMeta->toArray());
 
+        // The uncompressed dump peak (db-*.sql, the placed archive files, and the in-archive
+        // metadata copy), measured before the tar exists: the expanded dump and the growing
+        // archive coexist during archiving, so this sum - not the archive size - is what the
+        // space guard sizes future runs from (a multiplier on the archive size would
+        // systematically under-estimate).
+        $dumpBytes = self::measureWorkDir($workDir);
+
+        if ($onPhase !== null) {
+            $onPhase(BackupPhase::ARCHIVING);
+        }
+        $this->archive($workDir, $tmpArchive);
+
+        $sizeBytes = $this->fileSize($tmpArchive);
+
+        // Hashed over the temp archive, before the sidecar is written: the digest then rides
+        // the existing publish order (archive first, sidecar second), so there is no second
+        // write pass and no window in which a published archive has no digest.
+        //
+        // But the hash is a full extra read of a possibly multi-gigabyte file, and it is spent
+        // inside the same wall-clock budget the supervisor kills the child by. A run that used
+        // to finish just inside that budget would now be killed mid-hash - and a killed child
+        // loses the FINISHED archive, because the supervisor sweeps its temp files. So the
+        // digest yields to the backup: no room, no digest, and the archive still gets published.
+        if ($onPhase !== null) {
+            $onPhase(BackupPhase::DIGESTING);
+        }
+        $sha256 = null;
+        if (!$this->digestFitsBudget($sizeBytes, $startedAt)) {
+            $warnings[] = self::WARNING_DIGEST_SKIPPED;
+        } else {
+            try {
+                $sha256 = FsPath::hash(BackupVerifier::DIGEST_ALGO, $tmpArchive);
+            } catch (FsException) {
+                // A backup that exists without a digest beats no backup at all, so the failure
+                // is recorded as a warning rather than aborting an otherwise complete run.
+                $warnings[] = self::WARNING_DIGEST_FAILED;
+            }
+        }
+
+        $durationSeconds = (int)round(microtime(true) - $startedAt);
+        $metadata = $this->buildMetadata(
+            $id,
+            $scope,
+            $dump->connections,
+            $sizeBytes,
+            $durationSeconds,
+            warnings: $warnings,
+            dumpBytes: $dumpBytes,
+            sha256: $sha256,
+            journalArchive: $journalArchive,
+        );
+
+        $this->writeJson($tmpSidecar, $metadata->toArray());
+
+        if ($onPhase !== null) {
+            $onPhase(BackupPhase::PUBLISHING);
+        }
+        // Publish archive before sidecar: the read path treats a sidecar without an
+        // archive as an anomaly, never the reverse, so this order is never half-valid.
+        $this->publish($tmpArchive, $scopeDir . '/' . $base . self::ARCHIVE_EXTENSION);
+        $this->publish($tmpSidecar, $scopeDir . '/' . $base . self::SIDECAR_EXTENSION);
+
+        $this->removeDirectory($workDir);
+
+        return $metadata;
+    }
+
+    /**
+     * Reads a dump file, refusing one that is missing or malformed.
+     *
+     * @param string $path Absolute path of the dump file
+     * @return BackupDump What the dump produced
+     * @throws BackupDumpFailedException When the file cannot be read or does not hold a dump
+     */
+    private function readDumpFile(string $path): BackupDump
+    {
         try {
-            $this->ensureDirectory($workDir);
-
-            if ($onPhase !== null) {
-                $onPhase(BackupPhase::DUMPING);
-            }
-            $connections = $this->dumpAllConnections($scope, $workDir, $references);
-            $warnings = $this->collectWarnings($scope, $references);
-
-            // In-archive metadata copy (size is only known after the archive exists); its
-            // dumpBytes stays 0, exactly as its sizeBytes does, so the in-archive copy is a
-            // stable stub and the true numbers live only in the published sidecar.
-            $inArchiveMeta = $this->buildMetadata($id, $scope, $connections, 0, 0, warnings: $warnings);
-            $this->writeJson($workDir . '/' . self::METADATA_FILENAME, $inArchiveMeta->toArray());
-
-            // The uncompressed dump peak (db-*.sql plus the in-archive metadata copy), measured
-            // before the tar exists: the expanded dump and the growing archive coexist during
-            // archiving, so this sum - not the archive size - is what the space guard sizes
-            // future runs from (a multiplier on the archive size would systematically under-estimate).
-            $dumpBytes = self::measureWorkDir($workDir);
-
-            if ($onPhase !== null) {
-                $onPhase(BackupPhase::ARCHIVING);
-            }
-            $this->archive($workDir, $tmpArchive);
-
-            $sizeBytes = $this->fileSize($tmpArchive);
-
-            // Hashed over the temp archive, before the sidecar is written: the digest then rides
-            // the existing publish order (archive first, sidecar second), so there is no second
-            // write pass and no window in which a published archive has no digest.
-            //
-            // But the hash is a full extra read of a possibly multi-gigabyte file, and it is spent
-            // inside the same wall-clock budget the supervisor kills the child by. A run that used
-            // to finish just inside that budget would now be killed mid-hash - and a killed child
-            // loses the FINISHED archive, because the supervisor sweeps its temp files. So the
-            // digest yields to the backup: no room, no digest, and the archive still gets published.
-            if ($onPhase !== null) {
-                $onPhase(BackupPhase::DIGESTING);
-            }
-            $sha256 = null;
-            if (!$this->digestFitsBudget($sizeBytes, $startedAt)) {
-                $warnings[] = self::WARNING_DIGEST_SKIPPED;
-            } else {
-                try {
-                    $sha256 = FsPath::hash(BackupVerifier::DIGEST_ALGO, $tmpArchive);
-                } catch (FsException) {
-                    // A backup that exists without a digest beats no backup at all, so the failure
-                    // is recorded as a warning rather than aborting an otherwise complete run.
-                    $warnings[] = self::WARNING_DIGEST_FAILED;
-                }
-            }
-
-            $durationSeconds = (int)round(microtime(true) - $startedAt);
-            $metadata = $this->buildMetadata(
-                $id,
-                $scope,
-                $connections,
-                $sizeBytes,
-                $durationSeconds,
-                warnings: $warnings,
-                dumpBytes: $dumpBytes,
-                sha256: $sha256,
-            );
-
-            $this->writeJson($tmpSidecar, $metadata->toArray());
-
-            if ($onPhase !== null) {
-                $onPhase(BackupPhase::PUBLISHING);
-            }
-            // Publish archive before sidecar: the read path treats a sidecar without an
-            // archive as an anomaly, never the reverse, so this order is never half-valid.
-            $this->publish($tmpArchive, $scopeDir . '/' . $base . self::ARCHIVE_EXTENSION);
-            $this->publish($tmpSidecar, $scopeDir . '/' . $base . self::SIDECAR_EXTENSION);
-
-            $this->removeDirectory($workDir);
-
-            return $metadata;
-        } catch (BackupException $e) {
-            $this->cleanupTemp($workDir, $tmpArchive, $tmpSidecar);
-            throw $e;
-        } catch (Throwable $e) {
-            $this->cleanupTemp($workDir, $tmpArchive, $tmpSidecar);
-            throw new BackupDumpFailedException('Backup create failed: ' . $e->getMessage(), 0, $e);
+            return BackupDump::fromJson(FsPath::read($path));
+        } catch (FsException | HilosException $failure) {
+            throw new BackupDumpFailedException("Cannot read the backup dump file {$path}: " . $failure->getMessage(), 0, $failure);
         }
     }
 
@@ -648,15 +994,23 @@ final class BackupCreator
      * attach to. The journal has no migration table or dump marker; its sidecar records the
      * primary level, and the primary track owns its schema.
      *
+     * A full copy dumps the journal inside {@see BackupJournalWindow} and keeps the archive batch
+     * list it fixed there (HIL-2393); every other connection, and the journal of a schema copy, is
+     * dumped outside it.
+     *
+     * @param string $id Backup id, which dates the attempt the journal window counts its deadline from
      * @param BackupScope $scope Backup scope
      * @param string $workDir Temp working directory receiving the sql files
      * @param BackupReferenceRegistry $references Reference-table registry queried per connection
-     * @return list<BackupConnectionMeta> Captured connection metadata
-     * @throws BackupDumpFailedException When a connection cannot be dumped or stamped
+     * @return BackupDump Captured connection metadata and the journal's archive batch list
+     * @throws BackupDumpFailedException When a connection cannot be dumped or stamped, or the journal window refuses the copy
      * @throws BackupException When a declared reference class cannot be resolved to a table
+     * @throws EnvException When the backup timeout the journal window waits by cannot be read
+     * @throws HilosException When the archive boundary or the batch list cannot be read
      */
-    private function dumpAllConnections(BackupScope $scope, string $workDir, BackupReferenceRegistry $references): array
+    private function dumpAllConnections(string $id, BackupScope $scope, string $workDir, BackupReferenceRegistry $references): BackupDump
     {
+        $journalArchive = null;
         $connections = [];
         $originalIndex = Database::getCurrentIndex();
         try {
@@ -677,13 +1031,18 @@ final class BackupCreator
                     ? $primaryMigrationIndex
                     : Migration::getCurrentIndex();
 
-                $this->dumpConnection(
+                $dumpConnection = fn () => $this->dumpConnection(
                     $scope,
                     $config,
                     $sqlPath,
                     $references->tablesForConnection($index),
                     $journalConnection ? null : self::scopeMarkerIndex($scope, $migrationIndex),
                 );
+                if ($journalConnection && self::takesJournalWindow($scope)) {
+                    $journalArchive = self::journalWindowFor($id)->take($dumpConnection);
+                } else {
+                    $dumpConnection();
+                }
 
                 $connections[] = new BackupConnectionMeta($index, $config->database, $migrationIndex);
             }
@@ -691,7 +1050,44 @@ final class BackupCreator
             Database::useConnection($originalIndex);
         }
 
-        return $connections;
+        return new BackupDump($connections, $journalArchive);
+    }
+
+    /**
+     * Whether a copy of this scope takes the journal's SQL inside {@see BackupJournalWindow} on this installation.
+     *
+     * Only a full copy carries the journal's rows that must agree with the archive, and only an
+     * installation that declares the journal and has its connection configured has an archive and
+     * an archive owner. A schema copy, and an installation without the journal, keep the path they had.
+     *
+     * Public because it is one decision with two readers: the backup agent asks the archive owner
+     * first exactly when the child it spawns will take the window, and reading it any other way on
+     * either side would let the two drift apart. It reads configuration only, no database.
+     *
+     * @param BackupScope $scope Backup scope
+     * @return bool True when a copy of this scope takes the journal inside the window here
+     */
+    public static function takesJournalWindow(BackupScope $scope): bool
+    {
+        return $scope === BackupScope::FULL
+            && Hilos::hasFeature(HilosFeature::CHANGE_LOG)
+            && in_array(ChangeLogDatabase::CONNECTION_INDEX, Database::getConfiguredIndices(), true);
+    }
+
+    /**
+     * Opens the journal window of one attempt, bounded by the attempt's own timeout.
+     *
+     * The attempt began when its id was minted, and the backup agent kills it once
+     * {@see EnvConstants::BACKUP_TIMEOUT} has passed since then, the wait for the archive owner
+     * included; the window waits no longer than that. A run by hand is bounded the same way.
+     *
+     * @param string $id Backup id, which dates the attempt
+     * @return BackupJournalWindow Window giving up on a held boundary when the attempt runs out
+     * @throws EnvException When the backup timeout cannot be read
+     */
+    private static function journalWindowFor(string $id): BackupJournalWindow
+    {
+        return new BackupJournalWindow((float)self::deadlineAfter(self::startedFromId($id)));
     }
 
     /**
@@ -888,6 +1284,8 @@ final class BackupCreator
      *     copy and for error records, which capture nothing)
      * @param ?string $sha256 Archive digest recorded in the sidecar; null for the in-archive copy (it
      *     would hash itself), for error records, and for a run whose hashing failed
+     * @param ?BackupJournalArchiveMeta $journalArchive Journal archive batch list the copy carries, the
+     *     same in the in-archive copy and the sidecar; null for a copy without the archive
      * @return BackupMetadata Assembled metadata
      */
     private function buildMetadata(
@@ -901,6 +1299,7 @@ final class BackupCreator
         ?string $failureReason = null,
         int $dumpBytes = 0,
         ?string $sha256 = null,
+        ?BackupJournalArchiveMeta $journalArchive = null,
     ): BackupMetadata {
         return new BackupMetadata(
             $id,
@@ -916,32 +1315,36 @@ final class BackupCreator
             $failureReason,
             $dumpBytes,
             $sha256,
+            journalArchive: $journalArchive,
         );
     }
 
     /**
-     * Sums the byte size of every file directly in the backup work directory.
+     * Sums the byte size of every file directly in the backup work directory and in its journal archive directory.
      *
      * This is the uncompressed dump peak {@see BackupSpaceGuard} sizes future runs
-     * from: the per-connection `db-*.sql` files plus the in-archive `metadata.json` copy, measured
-     * once the dumps are written and before the tar exists. Subdirectories and unreadable entries
+     * from: the per-connection `db-*.sql` files, the journal archive files a full copy placed in
+     * {@see BackupJournalArchivePlacer::DIRECTORY}, and the in-archive `metadata.json` copy, measured
+     * once they are written and before the tar exists. Any other subdirectory and unreadable entries
      * are skipped, and a work directory that cannot be listed sums to 0 - "no measurement", not a
      * failure, so measurement never aborts an otherwise good backup.
      *
      * @param string $workDir Temp working directory holding the dump files
-     * @return int Total uncompressed byte size of the dump files
+     * @return int Total uncompressed byte size of the dump and archive files
      */
     public static function measureWorkDir(string $workDir): int
     {
         $total = 0;
-        foreach (glob($workDir . '/*') ?: [] as $path) {
-            if (!is_file($path)) {
-                continue;
-            }
-            // warning-suppressed: an unreadable dump file means "no measurement", the sum just does not grow
-            $size = @filesize($path);
-            if ($size !== false) {
-                $total += $size;
+        foreach ([$workDir, $workDir . '/' . BackupJournalArchivePlacer::DIRECTORY] as $directory) {
+            foreach (glob($directory . '/*') ?: [] as $path) {
+                if (!is_file($path)) {
+                    continue;
+                }
+                // warning-suppressed: an unreadable dump file means "no measurement", the sum just does not grow
+                $size = @filesize($path);
+                if ($size !== false) {
+                    $total += $size;
+                }
             }
         }
 
@@ -965,14 +1368,71 @@ final class BackupCreator
      */
     public static function startedAtFromId(string $id): string
     {
-        $utc = new DateTimeZone(TimeConstants::UTC_TIME_ZONE);
-        $started = DateTimeImmutable::createFromFormat('!' . self::ID_TIME_FORMAT, $id, $utc);
+        return UtcMoment::format(self::startedFromId($id));
+    }
+
+    /**
+     * Reads the moment an attempt runs out: the start its id carries plus {@see EnvConstants::BACKUP_TIMEOUT}.
+     *
+     * The deadline the attempt's journal window gives up at ({@see journalWindowFor()}), for a
+     * process that waits on the attempt from outside: the change log archive owner, which answers
+     * `stuck` for a month it cannot bring to rest before then. Unlike the window, which falls back
+     * to now, an id that dates no attempt has no deadline here: a guess would end a wait too early
+     * or too late.
+     *
+     * @param string $id Backup id in the `Y-m-d_H-i-s` stem form
+     * @return ?int Unix time in seconds the attempt runs out at, or null when the id dates no attempt
+     * @throws EnvException When the backup timeout cannot be read
+     */
+    public static function attemptDeadlineFromId(string $id): ?int
+    {
+        $started = self::parsedStartFromId($id);
+
+        return $started === null ? null : self::deadlineAfter($started);
+    }
+
+    /**
+     * Reads a backup's start instant back out of its id, falling back to now for a malformed one.
+     *
+     * Shared by the date the run is recorded under ({@see startedAtFromId()}) and the moment its
+     * attempt began, which the journal window counts its deadline from ({@see journalWindowFor()}).
+     *
+     * @param string $id Backup id in the `Y-m-d_H-i-s` stem form
+     * @return DateTimeImmutable UTC start instant
+     */
+    private static function startedFromId(string $id): DateTimeImmutable
+    {
+        return self::parsedStartFromId($id) ?? new DateTimeImmutable('now', new DateTimeZone(TimeConstants::UTC_TIME_ZONE));
+    }
+
+    /**
+     * Reads a backup's start instant out of its id, with no fallback.
+     *
+     * @param string $id Backup id in the `Y-m-d_H-i-s` stem form
+     * @return ?DateTimeImmutable UTC start instant, or null when the id is not in that form
+     */
+    private static function parsedStartFromId(string $id): ?DateTimeImmutable
+    {
+        $started = DateTimeImmutable::createFromFormat('!' . self::ID_TIME_FORMAT, $id, new DateTimeZone(TimeConstants::UTC_TIME_ZONE));
         $errors = DateTimeImmutable::getLastErrors();
         if ($started === false || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) {
-            $started = new DateTimeImmutable('now', $utc);
+            return null;
         }
 
-        return UtcMoment::format($started);
+        return $started;
+    }
+
+    /**
+     * Counts an attempt's deadline from its start: the backup agent kills it once
+     * {@see EnvConstants::BACKUP_TIMEOUT} has passed.
+     *
+     * @param DateTimeImmutable $started Moment the attempt began
+     * @return int Unix time in seconds the attempt runs out at
+     * @throws EnvException When the backup timeout cannot be read
+     */
+    private static function deadlineAfter(DateTimeImmutable $started): int
+    {
+        return $started->getTimestamp() + Hilos::$env[EnvConstants::BACKUP_TIMEOUT]->int();
     }
 
     /**
@@ -1072,26 +1532,11 @@ final class BackupCreator
     }
 
     /**
-     * Removes any temp artifacts left by a failed or finished run (best effort).
-     *
-     * @param string $workDir Temp working directory
-     * @param string $tmpArchive Temp archive path
-     * @param string $tmpSidecar Temp sidecar path
-     */
-    private function cleanupTemp(string $workDir, string $tmpArchive, string $tmpSidecar): void
-    {
-        $this->removeDirectory($workDir);
-        // warning-suppressed: teardown of a temp artifact, no-op when the run never created it
-        @unlink($tmpArchive);
-        // warning-suppressed: teardown of a temp artifact, no-op when the run never created it
-        @unlink($tmpSidecar);
-    }
-
-    /**
      * Removes any temp artifacts a killed child left behind for a base name (best effort).
      *
-     * The child names its temp working dir and temp archive/sidecar `.tmp-<base>-<pid>*`;
-     * globbing that id-scoped prefix reclaims them without needing the dead child's pid.
+     * The child names its temp archive/sidecar `.tmp-<base>-<pid>*`, and the attempt its work dir
+     * and dump file `.tmp-<base>-attempt*`; globbing that id-scoped prefix reclaims them all without
+     * needing the dead child's pid.
      *
      * @param string $scopeDir Scope directory holding the temp artifacts
      * @param string $base Archive/sidecar base name whose temp artifacts are swept

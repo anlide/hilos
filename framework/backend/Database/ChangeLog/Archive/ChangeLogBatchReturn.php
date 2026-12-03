@@ -41,42 +41,52 @@ final class ChangeLogBatchReturn
     }
 
     /**
+     * Return the month inside the archive boundary, from its first state read to its last state write.
+     *
+     * A boundary held by another process is answered with {@see ChangeLogArchiveBusy::BoundaryHeld}:
+     * the return did not start, the month keeps its state, and the caller tries again later.
+     *
      * @param ChangeLogMonth $month Archive month to return to the database
      * @param ?Closure(HilosException): void $onFailure Observer for internal diagnostics, or null to log them directly
-     * @return ChangeLogBatch Returned batch with night protection
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Returned batch with night protection, or the held boundary
      * @throws ValidationException When the month cannot be returned
-     * @throws HilosException When authorization, persistence or archive configuration fails
+     * @throws HilosException When authorization, persistence, archive configuration or the archive boundary fails
      * @throws Throwable Any other executor or observer failure
      */
-    public function returnMonth(ChangeLogMonth $month, ?Closure $onFailure = null): ChangeLogBatch
+    public function returnMonth(ChangeLogMonth $month, ?Closure $onFailure = null): ChangeLogBatch|ChangeLogArchiveBusy
     {
         return $this->returnWithReporter($month, $onFailure ?? self::logFailure(...));
     }
 
     /**
+     * Lift the month's night protection inside the archive boundary.
+     *
+     * A boundary held by another process is answered with {@see ChangeLogArchiveBusy::BoundaryHeld}:
+     * the protection stays, and the caller tries again later.
+     *
      * @param ChangeLogMonth $month Returned month to make eligible for nightly transfer
-     * @return ChangeLogBatch Returned batch with night protection lifted
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Returned batch with night protection lifted, or the held boundary
      * @throws ValidationException When the month is not returned
-     * @throws HilosException When authorization or persistence fails
+     * @throws HilosException When authorization, persistence or the archive boundary fails
      * @throws Throwable Any other executor failure
      */
-    public function sendBack(ChangeLogMonth $month): ChangeLogBatch
+    public function sendBack(ChangeLogMonth $month): ChangeLogBatch|ChangeLogArchiveBusy
     {
         $key = $month->toString();
         $verify = $this->executor("return change log {$key}: verify");
-        return $verify(static function () use ($key): ChangeLogBatch {
+        return ChangeLogArchiveBoundary::tryHold(static fn (): ChangeLogBatch => $verify(static function () use ($key): ChangeLogBatch {
             $batch = Hilos::$db->changeLogBatches->readForTransfer($key);
             if ($batch === null) {
                 throw new ValidationException('Only a returned month can be sent back');
             }
             $batch->actions->sendBack();
             return $batch;
-        });
+        }));
     }
 
     /**
      * @param ?Closure(HilosException): void $onFailure Observer for cleanup and individual months that could not be completed
-     * @return list<string> Interrupted months completed during this call
+     * @return list<string> Interrupted months completed during this call; a month behind a held boundary is not one
      * @throws HilosException When the interrupted months cannot be listed
      * @throws Throwable Any other executor or observer failure
      */
@@ -99,8 +109,9 @@ final class ChangeLogBatchReturn
         $completed = [];
         foreach ($months as $key) {
             try {
-                $this->returnWithReporter(ChangeLogMonth::fromString($key), $report);
-                $completed[] = $key;
+                if ($this->returnWithReporter(ChangeLogMonth::fromString($key), $report) instanceof ChangeLogBatch) {
+                    $completed[] = $key;
+                }
             } catch (ValidationException $failure) {
                 if ($failure->getPrevious() === null) {
                     $report(self::diagnostic("Cannot resume change log return for {$key}", $failure));
@@ -115,11 +126,23 @@ final class ChangeLogBatchReturn
     /**
      * @param ChangeLogMonth $month Archive month to return
      * @param Closure(HilosException): void $report Destination for internal diagnostics
+     * @return ChangeLogBatch|ChangeLogArchiveBusy Returned and protected batch, or the held boundary
+     * @throws HilosException When the month cannot be returned or the archive boundary fails
+     * @throws Throwable Any other executor or observer failure
+     */
+    private function returnWithReporter(ChangeLogMonth $month, Closure $report): ChangeLogBatch|ChangeLogArchiveBusy
+    {
+        return ChangeLogArchiveBoundary::tryHold(fn (): ChangeLogBatch => $this->returnHeld($month, $report));
+    }
+
+    /**
+     * @param ChangeLogMonth $month Archive month to return
+     * @param Closure(HilosException): void $report Destination for internal diagnostics
      * @return ChangeLogBatch Returned and protected batch
      * @throws HilosException When the month cannot be returned
      * @throws Throwable Any other executor or observer failure
      */
-    private function returnWithReporter(ChangeLogMonth $month, Closure $report): ChangeLogBatch
+    private function returnHeld(ChangeLogMonth $month, Closure $report): ChangeLogBatch
     {
         $key = $month->toString();
         $verify = $this->executor("return change log {$key}: verify");

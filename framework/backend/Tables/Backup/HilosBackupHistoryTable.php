@@ -264,7 +264,8 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
      * involved, and is declared non-personal; the three refusal texts (failureReason, shipError, restoreFailureReason)
      * may carry arbitrary exception or driver detail and are omitted from the map and therefore hidden; the migration
      * notice is shown because code formats it from connection counts and migration levels ({@see RestoreMigrationGuard}),
-     * and the decision and lag it describes are already fields of the same row.
+     * and the decision and lag it describes are already fields of the same row. The journal archive omissions are shown
+     * too: each is a checked YYYY-MM month and a reason from a closed set, with no file, path, host or exception text.
      *
      * @return array<string, WireField>
      */
@@ -293,6 +294,7 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
             HilosBackupTableRow::restoreMigrationNotice => WireField::notPersonal(),
             HilosBackupTableRow::holderNode => WireField::notPersonal(),
             HilosBackupTableRow::holderNodeName => WireField::notPersonal(),
+            HilosBackupTableRow::journalArchiveOmissions => WireField::notPersonal(),
         ];
     }
 
@@ -689,6 +691,7 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
                 : (implode("\n", $migration->describeGaps()) ?: null),
             holderNode: $history->reachable ? null : $history->nodeId,
             holderNodeName: $history->reachable ? null : Hilos::$rt?->hilosClusterNodes[$history->nodeId]?->name,
+            journalArchiveOmissions: $history->journalArchiveOmissions,
         );
     }
 

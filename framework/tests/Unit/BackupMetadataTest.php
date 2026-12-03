@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupJournalArchiveFileStatus;
+use Hilos\Backup\BackupJournalArchiveMeta;
+use Hilos\Backup\BackupJournalArchiveMetaBatch;
+use Hilos\Backup\BackupJournalArchiveOmission;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupShipOutcome;
@@ -12,6 +16,7 @@ use Hilos\Backup\BackupStatus;
 use Hilos\Backup\BackupVerifyOutcome;
 use Hilos\Backup\Exception\BackupMetadataIncompleteException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -451,6 +456,150 @@ final class BackupMetadataTest extends TestCase
         $this->assertNull(BackupStatus::fromString(null));
     }
 
+    public function testASidecarWithoutAJournalArchiveReadsNoneAndWritesNoKey(): void
+    {
+        // An older copy, or a copy without the archive: the absence is the whole answer, and a
+        // rewrite must not turn it into a null that reads as "this copy carries a list".
+        $metadata = BackupMetadata::fromArray($this->minimalSidecar());
+
+        $this->assertNull($metadata->journalArchive);
+        $this->assertArrayNotHasKey(BackupMetadata::journalArchive, $metadata->toArray());
+        $this->assertArrayNotHasKey(BackupMetadata::journalArchive, $metadata->withKeep(true)->toArray());
+        $this->assertNull(BackupMetadata::fromJson($metadata->toJson())->journalArchive);
+    }
+
+    public function testAnEmptyJournalArchiveRoundTripsAsVersionOneWithNoBatches(): void
+    {
+        // A full copy with the journal and no archive batches yet still carries the list.
+        $metadata = $this->metadataWithJournalArchive(new BackupJournalArchiveMeta([]));
+
+        $this->assertSame(
+            '{"version":1,"batches":[]}',
+            json_encode($metadata->toArray()[BackupMetadata::journalArchive], JSON_THROW_ON_ERROR),
+        );
+
+        $restored = BackupMetadata::fromJson($metadata->toJson());
+        $this->assertNotNull($restored->journalArchive);
+        $this->assertSame([], $restored->journalArchive->batches);
+    }
+
+    public function testAFullJournalArchiveRoundTripsWithoutLoss(): void
+    {
+        $metadata = $this->metadataWithJournalArchive($this->fullJournalArchive());
+
+        $this->assertSame(
+            [
+                'month' => '2026-01',
+                'state' => 'archived',
+                'fileVersion' => 2,
+                'sha256' => str_repeat('a1', 32),
+                'fileStatus' => 'included',
+                'omissionReason' => null,
+            ],
+            $metadata->toArray()[BackupMetadata::journalArchive]['batches'][0],
+        );
+
+        $restored = BackupMetadata::fromJson($metadata->toJson());
+
+        $this->assertSame($metadata->toArray(), $restored->toArray());
+        $batches = $restored->journalArchive?->batches ?? [];
+        $this->assertSame(['2026-01', '2026-02', '2026-03', '2026-04'], array_map(
+            static fn(BackupJournalArchiveMetaBatch $batch): string => $batch->month,
+            $batches,
+        ));
+        $this->assertSame(BackupJournalArchiveFileStatus::NotTaken, $batches[1]->fileStatus);
+        $this->assertSame(BackupJournalArchiveOmission::Missing, $batches[1]->omissionReason);
+        $this->assertSame(BackupJournalArchiveOmission::Damaged, $batches[2]->omissionReason);
+        $this->assertNull($batches[2]->sha256);
+        $this->assertSame(ChangeLogBatchState::Returned, $batches[3]->state);
+        $this->assertSame(BackupJournalArchiveFileStatus::InSql, $batches[3]->fileStatus);
+    }
+
+    public function testEveryCloneCarriesTheJournalArchiveThrough(): void
+    {
+        $list = $this->fullJournalArchive();
+        $metadata = $this->metadataWithJournalArchive($list);
+
+        foreach ([
+            $metadata->withKeep(true),
+            $metadata->withSizeBytes(4096),
+            $metadata->withVerification('2026-08-16T03:00:00.000000Z', BackupVerifyOutcome::OK),
+            $metadata->withRestore('2026-08-16T04:00:00.000000Z', 12),
+            $metadata->withShipping('2026-08-16T05:00:00.000000Z', BackupShipOutcome::OK, null, null),
+        ] as $clone) {
+            $this->assertSame($list, $clone->journalArchive);
+            $this->assertSame(
+                $metadata->toArray()[BackupMetadata::journalArchive],
+                $clone->toArray()[BackupMetadata::journalArchive],
+            );
+        }
+    }
+
+    /**
+     * @return array<string, array{0: mixed}> One case per journal archive list the sidecar reader refuses
+     */
+    public static function unreadableJournalArchiveProvider(): array
+    {
+        $batch = self::journalArchiveBatchRow(...);
+        $list = static fn(array ...$batches): array => [
+            BackupJournalArchiveMeta::version => 1,
+            BackupJournalArchiveMeta::batches => $batches,
+        ];
+
+        return [
+            'not an object' => ['archived'],
+            'a list from a newer version' => [[BackupJournalArchiveMeta::version => 2, BackupJournalArchiveMeta::batches => []]],
+            'no version' => [[BackupJournalArchiveMeta::batches => []]],
+            'no batches' => [[BackupJournalArchiveMeta::version => 1]],
+            'batches keyed by month' => [[
+                BackupJournalArchiveMeta::version => 1,
+                BackupJournalArchiveMeta::batches => ['2026-01' => $batch([])],
+            ]],
+            'a batch that is not an object' => [[
+                BackupJournalArchiveMeta::version => 1,
+                BackupJournalArchiveMeta::batches => ['2026-01'],
+            ]],
+            'a batch with no fields' => [$list([])],
+            'a batch leaving out its digest' => [$list(array_diff_key($batch([]), [BackupJournalArchiveMetaBatch::sha256 => true]))],
+            'an unknown state' => [$list($batch([BackupJournalArchiveMetaBatch::state => 'lost']))],
+            'a batch moving to the archive' => [$list($batch([BackupJournalArchiveMetaBatch::state => 'transferring']))],
+            'a batch moving back' => [$list($batch([
+                BackupJournalArchiveMetaBatch::state => 'returning',
+                BackupJournalArchiveMetaBatch::fileStatus => 'in_sql',
+            ]))],
+            'an unknown file status' => [$list($batch([BackupJournalArchiveMetaBatch::fileStatus => 'copied']))],
+            'an unknown omission reason' => [$list($batch([
+                BackupJournalArchiveMetaBatch::fileStatus => 'not_taken',
+                BackupJournalArchiveMetaBatch::omissionReason => 'late',
+            ]))],
+            'a month out of calendar' => [$list($batch([BackupJournalArchiveMetaBatch::month => '2026-13']))],
+            'a negative file version' => [$list($batch([BackupJournalArchiveMetaBatch::fileVersion => -1]))],
+            'months out of order' => [$list(
+                $batch([BackupJournalArchiveMetaBatch::month => '2026-02']),
+                $batch([BackupJournalArchiveMetaBatch::month => '2026-01']),
+            )],
+            'a month listed twice' => [$list($batch([]), $batch([]))],
+            'an archived batch kept in the SQL' => [$list($batch([BackupJournalArchiveMetaBatch::fileStatus => 'in_sql']))],
+            'an included batch with a reason' => [$list($batch([BackupJournalArchiveMetaBatch::omissionReason => 'missing']))],
+            'a not taken batch without a reason' => [$list($batch([BackupJournalArchiveMetaBatch::fileStatus => 'not_taken']))],
+            'a returned batch with a file taken' => [$list($batch([BackupJournalArchiveMetaBatch::state => 'returned']))],
+            'a returned batch with a reason' => [$list($batch([
+                BackupJournalArchiveMetaBatch::state => 'returned',
+                BackupJournalArchiveMetaBatch::fileStatus => 'in_sql',
+                BackupJournalArchiveMetaBatch::omissionReason => 'damaged',
+            ]))],
+            'an included file before its first version' => [$list($batch([BackupJournalArchiveMetaBatch::fileVersion => 0]))],
+            'an included file without a digest' => [$list($batch([BackupJournalArchiveMetaBatch::sha256 => null]))],
+        ];
+    }
+
+    #[DataProvider('unreadableJournalArchiveProvider')]
+    public function testAJournalArchiveListThatDoesNotHoldTogetherIsRefused(mixed $journalArchive): void
+    {
+        $this->expectException(BackupMetadataIncompleteException::class);
+        BackupMetadata::fromArray($this->minimalSidecar([BackupMetadata::journalArchive => $journalArchive]));
+    }
+
     /**
      * @return list<array{0: string}> One case per field the sidecar cannot be read without
      */
@@ -490,6 +639,84 @@ final class BackupMetadataTest extends TestCase
             BackupMetadata::createdAt => '2026-08-09T00:00:00.000000Z',
             BackupMetadata::env => 'prod',
             ...$extra,
+        ];
+    }
+
+    /**
+     * A list naming each outcome once: archived and taken, archived and not taken for either
+     * reason (one of them with no digest in the SQL), and returned.
+     */
+    private function fullJournalArchive(): BackupJournalArchiveMeta
+    {
+        return new BackupJournalArchiveMeta([
+            new BackupJournalArchiveMetaBatch(
+                '2026-01',
+                ChangeLogBatchState::Archived,
+                2,
+                str_repeat('a1', 32),
+                BackupJournalArchiveFileStatus::Included,
+                null,
+            ),
+            new BackupJournalArchiveMetaBatch(
+                '2026-02',
+                ChangeLogBatchState::Archived,
+                1,
+                str_repeat('b2', 32),
+                BackupJournalArchiveFileStatus::NotTaken,
+                BackupJournalArchiveOmission::Missing,
+            ),
+            new BackupJournalArchiveMetaBatch(
+                '2026-03',
+                ChangeLogBatchState::Archived,
+                3,
+                null,
+                BackupJournalArchiveFileStatus::NotTaken,
+                BackupJournalArchiveOmission::Damaged,
+            ),
+            new BackupJournalArchiveMetaBatch(
+                '2026-04',
+                ChangeLogBatchState::Returned,
+                1,
+                str_repeat('d4', 32),
+                BackupJournalArchiveFileStatus::InSql,
+                null,
+            ),
+        ]);
+    }
+
+    private function metadataWithJournalArchive(BackupJournalArchiveMeta $list): BackupMetadata
+    {
+        return new BackupMetadata(
+            id: 'j1',
+            createdAt: '2026-08-16T00:00:00.000000Z',
+            env: 'prod',
+            scope: BackupScope::FULL,
+            connections: [new BackupConnectionMeta(0, 'db', 4)],
+            sizeBytes: 8192,
+            durationSeconds: 11,
+            keep: false,
+            status: BackupStatus::SUCCESS,
+            warnings: ['note'],
+            journalArchive: $list,
+        );
+    }
+
+    /**
+     * One archived, taken batch of January as the sidecar stores it, with the fields a case changes.
+     *
+     * @param array<string, mixed> $overrides Fields replacing the taken batch's own
+     * @return array<string, mixed> Sidecar batch payload
+     */
+    private static function journalArchiveBatchRow(array $overrides): array
+    {
+        return [
+            BackupJournalArchiveMetaBatch::month => '2026-01',
+            BackupJournalArchiveMetaBatch::state => 'archived',
+            BackupJournalArchiveMetaBatch::fileVersion => 1,
+            BackupJournalArchiveMetaBatch::sha256 => str_repeat('a1', 32),
+            BackupJournalArchiveMetaBatch::fileStatus => 'included',
+            BackupJournalArchiveMetaBatch::omissionReason => null,
+            ...$overrides,
         ];
     }
 }

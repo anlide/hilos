@@ -214,6 +214,7 @@ final class BackupShipPlannerTest extends TestCase
             StateBackupHistory::keep => false,
             StateBackupHistory::dumpBytes => 0,
             StateBackupHistory::restoreDurationSeconds => 0,
+            StateBackupHistory::journalArchiveOmissions => [],
             StateBackupHistory::reachable => true,
         ]);
         $rows = [new BackupHistory($state)];

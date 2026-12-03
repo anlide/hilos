@@ -163,6 +163,45 @@ final class BackupSpaceGuardTest extends TestCase
         $this->assertStringContainsString('200 bytes free', $reason);
     }
 
+    public function testTheArchiveFilesOfAFullCopyFitWhenTwiceTheirWeightTimesTheMarginIsFree(): void
+    {
+        $policy = new BackupSpacePolicy(spaceMargin: 1.5, minFreeBytes: 100, refuseWithoutEstimate: false);
+
+        // 2 x 1000 x 1.5 = 3000 needed: the placed files and their share of the archive.
+        $atEdge = new BackupSpaceGuard()->decidePlacement(3000, 1000, BackupScope::FULL, $policy);
+        $below = new BackupSpaceGuard()->decidePlacement(2999, 1000, BackupScope::FULL, $policy);
+
+        $this->assertTrue($atEdge->allowed);
+        $this->assertSame(3000, $atEdge->requiredBytes);
+        $this->assertFalse($below->allowed);
+        $this->assertSame(3000, $below->requiredBytes);
+        $reason = (string)$below->reason;
+        $this->assertStringContainsString('change log archive', $reason);
+        $this->assertStringContainsString('3000 bytes', $reason);
+        $this->assertStringContainsString('2999 bytes free', $reason);
+    }
+
+    public function testTheFloorDoesNotHoldBackAPlacingOfSmallOrNoArchiveFiles(): void
+    {
+        $policy = new BackupSpacePolicy(spaceMargin: 1.5, minFreeBytes: 5000, refuseWithoutEstimate: false);
+
+        // The dump already spent part of the floor its admission asked for; only the files count now.
+        $small = new BackupSpaceGuard()->decidePlacement(4999, 10, BackupScope::FULL, $policy);
+        $none = new BackupSpaceGuard()->decidePlacement(4999, 0, BackupScope::FULL, $policy);
+        $large = new BackupSpaceGuard()->decidePlacement(4999, 2000, BackupScope::FULL, $policy);
+
+        $this->assertTrue($small->allowed);
+        $this->assertSame(30, $small->requiredBytes);
+        $this->assertTrue($none->allowed);
+        $this->assertSame(0, $none->requiredBytes);
+        $this->assertFalse($large->allowed);
+        $this->assertSame(6000, $large->requiredBytes);
+        $reason = (string)$large->reason;
+        $this->assertStringContainsString('change log archive', $reason);
+        $this->assertStringContainsString('2000 archive bytes', $reason);
+        $this->assertStringNotContainsString('floor', $reason);
+    }
+
     /**
      * @param BackupScope $scope Scope of the run
      * @param int $dumpBytes Uncompressed dump volume

@@ -32,6 +32,9 @@ final class BackupSpaceGuard
      */
     public const int ESTIMATE_DEPTH = 5;
 
+    /** How many times the archive files a full copy places take room: placed, then packed into the archive beside them. */
+    private const int PLACEMENT_COPIES = 2;
+
     /**
      * Decides whether a backup of the given scope may run against the measured free space.
      *
@@ -77,6 +80,46 @@ final class BackupSpaceGuard
             : $this->floorReason($scope, $floor, $freeBytes);
 
         return new BackupSpaceDecision(false, $required, $freeBytes, $reason);
+    }
+
+    /**
+     * Decides whether the files of a full copy's archived journal batches still fit before they are placed (HIL-2393).
+     *
+     * The run was admitted by {@see decide()} against the SQL it was about to dump; the archive files
+     * were not in that estimate, and the first copy that carries them has no history that knows
+     * them. So their weight is taken from what the SQL names for them, twice - the placed files, and
+     * their share of the archive that is packed while they are still there - times the policy margin.
+     * That estimate is the whole requirement: the absolute floor is the gate of the run's admission
+     * in {@see decide()}, and the dump has already spent part of it, so it is not asked again here.
+     * A copy with nothing to place - an empty archive, or only returned months - is admitted.
+     *
+     * @param int $freeBytes Free bytes measured on the backup filesystem
+     * @param int $placedBytes Bytes of the archived batches' files about to be placed
+     * @param BackupScope $scope Scope of the run being decided
+     * @param BackupSpacePolicy $policy Margin
+     * @return BackupSpaceDecision Admit/refuse verdict carrying the required bytes and a reason
+     */
+    public function decidePlacement(
+        int $freeBytes,
+        int $placedBytes,
+        BackupScope $scope,
+        BackupSpacePolicy $policy,
+    ): BackupSpaceDecision {
+        $required = (int)ceil(self::PLACEMENT_COPIES * $placedBytes * $policy->spaceMargin);
+        if ($freeBytes >= $required) {
+            return new BackupSpaceDecision(true, $required, $freeBytes);
+        }
+
+        return new BackupSpaceDecision(false, $required, $freeBytes, sprintf(
+            'Insufficient free space to place the change log archive into the %s backup: '
+            . 'need %d bytes (%d archive bytes × %d × %.2f margin), %d bytes free',
+            $scope->value,
+            $required,
+            $placedBytes,
+            self::PLACEMENT_COPIES,
+            $policy->spaceMargin,
+            $freeBytes,
+        ));
     }
 
     /**

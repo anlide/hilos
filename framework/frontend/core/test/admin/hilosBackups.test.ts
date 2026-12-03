@@ -10,6 +10,7 @@ import {
   formatBackupShipping,
   formatBackupDuration,
   formatBackupEta,
+  formatBackupJournalArchiveOmission,
   formatBackupProgressLabel,
   formatBackupRunCaption,
   formatBackupRunTitle,
@@ -26,6 +27,7 @@ import {
   hasRestoreOutcome,
   isBackupChecksumMismatch,
   isBackupDeletable,
+  isBackupJournalArchiveIncomplete,
   isBackupKeepable,
   isBackupOutOfReach,
   isBackupShipFailed,
@@ -325,6 +327,7 @@ function row(overrides: Partial<HilosBackupRow> = {}): HilosBackupRow {
     restoreMigrationNotice: null,
     holderNode: null,
     holderNodeName: null,
+    journalArchiveOmissions: [],
     ...overrides,
   }
 }
@@ -424,6 +427,46 @@ describe('resolveHilosBackupRow', () => {
     expect(resolved.shipState).toBe('failed')
     expect(resolved.shippedAt).toBe('2026-08-15T06:07:08+00:00')
     expect(resolved.shipError).toBe('ssh: connect timed out')
+  })
+
+  it('reads the journal archive months a copy left out with their reasons', () => {
+    const resolved = resolveHilosBackupRow(
+      backupTableRow('b1', {
+        journalArchiveOmissions: [
+          { month: '2026-03', reason: 'missing' },
+          { month: '2026-07', reason: 'damaged' },
+        ],
+      }),
+    )
+
+    // The month stays its YYYY-MM key: a calendar month, not a moment to convert.
+    expect(resolved.journalArchiveOmissions).toEqual([
+      { month: '2026-03', reason: 'missing' },
+      { month: '2026-07', reason: 'damaged' },
+    ])
+  })
+
+  it('reads an absent or unreadable omission list as none, and drops an entry it cannot read', () => {
+    expect(
+      resolveHilosBackupRow(backupTableRow('b1', {})).journalArchiveOmissions,
+    ).toEqual([])
+    expect(
+      resolveHilosBackupRow(
+        backupTableRow('b1', { journalArchiveOmissions: 'incomplete' }),
+      ).journalArchiveOmissions,
+    ).toEqual([])
+    expect(
+      resolveHilosBackupRow(
+        backupTableRow('b1', {
+          journalArchiveOmissions: [
+            { month: '2026-03', reason: 'lost' },
+            '2026-04',
+            { reason: 'missing' },
+            { month: '2026-05', reason: 'damaged' },
+          ],
+        }),
+      ).journalArchiveOmissions,
+    ).toEqual([{ month: '2026-05', reason: 'damaged' }])
   })
 
   it('reads the four free texts sent hidden as the one hidden value (HIL-1260)', () => {
@@ -1051,6 +1094,18 @@ describe('createHilosBackupsTable', () => {
     )
   })
 
+  it('lets the Status column read the journal archive months beside the outcome', () => {
+    const table = createHilosBackupsTable(tableContext(), {
+      openCreate: () => undefined,
+    })
+
+    expect(
+      table.controller.frame.columns
+        .get()
+        .find((column) => column.key === 'status')?.reads,
+    ).toEqual(['finished', 'journalArchiveOmissions'])
+  })
+
   it('presses the main action into the opener the view lent, once', () => {
     let opened = 0
     const table = createHilosBackupsTable(tableContext(), {
@@ -1473,6 +1528,45 @@ describe('isBackupShipFailed', () => {
     expect(isBackupShipFailed(row({ shipState: 'shipped' }))).toBe(false)
     expect(isBackupShipFailed(row({ shipState: 'pending' }))).toBe(false)
     expect(isBackupShipFailed(row({ shipState: 'none' }))).toBe(false)
+  })
+})
+
+describe('isBackupJournalArchiveIncomplete', () => {
+  const omitted = [{ month: '2026-03', reason: 'missing' }] as const
+
+  it('is true only for a completed copy that left a journal month out', () => {
+    expect(
+      isBackupJournalArchiveIncomplete(
+        row({ journalArchiveOmissions: omitted }),
+      ),
+    ).toBe(true)
+    expect(isBackupJournalArchiveIncomplete(row())).toBe(false)
+    expect(
+      isBackupJournalArchiveIncomplete(
+        row({
+          finished: null,
+          status: 'error',
+          journalArchiveOmissions: omitted,
+        }),
+      ),
+    ).toBe(false)
+  })
+})
+
+describe('formatBackupJournalArchiveOmission', () => {
+  it('names the month as it is and the reason its file was not taken', () => {
+    expect(
+      formatBackupJournalArchiveOmission({
+        month: '2026-03',
+        reason: 'missing',
+      }),
+    ).toBe('2026-03 — Not included (file missing)')
+    expect(
+      formatBackupJournalArchiveOmission({
+        month: '2026-07',
+        reason: 'damaged',
+      }),
+    ).toBe('2026-07 — Not included (file damaged)')
   })
 })
 

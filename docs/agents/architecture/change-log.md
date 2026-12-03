@@ -732,6 +732,36 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
 - The section agent reads the batches. It serves the Archive tab. The archive
   owner is their only writer.
   Its `OWNS_DB` claim grants `Add`, `Update`, and `Remove` and provides its reader interest.
+- Every change of a batch's state passes one cross-process boundary: a transfer,
+  a return, the recovery of either, and setting or lifting the night protection.
+  The owner holds it for the whole change, from the first state read to the last
+  state write, not for each write; a full backup holds it while it reads the
+  batch list and takes the journal's SQL. Holding it is exclusive across
+  processes and nodes, so a holder never sees a live `transferring` or
+  `returning` batch: one it finds there was left by a process that died.
+  The boundary is never waited for inside an agent. When another process holds
+  it, the change does not start, the month keeps its state, and the caller tries
+  again later; this is not a failure of the month.
+  The boundary is an advisory lock on a service file in the cluster archive
+  directory, released with its descriptor on every outcome and when the process
+  dies, so the shared volume must carry `flock` between nodes
+  ([One Disk In This Version](filesystem.md#one-disk-in-this-version)).
+- Before a `FULL` copy takes the journal's SQL, the backup asks the owner to
+  bring the archive to a whole state. The owner runs its recovery of both kinds,
+  reads the batches afresh, and answers the attempt: `ready` when no batch is
+  left moving, or `stuck` with the first UTC month this recovery established it
+  cannot finish and the read still finds moving — a transfer whose file cannot
+  be read. A month left moving for any other reason — another process holds
+  the boundary, the return is to be retried, or the database failed for now —
+  gets no answer while the attempt can still wait, and the backup asks again
+  with the same request at a fixed pace. Such a cause can last: a return has no
+  final outcome of its own (one whose file cannot be read is refused back to
+  `archived`), yet its retry can fail the same way on every pass. So once the
+  attempt's deadline — the start its id carries plus `BACKUP_TIMEOUT` — is
+  closer than two of those intervals, the next request would come too late, and
+  the owner answers `stuck` with the first UTC month still moving. When the
+  fresh read fails or the deadline cannot be read, the owner does not answer.
+  It answers each request afresh, keeping nothing between them.
 - Keep archived batches indefinitely, with no deletion through retention or a
   button. Only the test-only
   [`test:change-log:forget`](../cli/commands.md#change-log-month-forgetting-command)
@@ -796,10 +826,21 @@ is in the archive.
   an ordinary batch failure is logged with its month and reason and recovery
   continues with the remaining batches. A wiring refusal propagates, and a
   failure reading the list ends recovery for that tick.
+  A batch behind a held [boundary](#the-owner-and-its-directory) is not a
+  failure: later ticks never select a month in transfer, so it waits for the
+  next recovery — after a start, on a later night, or for a full backup's
+  prepare request.
 - Later ticks move at most one eligible month each, oldest first. The owner
   rereads retention and batch facts before selecting each month, skips months
   that failed in this pass, and closes the pass when retention is forever or
   no eligible months remain. The next night retries failed transfers.
+  A month the pass selected and found behind a held
+  [boundary](#the-owner-and-its-directory) is not a failure either: the pass
+  closes, and the next night tries the month again. The line that closes it is a
+  warning. A full backup holding the boundary for the journal's SQL at the time
+  of the nightly pass keeps the months from leaving that night; with a schedule
+  that does so every night they never leave, so the backup schedule and the pass
+  must not overlap.
 
 ### Returning A Month
 
@@ -878,10 +919,34 @@ is in the archive.
 ### In A Backup
 
 - In a `FULL` copy, carry the archive files and each batch's state as the copy's
-  SQL sees it, with each in-transit batch whole on one side of the move (not in the code yet — HIL-2393).
+  SQL sees it. The copy's SQL holds each in-transit batch whole on one side of
+  the move. The copy carries the exact file version the SQL names for each
+  archived month, under `journal-archive/`, and checks the bytes it placed
+  against the SQL's digest; a returned month has nothing to place, its rows are
+  in the SQL. The backup agent places the files itself, one batch per tick,
+  between the copy's dump child and its pack child; a copy taken by hand places
+  them in its own process. Files that will not fit the free space fail the
+  attempt before the first one is placed, and a file the copy could not write
+  fails it too.
+  Wait for the owner's answer before taking the journal's SQL. Take the SQL and
+  the batch list inside the archive boundary, and let it go before copying
+  files and packing the copy. Fail the attempt with the month the owner names as
+  stuck — one it cannot finish, or one still moving when the attempt is too
+  close to its deadline to ask again — or with the first month the backup itself
+  finds still moving under the boundary. An attempt that has not got past the
+  boundary within `BACKUP_TIMEOUT` of its acceptance fails without a month only
+  where nobody could name one: the owner did not answer at all, or the boundary
+  stayed held. The first answer to the attempt is taken; a repeated one, and one
+  that comes after the wait ended, is dropped. A failed attempt publishes
+  nothing. A copy taken by hand with `backup:run` takes the same boundary and
+  the same check without asking the owner. The boundary relies on the same
+  `READ_AFTER_WRITE` as every other read of the journal
+  ([Database Guarantees](../app-topology.md#database-guarantees-hil-1206)).
 - If a batch is broken or missing, publish the `FULL` copy without that batch,
   mark its month as not taken in the copy's batch list, and name the month in a
-  warning in the copy's metadata and alongside the copy in the Backups section (not in the code yet — HIL-2393).
+  warning in the copy's metadata. Name it alongside the copy in the Backups
+  section too: the copy's history row carries each such month with its reason
+  (`journalArchiveOmissions`), and the copy keeps its success status.
   The archive keeps batches indefinitely. Requiring every batch would let one
   broken batch block every later full copy of the database.
 - Restore exactly the batches of the copy with their saved states (not in the code yet — HIL-2394).
@@ -1671,7 +1736,7 @@ journal refuses an archive without connection 1 before the first import:
 `connection 1: the archive carries no change-log database; the journal cannot
 roll back with the data`.
 
-A full copy also carries the journal's archive (not in the code yet — HIL-2393).
+A full copy also carries the journal's archive.
 A restore brings back the archive of its copy (not in the code yet — HIL-2394).
 See [In A Backup](#in-a-backup) for both rules.
 

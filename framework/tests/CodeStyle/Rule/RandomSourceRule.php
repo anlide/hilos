@@ -57,6 +57,7 @@ final class RandomSourceRule implements CodeStyleRule
      */
     private const array ALLOWED_PATHS = [
         'API/Router/HttpRouter.php',
+        'Backup/Agent/BackupAgent.php',
         'Cluster/Peer/PeerServer.php',
         'Cluster/Placement/ClusterPlacement.php',
         'Core/Agent/Hilos/AbstractHilosSuperfanAgent.php',

@@ -4,15 +4,28 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use DateTimeImmutable;
 use FilesystemIterator;
 use Hilos\Backup\Agent\BackupAgent;
+use Hilos\Backup\Agent\BackupJournalSnapshotOutcome;
+use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
 use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
+use Hilos\Backup\BackupConnectionMeta;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
+use Hilos\Backup\BackupDump;
+use Hilos\Backup\BackupJournalArchive;
+use Hilos\Backup\BackupJournalArchiveBatch;
+use Hilos\Backup\BackupJournalArchiveFileStatus;
+use Hilos\Backup\BackupJournalArchiveMetaBatch;
+use Hilos\Backup\BackupJournalArchivePlacer;
 use Hilos\Backup\BackupMetadata;
+use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
@@ -32,14 +45,17 @@ use Hilos\Core\Process;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Context\FsContext;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\Runtime\State\Collection\BackupHistories as StateBackupHistories;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
+use Hilos\Runtime\State\Item\BackupRuntime as StateBackupRuntime;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RestoreRuntime as StateRestoreRuntime;
 use Hilos\Runtime\View\Actions\Collection\BackupHistoriesActions;
@@ -50,6 +66,7 @@ use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
@@ -77,7 +94,12 @@ use RuntimeException;
  *
  * The rotation cases (HIL-1581) mount the index too and run one pass over it: the age buckets
  * fall on the project clock the environment declares, while the process clock stays UTC as a
- * daemon's does.
+ * daemon's does. *
+ * The journal snapshot cases (HIL-2393) go through the page entrance and the owner's answer, and
+ * drive the run's poll directly: a full copy of an installation with the journal asks the archive
+ * owner first and spawns its child only on that owner's `ready` for the same attempt. Nothing is
+ * spawned for real - the agent's launcher records the argv - and the timeout is reached by moving
+ * the attempt's acceptance back, never by waiting.
  */
 final class BackupAgentTest extends TestCase
 {
@@ -91,7 +113,25 @@ final class BackupAgentTest extends TestCase
     /** Half an hour after that midnight: 1970 on both clocks. */
     private const string AFTER_UTC_NEW_YEAR = '1970-01-01_00-30-00';
 
+    /** Environment name the sidecars of a journal case are written under. */
+    private const string JOURNAL_ENV = 'test';
+
     private string $previousProcessZone;
+
+    /** Storage root of a journal case, removed on tear-down; null when the case made none. */
+    private ?string $journalRoot = null;
+
+    /** Installation a journal case mounted, unmounted on tear-down; null when the case mounted none. */
+    private ?BackupJournalInstallation $journalInstallation = null;
+
+    /** @var list<list<string>> Argv of every `backup:run` child a journal case's agent spawned, in order */
+    private array $spawned = [];
+
+    /** Journal archive directory a case mounted, or null when the case mounted none. */
+    private ?string $journalArchive = null;
+
+    /** File-system context a case's archive replaced; only read when {@see self::$journalArchive} is set. */
+    private ?FsContext $previousFs = null;
 
     private ?EnvAccessor $previousEnv = null;
 
@@ -114,6 +154,20 @@ final class BackupAgentTest extends TestCase
      */
     protected function tearDown(): void
     {
+        if ($this->journalArchive !== null) {
+            Hilos::$fs = $this->previousFs;
+        }
+        $this->journalInstallation?->unmount();
+        if ($this->journalRoot !== null) {
+            foreach (new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($this->journalRoot, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            ) as $entry) {
+                $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            }
+            rmdir($this->journalRoot);
+        }
+        RtTruthSourceRegistry::unregisterDaemon(StateBackupRuntime::RT_ITEM);
         RtTruthSourceRegistry::unregisterDaemon(StateRestoreRuntime::RT_ITEM);
         RtTruthSourceRegistry::unregisterDaemon(StateBackupHistory::RT_COLLECTION);
         Hilos::$rt = null;
@@ -356,6 +410,14 @@ final class BackupAgentTest extends TestCase
         $this->assertSame(
             ['/app/cli.php', BackupConstants::RUN_COMMAND, '2026-07-19_10-30-00', '--scope=full'],
             $args,
+        );
+    }
+
+    public function testChildArgsOfAStagedCopyCarryTheStageAfterTheScope(): void
+    {
+        $this->assertSame(
+            ['/app/cli.php', 'backup:run', '2026-07-19_10-30-00', '--scope=full', '--stage=pack'],
+            BackupAgent::buildChildArgs('/app/cli.php', '2026-07-19_10-30-00', BackupScope::FULL, BackupRunStage::Pack),
         );
     }
 
@@ -713,6 +775,300 @@ final class BackupAgentTest extends TestCase
         );
     }
 
+    public function testAFullCopyWithTheJournalAsksTheArchiveOwnerBeforeAnyChildIsSpawned(): void
+    {
+        $agent = $this->journalAgent();
+
+        $this->create($agent, BackupScope::FULL);
+
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare, 'The full copy did not ask the archive owner');
+        $this->assertNotSame('', $prepare->requestId);
+        $this->assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$/', $prepare->backupId);
+        $this->assertSame([], $this->spawned);
+        $this->pollRun($agent);
+        $this->assertSame([], $this->spawned, 'A wait with no answer spawned a child');
+    }
+
+    public function testAFullCopyWithTheJournalLogsItsStartAtAcceptanceAndItsDumpChildOnlyItsStage(): void
+    {
+        $agent = $this->journalAgent();
+
+        ob_start();
+        $this->create($agent, BackupScope::FULL);
+        $accepted = $this->loggedMessages((string)ob_get_clean());
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+        $started = "Backup started: {$prepare->backupId} (scope=full)";
+        $this->assertCount(1, array_keys($accepted, $started, true), 'The accepted attempt did not log its start exactly once');
+        $this->assertContains("Backup {$prepare->backupId} is waiting for the change log archive owner", $accepted);
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        ob_start();
+        $this->pollRun($agent);
+        $polled = $this->loggedMessages((string)ob_get_clean());
+
+        $this->assertContains("Backup dump started: {$prepare->backupId} (scope=full)", $polled);
+        $this->assertNotContains($started, $polled, 'The dump child logged the start of the attempt a second time');
+    }
+
+    public function testAReadyAnswerToTheWaitingAttemptSpawnsItsChildOnTheNextPoll(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->assertSame([], $this->spawned, 'The handler spawned instead of the tick');
+        $this->pollRun($agent);
+
+        $this->assertSame(
+            [BackupAgent::buildChildArgs('/app/cli.php', $prepare->backupId, BackupScope::FULL, BackupRunStage::Dump)],
+            $this->spawned,
+        );
+    }
+
+    public function testAStuckAnswerFailsTheAttemptWithItsMonthAndPublishesNothing(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL, self::INITIATOR);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Stuck, '2026-09');
+        $this->pollRun($agent);
+
+        $error = $this->lastActionError();
+        $this->assertNotNull($error, 'The initiator was not told the attempt failed');
+        $this->assertStringContainsString('2026-09', $error->reason);
+        $this->assertSame([], $this->spawned);
+        $this->assertSame([], glob($this->journalRoot . '/' . BackupScope::FULL->value . '/*' . BackupCreator::ARCHIVE_EXTENSION));
+        $this->assertFileExists(
+            $this->journalRoot . '/' . BackupScope::FULL->value . '/'
+            . BackupCreator::archiveBaseName($prepare->backupId, self::JOURNAL_ENV, BackupScope::FULL) . BackupCreator::SIDECAR_EXTENSION,
+        );
+    }
+
+    public function testAWaitWithNoAnswerAsksTheOwnerAgainWithTheSameRequestAtItsPace(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->pollRun($agent);
+        $this->assertNull($this->nextPrepareRequest(), 'The owner was asked again before the pace allows');
+
+        $this->outwaitTheOwner($agent);
+        $this->pollRun($agent);
+        $again = $this->nextPrepareRequest();
+        $this->assertNotNull($again, 'A wait with no answer did not ask the owner again');
+        $this->assertSame($prepare->requestId, $again->requestId);
+        $this->assertSame($prepare->backupId, $again->backupId);
+        $this->pollRun($agent);
+        $this->assertNull($this->nextPrepareRequest(), 'The repeated request did not restart the pace');
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->pollRun($agent);
+        $this->assertCount(1, $this->spawned);
+    }
+
+    public function testOnlyTheFirstAnswerToTheRequestIsTakenAndOneAfterTheWaitEndedIsDropped(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL, self::INITIATOR);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Stuck, '2026-09');
+        $this->pollRun($agent);
+
+        $this->assertNull($this->lastActionError(), 'A repeated answer replaced the first one');
+        $this->assertCount(1, $this->spawned);
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Stuck, '2026-09');
+        $this->assertNull($this->heldAnswer($agent), 'An answer after the wait ended was kept');
+        $this->assertNull($this->lastActionError());
+    }
+
+    public function testAnAnswerToAnotherRequestOrAnotherCopyIsIgnoredAndTheAttemptKeepsWaiting(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->answer($agent, 'an-earlier-request', $prepare->backupId, BackupJournalSnapshotOutcome::Stuck, '2026-09');
+        $this->answer($agent, $prepare->requestId, '2026-01-01_00-00-00', BackupJournalSnapshotOutcome::Stuck, '2026-09');
+        $this->pollRun($agent);
+
+        $this->assertNull($this->lastActionError());
+        $this->assertSame([], $this->spawned);
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->pollRun($agent);
+        $this->assertCount(1, $this->spawned, 'The attempt stopped waiting on a foreign answer');
+    }
+
+    public function testTheWaitTimesOutWithoutPublishingAndALateAnswerIsIgnored(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL, self::INITIATOR);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->outlive($agent);
+        $this->pollRun($agent);
+
+        $error = $this->lastActionError();
+        $this->assertNotNull($error, 'The initiator was not told the wait timed out');
+        $this->assertStringContainsString('timed out', $error->reason);
+        $this->assertSame([], glob($this->journalRoot . '/' . BackupScope::FULL->value . '/*' . BackupCreator::ARCHIVE_EXTENSION));
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->pollRun($agent);
+        $this->assertSame([], $this->spawned, 'A late answer spawned a child for a closed attempt');
+    }
+
+    public function testAnAnswerThatArrivesAfterTheAttemptRanOutDoesNotSpawn(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->outlive($agent);
+        $this->pollRun($agent);
+
+        $this->assertSame([], $this->spawned);
+    }
+
+    public function testASecondCreateAndARestoreAreTurnedAwayWhileTheAttemptWaits(): void
+    {
+        $agent = $this->journalAgent();
+        $this->create($agent, BackupScope::FULL);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+
+        $this->create($agent, BackupScope::FULL);
+        $this->assertNull($this->nextPrepareRequest(), 'A second create started while the first one waits');
+        $agent->onSignalAgent(
+            new AgentSignalData($this->restoreRequest('2026-08-15_10-30-00', self::INITIATOR)),
+            'test',
+            HilosSignalConstants::BACKUP_AGENT_RESTORE,
+        );
+
+        $this->assertSame("Backup subsystem busy: {$prepare->backupId}", $this->lastActionError()?->reason);
+        $this->assertSame([], $this->spawned);
+    }
+
+    public function testAFullCopyWithTheJournalDumpsThenPlacesOneBatchATickThenPacks(): void
+    {
+        $agent = $this->journalAgent();
+        $january = $this->archivedFile('2026-01', 'january, as the journal sealed it');
+        $february = $this->archivedFile('2026-02', 'february, as the journal sealed it');
+        $backupId = $this->dumpChildSpawned($agent);
+        $placed = $this->dumpChildLeaves($backupId, new BackupJournalArchive([$january, $february]))
+            . '/' . BackupJournalArchivePlacer::DIRECTORY;
+
+        $this->pollRun($agent);
+        $this->assertCount(1, $this->spawned, 'The dump child was followed by a child before the files were placed');
+        $this->assertSame([], glob($placed . '/*') ?: [], 'The dump child exit placed a file in its own tick');
+        $this->pollRun($agent);
+        $this->assertSame([$placed . '/2026-01.v1.jsonl.gz'], glob($placed . '/*') ?: []);
+        $this->pollRun($agent);
+        $this->assertSame([$placed . '/2026-01.v1.jsonl.gz', $placed . '/2026-02.v1.jsonl.gz'], glob($placed . '/*') ?: []);
+        $this->assertCount(1, $this->spawned, 'The pack child was spawned in the tick of the last file');
+        $this->pollRun($agent);
+
+        $this->assertSame(
+            BackupAgent::buildChildArgs('/app/cli.php', $backupId, BackupScope::FULL, BackupRunStage::Pack),
+            $this->spawned[1] ?? null,
+        );
+        $this->assertSame(
+            [BackupJournalArchiveFileStatus::Included, BackupJournalArchiveFileStatus::Included],
+            array_map(
+                static fn(BackupJournalArchiveMetaBatch $batch): BackupJournalArchiveFileStatus => $batch->fileStatus,
+                new BackupCreator()->readStagedDump($backupId, BackupScope::FULL)->journalArchiveMeta?->batches ?? [],
+            ),
+        );
+        $this->pollRun($agent);
+        $this->create($agent, BackupScope::FULL);
+        $this->assertNotNull($this->nextPrepareRequest(), 'The slot stayed taken after the pack child finished');
+    }
+
+    public function testAPlacingThatRunsOutOfTimeFailsTheAttemptAndSweepsIt(): void
+    {
+        $agent = $this->journalAgent();
+        $backupId = $this->dumpChildSpawned($agent, self::INITIATOR);
+        $this->dumpChildLeaves($backupId, new BackupJournalArchive([
+            $this->archivedFile('2026-01', 'january'),
+            $this->archivedFile('2026-02', 'february'),
+        ]));
+        $this->pollRun($agent);
+        $this->pollRun($agent);
+
+        $this->outlive($agent);
+        $this->pollRun($agent);
+
+        $error = $this->lastActionError();
+        $this->assertNotNull($error, 'The initiator was not told the placing ran out of time');
+        $this->assertStringContainsString('timed out', $error->reason);
+        $this->assertCount(1, $this->spawned, 'A pack child was spawned for an attempt that ran out');
+        $scopeDir = $this->journalRoot . '/' . BackupScope::FULL->value;
+        $this->assertSame([], glob($scopeDir . '/*' . BackupCreator::ARCHIVE_EXTENSION) ?: []);
+        $this->assertSame([], glob($scopeDir . '/' . BackupCreator::TEMP_PREFIX . '*') ?: []);
+        $this->assertFileExists(
+            $scopeDir . '/' . BackupCreator::archiveBaseName($backupId, self::JOURNAL_ENV, BackupScope::FULL) . BackupCreator::SIDECAR_EXTENSION,
+        );
+    }
+
+    public function testASecondCreateAndARestoreAreTurnedAwayWhileTheArchiveIsPlacedAndPacked(): void
+    {
+        $agent = $this->journalAgent();
+        $backupId = $this->dumpChildSpawned($agent);
+        $this->dumpChildLeaves($backupId, new BackupJournalArchive([$this->archivedFile('2026-01', 'january')]));
+        $this->pollRun($agent);
+
+        $this->assertTheAttemptTurnsAway($agent, $backupId, 'placing');
+        $this->pollRun($agent);
+        $this->pollRun($agent);
+        $this->assertCount(2, $this->spawned);
+        $this->assertTheAttemptTurnsAway($agent, $backupId, 'packing');
+    }
+
+    public function testArchiveFilesThatDoNotFitFailTheAttemptBeforeAnyIsPlaced(): void
+    {
+        $agent = $this->journalAgent();
+        $backupId = $this->dumpChildSpawned($agent, self::INITIATOR);
+        // The SQL names a file far larger than the disk the case runs on: twice it, times the margin, cannot be free.
+        $workDir = $this->dumpChildLeaves($backupId, new BackupJournalArchive([
+            new BackupJournalArchiveBatch('2026-01', ChangeLogBatchState::Archived, 1, hash('sha256', 'january'), 1 << 50),
+        ]));
+
+        $this->pollRun($agent);
+
+        $error = $this->lastActionError();
+        $this->assertNotNull($error, 'The initiator was not told the archive files do not fit');
+        $this->assertStringContainsString('Insufficient free space', $error->reason);
+        $this->assertDirectoryDoesNotExist($workDir);
+        $this->assertCount(1, $this->spawned);
+    }
+
+    #[TestWith([BackupScope::SCHEMA_ONLY, true])]
+    #[TestWith([BackupScope::SCHEMA_SEED, true])]
+    #[TestWith([BackupScope::FULL, false])]
+    public function testACopyThatTakesNoJournalSnapshotSpawnsAtOnceWithoutAskingTheOwner(BackupScope $scope, bool $journalConnection): void
+    {
+        $agent = $this->journalAgent($journalConnection);
+
+        $this->create($agent, $scope);
+
+        $this->assertCount(1, $this->spawned);
+        $this->assertSame([], preg_grep('/^--' . BackupConstants::STAGE_OPTION . '=/', $this->spawned[0]), 'A copy without the window was staged');
+        $this->assertNull($this->nextPrepareRequest());
+    }
+
     /**
      * Runs one rotation pass over the two rows either side of the 1970 UTC new year.
      *
@@ -801,6 +1157,7 @@ final class BackupAgentTest extends TestCase
             StateBackupHistory::keep => false,
             StateBackupHistory::dumpBytes => 0,
             StateBackupHistory::restoreDurationSeconds => 0,
+            StateBackupHistory::journalArchiveOmissions => [],
             StateBackupHistory::reachable => true,
         ]);
     }
@@ -894,6 +1251,294 @@ final class BackupAgentTest extends TestCase
     }
 
     /**
+     * Mounts an installation that takes backups and declares the journal, and builds its agent.
+     *
+     * Storage is a temporary root, and the backup runtime row is mounted so the acceptance can mark
+     * it. The agent spawns nothing: its `backup:run` launcher records the argv and hands back a
+     * stand-in process.
+     *
+     * @param bool $journalConnection Whether the journal's connection is configured beside the declared feature
+     * @return BackupAgent Agent of that installation
+     */
+    private function journalAgent(bool $journalConnection = true): BackupAgent
+    {
+        $this->journalInstallation = BackupJournalInstallation::mount($journalConnection);
+        $this->journalRoot = sys_get_temp_dir() . '/backup-journal-' . bin2hex(random_bytes(8));
+        mkdir($this->journalRoot);
+        Hilos::$env = $this->journalEnv();
+        Hilos::$rt = new BackupAgentTestRtContext();
+        Hilos::$rt->mountFeatureItem(StateBackupRuntime::RT_ITEM, StateBackupRuntime::create());
+        RtTruthSourceRegistry::registerDaemon(StateBackupRuntime::RT_ITEM);
+
+        return new BackupAgent(startCreateProcess: function (array $args): Process {
+            $this->spawned[] = $args;
+            // Every child has exited cleanly by the time a case polls it; a case that never polls never asks.
+            $child = $this->createMock(Process::class);
+            $child->method('getStatus')->willReturn([Process::STATUS_RUNNING => false]);
+            $child->method('getExitCode')->willReturn(0);
+
+            return $child;
+        });
+    }
+
+    /**
+     * The environment of a journal case: backups on, stored under the case's root.
+     *
+     * @param array<string, string|int> $answers Further answers keyed by env variable name
+     * @return EnvAccessor Accessor for the case
+     */
+    private function journalEnv(array $answers = []): EnvAccessor
+    {
+        return $this->env($answers + [
+            EnvConstants::BACKUP_ENABLED->name => 1,
+            EnvConstants::BACKUP_DIR->name => $this->journalRoot,
+            EnvConstants::APP_ENV->name => self::JOURNAL_ENV,
+        ]);
+    }
+
+    /**
+     * Asks for a full copy, lets the archive owner answer ready, and spawns its dump child.
+     *
+     * @param BackupAgent $agent Agent asked
+     * @param ?string $initiator Accept key of the tab that asked, or null for an unattended request
+     * @return string Id of the copy
+     */
+    private function dumpChildSpawned(BackupAgent $agent, ?string $initiator = null): string
+    {
+        $this->create($agent, BackupScope::FULL, $initiator);
+        $prepare = $this->nextPrepareRequest();
+        $this->assertNotNull($prepare);
+        $this->answer($agent, $prepare->requestId, $prepare->backupId, BackupJournalSnapshotOutcome::Ready);
+        $this->pollRun($agent);
+        $this->assertSame(
+            [BackupAgent::buildChildArgs('/app/cli.php', $prepare->backupId, BackupScope::FULL, BackupRunStage::Dump)],
+            $this->spawned,
+        );
+
+        return $prepare->backupId;
+    }
+
+    /**
+     * Stands in for the dump child: a work directory with a dump in it, and the dump file beside it.
+     *
+     * @param string $backupId Id of the copy
+     * @param BackupJournalArchive $window Batch list the dump fixed
+     * @return string Absolute path of the work directory
+     */
+    private function dumpChildLeaves(string $backupId, BackupJournalArchive $window): string
+    {
+        $workDir = BackupCreator::attemptWorkDir(
+            $this->journalRoot . '/' . BackupScope::FULL->value,
+            BackupCreator::archiveBaseName($backupId, self::JOURNAL_ENV, BackupScope::FULL),
+        );
+        mkdir($workDir, 0700, true);
+        file_put_contents($workDir . '/db-0.sql', "-- dump\n");
+        new BackupCreator()->writeStagedDump(
+            $backupId,
+            BackupScope::FULL,
+            new BackupDump([new BackupConnectionMeta(0, 'app', 1)], $window),
+        );
+
+        return $workDir;
+    }
+
+    /**
+     * Puts a whole file of an archived month into the case's archive, mounting the archive the first time.
+     *
+     * @param string $month Month of the batch
+     * @param string $bytes Bytes of its first file, the same the SQL names
+     * @return BackupJournalArchiveBatch Archived batch as the window fixes it
+     */
+    private function archivedFile(string $month, string $bytes): BackupJournalArchiveBatch
+    {
+        if ($this->journalArchive === null) {
+            $this->journalArchive = $this->journalRoot . '/change-log-archive';
+            mkdir($this->journalArchive);
+            $this->previousFs = Hilos::$fs;
+            Hilos::$fs = new BackupJournalArchiveFsContext($this->journalArchive);
+            Hilos::$fs->configure();
+        }
+        file_put_contents($this->journalArchive . '/' . $month . '.v1.jsonl.gz', $bytes);
+
+        return new BackupJournalArchiveBatch($month, ChangeLogBatchState::Archived, 1, hash('sha256', $bytes), strlen($bytes));
+    }
+
+    /**
+     * Asks for a second copy and a restore while an attempt is in flight, and expects both turned away.
+     *
+     * @param BackupAgent $agent Agent asked
+     * @param string $backupId Id of the attempt in flight
+     * @param string $while What the attempt is doing, for the failure message
+     */
+    private function assertTheAttemptTurnsAway(BackupAgent $agent, string $backupId, string $while): void
+    {
+        $spawned = count($this->spawned);
+        $this->create($agent, BackupScope::FULL);
+        $this->assertNull($this->nextPrepareRequest(), "A second create started while the attempt was {$while}");
+        $agent->onSignalAgent(
+            new AgentSignalData($this->restoreRequest('2026-08-15_10-30-00', self::INITIATOR)),
+            'test',
+            HilosSignalConstants::BACKUP_AGENT_RESTORE,
+        );
+
+        $this->assertSame("Backup subsystem busy: {$backupId}", $this->lastActionError()?->reason, "A restore was let in while {$while}");
+        $this->assertCount($spawned, $this->spawned);
+    }
+
+    /**
+     * Asks the agent for a copy through its page entrance.
+     *
+     * @param BackupAgent $agent Agent asked
+     * @param BackupScope $scope Scope of the copy
+     * @param ?string $initiator Accept key of the tab that asked, or null for an unattended request
+     */
+    private function create(BackupAgent $agent, BackupScope $scope, ?string $initiator = null): void
+    {
+        $agent->onSignalAgent(
+            new AgentSignalData(new BackupCreateSignalData($scope->value, $initiator)),
+            'test',
+            HilosSignalConstants::BACKUP_AGENT_CREATE,
+        );
+    }
+
+    /**
+     * Hands the agent the archive owner's answer.
+     *
+     * @param BackupAgent $agent Agent answered
+     * @param string $requestId Request the answer names
+     * @param string $backupId Copy the answer names
+     * @param BackupJournalSnapshotOutcome $outcome Ready or stuck
+     * @param ?string $month Stuck month, or null when ready
+     */
+    private function answer(
+        BackupAgent $agent,
+        string $requestId,
+        string $backupId,
+        BackupJournalSnapshotOutcome $outcome,
+        ?string $month = null,
+    ): void {
+        $agent->onSignalAgent(
+            new AgentSignalData(new BackupJournalSnapshotPreparedSignalData($requestId, $backupId, $outcome, $month)),
+            'test',
+            HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED,
+        );
+    }
+
+    /**
+     * Drains the queue up to the next request to the archive owner, and answers with it.
+     *
+     * @return ?ChangeLogArchiverPrepareBackupSignalData The request, or null when the queue held none
+     */
+    private function nextPrepareRequest(): ?ChangeLogArchiverPrepareBackupSignalData
+    {
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $data = $signal->data;
+            if (
+                $signal->signalName->getName() === HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP
+                && $data instanceof AgentSignalData
+                && $data->data instanceof ChangeLogArchiverPrepareBackupSignalData
+            ) {
+                return $data->data;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Runs one poll of the run in flight, the part of the tick that drives it.
+     *
+     * Bound to the agent rather than driven through the whole tick, which would poll shipping, the
+     * freeze and the schedule as well.
+     *
+     * @param BackupAgent $agent Agent polled
+     */
+    private function pollRun(BackupAgent $agent): void
+    {
+        $poll = Closure::bind(
+            static function (BackupAgent $agent): void {
+                $agent->pollRunningBackup();
+            },
+            null,
+            BackupAgent::class,
+        );
+
+        $poll($agent);
+    }
+
+    /**
+     * Reads the messages out of captured agent log lines, each without its marker, agent, level and time.
+     *
+     * @param string $output Captured output
+     * @return list<string> Messages in the order written
+     */
+    private function loggedMessages(string $output): array
+    {
+        $separator = preg_quote(Logger::AGENT_LOG_FIELD_SEPARATOR, '/');
+        preg_match_all(
+            '/^' . preg_quote(Logger::AGENT_LOG_MARKER, '/')
+                . "[^{$separator}\\n]*{$separator}[^{$separator}\\n]*{$separator}\\[[^\\]\\n]*\\] (.*)$/m",
+            $output,
+            $matches,
+        );
+
+        return $matches[1];
+    }
+
+    /**
+     * Moves the attempt's acceptance back past its timeout, so the next poll finds it run out.
+     *
+     * @param BackupAgent $agent Agent whose attempt runs out
+     */
+    private function outlive(BackupAgent $agent): void
+    {
+        $outlive = Closure::bind(
+            static function (BackupAgent $agent): void {
+                $agent->startedAt = microtime(true) - $agent->timeoutSeconds - 1;
+            },
+            null,
+            BackupAgent::class,
+        );
+
+        $outlive($agent);
+    }
+
+    /**
+     * The archive owner's answer the agent holds for its next poll, or null when it holds none.
+     *
+     * @param BackupAgent $agent Agent read
+     * @return ?BackupJournalSnapshotPreparedSignalData Held answer
+     */
+    private function heldAnswer(BackupAgent $agent): ?BackupJournalSnapshotPreparedSignalData
+    {
+        $read = Closure::bind(
+            static fn (BackupAgent $agent): ?BackupJournalSnapshotPreparedSignalData => $agent->journalSnapshotAnswer,
+            null,
+            BackupAgent::class,
+        );
+
+        return $read($agent);
+    }
+
+    /**
+     * Moves the last request to the archive owner back past the pace of asking again.
+     *
+     * @param BackupAgent $agent Agent whose attempt waits
+     */
+    private function outwaitTheOwner(BackupAgent $agent): void
+    {
+        $outwait = Closure::bind(
+            static function (BackupAgent $agent): void {
+                $agent->journalSnapshotAskedAt = microtime(true) - BackupAgent::JOURNAL_SNAPSHOT_REASK_SECONDS - 1;
+            },
+            null,
+            BackupAgent::class,
+        );
+
+        $outwait($agent);
+    }
+
+    /**
      * Drains the queue up to the first signal of a type, and answers with its payload.
      *
      * @param string $type Signal type to look for
@@ -936,8 +1581,9 @@ final class BackupAgentTest extends TestCase
      *
      * The fixtures answer at the catalog and the value seam rather than at the typed readers,
      * because an index read reaches those two and never the readers themselves. The storage root
-     * and the project zone are named; every other string key reads as the CLI entry and every
-     * integer key as 600. A case that needs another answer for a key passes it in `$answers`.
+     * and the project zone are named; every other string key reads as the CLI entry, every
+     * integer key as 600, the space margin as 1.0 and the no-estimate refusal as off. A case that
+     * needs another answer for a key passes it in `$answers`.
      *
      * @param array<string, string|int> $answers Answers keyed by env variable name, replacing the fixtures
      * @return EnvAccessor Accessor answering the backup keys with fixtures
@@ -957,7 +1603,8 @@ final class BackupAgentTest extends TestCase
             }
 
             /**
-             * @return array<string, array<string, mixed>> Framework catalog plus the entry point and retention keys a project declares
+             * @return array<string, array<string, mixed>> Framework catalog plus the entry point, retention, timeout and
+             *     space keys a project declares
              */
             protected function getCatalog(): array
             {
@@ -975,12 +1622,17 @@ final class BackupAgentTest extends TestCase
                     EnvConstants::BACKUP_ERROR_RETENTION_COUNT->name => $integer,
                     EnvConstants::BACKUP_MAX_TOTAL_BYTES->name => $integer,
                     EnvConstants::BACKUP_MIN_FREE_BYTES->name => $integer,
+                    EnvConstants::BACKUP_TIMEOUT->name => $integer,
+                    EnvConstants::BACKUP_SPACE_MARGIN->name => [EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_FLOAT],
+                    EnvConstants::BACKUP_REFUSE_WITHOUT_ESTIMATE->name => [
+                        EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_BOOLEAN,
+                    ],
                 ];
             }
 
             /**
              * @param string $key Environment variable name
-             * @return mixed Named answer, else a fixture for a string or integer key, else the catalog answer
+             * @return mixed Named answer, else a fixture for a string, integer, float or boolean key, else the catalog answer
              * @throws EnvException When the key is invalid, uncataloged, or has no answer
              */
             public function effectiveValueFor(string $key): mixed
@@ -992,6 +1644,8 @@ final class BackupAgentTest extends TestCase
                 return match ($this->typeFor($key)) {
                     EnvCatalogConstants::TYPE_STRING => '/app/cli.php',
                     EnvCatalogConstants::TYPE_INTEGER => 600,
+                    EnvCatalogConstants::TYPE_FLOAT => 1.0,
+                    EnvCatalogConstants::TYPE_BOOLEAN => false,
                     default => parent::effectiveValueFor($key),
                 };
             }

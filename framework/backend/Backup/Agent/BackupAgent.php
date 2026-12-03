@@ -18,22 +18,28 @@ use Hilos\Auth\Session\SessionToastSeverity;
 use Hilos\Backup\Agent\DTO\BackupCreateSignalData;
 use Hilos\Backup\Agent\DTO\BackupDeleteDoneSignalData;
 use Hilos\Backup\Agent\DTO\BackupDeleteSignalData;
+use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreProgressSignalData;
 use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\Agent\DTO\BackupSetKeepSignalData;
+use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
 use Hilos\Backup\BackupCeilingSpare;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupDeletionMarker;
+use Hilos\Backup\BackupDump;
 use Hilos\Backup\BackupEstimator;
 use Hilos\Backup\BackupHistoryScanner;
+use Hilos\Backup\BackupJournalArchive;
+use Hilos\Backup\BackupJournalArchivePlacer;
 use Hilos\Backup\BackupPhase;
 use Hilos\Backup\BackupProgress;
 use Hilos\Backup\BackupProgressMarker;
 use Hilos\Backup\BackupPruner;
 use Hilos\Backup\BackupRetentionPolicy;
+use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupScanResult;
 use Hilos\Backup\BackupSchedule;
 use Hilos\Backup\BackupScope;
@@ -121,6 +127,7 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
+use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\UtcMoment;
 use Hilos\WiringRefusal;
 use Throwable;
@@ -138,7 +145,9 @@ use Throwable;
  * over {@see Process} — never blocking the daemon loop — and {@see onTick()} polls it,
  * enforces the timeout, and finalizes the run. Being a singleton monopoly agent is the
  * concurrency lock itself: only one child runs at a time, and a second create request while
- * one is in flight is skipped.
+ * one is in flight is skipped. A full copy with the journal's archive window runs as two
+ * children - a dump and a pack ({@see BackupRunStage}) - and between them this agent places the
+ * archived batches' files itself, one per tick under a declaration (HIL-2393).
  *
  * It also owns backup scheduling (HIL-273). The schedule ({@see BackupSchedule}) is loaded on
  * start; its agent-mechanism entries become cron rules this agent evaluates in {@see onTick()},
@@ -196,8 +205,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
     /**
      * Page → agent routes for the list-page actions (HIL-333, restore HIL-276),
-     * the maintenance restore controls (HIL-1679), and the two receipts the libraries send back
-     * for a deferred restore batch (HIL-846). Each is a singleton signal (the agent is
+     * the maintenance restore controls (HIL-1679), the two receipts the libraries send back
+     * for a deferred restore batch (HIL-846), and the archive owner's answer about the journal
+     * snapshot of a full copy (HIL-2393). Each is a singleton signal (the agent is
      * monopolistic), so each maps straight to its payload DTO.
      */
     public const array AGENT_SIGNALS = [
@@ -208,6 +218,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL => MaintenanceRestoreControlSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_SESSIONS_CARRIED => DeferredSessionsCarriedSignalData::class,
         HilosSignalConstants::BACKUP_AGENT_NOTICES_SENT => DeferredNoticesSentSignalData::class,
+        HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED => BackupJournalSnapshotPreparedSignalData::class,
     ];
 
     /**
@@ -248,11 +259,30 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /** Protected-mode operation name a restore freeze is requested under. */
     public const string RESTORE_OPERATION = 'restore';
 
+    /**
+     * Seconds between two requests to the archive owner while an attempt waits for its answer.
+     *
+     * The owner answers only when the archive is whole or a month cannot be finished; a month that
+     * is still settling gets no answer, so the waiting attempt asks again at this pace. Not the
+     * attempt's limit: {@see EnvConstants::BACKUP_TIMEOUT} still ends the wait. Public because the
+     * owner reads it too: a month still settling when the next request would come too late to hear
+     * an answer is one it cannot bring to rest in time.
+     */
+    public const int JOURNAL_SNAPSHOT_REASK_SECONDS = 30;
+
     /** Child interpreter; matches the worker spine's binary ({@see WorkerServer}). */
     private const string PHP_BINARY = 'php';
 
     /** Longest failure detail kept in a user-facing notice ({@see failureNotice()}). */
     private const int NOTICE_DETAIL_LIMIT = 200;
+
+    /**
+     * Random bytes behind the id of one journal snapshot request.
+     *
+     * Drawn from the tolerant source: the id only has to differ from the previous attempt's, so an
+     * answer to that one is never taken for this one; nobody has to be kept from guessing it.
+     */
+    private const int JOURNAL_SNAPSHOT_REQUEST_BYTES = 8;
 
     /**
      * How long the test-only synchronous shipping pass sleeps between polls of its transfer.
@@ -278,8 +308,54 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private const string BACKUP_PAGE_PATH = '/hilos/backup';
 
-    /** The in-flight backup child, or null when idle (the single-flight lock). */
+    /**
+     * The in-flight backup child, or null when none runs.
+     *
+     * Not the whole single-flight lock: an accepted full copy waits for the archive owner before
+     * its child exists, and places the archive files between its two children; both take the slot
+     * as well ({@see runSlotTaken()}).
+     */
     private ?Process $childProcess = null;
+
+    /** Stage the in-flight create child runs, or null for a child that runs the whole copy or a restore. */
+    private ?BackupRunStage $childStage = null;
+
+    /**
+     * Placer of the archived batches' files of the full copy between its dump child and its pack child, or null.
+     *
+     * Set when the dump child exits and cleared when the pack child is spawned, so its presence is
+     * the placing phase of the attempt. One batch is placed per tick ({@see pollPlacement()}). A field
+     * and not a runtime row, like {@see self::$journalSnapshotRequestId}: one attempt of one instance
+     * of a monopolistic agent, read by nobody else.
+     */
+    private ?BackupJournalArchivePlacer $placer = null;
+
+    /** What the dump child of the copy being placed produced, written back with the placed list; null otherwise. */
+    private ?BackupDump $placementDump = null;
+
+    /**
+     * Id of the journal snapshot request the accepted create waits on, or null when it waits on nothing.
+     *
+     * Drawn when a full copy of an installation with the journal is accepted, and sent with the
+     * request to the archive owner. Only an answer naming this id and the copy in flight is taken;
+     * cleared the moment the wait ends, so an answer that arrives after it - late, repeated, or for
+     * an attempt that already failed - finds nothing to match.
+     *
+     * A field and not a runtime row: one attempt of one instance of a monopolistic agent, and
+     * nobody else reads it, exactly like {@see self::$currentBackupId}.
+     */
+    private ?string $journalSnapshotRequestId = null;
+
+    /**
+     * What the archive owner answered for {@see self::$journalSnapshotRequestId}, or null while no answer has come.
+     *
+     * The handler only records it; the tick acts on it ({@see pollJournalSnapshotWait()}), under
+     * the receipt of a scheduled attempt, the way it acts on a child that exited.
+     */
+    private ?BackupJournalSnapshotPreparedSignalData $journalSnapshotAnswer = null;
+
+    /** Moment (microtime) the archive owner was last asked for {@see self::$journalSnapshotRequestId}; 0 when idle. */
+    private float $journalSnapshotAskedAt = 0.0;
 
     /**
      * The in-flight transfer child, or null when nothing is being copied off the machine.
@@ -538,15 +614,21 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /** @var Closure(BackupShipCommand): Process Starts one transfer for either kind of shipping pass. */
     private readonly Closure $startShipProcess;
 
+    /** @var Closure(list<string>): Process Starts the `backup:run` child from its argv after the php binary. */
+    private readonly Closure $startCreateProcess;
+
     /**
      * Builds the freeze-lift gate before start: a restore is admitted even when backups are off.
      *
      * @param ?Closure(BackupShipCommand): Process $startShipProcess Process launcher for scheduled and forced transfers
+     * @param ?Closure(list<string>): Process $startCreateProcess Process launcher for the `backup:run` child, given its argv
      */
-    public function __construct(?Closure $startShipProcess = null)
+    public function __construct(?Closure $startShipProcess = null, ?Closure $startCreateProcess = null)
     {
         $this->startShipProcess = $startShipProcess
             ?? static fn (BackupShipCommand $command): Process => new Process($command->binary, $command->args);
+        $this->startCreateProcess = $startCreateProcess
+            ?? static fn (array $args): Process => new Process(self::PHP_BINARY, $args);
         $this->restoreReleaseGate = new RestoreReleaseGate();
     }
 
@@ -643,13 +725,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $this->finishCronAttempt();
             throw $failure;
         } finally {
-            if ($this->runKind !== BackupRunKind::CREATE || $this->childProcess === null) {
+            if ($this->runKind !== BackupRunKind::CREATE || !$this->runSlotTaken()) {
                 $this->cronOrigin = null;
                 $this->finishCronAttempt();
             }
         }
         // A queued manual CREATE starts after the finished cron part restored the connection.
-        if ($this->childProcess === null && !$this->restoreEngaged()) {
+        if (!$this->runSlotTaken() && !$this->restoreEngaged()) {
             $this->drainPendingCreate();
         }
 
@@ -824,7 +906,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         if ($this->isProtectedModeTestCommand($data->command)) {
             if (
                 $data->command === CliCommands::BACKUP_TEST_FREEZE_ENTER
-                && ($this->childProcess !== null || $this->restoreEngaged())
+                && ($this->runSlotTaken() || $this->restoreEngaged())
             ) {
                 $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Backup subsystem busy'));
 
@@ -1210,7 +1292,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        if ($this->childProcess !== null) {
+        if ($this->runSlotTaken()) {
             $this->replyToCommand(CommandReplyDTO::error(
                 $data->correlationId,
                 "Backup busy: {$this->currentBackupId}",
@@ -1484,7 +1566,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         if ($holder !== null) {
             return "Backup {$id} is stored on node {$holder} and cannot be reached from here";
         }
-        if ($this->childProcess !== null || $this->restoreEngaged()) {
+        if ($this->runSlotTaken() || $this->restoreEngaged()) {
             $busyId = $this->currentBackupId ?? $this->pendingRestoreId;
 
             return "Backup subsystem busy: {$busyId}";
@@ -1647,6 +1729,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * (HIL-846), the holder closes that batch, and the session receipt pays the freeze-lift debt
      * this agent is holding ({@see RestoreReleaseGate}).
      *
+     * Neither is the archive owner's answer about the journal snapshot of a full copy (HIL-2393):
+     * it is only recorded for the attempt that waits on it, and the tick acts on it.
+     *
      * @param AgentSignalData $data Wrapped agent-signal payload
      * @param string $sender Sender in full - source, then agent type, then index, as {@see SignalSource::describe()} spells it (unused)
      * @param string $name Routed agent-signal name
@@ -1739,6 +1824,16 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
                 return;
 
+            case HilosSignalConstants::BACKUP_AGENT_JOURNAL_SNAPSHOT_PREPARED:
+                $prepared = $data->data;
+                if (!$prepared instanceof BackupJournalSnapshotPreparedSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, BackupJournalSnapshotPreparedSignalData::class, $prepared);
+                }
+
+                $this->noteJournalSnapshotAnswer($prepared);
+
+                return;
+
             default:
                 throw new AgentUnknownSignalException($name);
         }
@@ -1761,6 +1856,39 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
+     * Records the archive owner's answer for the attempt that waits on it, and nothing else.
+     *
+     * An answer is taken only when it names the request this agent is waiting on and the copy in
+     * flight. Every other one is logged and dropped: no attempt waits (the answer came after the
+     * wait timed out, or after the attempt already ended), it names an earlier request, or it
+     * repeats one already taken. A delivered answer is not a snapshot either way: the child still
+     * takes the archive boundary and checks the batches itself.
+     *
+     * @param BackupJournalSnapshotPreparedSignalData $answer Owner's answer naming the attempt it answers
+     */
+    private function noteJournalSnapshotAnswer(BackupJournalSnapshotPreparedSignalData $answer): void
+    {
+        if (
+            $this->journalSnapshotRequestId === null
+            || $answer->requestId !== $this->journalSnapshotRequestId
+            || $answer->backupId !== $this->currentBackupId
+        ) {
+            $this->logAgentWarning(
+                "Ignoring journal snapshot answer {$answer->requestId} for backup {$answer->backupId}: no attempt waits for it",
+            );
+
+            return;
+        }
+        if ($this->journalSnapshotAnswer !== null) {
+            $this->logAgentWarning("Ignoring a repeated journal snapshot answer {$answer->requestId} for backup {$answer->backupId}");
+
+            return;
+        }
+
+        $this->journalSnapshotAnswer = $answer;
+    }
+
+    /**
      * Runs a manual create now, or coalesces it into the single pending slot when busy.
      *
      * @param BackupCreateSignalData $data Create request carrying the scope value
@@ -1775,7 +1903,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        if ($this->childProcess !== null || $this->restoreEngaged()) {
+        if ($this->runSlotTaken() || $this->restoreEngaged()) {
             // Coalesce: the newest manual request wins the single pending slot. The current
             // run drains it in finishRun(); an intervening cron overlap still just skips.
             // A restore counts as busy for its whole length, not just while its child is alive:
@@ -2070,6 +2198,15 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * daemon-mechanism schedule ({@see onSignalCron()}), the list action (HIL-333), and the
      * manual CLI backup. A second request while a backup runs is skipped and logged, never queued.
      *
+     * A copy whose child will take the journal inside the archive window
+     * ({@see BackupCreator::takesJournalWindow()}) does not spawn here (HIL-2393). It asks the
+     * archive owner to bring the archive to a whole state and waits for the answer; the tick spawns
+     * the child on `ready` ({@see pollJournalSnapshotWait()}). The wait is already the accepted
+     * attempt: it takes the slot, and the attempt's timeout counts from this acceptance and is not
+     * restarted at the spawn, so {@see EnvConstants::BACKUP_TIMEOUT} covers the wait and the child
+     * together. So the attempt logs `Backup started` here, the line a copy spawned at once logs
+     * after its spawn, and its stage children later log only their stage.
+     *
      * Refused before anything is allocated when backups are disabled or a required setting is
      * missing ({@see missingCreateConfig()}), so a misconfigured install never raises a phantom
      * progress bar over a child that cannot work.
@@ -2079,7 +2216,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param ?string $initiatorRequestId Action the run answers, or null when unattended or untracked
      * @throws EnvException When a backup env value is missing or cannot be read as its type
      * @throws FramePopOrderException When the stamped index rescan leaves the execution frame stack imbalanced
-     * @throws InvalidArgumentException When the failure notice to the initiator cannot be named
+     * @throws InvalidArgumentException When the failure notice to the initiator or the request to the archive owner cannot be named
      * @throws DatabaseException When reading the initiator's session fails
      * @throws LogicException When the sessions collection class constants are not configured
      */
@@ -2094,7 +2231,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        if ($this->childProcess !== null) {
+        if ($this->runSlotTaken()) {
             $this->logAgentWarning(
                 "Backup already running ({$this->currentBackupId}); skipping new {$scope->value} request",
             );
@@ -2143,13 +2280,39 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->runKind = BackupRunKind::CREATE;
         $this->markRuntimeRunning($id, $scope, BackupEstimator::createSeconds($this->indexRows(), $scope));
 
+        if (BackupCreator::takesJournalWindow($scope)) {
+            $this->journalSnapshotRequestId = RandomHelper::hex(self::JOURNAL_SNAPSHOT_REQUEST_BYTES);
+            $this->askArchiveOwner($this->journalSnapshotRequestId, $id);
+            $this->logAgentInfo("Backup started: {$id} (scope={$scope->value})");
+            $this->logAgentInfo("Backup {$id} is waiting for the change log archive owner");
+
+            return;
+        }
+
+        $this->spawnCreateChild($cliEntry, $id, $scope);
+    }
+
+    /**
+     * Spawns a `backup:run` child of the accepted create attempt.
+     *
+     * Leaves {@see self::$startedAt} as the acceptance set it, so the timeout of an attempt that
+     * waited for the archive owner, or placed archive files between its children, still counts
+     * from the acceptance.
+     *
+     * @param string $cliEntry Absolute path to the CLI entry script hosting `backup:run`
+     * @param string $id Backup id of the accepted attempt
+     * @param BackupScope $scope Scope of the accepted attempt
+     * @param ?BackupRunStage $stage Stage the child runs, or null for the whole copy
+     * @throws FramePopOrderException When the stamped index rescan of a failed spawn leaves the execution frame stack imbalanced
+     */
+    private function spawnCreateChild(string $cliEntry, string $id, BackupScope $scope, ?BackupRunStage $stage = null): void
+    {
+        $this->childStage = $stage;
+        $this->childProgressTail = '';
         try {
             // cwd stays null: the child inherits the worker's project-root cwd, and cli.php
             // resolves its own paths from __DIR__, so no working directory needs threading.
-            $this->childProcess = new Process(
-                self::PHP_BINARY,
-                self::buildChildArgs($cliEntry, $id, $scope),
-            );
+            $this->childProcess = ($this->startCreateProcess)(self::buildChildArgs($cliEntry, $id, $scope, $stage));
         } catch (Throwable $e) {
             // childProcess stayed null (the constructor threw), so finishRun records the
             // failed attempt and clears the lock exactly as it does for a bad exit.
@@ -2158,7 +2321,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        $this->logAgentInfo("Backup started: {$id} (scope={$scope->value})");
+        $this->logAgentInfo(
+            $stage === null ? "Backup started: {$id} (scope={$scope->value})" : "Backup {$stage->value} started: {$id} (scope={$scope->value})",
+        );
     }
 
     /**
@@ -2304,24 +2469,30 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
-     * Builds the child argv `[<cli>, backup:run, <id>, --scope=<scope>]`.
+     * Builds the child argv `[<cli>, backup:run, <id>, --scope=<scope>]`, with `--stage=<stage>` for a staged child.
      *
-     * The command name and option come from {@see BackupConstants} so this argv and the
+     * The command name and options come from {@see BackupConstants} so this argv and the
      * project child command that parses it cannot drift apart.
      *
      * @param string $cliEntry Absolute path to the CLI entry script hosting `backup:run`
      * @param string $id Backup id
      * @param BackupScope $scope Backup scope
+     * @param ?BackupRunStage $stage Stage of a full copy with the journal's archive window, or null for the whole copy
      * @return list<string> Child process argv (after the php binary)
      */
-    public static function buildChildArgs(string $cliEntry, string $id, BackupScope $scope): array
+    public static function buildChildArgs(string $cliEntry, string $id, BackupScope $scope, ?BackupRunStage $stage = null): array
     {
-        return [
+        $args = [
             $cliEntry,
             BackupConstants::RUN_COMMAND,
             $id,
             '--' . BackupConstants::SCOPE_OPTION . '=' . $scope->value,
         ];
+        if ($stage !== null) {
+            $args[] = '--' . BackupConstants::STAGE_OPTION . '=' . $stage->value;
+        }
+
+        return $args;
     }
 
     /**
@@ -2332,12 +2503,31 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * The timeout budget was captured at spawn from the kind's own env key, so one poll
      * serves both kinds; only the finish routes by {@see BackupRunKind}.
      *
+     * A create that waits for the archive owner has no child yet and is polled for that wait
+     * first ({@see pollJournalSnapshotWait()}); one that places its archive files between its two
+     * children has none either and is polled for the placing ({@see pollPlacement()}). A dump child
+     * that exits cleanly starts the placing instead of finishing the run.
+     *
      * @throws InvalidArgumentException When the progress mark cannot be named
      * @throws RtActionsCollectionNameNullException When the row's collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this agent is not the row's truth source
+     * @throws EnvException When the child of an attempt the archive owner let go cannot find its CLI entry
+     * @throws FramePopOrderException When the stamped index rescan of a failed attempt leaves the execution frame stack imbalanced
      */
     private function pollRunningBackup(): void
     {
+        if ($this->journalSnapshotRequestId !== null) {
+            $this->pollJournalSnapshotWait();
+
+            return;
+        }
+
+        if ($this->placer !== null) {
+            $this->pollPlacement();
+
+            return;
+        }
+
         if ($this->childProcess === null) {
             $this->expireStalePendingRestore();
 
@@ -2362,11 +2552,257 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         }
 
         $exitCode = $this->childProcess->getExitCode();
-        if ($exitCode === 0) {
+        if ($exitCode === 0 && $this->childStage === BackupRunStage::Dump) {
+            $this->beginPlacement();
+        } elseif ($exitCode === 0) {
             $this->finishChild(true, null, $exitCode);
         } else {
             $this->finishChild(false, 'child exited with code ' . ($exitCode ?? 'unknown'), $exitCode);
         }
+    }
+
+    /**
+     * Acts on the archive owner's answer for the create that waits on it, asks again, or ends the wait on timeout.
+     *
+     * The timeout is the attempt's own, counted from its acceptance: an attempt still waiting when
+     * it runs out fails, whatever answer is still on its way - the owner did not bring the months
+     * moving to or from the archive to rest in time. The owner gives no answer while a month is
+     * still settling and the attempt can still wait, so while none has come the attempt asks again,
+     * with the same request, every {@see self::JOURNAL_SNAPSHOT_REASK_SECONDS}; too close to the
+     * deadline to ask again, the owner names the month `stuck`. `stuck` fails the attempt with the
+     * month the owner named; `ready` ends the wait and spawns the dump child, which takes the archive boundary
+     * and checks the batches itself. A failed attempt publishes nothing: no child ever ran, so the
+     * record it leaves is the error sidecar {@see finishRun()} writes.
+     *
+     * @throws FramePopOrderException When the stamped index rescan leaves the execution frame stack imbalanced
+     * @throws EnvException When the CLI entry of the child cannot be read
+     * @throws InvalidArgumentException When the repeated request to the archive owner cannot be named
+     */
+    private function pollJournalSnapshotWait(): void
+    {
+        $answer = $this->journalSnapshotAnswer;
+        $now = microtime(true);
+        if ($now - $this->startedAt >= $this->timeoutSeconds) {
+            $this->finishRun(
+                false,
+                "timed out after {$this->timeoutSeconds}s: the change log archive owner did not bring the months moving"
+                    . ' to or from the archive to rest',
+            );
+
+            return;
+        }
+        if ($answer === null) {
+            $requestId = $this->journalSnapshotRequestId;
+            $id = $this->currentBackupId;
+            if ($requestId !== null && $id !== null && $now - $this->journalSnapshotAskedAt >= self::JOURNAL_SNAPSHOT_REASK_SECONDS) {
+                $this->askArchiveOwner($requestId, $id);
+            }
+
+            return;
+        }
+
+        $this->journalSnapshotRequestId = null;
+        $this->journalSnapshotAnswer = null;
+        if ($answer->outcome === BackupJournalSnapshotOutcome::Stuck) {
+            $this->finishRun(false, "change log month {$answer->month} is stuck moving to or from the archive");
+
+            return;
+        }
+
+        // The answer was taken only for the copy in flight, and only a full copy waits for one. It
+        // runs in stages: the dump child first, the archive files placed here, the pack child last.
+        $this->spawnCreateChild(
+            Hilos::$env[EnvConstants::BACKUP_CLI_ENTRY]->string(),
+            $answer->backupId,
+            BackupScope::FULL,
+            BackupRunStage::Dump,
+        );
+    }
+
+    /**
+     * Asks the archive owner to bring the archive to a whole state for the attempt that waits, and notes when.
+     *
+     * The first request and every repeat take this one path, so a scheduled attempt stamps each of
+     * them with its receipt alike, and the owner's handling of each frame releases it.
+     *
+     * @param string $requestId Request id of the waiting attempt, the same on every repeat
+     * @param string $id Backup id of the waiting attempt
+     * @throws InvalidArgumentException When the request cannot be named
+     */
+    private function askArchiveOwner(string $requestId, string $id): void
+    {
+        $this->sendToAgent(
+            HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP,
+            new ChangeLogArchiverPrepareBackupSignalData($requestId, $id),
+        );
+        $this->journalSnapshotAskedAt = microtime(true);
+    }
+
+    /**
+     * Takes over from a dump child that exited cleanly: reads its dump and starts placing the archive files.
+     *
+     * The dump child left the work directory and the dump file beside it
+     * ({@see BackupCreator::dumpStage()}). A dump that fixed no window has nothing to place and goes
+     * straight to the pack child. Otherwise the files must fit before the first one is placed
+     * ({@see admitPlacementBySpace()}), and the placing then runs one batch per tick
+     * ({@see pollPlacement()}). A dump file that cannot be read fails the attempt.
+     *
+     * @throws EnvException When the storage root or the CLI entry of the pack child cannot be read
+     * @throws FramePopOrderException When the stamped index rescan of a failed attempt leaves the execution frame stack imbalanced
+     */
+    private function beginPlacement(): void
+    {
+        $this->childProcess = null;
+        $this->childStage = null;
+        $id = $this->currentBackupId;
+        $scope = $this->currentScope;
+        if ($id === null || $scope === null) {
+            // finishRun names the broken invariant: a dump child only runs for an attempt in progress.
+            $this->finishRun(false, 'the dump child finished with no backup in progress');
+
+            return;
+        }
+
+        try {
+            $dump = new BackupCreator()->readStagedDump($id, $scope);
+        } catch (Throwable $e) {
+            $this->finishRun(false, $e->getMessage());
+
+            return;
+        }
+
+        $window = $dump->journalArchive;
+        if ($window === null) {
+            $this->spawnCreateChild(Hilos::$env[EnvConstants::BACKUP_CLI_ENTRY]->string(), $id, $scope, BackupRunStage::Pack);
+
+            return;
+        }
+        if (!$this->admitPlacementBySpace($scope, $window)) {
+            return;
+        }
+
+        try {
+            $this->placer = new BackupCreator()->journalArchivePlacer($id, $scope, $window);
+        } catch (Throwable $e) {
+            $this->finishRun(false, 'cannot place the change log archive into the copy: ' . $e->getMessage());
+
+            return;
+        }
+        $this->placementDump = $dump;
+    }
+
+    /**
+     * Decides whether the archive files of the copy fit before they are placed, failing the attempt when they do not.
+     *
+     * The same measure and the same leniency as {@see admitBySpace()}: a root that cannot be measured
+     * and a policy that cannot be read are logged and let the copy go on. A refusal fails the attempt
+     * in the words of {@see BackupSpaceGuard::decidePlacement()}, and nothing is published.
+     *
+     * @param BackupScope $scope Scope of the copy
+     * @param BackupJournalArchive $window Batch list whose archived files are about to be placed
+     * @return bool True to go on placing; false when the attempt was failed
+     * @throws EnvException When the storage root cannot be read
+     * @throws FramePopOrderException When the stamped index rescan of the failed attempt leaves the execution frame stack imbalanced
+     */
+    private function admitPlacementBySpace(BackupScope $scope, BackupJournalArchive $window): bool
+    {
+        $root = Hilos::$env[EnvConstants::BACKUP_DIR]->string();
+        $freeBytes = $this->freeSpaceAt($root);
+        if ($freeBytes === false) {
+            $this->logAgentError("Cannot measure free space at {$root}; placing the change log archive anyway");
+
+            return true;
+        }
+
+        try {
+            $decision = new BackupSpaceGuard()->decidePlacement(
+                $freeBytes,
+                $window->archivedBytes(),
+                $scope,
+                BackupSpacePolicy::fromEnv(),
+            );
+        } catch (Throwable $e) {
+            $this->logAgentError('Cannot evaluate backup space policy; placing the change log archive anyway: ' . $e->getMessage());
+
+            return true;
+        }
+
+        if ($decision->allowed) {
+            return true;
+        }
+
+        $this->finishRun(false, $decision->reason ?? 'insufficient free space to place the change log archive');
+
+        return false;
+    }
+
+    /**
+     * Places the next archived batch's file of the copy between its two children, or spawns the pack child once all are placed.
+     *
+     * One batch per tick, declared as one long operation sized by its file
+     * ({@see BackupJournalArchivePlacer::placementSeconds()}), the way the log carrier declares a
+     * file it carries. The attempt's timeout counts from its acceptance and is checked on every
+     * tick of the placing. The row keeps the dump's phase meanwhile, and its bar keeps beating; the
+     * pack child announces the phases after it. A failure of the copy itself fails the attempt, and
+     * the record it leaves is the error sidecar {@see finishRun()} writes over a swept attempt.
+     *
+     * @throws EnvException When the CLI entry of the pack child cannot be read
+     * @throws FramePopOrderException When the stamped index rescan of a failed attempt leaves the execution frame stack imbalanced
+     * @throws RtActionsCollectionNameNullException When the row's collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this agent is not the row's truth source
+     */
+    private function pollPlacement(): void
+    {
+        $placer = $this->placer;
+        $dump = $this->placementDump;
+        $id = $this->currentBackupId;
+        $scope = $this->currentScope;
+        if ($placer === null) {
+            return;
+        }
+        if ($dump === null || $id === null || $scope === null) {
+            // Let go of the slot first, as beginPlacement lets go of the child: finishRun resets nothing
+            // when no backup is in progress. It names the broken invariant: the placing starts with the
+            // dump of an attempt in progress.
+            $this->placer = null;
+            $this->placementDump = null;
+            $this->finishRun(false, 'the change log archive is being placed with no dump or no backup in progress');
+
+            return;
+        }
+
+        if (microtime(true) - $this->startedAt >= $this->timeoutSeconds) {
+            $this->finishRun(false, "timed out after {$this->timeoutSeconds}s placing the change log archive into the copy");
+
+            return;
+        }
+        $this->beatRunProgress();
+
+        $batch = $placer->pendingBatch();
+        if ($batch !== null) {
+            try {
+                $this->longOperation(
+                    "place change log archive month {$batch->month} into backup {$id}",
+                    BackupJournalArchivePlacer::placementSeconds($batch),
+                    static fn () => $placer->placeNext(),
+                );
+            } catch (Throwable $e) {
+                $this->finishRun(false, $e->getMessage());
+            }
+
+            return;
+        }
+
+        try {
+            new BackupCreator()->writeStagedDump($id, $scope, $dump->withJournalArchiveMeta($placer->meta()));
+        } catch (Throwable $e) {
+            $this->finishRun(false, $e->getMessage());
+
+            return;
+        }
+        $this->placer = null;
+        $this->placementDump = null;
+        $this->spawnCreateChild(Hilos::$env[EnvConstants::BACKUP_CLI_ENTRY]->string(), $id, $scope, BackupRunStage::Pack);
     }
 
     /**
@@ -3269,7 +3705,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private function startScheduledBackup(BackupScope $scope, string $ruleName, ?string $expression, bool $fromDispatch = false): void
     {
-        if ($this->childProcess !== null || $this->restoreEngaged()) {
+        if ($this->runSlotTaken() || $this->restoreEngaged()) {
             $this->startBackup($scope);
             return;
         }
@@ -3277,7 +3713,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $origin = JournalReceiptData::cron($ruleName, $expression, $this->getId());
         if ($fromDispatch && JournalReceiptScope::currentId() !== null) {
             $this->startBackup($scope);
-            if ($this->childProcess !== null && $this->runKind === BackupRunKind::CREATE) {
+            if ($this->runSlotTaken() && $this->runKind === BackupRunKind::CREATE) {
                 $this->cronOrigin = $origin;
                 $this->cronReceiptId = JournalReceiptScope::retainCurrent();
             }
@@ -3288,7 +3724,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $accepted = false;
         try {
             JournalReceiptScope::runPart($receiptId, $this->getId(), fn () => $this->startBackup($scope));
-            $accepted = $this->childProcess !== null && $this->runKind === BackupRunKind::CREATE;
+            $accepted = $this->runSlotTaken() && $this->runKind === BackupRunKind::CREATE;
             if ($accepted) {
                 $this->cronOrigin = $origin;
                 $this->cronReceiptId = $receiptId;
@@ -3306,6 +3742,21 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $receiptId = $this->cronReceiptId;
         $this->cronReceiptId = null;
         JournalReceiptScope::finish($receiptId);
+    }
+
+    /**
+     * Whether the one run slot is taken: a child of either kind runs, or an accepted create waits for the archive owner or places its archive files.
+     *
+     * The single-flight lock. It is not only the child: a full copy of an installation with the
+     * journal is accepted before its child exists, and places the archive files between its dump
+     * child and its pack child (HIL-2393). That attempt must turn a second create and a restore
+     * away, and keep the receipt of a scheduled run, exactly as a running child does.
+     *
+     * @return bool True while a child runs, or a create waits for the archive owner or places its archive files
+     */
+    private function runSlotTaken(): bool
+    {
+        return $this->childProcess !== null || $this->journalSnapshotRequestId !== null || $this->placer !== null;
     }
 
     /**
@@ -4017,6 +4468,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private function resetRun(): void
     {
         $this->childProcess = null;
+        $this->childStage = null;
+        $this->placer = null;
+        $this->placementDump = null;
+        $this->journalSnapshotRequestId = null;
+        $this->journalSnapshotAnswer = null;
+        $this->journalSnapshotAskedAt = 0.0;
         $this->cronOrigin = null;
         $this->childProgressTail = '';
         $this->lastProgressBeat = 0.0;

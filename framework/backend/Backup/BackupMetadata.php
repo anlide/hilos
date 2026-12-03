@@ -41,6 +41,7 @@ final class BackupMetadata extends BaseDTO
     public const string shipOutcome = 'shipOutcome';
     public const string shipError = 'shipError';
     public const string shipEncryption = 'shipEncryption';
+    public const string journalArchive = 'journalArchive';
 
     /**
      * @param string $id Backup id (also the archive/sidecar base name)
@@ -76,6 +77,9 @@ final class BackupMetadata extends BaseDTO
      *     encryption existed says. It is the SHAPE of the last copy rather than a property of the
      *     archive - the stored archive is never encrypted - so a change of recipients makes the
      *     backup owed a copy again ({@see BackupShipPlanner::plan()})
+     * @param ?BackupJournalArchiveMeta $journalArchive Journal archive batches the copy fixed beside the
+     *     journal's SQL and what it did with each; null means an older copy or a copy without the archive,
+     *     and then the sidecar carries no such key at all
      */
     public function __construct(
         public readonly string $id,
@@ -99,6 +103,7 @@ final class BackupMetadata extends BaseDTO
         public readonly ?BackupShipOutcome $shipOutcome = null,
         public readonly ?string $shipError = null,
         public readonly ?string $shipEncryption = null,
+        public readonly ?BackupJournalArchiveMeta $journalArchive = null,
     ) {
     }
 
@@ -132,6 +137,7 @@ final class BackupMetadata extends BaseDTO
             $this->shipOutcome,
             $this->shipError,
             $this->shipEncryption,
+            $this->journalArchive,
         );
     }
 
@@ -168,6 +174,7 @@ final class BackupMetadata extends BaseDTO
             $this->shipOutcome,
             $this->shipError,
             $this->shipEncryption,
+            $this->journalArchive,
         );
     }
 
@@ -202,6 +209,7 @@ final class BackupMetadata extends BaseDTO
             $this->shipOutcome,
             $this->shipError,
             $this->shipEncryption,
+            $this->journalArchive,
         );
     }
 
@@ -239,6 +247,7 @@ final class BackupMetadata extends BaseDTO
             $this->shipOutcome,
             $this->shipError,
             $this->shipEncryption,
+            $this->journalArchive,
         );
     }
 
@@ -284,6 +293,7 @@ final class BackupMetadata extends BaseDTO
             $outcome,
             $error,
             $encryption,
+            $this->journalArchive,
         );
     }
 
@@ -291,7 +301,9 @@ final class BackupMetadata extends BaseDTO
      * @param array<string, mixed> $data Sidecar payload
      * @return static Restored backup metadata (unknown scope/status fall back to full/success)
      * @throws BackupMetadataIncompleteException When the sidecar carries no id, creation
-     *                                          timestamp, or environment, or a moment cannot be read
+     *                                          timestamp, or environment, a moment cannot be read,
+     *                                          or it carries a journal archive list that cannot be
+     *                                          read or does not hold together
      */
     public static function fromArray(array $data): static
     {
@@ -317,6 +329,15 @@ final class BackupMetadata extends BaseDTO
             $shippedAt = $shippedAt === null ? null : UtcMoment::normalize($shippedAt);
         } catch (InvalidFormatException $e) {
             throw new BackupMetadataIncompleteException('Backup sidecar carries an invalid moment', previous: $e);
+        }
+
+        // An absent list is an older copy or one without the archive; a list that is there is
+        // read whole or refused, never guessed at.
+        try {
+            $journalArchive = self::optionalArray($data, self::journalArchive);
+            $journalArchive = $journalArchive === null ? null : BackupJournalArchiveMeta::fromArray($journalArchive);
+        } catch (InvalidFormatException $e) {
+            throw new BackupMetadataIncompleteException('Backup sidecar carries an unreadable journal archive list', previous: $e);
         }
 
         return new self(
@@ -351,6 +372,7 @@ final class BackupMetadata extends BaseDTO
             ),
             isset($data[self::shipError]) ? (string)$data[self::shipError] : null,
             isset($data[self::shipEncryption]) ? (string)$data[self::shipEncryption] : null,
+            $journalArchive,
         );
     }
 
@@ -382,7 +404,7 @@ final class BackupMetadata extends BaseDTO
      */
     public function toArray(): array
     {
-        return [
+        $data = [
             self::id => $this->id,
             self::createdAt => $this->createdAt,
             self::env => $this->env,
@@ -415,5 +437,13 @@ final class BackupMetadata extends BaseDTO
             self::shipError => $this->shipError,
             self::shipEncryption => $this->shipEncryption,
         ];
+        // Unlike the fields above, never written as null: the absence of the key is what an older
+        // copy, or a copy without the archive, says - a full copy with the journal and no batches
+        // carries the list empty instead.
+        if ($this->journalArchive !== null) {
+            $data[self::journalArchive] = $this->journalArchive->toArray();
+        }
+
+        return $data;
     }
 }

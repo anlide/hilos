@@ -900,6 +900,96 @@ describe('HilosBackupPage with the free texts hidden (HIL-1260)', () => {
   })
 })
 
+describe('HilosBackupPage journal archive incomplete', () => {
+  const INCOMPLETE_ID = '2026-09-14_03-00-00'
+  const INCOMPLETE_FIXTURE: BackupFixture = {
+    id: INCOMPLETE_ID,
+    backup: {
+      ...ARCHIVE_FIXTURE.backup,
+      journalArchiveOmissions: [
+        { month: '2026-03', reason: 'missing' },
+        { month: '2026-07', reason: 'damaged' },
+      ],
+    },
+  }
+
+  /** The modal standing on the page, or null. */
+  function modal(): HTMLElement | null {
+    return document.querySelector('[data-id="modal"]')
+  }
+
+  /** The journal archive button of one archive inside one projection, or null. */
+  function opener(projection: string, id: string): HTMLButtonElement | null {
+    return document.querySelector<HTMLButtonElement>(
+      `${projection} [data-id="hilos-backup-journal-archive-${id}"]`,
+    )
+  }
+
+  it('stands beside the success badge of a copy that left months out, in the row and in the card', async () => {
+    const { context } = seededContext([ARCHIVE_FIXTURE, INCOMPLETE_FIXTURE])
+    await mountPage(context)
+
+    const row = `table [data-id="hilos-table-row-${INCOMPLETE_ID}"]`
+    const card = `[data-id="hilos-table-card-${INCOMPLETE_ID}"]`
+    for (const projection of [row, card]) {
+      expect(opener(projection, INCOMPLETE_ID)?.textContent?.trim()).toBe(
+        'Journal archive incomplete',
+      )
+      expect(document.querySelector(projection)?.textContent).toContain(
+        'success',
+      )
+    }
+    expect(
+      opener(`table [data-id="hilos-table-row-${ARCHIVE_ID}"]`, ARCHIVE_ID),
+    ).toBeNull()
+    expect(
+      opener(`[data-id="hilos-table-card-${ARCHIVE_ID}"]`, ARCHIVE_ID),
+    ).toBeNull()
+  })
+
+  it.each([
+    ['row', `table [data-id="hilos-table-row-${INCOMPLETE_ID}"]`],
+    ['card', `[data-id="hilos-table-card-${INCOMPLETE_ID}"]`],
+  ])(
+    'opens every omitted month with its reason from the %s and gives focus back on close',
+    async (_projection, projection) => {
+      const { actions, dispatched } = makeActions()
+      const { context } = seededContext([INCOMPLETE_FIXTURE], actions)
+      await mountPage(context)
+
+      const button = opener(projection, INCOMPLETE_ID)
+      button!.focus()
+      button!.click()
+      await settled()
+
+      const dialog = modal()
+      expect(dialog?.getAttribute('aria-label')).toBe(
+        `Journal archive incomplete · ${INCOMPLETE_ID}`,
+      )
+      expect(document.activeElement).toBe(dialog)
+      expect(
+        [
+          ...(dialog?.querySelectorAll(
+            '[data-id="hilos-backup-journal-archive-months"] li',
+          ) ?? []),
+        ].map((item) => item.textContent?.trim()),
+      ).toEqual([
+        '2026-03 — Not included (file missing)',
+        '2026-07 — Not included (file damaged)',
+      ])
+      ;(
+        dialog?.querySelector(
+          '[data-id="hilos-backup-journal-archive-close"]',
+        ) as HTMLElement
+      ).click()
+      await settled()
+      expect(modal()).toBeNull()
+      expect(document.activeElement).toBe(button)
+      expect(dispatched).toHaveLength(0)
+    },
+  )
+})
+
 describe('HilosBackupPage why a restore is blocked', () => {
   const RESTORE_GATE = { backupRestore: { uiEnabled: true, targetEnv: 'dev' } }
   const REFUSED = {
