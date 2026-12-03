@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -26,6 +27,7 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
 use Throwable;
+use WeakMap;
 use WeakReference;
 
 /**
@@ -53,6 +55,8 @@ use WeakReference;
 final class PeerNodeSession
 {
     public readonly PeerSession $session;
+    /** @var WeakMap<PeerRequestReply, Closure(): void> Withdraws deferred demand on the exact session's end */
+    public readonly WeakMap $deferredReplies;
     /** Last identity certified by a writer, kept across a cut for broadcast filters. */
     public private(set) ?NodeIdentity $identity = null;
     public private(set) ?PeerLink $lastReader = null;
@@ -113,6 +117,7 @@ final class PeerNodeSession
         Closure $ended,
         PeerCleanup $cleanup = new PeerCleanup(),
     ) {
+        $this->deferredReplies = new WeakMap();
         $this->session = new PeerSession(
             fn () => ($this->delivery)(),
             fn (PeerSessionEndReason $reason, PeerSessionRemainder $leftover) => $ended($this, $reason, $leftover),
@@ -135,10 +140,25 @@ final class PeerNodeSession
             $this->closeRtSyncStream();
         } finally {
             $this->session->retire();
+            $this->releaseDeferredReplies();
             $this->link = null;
             $this->lastReader = null;
             while (($link = $this->boundLink()) !== null) {
                 $link->releaseSessionBinding();
+            }
+        }
+    }
+
+    /** Withdraw only demands collected on this generation. A replacement writer keeps them. */
+    public function releaseDeferredReplies(): void
+    {
+        // Withdrawing demand may release the last strong reference to its handle.
+        foreach (clone $this->deferredReplies as $reply => $withdraw) {
+            unset($this->deferredReplies[$reply]);
+            try {
+                $withdraw();
+            } catch (Throwable $failure) {
+                Logger::warning("Failed to withdraw a deferred peer request: {$failure->getMessage()}");
             }
         }
     }

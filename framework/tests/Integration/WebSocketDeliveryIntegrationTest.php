@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -1572,11 +1574,10 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         Hilos::$cluster->registerLeadership($leadership);
         $mesh = $this->createStub(PlacementMesh::class);
         $ask = null;
-        $mesh->method('sendToNode')->willReturnCallback(static function (string $node, PeerDTO $frame) use (&$ask): bool {
-            if ($frame instanceof PeerPlacementRequestDTO) {
-                $ask = $frame;
-            }
-            return true;
+        $answer = null;
+        $mesh->method('request')->willReturnCallback(static function (string $node, PeerDTO $frame, Closure $onOutcome) use (&$ask, &$answer): void {
+            $ask = $frame;
+            $answer = $onOutcome;
         });
         $placement = new ClusterPlacement('socket', $mesh, $this->createStub(PlacementExecutor::class));
         Hilos::$cluster->registerWorkerPlacement($placement);
@@ -1585,7 +1586,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('authority', 7));
             $placement->requirePlacement('owner', null);
             self::assertInstanceOf(PeerPlacementRequestDTO::class, $ask);
-            $placement->onPlacementVerdict('leader', PeerPlacementVerdictDTO::placed('owner', null, 'old')->forRequest($ask));
+            $original = $ask;
+            $placement->invalidateOnDemandAsk('owner');
+            $placement->requirePlacement('owner', null);
+            self::assertSame($original, $ask);
+            self::assertNull($placement->onDemandRetryAt('owner'));
+            $verdict = PeerPlacementVerdictDTO::placed('owner', null, 'old')->withAuthorityTerm(7);
+            $answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $verdict));
             $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                 new SignalName('physical-address'), new SignalData());
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination('owner'));

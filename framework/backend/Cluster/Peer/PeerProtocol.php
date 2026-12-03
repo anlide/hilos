@@ -48,11 +48,13 @@ namespace Hilos\Cluster\Peer;
  * 35 — peer_rt_sync_stream numbers an operation by the revision it was taken under, says kind skip for one
  *      dropped before its first part, answers it skipped, and goes on across link changes within the node
  *      session (HIL-2356).
+ * 36 — a request carries requestId and deadlineAtMs and is answered once by peer_request_outcome;
+ *      the placement verdict travels as its reply (HIL-2359).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 35;
+    public const int VERSION = 36;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

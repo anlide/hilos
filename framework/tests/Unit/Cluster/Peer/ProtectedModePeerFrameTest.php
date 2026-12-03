@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Closure;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\ReadyWork;
@@ -372,8 +374,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $executor = $this->createMock(PlacementExecutor::class);
         $executor->expects(self::exactly(2))->method('revokePlacement');
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
-        $mesh = new FakePlacementMesh(['node-a' => ['slots=10']], linked: ['leader']);
-        $placement = new ClusterPlacement('node-a', $mesh, $executor);
+        Hilos::$cluster->registry()->seedLocal(NodeIdentity::of('node-a', 'Local node', NodeRole::Slave, ['slots=10']), microtime(true));
+        $placement = new ClusterPlacement('node-a', $server, $executor);
         Closure::bind(static function () use ($server, $placement): void {
             $server->placement = $placement;
         }, null, PeerServer::class)();
@@ -396,14 +398,14 @@ final class ProtectedModePeerFrameTest extends TestCase
             new PeerPlaceAgentDTO('render', '9', $order), new PeerPlaceAgentDTO('render', '10', $other)));
         $peer[0]->read();
         $placement->requirePlacement('lookup', null);
-        $oldAsk = $mesh->sent[array_key_last($mesh->sent)][1];
-        $oldVerdict = PeerPlacementVerdictDTO::placed('lookup', null, 'stale-host')->forRequest($oldAsk);
+        $oldVerdict = new PeerRequestOutcomeDTO(
+            1, DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('lookup', null, 'stale-host')->withAuthorityTerm(7),
+        );
 
         $oldRefusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 7);
         $oldStop = new PeerStopAgentDTO('render', '9', 7, 'old-stop', $order);
         $term = 8;
         $placement->requirePlacement('lookup', null);
-        $ask = $mesh->sent[array_key_last($mesh->sent)][1];
         if ($replaceLink) {
             $oldLink = $peer;
             $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
@@ -411,6 +413,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $source = $oldLink ?? $peer;
         socket_write($source[1], $this->peerSession->lines($source[0], $oldRefusal, $oldStop, $oldVerdict));
         $source[0]->read();
+        $server->onTick();
         self::assertTrue($order->equals($placement->localPlacementId('render:9')));
         $address = new ReflectionMethod($placement, 'hostingNode');
         self::assertNull($address->invoke($placement, 'lookup'));
@@ -418,12 +421,16 @@ final class ProtectedModePeerFrameTest extends TestCase
         if ($replaceLink) {
             socket_write($source[1], new PeerDrainDTO()->toJson() . "\n");
             $source[0]->read();
+            $this->dropProtectedModePeer($server, $source[0]);
         }
         $refusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 8);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'current-stop', $order);
-        $verdict = PeerPlacementVerdictDTO::placed('lookup', null, 'current-host')->forRequest($ask);
+        $verdict = new PeerRequestOutcomeDTO(
+            2, DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('lookup', null, 'current-host')->withAuthorityTerm(8),
+        );
         socket_write($peer[1], $this->peerSession->lines($peer[0], $refusal, $stop, $verdict));
         $peer[0]->read();
+        $server->onTick();
         self::assertNull($placement->localPlacementId('render:9'));
         self::assertSame('current-host', $address->invoke($placement, 'lookup'));
         $term = 9;

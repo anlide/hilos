@@ -107,8 +107,10 @@ the master's delivery door calls `WorkerServer::ensureAgentUp()` for an agent
 that has not reported `agent_started` — so a declaring agent needs no start-up
 pass of its own. On a cluster the address is answered before the agent exists
 anywhere, so the node that met the empty address asks for a placement first
-(`ClusterPlacement::requirePlacement()`): the leader places it itself, any other
-node asks the leader.
+(`ClusterPlacement::requirePlacement()`): the leader places it itself without a
+peer request, and any other node asks the leader with one `peer_placement_request`.
+The leader's placement answer is a `peer_placement_verdict` nested in the
+`peer_request_outcome` for that request.
 
 Placement on that first frame applies to every indexed policy agent, including
 delivery pools with no idle window (HIL-1232). The window decides when an agent
@@ -151,11 +153,17 @@ agent while its start is still running lets the frame go so it asks the address
 again (HIL-1041), and the departure of whoever asked drops it unanswered, whether
 that is a browser closing its socket or an operator's command giving up on its
 own window. A frame that met an empty address waits on a placement verdict: the
-leader names a node, or it answers that it could not place the agent — a page
-with its subscription error, an operator with a refusal, a push with a log
-line. The wait becomes a start-under-way wait the moment the agent does turn up
-starting here. The hold lives in the master's memory and dies with it. The hold
-is bounded, and a frame that finds it full is refused with its reason, as
+leader names a node or answers that it could not place the agent in the typed
+reply nested in `peer_request_outcome` — a page gets its subscription error, an
+operator gets a refusal, and a push gets a log line. An outcome without a valid
+placement reply supplies no placement verdict; the follower retries after a
+five-second pause measured from that outcome, or sooner when a placement fact
+wakes the held demand. With no leader or term, it sends no peer request and
+uses the same five-second pause. The open demand is tied to its captured `PlacementAsk`;
+an outcome for an ask that has been replaced is ignored. The wait becomes a
+start-under-way wait the moment the agent does turn up starting here. The hold
+lives in the master's memory and dies with it. The hold is bounded, and a frame
+that finds it full is refused with its reason, as
 [The Master-Worker Channel](transport.md#the-master-worker-channel) specifies
 (not in the code yet — HIL-2362).
 What the sender is told when the node holding its frame goes away is one outcome

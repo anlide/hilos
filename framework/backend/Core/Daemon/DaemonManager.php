@@ -262,6 +262,7 @@ use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\HttpServer;
+use Hilos\Socket\Server\LocalSignalWait;
 use Hilos\Socket\Server\ServerInterface;
 use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\AbstractTlsServer;
@@ -1142,6 +1143,20 @@ abstract class DaemonManager extends BaseManager implements
         return $this->agentManagerDaemon->isAgentStarted($agentId);
     }
 
+    /**
+     * @param ParkedAgentSignal $parked Addressed delivery selected by placement discovery
+     * @return bool Whether its original authority still permits an ordinary delivery to the agent
+     */
+    public function canPlaceHeldSignal(ParkedAgentSignal $parked): bool
+    {
+        $signal = $parked->signal;
+        return $parked->groupOperation?->isCurrent() !== false && Hilos::$sr->isSignalApplicable($signal)
+            && (!$signal->signalSource instanceof PageReassessmentSource || $signal->signalSource->context->isCurrent())
+            && !$this->isAbandonedPageDelivery(null, $signal, $parked->localOnly)
+            && !$this->hasQueuedIntegrationsRelease($parked->agentId, $signal)
+            && ($parked->localOnly || $this->pageHandoffReleaseSubscription($signal) === null);
+    }
+
     /** @param ?string $agentId Changed worker address, absent for a resume completion */
     public function noteSignalWorkerFact(?string $agentId): void
     {
@@ -1149,15 +1164,18 @@ abstract class DaemonManager extends BaseManager implements
         $this->probeFleetSupervisor->noteChanged($agentId);
     }
 
-    /** @param ?string $agentId Changed placement address, absent for a new authority basis */
-    public function noteSignalPlacementFact(?string $agentId): void
+    /**
+     * @param ?string $agentId Changed placement address, absent for a new authority basis
+     * @param ?int $fact Order already captured by the placement notification
+     * @throws EnvException When an inline retry of a refused page handoff reads invalid placement configuration
+     */
+    public function noteSignalPlacementFact(?string $agentId, ?int $fact = null): void
     {
         $this->noteSignalWorkerFact($agentId);
+        $this->findWorkerServer()?->wakePlacementWaits($agentId, $fact);
         if ($agentId === null) {
-            $this->findWorkerServer()?->wakePlacementWaits();
             $this->noteSlaveSyncAuthorityChanged();
         } else {
-            $this->findWorkerServer()?->wakeAgentRecovery($agentId);
             $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->handoffCandidates($agentId));
         }
     }
@@ -10308,6 +10326,22 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param string $agentId Address selected for local delivery
+     * @param SignalDTO $signal Possible subscribe whose exact release has arrived
+     * @return bool Whether Index has already accepted the release of this registration
+     */
+    private function hasQueuedIntegrationsRelease(string $agentId, SignalDTO $signal): bool
+    {
+        $request = $signal->data;
+        if ($agentId !== HilosAgentType::HILOS_INDEX || $signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE
+            || !$request instanceof WebSocketPageSubscribeSignalDTO || $request->deliveryId === null) {
+            return false;
+        }
+        $key = serialize([$request->acceptKey, $request->page ?? $signal->signalName->getName(), $request->deliveryId]);
+        return isset($this->queuedIntegrationsReleases[$key]);
+    }
+
+    /**
      * Accepts the release before the FIFO can yield to another effect. The worker cohort and
      * token cancellation belong to that cut, even while the bounded delivery is waiting.
      *
@@ -12081,12 +12115,12 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * @param SignalDispatch $dispatch Original delivery lifetime
+     * @param ?SignalDispatch $dispatch Current delivery, absent when probing a parked request before release
      * @param SignalDTO $signal Queued or released browser request
      * @param bool $localOnly Whether this request was forwarded by a peer to this serving node
      * @return bool Whether a socket-local token was superseded before dispatch
      */
-    private function isAbandonedPageDelivery(SignalDispatch $dispatch, SignalDTO $signal, bool $localOnly = false): bool
+    private function isAbandonedPageDelivery(?SignalDispatch $dispatch, SignalDTO $signal, bool $localOnly = false): bool
     {
         $data = $signal->data;
         if (!$data instanceof WebSocketPageSubscribeSignalDTO && !$data instanceof WebSocketPageUpdateSubscriptionSignalDTO) {
@@ -12095,7 +12129,8 @@ abstract class DaemonManager extends BaseManager implements
         if ($data->deliveryId === null) {
             return false;
         }
-        $client = $this->deliveryClient($dispatch, $data->acceptKey);
+        $client = $dispatch === null ? $this->findWebSocketServer()?->clientTarget($data->acceptKey)?->getClient()
+            : $this->deliveryClient($dispatch, $data->acceptKey);
 
         if ($client !== null) {
             return !$client->isDeliveryPending($data->page ?? $signal->signalName->getName(), $data->deliveryId);
@@ -13972,6 +14007,21 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDTO $signal Routed envelope about to address an agent
+     * @return ?PageSubscription Original subscription whose unsubscribe goes straight to its serving holder
+     */
+    private function pageHandoffReleaseSubscription(SignalDTO $signal): ?PageSubscription
+    {
+        if ($signal->signalType->getType() !== SignalTypeConstants::PAGE_UNSUBSCRIBE || !$signal->data instanceof WebSocketPageUnsubscribeSignalDTO) {
+            return null;
+        }
+        $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        $subscription = Hilos::$sr->pageSubscription($signal->data->acceptKey);
+        return is_string($deliveryId) && $subscription?->deliveryId === $deliveryId && $subscription->page === $signal->signalName->getName()
+            && $subscription->agentType !== null ? $subscription : null;
+    }
+
+    /**
      * Reaches one agent wherever the placement lookup says it runs, and reports what came of it.
      *
      * The one path from the master to an addressed agent. It exists because three callers used
@@ -14023,18 +14073,13 @@ abstract class DaemonManager extends BaseManager implements
         $signalType = $signal->signalType->getType();
         $signalName = $signal->signalName->getName();
 
-        if ($signalType === SignalTypeConstants::PAGE_UNSUBSCRIBE && $signal->data instanceof WebSocketPageUnsubscribeSignalDTO) {
-            $acceptKey = $signal->data->acceptKey;
-            $subscription = Hilos::$sr->pageSubscription($acceptKey);
-            $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
-            if (is_string($deliveryId) && $subscription?->deliveryId === $deliveryId && $subscription->page === $signalName
-                && $subscription->agentType !== null) {
-                $this->sendPageHandoffRelease(
-                    $subscription->agentType, $subscription->agentIndex, $subscription->handoffServingNode,
-                    $acceptKey, $signalName, $deliveryId,
-                );
-                return AgentDeliveryOutcome::Delivered;
-            }
+        $subscription = $this->pageHandoffReleaseSubscription($signal);
+        if ($subscription !== null) {
+            $this->sendPageHandoffRelease(
+                $subscription->agentType, $subscription->agentIndex, $subscription->handoffServingNode,
+                $signal->data->acceptKey, $signalName, $subscription->deliveryId,
+            );
+            return AgentDeliveryOutcome::Delivered;
         }
 
         if (!$destination instanceof AgentDestination) {
@@ -14232,10 +14277,7 @@ abstract class DaemonManager extends BaseManager implements
         $signalName = $signal->signalName->getName();
 
         try {
-            $request = $signal->data;
-            if ($agentId === HilosAgentType::HILOS_INDEX && $signalType === SignalTypeConstants::PAGE_SUBSCRIBE
-                && $request instanceof WebSocketPageSubscribeSignalDTO && $request->deliveryId !== null
-                && isset($this->queuedIntegrationsReleases[serialize([$request->acceptKey, $request->page ?? $signalName, $request->deliveryId])])) {
+            if ($this->hasQueuedIntegrationsRelease($agentId, $signal)) {
                 return AgentDeliveryOutcome::Delivered;
             }
             $recoveryOutcome = $this->parkForPlacementRecovery($dispatch, $workerServer, $destination, $signal, $localOnly);
@@ -14262,15 +14304,13 @@ abstract class DaemonManager extends BaseManager implements
             // whose view names this node also waits for the leader's start order (HIL-2121).
             // A start the freeze refuses quietly goes on to the delivery below as before.
             if (!$this->agentManagerDaemon->isAgentStarted($agentId)) {
+                $wait = $workerServer->localSignalWait($destination, $signalType);
                 // The one frame a stopped agent is still owed: its worker keeps the subscription mirror,
                 // the reader interest, the page router's pages and the agent's subscriber sets through
                 // the stop, the lift puts the agent back into that worker, and only the close, with its
                 // hooks, lets them go. Held before the start, because an agent the walk is about to
                 // bring back to its own worker must not be started by this frame on another one (HIL-1208).
-                if (
-                    $signalType === SignalTypeConstants::CONNECTION_CLOSE
-                    && $workerServer->awaitsProtectedModeResume($agentType, $agentIndex)
-                ) {
+                if ($wait === LocalSignalWait::ProtectedResume) {
                     Logger::debug(
                         "Signal {$signalType}/{$signalName} held for agent {$agentLabel}"
                         . ' until protected mode brings it back',
@@ -14280,9 +14320,7 @@ abstract class DaemonManager extends BaseManager implements
                     return AgentDeliveryOutcome::Held;
                 }
 
-                if ($workerServer->awaitsSignalPlacement($agentId, $signalType === SignalTypeConstants::AGENT_SIGNAL)
-                    && !$this->isAgentStartUnderWay($workerServer, $agentId)
-                    && $workerServer->allowsPlacementRecovery($agentType, $agentIndex)) {
+                if ($wait === LocalSignalWait::Placement && !$this->isAgentStartUnderWay($workerServer, $agentId)) {
                     $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
                     if ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId)) {
                         $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);

@@ -585,7 +585,7 @@ final class ClusterPlacementTest extends TestCase
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(), failoverGraceMs: 500);
         $placement->onBecameLeader(1000.0);
         foreach (['2001', '2003', '2011'] as $index) {
-            $placement->onPlacementRequest('caller', new PeerPlacementRequestDTO('render', $index, 0, 'ask'));
+            $mesh->receivePlacementRequest($placement, 'caller', new PeerPlacementRequestDTO('render', $index, 0));
         }
         FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([]));
         $placement->tick(1000.0);
@@ -2482,7 +2482,7 @@ final class ClusterPlacementTest extends TestCase
         $placement->onBecameLeader(1000.0);
         $mesh->sent = [];
 
-        $placement->onPlacementRequest('node-c', new PeerPlacementRequestDTO('render', '9', 0, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
         $this->assertSame([], $mesh->sent, 'Neither a placement nor a verdict while the rebuild holds');
 
         FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([]));
@@ -4094,6 +4094,8 @@ final class ClusterPlacementTest extends TestCase
  */
 final class FakePlacementMesh implements PlacementMesh
 {
+    use PlacementRequestFixture;
+
     /** @var list<array{0: string, 1: PeerDTO}> Node-addressed frames, as [nodeId, frame] */
     public array $sent = [];
 

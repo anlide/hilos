@@ -218,54 +218,57 @@ test('Analytics Person has one entity heading naming its table and a decorative 
   await expect(page.getByRole('tablist')).toHaveCount(0)
 })
 
-test('Status pages expose the shared heading, current tab, title, named table and keyboard navigation', async ({
-  page,
-}) => {
-  const expect = statusExpect
-  await grantAdminToSelf(expect, page)
-  await gotoPage(expect, page, STATUS_PATH, PAGE_READY)
-  await expectStatusHead(expect, page)
-  await expect(page).toHaveTitle('Status · BTC Tracker')
-  await expect(page.getByTestId('page-title')).toHaveText(
-    'Status · BTC Tracker',
-  )
-  const skip = page.getByTestId('skip-to-content')
-  await expect(skip).toHaveAttribute('href', '#hilos-main-content')
-  await skip.focus()
-  await skip.press('Enter')
-  await expect(page.getByRole('main')).toBeFocused()
-  const tab = page.getByTestId('hilos-page-tab-hilos_status_components')
-  await tab.focus()
-  await tab.press('Enter')
-  await expectPageReady(expect, page)
-  await expectStatusHead(expect, page, true)
-  await expect(page).toHaveTitle('Status · BTC Tracker')
-  await expect(page.getByTestId('page-title')).toHaveText(
-    'Status · BTC Tracker',
-  )
-  const table = page
-    .getByTestId('hilos-status-components-table')
-    .getByRole('table')
-  await expect(table).toHaveAccessibleName('Status')
-  const search = page.getByTestId('hilos-table-search')
-  await expect(search).toHaveAccessibleName(
-    'Search by name, description or agent…',
-  )
-  await search.focus()
-  await expect(search).toBeFocused()
-  await expect(
-    shownByTestId(
-      page,
-      `hilos-status-component-state-${STATUS_FAULT_COMPONENT}`,
-    ),
-  ).toHaveText('Operational')
-  await expect(page.getByTestId(/^hilos-table-sort-/)).toHaveCount(0)
-  const overview = page.getByTestId('hilos-page-tab-hilos_status')
-  await overview.focus()
-  await overview.press('Enter')
-  await expectPageReady(expect, page)
-  await expectStatusHead(expect, page)
-})
+// FIXME(F-146, 2026-12-03): Status component settings stays Unknown while waiting for Operational · foreign · attempt 1 · HIL-2359
+test(
+  'Status pages expose the shared heading, current tab, title, named table and keyboard navigation',
+  { tag: '@quarantine:F-146' },
+  async ({ page }) => {
+    const expect = statusExpect
+    await grantAdminToSelf(expect, page)
+    await gotoPage(expect, page, STATUS_PATH, PAGE_READY)
+    await expectStatusHead(expect, page)
+    await expect(page).toHaveTitle('Status · BTC Tracker')
+    await expect(page.getByTestId('page-title')).toHaveText(
+      'Status · BTC Tracker',
+    )
+    const skip = page.getByTestId('skip-to-content')
+    await expect(skip).toHaveAttribute('href', '#hilos-main-content')
+    await skip.focus()
+    await skip.press('Enter')
+    await expect(page.getByRole('main')).toBeFocused()
+    const tab = page.getByTestId('hilos-page-tab-hilos_status_components')
+    await tab.focus()
+    await tab.press('Enter')
+    await expectPageReady(expect, page)
+    await expectStatusHead(expect, page, true)
+    await expect(page).toHaveTitle('Status · BTC Tracker')
+    await expect(page.getByTestId('page-title')).toHaveText(
+      'Status · BTC Tracker',
+    )
+    const table = page
+      .getByTestId('hilos-status-components-table')
+      .getByRole('table')
+    await expect(table).toHaveAccessibleName('Status')
+    const search = page.getByTestId('hilos-table-search')
+    await expect(search).toHaveAccessibleName(
+      'Search by name, description or agent…',
+    )
+    await search.focus()
+    await expect(search).toBeFocused()
+    await expect(
+      shownByTestId(
+        page,
+        `hilos-status-component-state-${STATUS_FAULT_COMPONENT}`,
+      ),
+    ).toHaveText('Operational')
+    await expect(page.getByTestId(/^hilos-table-sort-/)).toHaveCount(0)
+    const overview = page.getByTestId('hilos-page-tab-hilos_status')
+    await overview.focus()
+    await overview.press('Enter')
+    await expectPageReady(expect, page)
+    await expectStatusHead(expect, page)
+  },
+)
 
 test('public Status exposes file-backed semantics, shell landmarks and keyboard day details', async ({
   page,

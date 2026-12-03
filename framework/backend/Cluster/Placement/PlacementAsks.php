@@ -6,117 +6,108 @@ namespace Hilos\Cluster\Placement;
 
 use SplPriorityQueue;
 
-/** Exact ask lookup and bounded expiry index, private to one node's placement coordinator. */
+/** Open requests and retry pauses owned by one node's placement coordinator. */
 final class PlacementAsks
 {
-    /** @var array<string, PlacementAsk> Current suppression incarnation per agent */
+    /** @var array<string, PlacementAsk|array{float, int}> Open request or retry deadline and latest fact when the pause began */
     private array $pending = [];
 
-    /** @var SplPriorityQueue<float, PlacementAsk> Earliest deadline first, including retired scalar entries */
+    /** @var SplPriorityQueue<float, array{string, float}> Pauses ordered by earliest deadline */
     private readonly SplPriorityQueue $expirations;
 
-    /** Builds only process-local metadata; the coordinator supplies every clock value. */
     public function __construct()
     {
         $this->expirations = new SplPriorityQueue();
     }
 
     /**
-     * Expiry is decided by address even when physical cleanup has not reached that entry.
-     *
-     * @param string $agentId Address being asked for
-     * @param float $now Coordinator's current suppression-clock moment
-     * @return bool Whether that address is still inside its original suppression interval
-     */
-    public function isPending(string $agentId, float $now): bool
-    {
-        return isset($this->pending[$agentId]) && $now < $this->pending[$agentId]->deadline;
-    }
-
-    /**
-     * @param string $agentId Address whose retry shares this suppression window
-     * @return ?float Original coordinator-clock deadline, absent when no ask is suppressed
+     * @param string $agentId Unresolved address
+     * @return ?float Retry deadline for a paused address
      */
     public function deadlineOf(string $agentId): ?float
     {
-        return $this->pending[$agentId]->deadline ?? null;
+        $pending = $this->pending[$agentId] ?? null;
+        return is_array($pending) ? $pending[0] : null;
+    }
+
+    /**
+     * @param string $agentId Address visited by a deferred placement fact
+     * @param int $fact Sequence captured at notification
+     * @return bool Whether the current pause began after that fact
+     */
+    public function pausedSinceFact(string $agentId, int $fact): bool
+    {
+        $pending = $this->pending[$agentId] ?? null;
+        return is_array($pending) && $pending[1] >= $fact;
+    }
+
+    /**
+     * @param string $agentId Address whose next request must wait
+     * @param float $deadline Coordinator-clock moment when another request may open
+     * @param int $lastFact Latest placement notification before this pause
+     */
+    public function pauseUntil(string $agentId, float $deadline, int $lastFact = 0): void
+    {
+        $this->pending[$agentId] = [$deadline, $lastFact];
+        $this->expirations->insert([$agentId, $deadline], -$deadline);
     }
 
     /**
      * @param string $agentId Address whose request is being sent
-     * @param float $deadline Existing suppression deadline, calculated by the coordinator
-     * @param ?string $leaderNodeId Destination of the request, if it has one
-     * @param ?int $authorityTerm Authority of the destination, where a term is known
-     * @param ?string $requestId Wire identity, absent for unsent asks
+     * @param string $leaderNodeId Destination of the request
+     * @param int $authorityTerm Authority of the destination
+     * @return PlacementAsk Exact request captured by its outcome handler
      */
-    public function remember(
-        string $agentId,
-        float $deadline,
-        ?string $leaderNodeId = null,
-        ?int $authorityTerm = null,
-        ?string $requestId = null,
-    ): void {
-        $ask = new PlacementAsk($agentId, $deadline, $leaderNodeId, $authorityTerm, $requestId);
+    public function open(string $agentId, string $leaderNodeId, int $authorityTerm): PlacementAsk
+    {
+        $ask = new PlacementAsk($agentId, $leaderNodeId, $authorityTerm);
         $this->pending[$agentId] = $ask;
-        $this->expirations->insert($ask, -$deadline);
+        return $ask;
     }
 
     /**
-     * @param string $agentId Address whose verdict arrived
-     * @param ?string $leaderNodeId Leader currently responsible for the verdict
+     * @param string $agentId Address whose placement is wanted
+     * @param ?string $leaderNodeId Leader currently followed
      * @param ?int $authorityTerm Leader's current term, when known
-     * @return bool Whether this authority owns the existing ask
+     * @return bool Whether a request to this authority is open
      */
     public function matchesAuthority(string $agentId, ?string $leaderNodeId, ?int $authorityTerm): bool
     {
         $ask = $this->pending[$agentId] ?? null;
-
-        return $ask !== null && $ask->leaderNodeId === $leaderNodeId && $ask->authorityTerm === $authorityTerm;
+        return $ask instanceof PlacementAsk && $ask->leaderNodeId === $leaderNodeId && $ask->authorityTerm === $authorityTerm;
     }
 
     /**
-     * @param string $agentId Address whose verdict arrived
-     * @param string $leaderNodeId Leader that answered
-     * @param int $authorityTerm Term carried by the answer
-     * @param string $requestId Exact ask answered
-     * @param float $now Current suppression-clock moment
-     * @return ?PlacementAsk Consumed request when the reply exactly answers a live ask
+     * @param PlacementAsk $ask Request captured when its handler was installed
+     * @return bool Whether demand still belongs to that request
      */
-    public function takeVerdict(string $agentId, string $leaderNodeId, int $authorityTerm, string $requestId, float $now): ?PlacementAsk
+    public function isCurrent(PlacementAsk $ask): bool
     {
-        if (!$this->isPending($agentId, $now) || !$this->matchesAuthority($agentId, $leaderNodeId, $authorityTerm)
-            || $this->pending[$agentId]->requestId !== $requestId) {
-            return null;
-        }
-        $ask = $this->pending[$agentId];
-        $this->forget($agentId);
-
-        return $ask;
+        return ($this->pending[$ask->agentId] ?? null) === $ask;
     }
 
-    /** @param string $agentId Address explicitly canceled or answered negatively */
+    /** @param string $agentId Address whose demand ended or changed */
     public function forget(string $agentId): void
     {
         unset($this->pending[$agentId]);
     }
 
     /**
-     * Every heap extraction spends one visit, including a canceled or replaced incarnation.
-     * Only scalar ask metadata is retained by the heap; it never owns a waiting signal.
+     * Every heap extraction spends one visit, including a canceled or replaced pause.
      *
-     * @param float $now Coordinator's current suppression-clock moment
-     * @param int $steps Maximum physical expired entries to release in this call
+     * @param float $now Coordinator's current monotonic time
+     * @param int $steps Maximum expired entries to release in this call
      */
     public function expire(float $now, int $steps): void
     {
         for ($step = 0; $step < $steps && !$this->expirations->isEmpty(); $step++) {
-            $ask = $this->expirations->top();
-            if ($now < $ask->deadline) {
+            [$agentId, $deadline] = $this->expirations->top();
+            if ($now < $deadline) {
                 return;
             }
             $this->expirations->extract();
-            if (($this->pending[$ask->agentId] ?? null) === $ask) {
-                unset($this->pending[$ask->agentId]);
+            if ($this->deadlineOf($agentId) === $deadline) {
+                unset($this->pending[$agentId]);
             }
         }
     }

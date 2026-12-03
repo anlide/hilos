@@ -48,7 +48,7 @@ final class ClusterPlacementRetryTest extends TestCase
 
         $mesh->sent = [];
         foreach (['asker-a', 'asker-b', 'asker-a'] as $asker) {
-            $placement->onPlacementRequest($asker, new PeerPlacementRequestDTO('render', '1', 0, 'ask'));
+            $mesh->receivePlacementRequest($placement, $asker, new PeerPlacementRequestDTO('render', '1', 0));
         }
         $this->assertSame(1, $policy->attempts, 'Different requesters share the same interval');
         $this->assertSame($record, $placement->registry()->get('render:1'));
@@ -71,7 +71,7 @@ final class ClusterPlacementRetryTest extends TestCase
         );
         $mesh->sent = [];
         foreach (['first', 'second'] as $asker) {
-            $placement->onPlacementRequest($asker, new PeerPlacementRequestDTO('render', '1', 0, 'ask'));
+            $mesh->receivePlacementRequest($placement, $asker, new PeerPlacementRequestDTO('render', '1', 0));
         }
         $this->assertSame(1, $policy->attempts);
         $this->assertCount(2, $mesh->sent);
@@ -121,7 +121,7 @@ final class ClusterPlacementRetryTest extends TestCase
         $placement = new ClusterPlacement('leader', $mesh, new FakePlacementExecutor(), policy: $policy);
         $before = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $placement->onBecameLeader($before);
-        $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', 'clock', 0, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', 'clock', 0));
         $after = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
 
         $placement->tick($before + 4.999);
@@ -254,7 +254,7 @@ final class ClusterPlacementRetryTest extends TestCase
     {
         [$placement, $mesh, , $policy] = $this->waiting(['1']);
         $mesh->capabilities['leader'] = ['slots=10'];
-        $placement->onPlacementRequest('another', new PeerPlacementRequestDTO('render', '1', 0, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'another', new PeerPlacementRequestDTO('render', '1', 0));
         $this->assertSame(2, $policy->attempts, 'The local time of this external request is past the supplied deadline');
         $this->assertSame(PlacementState::Started, $placement->registry()->get('render:1')?->state);
         $placement->tick(1100.0);
@@ -282,7 +282,7 @@ final class ClusterPlacementRetryTest extends TestCase
         $placement->onLostLeadership();
         $placement->noteNodeOnline('leader', 1001.0);
         $placement->tick(1100.0);
-        $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', '1', 0, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', '1', 0));
         $this->assertSame(1, $policy->attempts);
     }
 
@@ -423,7 +423,7 @@ final class ClusterPlacementRetryTest extends TestCase
         $placement = new ClusterPlacement('leader', $mesh, $executor, policy: $policy);
         $placement->onBecameLeader($now);
         foreach ($indexes as $index) {
-            $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', $index, 0, 'ask'));
+            $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', $index, 0));
         }
         FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([]));
         $placement->tick($now);

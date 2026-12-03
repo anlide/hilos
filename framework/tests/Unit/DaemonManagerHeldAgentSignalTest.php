@@ -744,10 +744,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $recovery = $manager->workerServer->reportPlacementStartFailure($agent, $original, 'replay failed');
         self::assertSame($original, $recovery?->origin);
         $manager->reportStartFailed($agent, $recovery);
-        $ask = $this->askForVerdict($placement, $agent);
-        $placement->onPlacementVerdict(self::FIRST_PLACING_LEADER, PeerPlacementVerdictDTO::notPlaced(
+        $answer = $this->askForVerdict($placement, $agent);
+        $answer(PeerPlacementVerdictDTO::notPlaced(
             $agent, null, PlacementState::Failed, 'replay failed',
-        )->forRequest($ask));
+        ));
         // The old compact address still points here. The second frame joins the same FIFO.
         $manager->deliverSignalToAgent($agent, null, $this->forwardedSignal(), placementRecoveryRelay: true);
         $manager->drainQueue();
@@ -840,10 +840,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
 
             $recovery = $manager->workerServer->reportPlacementStartFailure($agent, $original, 'replay failed');
             $manager->reportStartFailed($agent, $recovery);
-            $ask = $this->askForVerdict($placement, $agent);
-            $placement->onPlacementVerdict(self::FIRST_PLACING_LEADER, PeerPlacementVerdictDTO::notPlaced(
+            $answer = $this->askForVerdict($placement, $agent);
+            $answer(PeerPlacementVerdictDTO::notPlaced(
                 $agent, null, PlacementState::Failed, 'replay failed',
-            )->forRequest($ask));
+            ));
             $this->acceptRecoveryView($placement, self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 2, [], [
                 new PlacementRecord($agent, null, self::RECOVERY_SOURCE, PlacementState::Failed, 'replay failed', placementId: $original),
             ]);
@@ -907,9 +907,8 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
                 [self::OTHER_NODE => [new PeerPlacedAgentEntry($agent, null)]], $records);
             [$replacement, $replacementReader] = $this->attachRecoveryPeer($peer);
             try {
-                $ask = $this->askForVerdict($placement, $agent);
-                $placement->onPlacementVerdict(self::NEXT_PLACING_LEADER,
-                    PeerPlacementVerdictDTO::placed($agent, null, self::OTHER_NODE)->forRequest($ask));
+                $answer = $this->askForVerdict($placement, $agent);
+                $answer(PeerPlacementVerdictDTO::placed($agent, null, self::OTHER_NODE));
                 $manager->drainQueue();
                 self::assertFalse($replacement->hasPendingWrite(), 'A replacement link cannot enqueue a settled hold again');
                 self::assertFalse($link->hasPendingWrite(), 'Subsequent wakeups cannot enqueue a frame a second time');
@@ -1027,10 +1026,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $manager->drainQueue();
         self::assertCount(1, $manager->heldFrames());
         $agent = HeldAgentSignalTestRouter::ORDERED_AGENT;
-        $ask = $this->askForVerdict($placement, $agent);
-        $placement->onPlacementVerdict(self::FIRST_PLACING_LEADER, PeerPlacementVerdictDTO::notPlaced(
+        $answer = $this->askForVerdict($placement, $agent);
+        $answer(PeerPlacementVerdictDTO::notPlaced(
             $agent, null, PlacementState::Refused, 'claim refused',
-        )->forRequest($ask));
+        ));
         $manager->drainQueue();
         self::assertCount(1, $manager->heldFrames());
         self::assertSame([], $manager->pageErrorFrames());
@@ -1049,7 +1048,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         [$placement, $authority] = $this->recoveringPlacement($manager);
         $agent = HeldAgentSignalTestRouter::ORDERED_AGENT;
         $old = $placement->localPlacementId($agent);
-        $oldAsk = $this->askForVerdict($placement, $agent);
+        $oldAnswer = $this->askForVerdict($placement, $agent);
         $authority->leader = self::NEXT_PLACING_LEADER;
         $term = ++$authority->currentTerm;
         $current = new PlacementId(self::NEXT_PLACING_LEADER, $term, 1);
@@ -1060,7 +1059,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         self::assertCount(1, $manager->heldFrames());
         $id = $manager->agentSignalHolds()->getWatermark();
         $late = PeerPlacementVerdictDTO::notPlaced($agent, null, PlacementState::Refused, 'previous order refused');
-        $placement->onPlacementVerdict(self::FIRST_PLACING_LEADER, $late->forRequest($oldAsk));
+        $oldAnswer($late);
         $this->acceptRecoveryView($placement, self::NEXT_PLACING_LEADER, $term, 1, [], [
             new PlacementRecord($agent, null, null, PlacementState::Stopped, placementId: $old),
         ]);
@@ -2509,15 +2508,15 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         Hilos::$cluster = $context;
     }
 
-    /** Reads the ask sent by the isolated placement fixture before simulating its verdict. */
-    private function askForVerdict(ClusterPlacement $placement, string $agent): PeerPlacementRequestDTO
+    /** @return Closure(PeerPlacementVerdictDTO): void Answer to the request captured before later authority changes */
+    private function askForVerdict(ClusterPlacement $placement, string $agent): Closure
     {
         $placement->requirePlacement($agent, null);
         $mesh = new ReflectionProperty($placement, 'mesh')->getValue($placement);
         $frames = array_column($mesh->sent, 1);
         foreach (array_reverse($frames) as $frame) {
             if ($frame instanceof PeerPlacementRequestDTO && $frame->agentType === $agent) {
-                return $frame;
+                return static fn (PeerPlacementVerdictDTO $reply) => $mesh->answerRequest($frame, $reply);
             }
         }
         self::fail('The placement fixture did not send an ask');

@@ -32,6 +32,12 @@ final class WorkerAgentRecovery
     /** Head whose RT or socket slot observed a terminal refusal. */
     public ?int $rejectedWrite = null;
 
+    /** Last common wake seen by this exact placement wait, absent until its FIFO enrolls. */
+    public ?int $placementWakeSeen = null;
+
+    /** Latest fact addressed to this waiting FIFO, pending its guarded placement decision. */
+    public ?int $addressedPlacementFact = null;
+
     public bool $scheduled = false;
 
     public ?EventLoopTimer $timer = null;
@@ -60,5 +66,9 @@ final class WorkerAgentRecovery
     {
         unset($this->messages[$id], $this->directDecisions[$id]);
         $this->order->remove($id);
+        if ($this->messages === []) {
+            $this->placementWakeSeen = null;
+            $this->addressedPlacementFact = null;
+        }
     }
 }

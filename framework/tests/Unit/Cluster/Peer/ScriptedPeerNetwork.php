@@ -68,6 +68,7 @@ final class ScriptedPeerNetwork
      * @param list<string> $capabilities Tags to announce
      * @param ?SignalRouter $router Router for this incarnation
      * @param ?RtContext $rt Runtime for this incarnation
+     * @param ?Closure(): int $requestNowMs Request clock for this node
      */
     public function addNode(
         string $nodeId,
@@ -75,11 +76,12 @@ final class ScriptedPeerNetwork
         array $capabilities = [],
         ?SignalRouter $router = null,
         ?RtContext $rt = null,
+        ?Closure $requestNowMs = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
-        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt);
+        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs);
     }
 
     /**
@@ -146,7 +148,9 @@ final class ScriptedPeerNetwork
     {
         $readBufferReady = Closure::bind(static fn (PeerLink $link): bool => $link->readBufferReady, null, AbstractClient::class);
         $outcomesPending = Closure::bind(
-            static fn (PeerServer $server): bool => $server->dialLoop === null && $server->sessionOutcomes->hasPending(), null, PeerServer::class,
+            static fn (PeerServer $server): bool => $server->dialLoop === null
+                && ($server->sessionOutcomes->hasPending() || $server->requests->hasPending()),
+            null, PeerServer::class,
         );
         for ($round = 0; $round < self::MAX_ROUNDS; ++$round) {
             $bytes = $this->movedBytes();

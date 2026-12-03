@@ -33,6 +33,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param list<string> $capabilities Tags announced to peers
      * @param ?SignalRouter $router Router installed during this node's turns
      * @param ?RtContext $rt Runtime installed during this node's turns
+     * @param ?Closure(): int $requestNowMs Request clock for this incarnation
      */
     public function __construct(
         public readonly string $id,
@@ -40,6 +41,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         public readonly array $capabilities,
         private readonly ?SignalRouter $router,
         private readonly ?RtContext $rt,
+        ?Closure $requestNowMs = null,
     ) {
         $name = 'Node ' . $id;
         $settings = [
@@ -58,12 +60,14 @@ final class ScriptedPeerNode implements ClientSocketDetacher
                 putenv($key . '=' . $value);
             }
             $this->cluster = new ClusterContext();
-            $this->within(function () use ($id, $name, $role, $capabilities): void {
+            $this->within(function () use ($id, $name, $role, $capabilities, $requestNowMs): void {
                 $this->cluster->identity();
                 $this->membership = new RecordingMembershipObserver();
                 $this->cluster->registerMembershipObserver($this->membership);
                 $this->identity = NodeIdentity::of($id, $name, $role, $capabilities);
-                $this->server = new PeerServer('127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+                $this->server = new PeerServer(
+                    '127.0.0.1', 0, $this->identity, [], PeerTestTls::unread(), PeerTestMarkers::shared(), requestNowMs: $requestNowMs,
+                );
                 $this->server->setClientSocketDetacher($this);
             });
         } finally {

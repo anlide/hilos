@@ -548,7 +548,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
             new PlacementRecord('render', 'refused', 'absent', PlacementState::Refused),
         ]);
         FakePlacementMesh::reply($placement, 'donor', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', 'live')], $snapshot));
-        $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', 'live', 8, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', 'live', 8));
         self::assertSame([], $mesh->sent, 'Even an old live record cannot answer before inheritance');
         self::assertNull($placement->placeAgentOnBestNode('render', 'live'));
         $placement->placeAgentOnNode('render', 'live', 'leader');
@@ -617,7 +617,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         if (!$newFirst) {
             FakePlacementMesh::reply($placement, 'donor', new PeerPlacementReportDTO([], $canceled));
         }
-        $placement->onPlacementRequest('new-asker', new PeerPlacementRequestDTO('render', '9', 8, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'new-asker', new PeerPlacementRequestDTO('render', '9', 8));
         self::assertSame([], $executor->executed);
         $placement->tick(1000.0);
         self::assertSame(PlacementState::Stopped, $placement->registry()->get('render:9')?->state);
@@ -651,7 +651,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         FakePlacementMesh::status($placement, 'host', PeerAgentStatusDTO::started('render', '9', 1));
         self::assertEquals($tombstone, $placement->registry()->get('render:9'));
         self::assertInstanceOf(PeerStopAgentDTO::class, $mesh->sent[0][1]);
-        $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', '9', 8, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', '9', 8));
         self::assertSame([['render', '9']], $executor->executed);
     }
 
@@ -692,7 +692,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         $pending = new PeerPlacedAgentEntry('render', '9', $id, PlacementState::Placing);
         $started = new PeerPlacedAgentEntry('render', '9', $id, PlacementState::Started, true);
 
-        $placement->onPlacementRequest('caller', new PeerPlacementRequestDTO('render', '9', 8, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'caller', new PeerPlacementRequestDTO('render', '9', 8));
         $placement->onAgentStatus('host', PeerAgentStatusDTO::failed('render', '9', 'old refusal', placementId: $id, authorityTerm: 7));
         $placement->onPlacementReport('host', new PeerPlacementReportDTO([$started], queryId: 'old-query'));
         $placement->onPlacementReport('other', new PeerPlacementReportDTO([$started], queryId: $query->queryId));
@@ -843,7 +843,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertNull($placement->registry()->get('render:9')?->nodeId);
         $placement->tick(1100.0);
         self::assertSame([], $executor->executed);
-        $placement->onPlacementRequest('asker', new PeerPlacementRequestDTO('render', '9', 8, 'ask'));
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', '9', 8));
         self::assertSame([['render', '9']], $executor->executed);
     }
 

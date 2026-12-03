@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Generator;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Core\Daemon\SignalDispatcher;
@@ -13,7 +14,8 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
-use Hilos\Cluster\Placement\PlacementAsks;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -32,8 +34,12 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestMesh;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -79,7 +85,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
     }
 
-    public function testIdleHoldHasNoReadyWorkAndTheNativeRetryUsesTheAskOwnersWindow(): void
+    public function testAnOpenRequestHasNoTimerAndItsOutcomeArmsTheHeldSignalsRetry(): void
     {
         $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
         $this->mesh->sent = [];
@@ -87,25 +93,31 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->settle();
         self::assertCount(1, $this->manager->heldFrames());
         self::assertCount(1, $this->mesh->sent);
+        self::assertSame([], $this->timers());
         self::assertFalse($this->loop->hasReadyWork());
-        $original = $this->timer()->getDeadline();
         for ($portion = 0; $portion < 4; $portion++) {
             $this->manager->drainQueue();
             $this->loop->tick();
         }
-        self::assertSame($original, $this->timer()->getDeadline());
+        self::assertSame([], $this->timers());
         self::assertCount(1, $this->mesh->sent);
-        self::assertFalse($this->loop->hasReadyWork());
 
-        $asks = new ReflectionProperty(ClusterPlacement::class, 'placementAsks')->getValue($this->placement);
-        self::assertInstanceOf(PlacementAsks::class, $asks);
-        $asks->remember(HeldAgentSignalTestRouter::COLD_AGENT, hrtime(true) / 1e9 - 1.0);
-        new ReflectionMethod(SignalDispatcher::class, 'rearmPlacementSignalTimer')->invoke(SignalDispatcherFixture::owner($this->manager),
-            HeldAgentSignalTestRouter::COLD_AGENT);
-        $this->loop->tick();
+        $clock = new ReflectionProperty(ClusterPlacement::class, 'tickNow');
+        $now = hrtime(true) / 1e9;
+        $clock->setValue($this->placement, $now);
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Expired));
+        $timer = $this->timer();
+        self::assertSame($now + 5.0, $timer->getDeadline());
+        self::assertFalse($this->loop->hasReadyWork());
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+
+        $clock->setValue($this->placement, $now + 5.0);
+        $timer->armAt($now - 1.0);
         $this->settle();
         self::assertCount(2, $this->mesh->sent, 'The timer must retry without another incoming frame');
-        self::assertGreaterThan($original, $this->timer()->getDeadline());
+        self::assertCount(1, $this->manager->heldFrames());
+        self::assertSame([], $this->timers());
         self::assertFalse($this->loop->hasReadyWork());
     }
 
@@ -122,8 +134,272 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->settle();
         self::assertCount(1, $this->mesh->sent);
         self::assertSame('leader', $this->mesh->sent[0][0]);
+        self::assertSame([], $this->timers());
+        $this->placement->noteNodeOnline('other', 100.0);
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent, 'An open request still belongs to the same authority');
+
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        $old = $this->timer();
+        self::assertNotNull($old->getDeadline());
+        $this->placement->noteNodeOnline('other', 101.0);
+        $this->settle();
+        self::assertCount(2, $this->mesh->sent, 'A placement fact ends a retry pause immediately');
+        self::assertNull($old->getDeadline());
+        self::assertSame([], $this->timers());
         self::assertCount(1, $this->manager->heldFrames());
         self::assertFalse($this->loop->hasReadyWork());
+    }
+
+    #[TestWith(['before discovery'])]
+    #[TestWith(['after selection'])]
+    #[TestWith(['coalesced global'])]
+    #[TestWith(['coalesced address'])]
+    #[TestWith(['unrelated address'])]
+    public function testPlacementDiscoveryRetriesOnlyForAFactAfterTheOutcome(string $turn): void
+    {
+        $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
+        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->mesh->sent = [];
+        $this->queue();
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        self::assertSame([], $this->timers());
+
+        $now = hrtime(true) / 1e9;
+        new ReflectionProperty(ClusterPlacement::class, 'tickNow')->setValue($this->placement, $now);
+        $addressFact = $turn === 'coalesced address';
+        if ($addressFact) {
+            SignalDispatcherFixture::owner($this->manager)->notePlacementFact($agentId);
+        } else {
+            $this->placement->noteNodeOnline('other', $now);
+        }
+        if ($turn === 'after selection') {
+            $this->selectPlacementCandidate();
+        }
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        self::assertSame($now + 5.0, $this->timer()->getDeadline());
+        if ($addressFact) {
+            SignalDispatcherFixture::owner($this->manager)->notePlacementFact($agentId);
+        } elseif ($turn === 'coalesced global') {
+            $this->placement->noteNodeOnline('other', $now);
+        } else {
+            if ($turn === 'unrelated address') {
+                $this->placement->registry()->put(new PlacementRecord('another', null, 'elsewhere', PlacementState::Started));
+            }
+            $this->settle();
+            self::assertCount(1, $this->mesh->sent);
+            self::assertSame($now + 5.0, $this->placement->onDemandRetryAt($agentId));
+            self::assertSame($now + 5.0, $this->timer()->getDeadline());
+            self::assertCount(1, $this->manager->heldFrames());
+            $this->placement->noteNodeOnline('other', $now);
+        }
+        $this->settle();
+        self::assertCount(2, $this->mesh->sent);
+        self::assertSame([], $this->timers());
+        self::assertCount(1, $this->manager->heldFrames());
+        $this->placement->noteNodeOnline('other', $now);
+        $this->settle();
+        self::assertCount(2, $this->mesh->sent);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testASelectedFactCannotRetryForAReplacementHoldAtTheSameAddress(bool $alreadyAwaitingStart): void
+    {
+        $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
+        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->mesh->sent = [];
+        $holds = $this->manager->agentSignalHolds();
+        if ($alreadyAwaitingStart) {
+            $waiting = new SignalDTO(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName(HeldAgentSignalTestRouter::COLD_PUSH), new SignalData([]));
+            $this->manager->parkSignalAgent(null, $waiting, $agentId);
+        }
+        $this->queue();
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        $now = hrtime(true) / 1e9;
+        new ReflectionProperty(ClusterPlacement::class, 'tickNow')->setValue($this->placement, $now);
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        $this->placement->noteNodeOnline('other', $now);
+        $this->selectPlacementCandidate();
+        $id = $holds->placementCandidates()->current();
+        $parked = $holds->get($id)->parked;
+        $holds->settle($id);
+        if ($alreadyAwaitingStart) {
+            $holds->park($holds->agentCandidates($agentId)->current(), $parked);
+        } else {
+            $this->manager->parkSignalAgent(null, $parked->signal, $agentId, awaitingPlacement: true);
+        }
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        self::assertSame($now + 5.0, $this->timer()->getDeadline());
+        self::assertCount(1, $this->manager->heldFrames());
+        $this->placement->noteNodeOnline('other', $now);
+        $this->settle();
+        self::assertCount(2, $this->mesh->sent);
+        self::assertSame([], $this->timers());
+    }
+
+    #[TestWith(['timer'])]
+    #[TestWith(['progress'])]
+    #[TestWith(['later hold'])]
+    #[TestWith(['same cohort'])]
+    public function testTheOriginalDeliveryMustStillApplyWhenTheSelectedFactAsks(string $turn): void
+    {
+        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->mesh->sent = [];
+        $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
+        $current = true;
+        Hilos::$sr->queueGuardedSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(HeldAgentSignalTestRouter::COLD_PUSH), new SignalData([]), static function () use (&$current): bool {
+                return $current;
+            });
+        if ($turn === 'same cohort') {
+            $this->queue(HeldAgentSignalTestRouter::COLD_FOLLOW_UP);
+        }
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        $now = hrtime(true) / 1e9;
+        $clock = new ReflectionProperty(ClusterPlacement::class, 'tickNow');
+        $clock->setValue($this->placement, $now);
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        $timer = $this->timer();
+        $this->placement->noteNodeOnline('other', $now);
+        $probe = $this->selectPlacementCandidate();
+        if ($turn === 'same cohort') {
+            $probe->next();
+        }
+        $current = false;
+        if ($turn === 'later hold') {
+            $this->queue(HeldAgentSignalTestRouter::COLD_FOLLOW_UP);
+        } elseif ($turn === 'same cohort') {
+            $probe->next();
+            self::assertCount(1, $this->mesh->sent, 'The stale candidate consumes one step before its live neighbor is visited');
+            $this->settle();
+            self::assertCount(2, $this->mesh->sent);
+            self::assertNull($timer->getDeadline());
+            return;
+        }
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        self::assertSame($now + 5.0, $this->placement->onDemandRetryAt($agentId));
+        self::assertSame($now + 5.0, $timer->getDeadline());
+
+        $clock->setValue($this->placement, $now + 5.0);
+        if ($turn === 'progress') {
+            $wake = new ReflectionProperty(WorkerServer::class, 'agentHoldWake')->getValue($this->manager->workerServer);
+            $wake($agentId);
+            $this->settle();
+            self::assertCount(1, $this->mesh->sent);
+        }
+        $timer->armAt($now - 1.0);
+        $this->settle();
+        self::assertCount($turn === 'later hold' ? 2 : 1, $this->mesh->sent);
+        self::assertNull($timer->getDeadline());
+        self::assertFalse($this->loop->hasReadyWork());
+    }
+
+    #[TestWith(['fact'])]
+    #[TestWith(['progress'])]
+    #[TestWith(['timer'])]
+    #[TestWith(['timer', true])]
+    public function testLeavingTheGroupAfterSelectionEndsItsPlacementDemand(string $turn, bool $withCommand = false): void
+    {
+        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->mesh->sent = [];
+        $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
+        $group = HeldAgentSignalTestRouter::COLD_PUSH;
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO('tab', $group));
+        Hilos::$sr->queueSignal(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION),
+            new SignalName($group), new WebSocketGroupUpdateSubscriptionSignalDTO('tab', $group, ['seat' => 'new']));
+        $this->settle();
+        if ($withCommand) {
+            Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                new SignalName(HeldAgentSignalTestRouter::COLD_COMMAND), new CommandRequestDTO('caller', HeldAgentSignalTestRouter::COLD_COMMAND));
+            $this->settle();
+            self::assertCount(2, $this->manager->heldFrames());
+        }
+        self::assertCount(1, $this->mesh->sent);
+        $authority = $this->manager->heldFrames()[0]->groupOperation;
+        $now = hrtime(true) / 1e9;
+        $clock = new ReflectionProperty(ClusterPlacement::class, 'tickNow');
+        $clock->setValue($this->placement, $now);
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        $timer = $this->timer();
+        if ($turn === 'fact') {
+            $this->placement->noteNodeOnline('other', $now);
+            $this->selectPlacementCandidate();
+        } else {
+            $clock->setValue($this->placement, $now + 5.0);
+            if ($turn === 'timer') {
+                $timer->armAt($now - 1.0);
+                $this->loop->tick();
+            } else {
+                $wake = new ReflectionProperty(WorkerServer::class, 'agentHoldWake')->getValue($this->manager->workerServer);
+                $wake($agentId);
+            }
+            $probe = $this->selectPlacementCandidate('progress:agent:' . $agentId);
+            if ($withCommand) {
+                $probe->next();
+            }
+        }
+        self::assertTrue($authority->isCurrent());
+        Hilos::$sr->unsubscribeFromAllGroups('tab');
+        self::assertFalse($authority->isCurrent());
+        if ($withCommand) {
+            self::assertNull($timer->getDeadline());
+            $this->manager->onCommandAbandoned('caller');
+            self::assertCount(1, $this->manager->heldFrames());
+            self::assertSame($authority, $this->manager->heldFrames()[0]->groupOperation);
+            self::assertNull($timer->getDeadline(), 'Removing the caller must leave the spent deadline disarmed');
+        }
+        $this->settle();
+        self::assertCount(1, $this->mesh->sent);
+        self::assertSame($now + 5.0, $this->placement->onDemandRetryAt($agentId));
+        if ($turn !== 'timer') {
+            self::assertSame($now + 5.0, $timer->getDeadline());
+            $clock->setValue($this->placement, $now + 5.0);
+            $timer->armAt($now - 1.0);
+            $this->settle();
+            self::assertCount(1, $this->mesh->sent);
+        }
+        self::assertNull($timer->getDeadline());
+        self::assertFalse($this->loop->hasReadyWork());
+        if ($withCommand) {
+            Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                new SignalName(HeldAgentSignalTestRouter::COLD_COMMAND), new CommandRequestDTO('next', HeldAgentSignalTestRouter::COLD_COMMAND));
+            $this->settle();
+            self::assertCount(2, $this->mesh->sent);
+            $this->mesh->completeRequest($this->mesh->sent[1][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+            self::assertSame($now + 10.0, $this->timer()->getDeadline());
+            $clock->setValue($this->placement, $now + 10.0);
+            $this->timer()->armAt(0.0);
+            $this->settle();
+            self::assertCount(3, $this->mesh->sent);
+            $this->manager->onCommandAbandoned('next');
+        }
+        $this->manager->workerServer->seatAgentUnderWay($agentId);
+        $this->manager->reportStarted($agentId);
+        $this->settle();
+        self::assertSame([], $this->manager->heldFrames());
+        self::assertSame([], $this->manager->workerServer->deliveries);
+        self::assertSame([], $this->timers());
+    }
+
+    /**
+     * @param string $key Queued discovery to advance through its first candidate
+     * @return Generator Probe parked between selection and its next guarded step
+     */
+    private function selectPlacementCandidate(string $key = 'placement:all'): Generator
+    {
+        $state = SignalDispatcherFixture::owner($this->manager)->signalDispatchState();
+        $state->agentProbe = $state->agentDiscoveries[$key];
+        unset($state->agentDiscoveries[$key]);
+        $state->agentProbe->next();
+        self::assertTrue($state->agentProbe->valid());
+        return $state->agentProbe;
     }
 
     public function testStartedPlacementVerdictReleasesOnlyTheHeldDestinationWithoutAnotherInput(): void
@@ -135,9 +411,9 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertSame([HeldAgentSignalTestRouter::SHARED_PUSH . '@' . HeldAgentSignalTestRouter::UP_AGENT],
             $this->manager->workerServer->deliveries);
 
-        $this->placement->onPlacementVerdict('leader', PeerPlacementVerdictDTO::placed(
+        $this->mesh->answerRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1], PeerPlacementVerdictDTO::placed(
             HeldAgentSignalTestRouter::COLD_AGENT, null, 'elsewhere',
-        )->forRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1]));
+        ));
         $this->settle();
         self::assertSame([], $this->manager->heldFrames());
         self::assertSame([HeldAgentSignalTestRouter::SHARED_PUSH . '@' . HeldAgentSignalTestRouter::UP_AGENT],
@@ -146,17 +422,19 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
     }
 
-    public function testRebindCancelsOldDueWorkAndKeepsTheOriginalAskDeadline(): void
+    public function testRebindCancelsOldDueWorkAndKeepsTheOutcomeDeadline(): void
     {
         $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
         $this->mesh->sent = [];
         $this->queue();
         $this->settle();
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
         $old = $this->timer();
         $original = $old->getDeadline();
-        $oldPlacementWake = new ReflectionProperty(SignalDispatcher::class, 'placementHoldWake')
-            ->getValue(SignalDispatcherFixture::owner($this->manager));
-        $oldWorkerWake = new ReflectionProperty(SignalDispatcher::class, 'workerHoldWake')->getValue(SignalDispatcherFixture::owner($this->manager));
+        $dispatcher = SignalDispatcherFixture::owner($this->manager);
+        $oldPlacementWake = new ReflectionProperty(SignalDispatcher::class, 'placementHoldWake')->getValue($dispatcher);
+        $oldRetryWake = new ReflectionProperty(SignalDispatcher::class, 'placementRetryWake')->getValue($dispatcher);
+        $oldWorkerWake = new ReflectionProperty(SignalDispatcher::class, 'workerHoldWake')->getValue($dispatcher);
         $old->armAt(hrtime(true) / 1e9 - 1.0);
         $this->attach();
         $this->settle();
@@ -164,9 +442,28 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertSame($original, $this->timer()->getDeadline());
         self::assertCount(1, $this->mesh->sent);
         self::assertFalse($this->loop->hasReadyWork());
+        $this->timer()->armAt(null);
         $oldPlacementWake(HeldAgentSignalTestRouter::COLD_AGENT);
         $oldWorkerWake(HeldAgentSignalTestRouter::COLD_AGENT);
+        $oldRetryWake(HeldAgentSignalTestRouter::COLD_AGENT);
+        self::assertNull($this->timer()->getDeadline());
         self::assertFalse($this->loop->hasReadyWork(), 'Escaped callbacks from an old binding must stay canceled');
+    }
+
+    public function testADepartingDispatcherLeavesTheReplacementRetryWakeInstalled(): void
+    {
+        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->mesh->sent = [];
+        $this->queue();
+        $this->settle();
+        $paused = [];
+        $this->placement->setRetryWake(static function (string $agentId) use (&$paused): void {
+            $paused[] = $agentId;
+        });
+        SignalDispatcherFixture::owner($this->manager)->detachEventLoop();
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        self::assertSame([HeldAgentSignalTestRouter::COLD_AGENT], $paused);
+        self::assertSame([], $this->timers());
     }
 
     public function testTheLeadersOwnStartedAnswerReleasesAWaitAdmittedAfterTheRegistryFact(): void
@@ -194,9 +491,9 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
         $this->queue();
         $this->settle();
-        $this->placement->onPlacementVerdict('leader', PeerPlacementVerdictDTO::placed(
+        $this->mesh->answerRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1], PeerPlacementVerdictDTO::placed(
             HeldAgentSignalTestRouter::COLD_AGENT, null, 'here',
-        )->forRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1]));
+        ));
         $this->settle();
         self::assertCount(1, $this->manager->heldFrames());
         self::assertFalse($this->manager->heldFrames()[0]->awaitingPlacement);
@@ -216,9 +513,9 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     {
         $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
         $this->placement->requirePlacement(HeldAgentSignalTestRouter::COLD_AGENT, null);
-        $this->placement->onPlacementVerdict('leader', PeerPlacementVerdictDTO::placed(
+        $this->mesh->answerRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1], PeerPlacementVerdictDTO::placed(
             HeldAgentSignalTestRouter::COLD_AGENT, null, 'elsewhere',
-        )->forRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1]));
+        ));
         $this->manager->deliverSignalToAgent(HeldAgentSignalTestRouter::COLD_AGENT, null,
             new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                 new SignalName(HeldAgentSignalTestRouter::COLD_PUSH), new SignalData([])));
@@ -237,6 +534,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
             new SignalName(HeldAgentSignalTestRouter::COLD_COMMAND),
             new CommandRequestDTO('departed', HeldAgentSignalTestRouter::COLD_COMMAND));
         $this->settle();
+        $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
         $old = $this->timer();
         $old->armAt(hrtime(true) / 1e9 - 1.0);
         $this->manager->onCommandAbandoned('departed');

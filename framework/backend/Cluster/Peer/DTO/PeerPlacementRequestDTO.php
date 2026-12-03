@@ -39,19 +39,15 @@ final class PeerPlacementRequestDTO extends PeerDTO
 
     public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
 
-    public const string FIELD_REQUEST_ID = 'requestId';
-
     /**
      * @param string $agentType Agent type that wants placing
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param int $authorityTerm Term when the command was issued
-     * @param string $requestId Incarnation of this node's ask
      */
     public function __construct(
         public readonly string $agentType,
         public readonly ?string $agentIndex,
         public readonly int $authorityTerm,
-        public readonly string $requestId,
     ) {
     }
 
@@ -90,7 +86,6 @@ final class PeerPlacementRequestDTO extends PeerDTO
             self::FIELD_AGENT_TYPE => $this->agentType,
             self::FIELD_AGENT_INDEX => $this->agentIndex,
             self::FIELD_AUTHORITY_TERM => $this->authorityTerm,
-            self::FIELD_REQUEST_ID => $this->requestId,
         ];
     }
 
@@ -99,7 +94,7 @@ final class PeerPlacementRequestDTO extends PeerDTO
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored frame
-     * @throws PeerTransportException When the agent address, authority or correlation is malformed
+     * @throws PeerTransportException When the agent address or authority is malformed
      */
     public static function fromArray(array $data): static
     {
@@ -113,7 +108,6 @@ final class PeerPlacementRequestDTO extends PeerDTO
             $agentType,
             PeerPlacedAgentEntry::readAgentIndex($data[self::FIELD_AGENT_INDEX] ?? null),
             self::readAuthorityTerm($data),
-            self::readCorrelationId($data, self::FIELD_REQUEST_ID),
         );
     }
 }

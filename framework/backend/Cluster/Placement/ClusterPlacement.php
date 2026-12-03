@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
@@ -147,7 +151,7 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var int Default placement-ack timeout in ms when none is configured */
     private const int DEFAULT_PLACEMENT_ACK_TIMEOUT_MS = 16000;
 
-    /** @var float Seconds one agent's placement ask silences the next one for */
+    /** @var float Seconds before retrying an unanswered placement after its transport outcome or a missing leader */
     private const float PLACEMENT_ASK_INTERVAL_SEC = 5.0;
 
     /** Maximum retired deadline entries released by one addressed placement request. */
@@ -166,7 +170,6 @@ final class ClusterPlacement implements WorkerPlacement
 
     private const string SIGNAL_REQUEST = 'request';
     private const string SIGNAL_ORDER = 'order';
-    private const string SIGNAL_BASIS = 'basis';
     private const string SIGNAL_SUPERSEDED = 'superseded';
     private const string SIGNAL_WAITS_FOR_START = 'waitsForStart';
     private const string SIGNAL_AUTHORITY = 'generation';
@@ -306,20 +309,17 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, array{PlacementAsk, string}> Address hints from exact accepted asks */
     private array $placementHints = [];
 
+    /** @var array<string, WeakReference<LocalPlacementAnswers>> Positive answers tracked while local holds observe the address */
+    private array $localPlacementAnswers = [];
+
     /** @var array<string, WeakReference<PlacementVerdictBasis>> Admitted negative effects still in dispatch */
     private array $placementVerdictEffects = [];
 
     /**
-     * @var array<string, array{request: PeerPlacementRequestDTO, order: PlacementId, superseded: bool, waitsForStart: bool,
-     *      generation: int, basis: WeakReference<PlacementVerdictBasis>}>
-     *      Recovery requests retained until their original deadline or by an accepted verdict. A superseding assignment retires the local order.
+     * @var array<string, array{request: PlacementAsk, order: PlacementId, superseded: bool, waitsForStart: bool, generation: int}>
+     *      Recovery requests retained until their outcome or by an accepted verdict. A superseding assignment retires the local order.
      */
     private array $signalRecoveryAsks = [];
-
-    /** @var array<string, array{float, PlacementVerdictBasis}> Sent asks in original deadline order */
-    private array $pendingSignalAsks = [];
-
-    private ?EventLoopTimer $signalAskTimer = null;
 
     /** @var array<string, array{PlacementAsk, string, PlacementId}> Remote starts announced to a local recovery request */
     private array $signalStartHints = [];
@@ -383,11 +383,19 @@ final class ClusterPlacement implements WorkerPlacement
     /** Local ask suppression and expiry metadata; contains no shared placement or waiting payload. */
     private ?PlacementAsks $placementAsks = null;
 
+    /** Local notification order shared by delayed hold visits and the pauses they can lift. */
+    private int $placementFactSequence = 0;
+
+    private int $globalPlacementFact = 0;
+
     /** @var ?Closure(?string): void Address fact, or newly available placement basis for unresolved demand */
     private ?Closure $holdWake = null;
 
+    /** @var ?Closure(string): void Updates the hold timer and waiting IPC FIFO when a request closes or a fact lifts its pause */
+    private ?Closure $retryWake = null;
+
     /**
-     * @var array<string, array<string, ?PeerPlacementRequestDTO>> Outstanding peer asks and the local sink, keyed by agent and node
+     * @var array<string, array<int, array{int, PeerRequestReply}|null>> Remote answers by handle, with slot zero for local demand
      */
     private array $placementVerdictWaiters = [];
 
@@ -553,7 +561,6 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->detachEventLoop();
         $this->eventLoop = $loop;
-        $this->armSignalAskExpiry();
         if ($this->ownsPeerCleanup) {
             $this->peerCleanup->bind($loop);
         }
@@ -583,8 +590,6 @@ final class ClusterPlacement implements WorkerPlacement
     public function detachEventLoop(): void
     {
         ++$this->bindingGeneration;
-        $this->signalAskTimer?->close();
-        $this->signalAskTimer = null;
         foreach ($this->timers as $timers) {
             foreach ($timers as $timer) {
                 $timer->handle?->close();
@@ -658,6 +663,25 @@ final class ClusterPlacement implements WorkerPlacement
         }
     }
 
+    /**
+     * @param ?string $agentId Address at notification, absent for a fact affecting every placement wait
+     * @return int Order captured before dispatch queues either of its hold walks
+     */
+    public function captureOnDemandFact(?string $agentId): int
+    {
+        $fact = ++$this->placementFactSequence;
+        if ($agentId === null) {
+            $this->globalPlacementFact = $fact;
+        }
+        return $fact;
+    }
+
+    /** @return int Most recent common placement fact, including one received while the IPC wait set was detached */
+    public function globalPlacementFact(): int
+    {
+        return $this->globalPlacementFact;
+    }
+
     /** @param ?Closure(?string): void $wake Local hold owner, null to detach */
     public function setHoldWake(?Closure $wake): void
     {
@@ -672,9 +696,23 @@ final class ClusterPlacement implements WorkerPlacement
         }
     }
 
+    /** @param ?Closure(string): void $wake Local owner of retry timers and waiting IPC FIFOs */
+    public function setRetryWake(?Closure $wake): void
+    {
+        $this->retryWake = $wake;
+    }
+
+    /** @param Closure(string): void $wake Exact retry binding being retired */
+    public function removeRetryWake(Closure $wake): void
+    {
+        if ($this->retryWake === $wake) {
+            $this->retryWake = null;
+        }
+    }
+
     /**
      * @param string $agentId Unresolved address
-     * @return ?float Existing on-demand ask deadline in monotonic seconds; leader waits are event-only
+     * @return ?float Monotonic retry deadline, present only during a follower's pause
      */
     public function onDemandRetryAt(string $agentId): ?float
     {
@@ -683,19 +721,35 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param string $agentId Unresolved address whose demand will be renewed
-     * @param bool $placementFact Discovery cue shared by holds, including changes to another address
-     * @return bool Whether discovery should issue a fresh request
+     * @param ?int $fact Original notification visited by a deferred walk, absent for a synchronous fact
+     * @return bool Whether discovery should attempt a fresh request
+     * @throws EnvException When the cluster-enabled flag value is invalid
      */
-    public function invalidateOnDemandAsk(string $agentId, bool $placementFact = false): bool
+    public function invalidateOnDemandAsk(string $agentId, ?int $fact = null): bool
     {
-        if ($placementFact && ($this->signalRecoveryAsks[$agentId][self::SIGNAL_AUTHORITY] ?? null) === $this->authorityGeneration) {
-            // The IPC head has its own authority wake and retry deadline. A discovery
-            // cue cannot replace its exact ask or preempt its accepted refusal.
+        [$leaderId, $term] = $this->onDemandAuthority();
+        $scope = $this->signalRecoveryAsks[$agentId] ?? null;
+        if ($scope !== null && $scope[self::SIGNAL_AUTHORITY] === $this->authorityGeneration
+            && $scope[self::SIGNAL_REQUEST]->leaderNodeId === $leaderId && $scope[self::SIGNAL_REQUEST]->authorityTerm === $term) {
+            // A discovery cue cannot replace the IPC head's exact ask or preempt its accepted refusal.
             return false;
         }
-        $this->placementAsks?->forget($agentId);
-        unset($this->signalRecoveryAsks[$agentId], $this->pendingSignalAsks[$agentId], $this->signalStartHints[$agentId]);
+        if (!$this->placementAsks?->matchesAuthority($agentId, $leaderId, $term)
+            && ($fact === null || !$this->placementAsks?->pausedSinceFact($agentId, $fact))) {
+            $paused = $this->onDemandRetryAt($agentId) !== null;
+            $this->forgetOnDemandAsk($agentId);
+            if ($paused) {
+                $this->retryWake?->__invoke($agentId);
+            }
+        }
         return true;
+    }
+
+    /** @param string $agentId Address whose pending demand and IPC recovery scope are being cleared */
+    private function forgetOnDemandAsk(string $agentId): void
+    {
+        $this->placementAsks?->forget($agentId);
+        unset($this->signalRecoveryAsks[$agentId], $this->signalStartHints[$agentId]);
     }
 
     /**
@@ -1122,12 +1176,9 @@ final class ClusterPlacement implements WorkerPlacement
      * itself, any other node asks the leader to, because the placement view is leader-owned and a
      * node that placed on its own initiative would be a second placer.
      *
-     * Asking is remembered for {@see self::PLACEMENT_ASK_INTERVAL_SEC} per agent, because the
-     * address is asked once per FRAME: a page opening sends several in a row, and each one would
-     * otherwise repeat the ask before the first placement could have landed. The leader answers
-     * each ask with a {@see PeerPlacementVerdictDTO}: placed, or not, with the record's state.
-     * The interval is also the retry: a holder that is still waiting asks again, so an ask that
-     * met no leader is not silent forever.
+     * Frames for the same address share one open request to the current leader and term.
+     * A missing leader or an outcome without an applicable verdict starts the retry interval.
+     * A placement fact lets a paused holder ask again immediately.
      *
      * The frame that provoked this is held by its caller until the agent is up - here, or on the
      * node the placement names - and answered by the placement verdict when nobody could host it
@@ -1151,117 +1202,71 @@ final class ClusterPlacement implements WorkerPlacement
         ?PlacementId $admittedOrder = null,
     ): ?PlacementVerdictBasis
     {
-        $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $agentId = $this->agentId($agentType, $agentIndex);
         if ($this->isLeader) {
-            unset($this->placementVerdictEffects[$agentId], $this->signalRecoveryAsks[$agentId], $this->pendingSignalAsks[$agentId]);
-            $this->rememberPlacementAsker($agentId, $this->selfNodeId);
+            unset($this->placementVerdictEffects[$agentId], $this->signalRecoveryAsks[$agentId]);
+            $this->rememberPlacementAsker($agentId);
             $this->placeOnDemand($agentType, $agentIndex, $immediateVerdict, immediateStartSink: $immediateStartSink);
 
             return null;
         }
 
-        // Slaves follow the placement authority that took them over. A master follows consensus.
-        $leadership = Hilos::$cluster?->leadership();
-        $leaderId = ($leadership instanceof PendingLeadership || $leadership === null)
-            ? $this->placingLeaderId
-            : $leadership->leaderId();
-        $term = $leaderId === null ? null : $this->commandAuthorityTerm($leadership);
+        [$leaderId, $term] = $this->onDemandAuthority();
+        $now = $this->placementTime();
         $asks = $this->placementAsks ??= new PlacementAsks();
         $asks->expire($now, self::PLACEMENT_ASK_EXPIRATIONS_PER_CALL);
-        if ($this->eventLoop === null && $this->pendingSignalAsks !== []) {
-            $this->expireSignalAsks($now);
-        }
-        if ($asks->isPending($agentId, $now) && $asks->matchesAuthority($agentId, $leaderId, $term)) {
+        $retryAt = $asks->deadlineOf($agentId);
+        if (($retryAt !== null && $now < $retryAt) || $asks->matchesAuthority($agentId, $leaderId, $term)) {
             return null;
         }
         unset($this->placementHints[$agentId], $this->signalStartHints[$agentId], $this->placementVerdictEffects[$agentId],
-            $this->signalRecoveryAsks[$agentId], $this->pendingSignalAsks[$agentId]);
-        $requestId = $leaderId !== null && $term !== null ? RandomHelper::hex(self::QUERY_ID_BYTES) : null;
-        $deadline = $now + self::PLACEMENT_ASK_INTERVAL_SEC;
-        $asks->remember($agentId, $deadline, $leaderId, $term, $requestId);
-        if ($leaderId === null || $term === null || $requestId === null) {
+            $this->signalRecoveryAsks[$agentId]);
+        if ($leaderId === null || $term === null) {
+            $asks->pauseUntil($agentId, $now + self::PLACEMENT_ASK_INTERVAL_SEC, $this->placementFactSequence);
             Logger::info("No leader to ask for the placement of agent '{$agentId}'");
 
             return null;
         }
 
-        $request = new PeerPlacementRequestDTO($agentType, $agentIndex, $term, $requestId);
-        if ($admittedOrder === null) {
-            $this->mesh->sendToNode($leaderId, $request);
-            return null;
-        }
-
-        $basis = $this->bindSignalRecoveryAsk($agentId, $leaderId, $request, $admittedOrder);
-        $this->pendingSignalAsks[$agentId] = [$deadline, $basis];
-        $sent = false;
-        try {
-            $this->armSignalAskExpiry();
-            $sent = $this->mesh->sendToNode($leaderId, $request);
-        } finally {
-            if (!$sent && ($this->signalRecoveryAsks[$agentId][self::SIGNAL_REQUEST] ?? null) === $request) {
-                unset($this->signalRecoveryAsks[$agentId], $this->pendingSignalAsks[$agentId]);
-            }
-        }
-        return $sent ? $basis : null;
-    }
-
-    /** @throws EventLoopException When the oldest pending request cannot arm its original deadline */
-    private function armSignalAskExpiry(): void
-    {
-        $first = key($this->pendingSignalAsks);
-        if ($this->eventLoop === null || $first === null) {
-            $this->signalAskTimer?->armAt(null);
-            return;
-        }
-        if ($this->signalAskTimer === null) {
-            $owner = WeakReference::create($this);
-            $this->signalAskTimer = $this->eventLoop->createTimer(static function () use ($owner): void {
-                $owner->get()?->expireSignalAsks(hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND);
-            });
-        }
-        $this->signalAskTimer->armAt($this->pendingSignalAsks[$first][0]);
+        $ask = $asks->open($agentId, $leaderId, $term);
+        $recoveryBasis = $admittedOrder === null ? null : $this->bindSignalRecoveryAsk($ask, $admittedOrder);
+        $this->mesh->request(
+            $leaderId,
+            new PeerPlacementRequestDTO($agentType, $agentIndex, $term),
+            fn (PeerRequestOutcome $outcome) => $this->onPlacementOutcome($ask, $outcome, $recoveryBasis),
+        );
+        return $recoveryBasis;
     }
 
     /**
-     * @param float $now Monotonic time observed by the timer or standalone coordinator
-     * @throws EventLoopException When the next request deadline cannot be armed
+     * @return array{?string, ?int} Leader and term followed for new and outstanding requests
+     * @throws EnvException When the cluster-enabled flag value is invalid
      */
-    private function expireSignalAsks(float $now): void
+    private function onDemandAuthority(): array
     {
-        for ($count = 0; $count < self::PLACEMENT_ASK_EXPIRATIONS_PER_CALL; ++$count) {
-            $first = key($this->pendingSignalAsks);
-            if ($first === null || $now < $this->pendingSignalAsks[$first][0]) {
-                break;
-            }
-            $this->placementAsks?->forget((string)$first);
-            unset($this->signalRecoveryAsks[$first], $this->pendingSignalAsks[$first]);
-        }
-        $this->armSignalAskExpiry();
+        $leadership = Hilos::$cluster?->leadership();
+        $leaderId = ($leadership instanceof PendingLeadership || $leadership === null)
+            ? $this->placingLeaderId
+            : $leadership->leaderId();
+        return [$leaderId, $leaderId === null ? null : $this->commandAuthorityTerm($leadership)];
     }
 
     /**
-     * @param string $agentId Address whose IPC head requested placement
-     * @param string $leaderId Destination of this request
-     * @param PeerPlacementRequestDTO $request Exact outgoing ask, already admitted to the suppression window
+     * @param PlacementAsk $ask Exact outgoing ask for the address whose IPC head requested placement
      * @param PlacementId $admittedOrder Last worker-confirmed local order of that FIFO
      * @return PlacementVerdictBasis Process-local proof retained through the answer and its guarded effects
      */
-    private function bindSignalRecoveryAsk(
-        string $agentId, string $leaderId, PeerPlacementRequestDTO $request, PlacementId $admittedOrder,
-    ): PlacementVerdictBasis {
+    private function bindSignalRecoveryAsk(PlacementAsk $ask, PlacementId $admittedOrder): PlacementVerdictBasis
+    {
+        $agentId = $ask->agentId;
         $generation = $this->authorityGeneration;
         $owner = WeakReference::create($this);
         $basis = new PlacementVerdictBasis(
-            static function () use ($owner, $agentId, $request, $leaderId, $generation): bool {
+            static function () use ($owner, $agentId, $ask, $generation): bool {
                 $placement = $owner->get();
                 $scope = $placement->signalRecoveryAsks[$agentId] ?? null;
-                if ($scope === null || $scope[self::SIGNAL_REQUEST] !== $request || $scope[self::SIGNAL_SUPERSEDED]
-                    || !$placement->isCurrentPass($generation) || !$placement->acceptsLeaderCommand($leaderId, $request->authorityTerm)) {
-                    return false;
-                }
-                $deadline = $placement->pendingSignalAsks[$agentId][0] ?? null;
-                if ($deadline !== null && hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND >= $deadline) {
+                if ($scope === null || $scope[self::SIGNAL_REQUEST] !== $ask || $scope[self::SIGNAL_SUPERSEDED]
+                    || !$placement->isCurrentPass($generation) || !$placement->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm)) {
                     return false;
                 }
                 $order = $placement->localPlacementId($agentId);
@@ -1272,16 +1277,16 @@ final class ClusterPlacement implements WorkerPlacement
                 return $host === null || ($host !== $placement->selfNodeId
                     && $placement->confirmedWorkerOrder($agentId, $host)?->precedes($scope[self::SIGNAL_ORDER]) === true);
             },
-            static function () use ($owner, $agentId, $request): void {
+            static function () use ($owner, $agentId, $ask): void {
                 $placement = $owner->get();
-                if (($placement->signalRecoveryAsks[$agentId][self::SIGNAL_REQUEST] ?? null) === $request) {
+                if (($placement->signalRecoveryAsks[$agentId][self::SIGNAL_REQUEST] ?? null) === $ask) {
                     unset($placement->signalRecoveryAsks[$agentId]);
                 }
             },
         );
         $this->signalRecoveryAsks[$agentId] = [
-            self::SIGNAL_REQUEST => $request, self::SIGNAL_ORDER => $admittedOrder, self::SIGNAL_SUPERSEDED => false,
-            self::SIGNAL_AUTHORITY => $generation, self::SIGNAL_BASIS => WeakReference::create($basis), self::SIGNAL_WAITS_FOR_START => true,
+            self::SIGNAL_REQUEST => $ask, self::SIGNAL_ORDER => $admittedOrder, self::SIGNAL_SUPERSEDED => false,
+            self::SIGNAL_AUTHORITY => $generation, self::SIGNAL_WAITS_FOR_START => true,
         ];
         return $basis;
     }
@@ -1363,7 +1368,7 @@ final class ClusterPlacement implements WorkerPlacement
         unset($this->lastPlacementRefusals[$agentId]);
         unset($this->retryAt[$agentId], $this->retryTriggers[$agentId]);
         $this->cancelTimer(PlacementDuty::Retry, $agentId);
-        $this->invalidateOnDemandAsk($agentId);
+        $this->forgetOnDemandAsk($agentId);
         unset($this->heldOnDemand[$agentId], $this->afterStopTargets[$agentId]);
         unset($this->heldNamedPlacements[$agentId]);
         unset($this->placementAckDeadlines[$agentId], $this->failoverDeadlines[$agentId]);
@@ -1464,6 +1469,10 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->recordFailure($target, $this->failedAttempt($order->agentType, $order->agentIndex, $e), $order->placementId);
             }
         }
+        $current = $this->registry->get($order->agentId());
+        if ($this->isCurrentPass($generation) && $current !== null && $this->isWaiting($current)) {
+            $this->answerPlacementDiagnosis($current);
+        }
     }
 
     /**
@@ -1540,17 +1549,24 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $agentId = $this->agentId($agentType, $agentIndex);
         $record = $this->registry->get($agentId);
-        $this->registry->put(new PlacementRecord(
+        $generation = $this->authorityGeneration;
+        $refused = new PlacementRecord(
             $agentType, $agentIndex, $nodeId, PlacementState::Refused,
             placementId: $record?->nodeId === $nodeId ? $record->placementId : null,
-        ));
+        );
+        $this->registry->put($refused);
         unset($this->retryAt[$agentId], $this->retryTriggers[$agentId]);
         $entry = Hilos::appClass()::AGENTS[$agentType] ?? null;
-        if ($nodeId !== $this->selfNodeId && AgentRegistry::placement($entry) === AgentPlacement::POLICY
-            && ($record?->nodeId !== $nodeId || $record->placementId === null)) {
-            return;
+        try {
+            if ($nodeId === $this->selfNodeId || AgentRegistry::placement($entry) !== AgentPlacement::POLICY
+                || ($record?->nodeId === $nodeId && $record->placementId !== null)) {
+                $this->revokeOnNode($agentType, $agentIndex, $nodeId, immediateStartSink: $immediateStartSink);
+            }
+        } finally {
+            if ($this->isCurrentPass($generation)) {
+                $this->answerPlacementDiagnosis($refused);
+            }
         }
-        $this->revokeOnNode($agentType, $agentIndex, $nodeId, immediateStartSink: $immediateStartSink);
     }
 
     /**
@@ -1902,6 +1918,37 @@ final class ClusterPlacement implements WorkerPlacement
     public function localPlacementId(string $agentId): ?PlacementId
     {
         return ($this->hosted[$agentId] ?? null)?->placementId;
+    }
+
+    /**
+     * @param string $agentId Address at which a delivery joined a managed local wait
+     * @return ?Closure(self): bool Whether Here still names that assignment without a later placement answer
+     */
+    public function observeLocalSignalPlacement(string $agentId): ?Closure
+    {
+        if ($this->hostingNode($agentId) !== $this->selfNodeId) {
+            return null;
+        }
+        $owner = WeakReference::create($this);
+        $answers = ($this->localPlacementAnswers[$agentId] ?? null)?->get();
+        if ($answers === null) {
+            $answers = new LocalPlacementAnswers(static function () use ($owner, $agentId): void {
+                $placement = $owner->get();
+                if ($placement !== null) {
+                    unset($placement->localPlacementAnswers[$agentId]);
+                }
+            });
+            $this->localPlacementAnswers[$agentId] = WeakReference::create($answers);
+        }
+        $observed = $answers->latest;
+        $order = $this->confirmedPlacementRecord($agentId)?->placementId;
+        return static function (self $placement) use ($owner, $agentId, $order, $answers, $observed): bool {
+            if ($owner->get() !== $placement || $answers->latest !== $observed) {
+                return false;
+            }
+            $current = $placement->confirmedPlacementRecord($agentId)?->placementId;
+            return $order === null ? $current === null : $order->equals($current);
+        };
     }
 
     /**
@@ -2690,7 +2737,15 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if ($this->restartStillNeedsAssignment($agentId, $restart['order'])) {
                 unset($this->restartsElsewhere[$agentId]);
-                $this->restartSink->onRestartNotPlaced($agentType, $agentIndex, 'no capable node is available');
+                $diagnosis = $this->registry->get($agentId);
+                $generation = $this->authorityGeneration;
+                try {
+                    $this->restartSink->onRestartNotPlaced($agentType, $agentIndex, 'no capable node is available');
+                } finally {
+                    if ($this->isCurrentPass($generation) && $diagnosis !== null && $this->isWaiting($diagnosis)) {
+                        $this->answerPlacementDiagnosis($diagnosis);
+                    }
+                }
             }
             return;
         }
@@ -2703,8 +2758,10 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->registry->forget($agentId);
         unset($this->lastPlacementRefusals[$agentId]);
-        unset($this->placementVerdictWaiters[$agentId]);
         unset($this->retryAt[$agentId], $this->retryTriggers[$agentId]);
+        if (isset($this->placementVerdictWaiters[$agentId])) {
+            $this->placeOnDemand($agentType, $agentIndex);
+        }
     }
 
     /**
@@ -2774,13 +2831,18 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * @param PlacementRecord $order Exact replacement that no longer has a worker
      * @param ?PeerPlacedAgentEntry $remaining Different hosted order still requiring a stop
+     * @param bool $reconciling Whether the caller is about to try another placement
      * @return PlacementRecord Failed or stop-pending record installed before answering the operator
      * @throws EventLoopException When a placement or caller deadline cannot be updated
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
      */
-    private function loseRestartAssignment(PlacementRecord $order, ?PeerPlacedAgentEntry $remaining = null): PlacementRecord
-    {
+    private function loseRestartAssignment(
+        PlacementRecord $order,
+        ?PeerPlacedAgentEntry $remaining = null,
+        bool $reconciling = false,
+    ): PlacementRecord {
+        $generation = $this->authorityGeneration;
         $agentId = $order->agentId();
         $reason = 'its worker was lost';
         unset($this->placementAckDeadlines[$agentId]);
@@ -2800,7 +2862,13 @@ final class ClusterPlacement implements WorkerPlacement
             $this->afterStopTargets[$agentId] = null;
         }
         $retired = $this->registry->get($agentId);
-        $this->finishRestartAssignment($order, $reason);
+        try {
+            $this->finishRestartAssignment($order, $reason);
+        } finally {
+            if (!$reconciling && $this->isCurrentPass($generation)) {
+                $this->answerPlacementDiagnosis($retired);
+            }
+        }
         return $retired;
     }
 
@@ -3052,21 +3120,30 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * Leader side: places an agent another node asked for, having been unable to address it.
      *
-     * The receiving end of {@see requirePlacement()}. Ignored on a node that does not lead: the
-     * placement view is somebody else's, and placing against it would be a second placer.
+     * The receiving end of {@see requirePlacement()}. Only the current leader can serve the ask.
      *
      * @param string $fromNodeId Id of the node that asked
      * @param PeerPlacementRequestDTO $frame Received placement-request frame
+     * @param PeerRequestReply $reply Handle for this particular ask
      * @throws EventLoopException When a native placement deadline cannot be armed
      */
-    public function onPlacementRequest(string $fromNodeId, PeerPlacementRequestDTO $frame): void
+    public function onPlacementRequest(string $fromNodeId, PeerPlacementRequestDTO $frame, PeerRequestReply $reply): void
     {
-        if (!$this->isLeader || $frame->authorityTerm !== $this->leaderTerm || isset($this->offlineSince[$fromNodeId])) {
+        if (!$this->isLeader || $frame->authorityTerm !== $this->leaderTerm) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
 
-        $this->rememberPlacementAsker($this->agentId($frame->agentType, $frame->agentIndex), $fromNodeId, $frame);
-        $this->placeOnDemand($frame->agentType, $frame->agentIndex);
+        $agentId = $this->agentId($frame->agentType, $frame->agentIndex);
+        $key = spl_object_id($reply);
+        $reply->defer(fn () => $this->forgetPlacementAsker($agentId, $key));
+        $this->rememberPlacementAsker($agentId, $reply);
+        try {
+            $this->placeOnDemand($frame->agentType, $frame->agentIndex);
+        } catch (Throwable $failure) {
+            $this->forgetPlacementAsker($agentId, $key);
+            throw $failure;
+        }
     }
 
     /**
@@ -3491,58 +3568,59 @@ final class ClusterPlacement implements WorkerPlacement
      * leave before the next published view arrives. Any other state is a not-placed
      * verdict and goes to the master through {@see PlacementVerdictSink}.
      *
-     * @param string $fromNodeId Id of the node the verdict arrived from
-     * @param PeerPlacementVerdictDTO $frame Received placement-verdict frame
+     * @param PlacementAsk $ask Demand that installed this outcome handler
+     * @param PeerRequestOutcome $outcome Decision of the transport or remote leader
+     * @param ?PlacementVerdictBasis $recoveryBasis Proof retained by the IPC recovery request
+     * @throws EnvException When the followed placement authority cannot be read
      */
-    public function onPlacementVerdict(string $fromNodeId, PeerPlacementVerdictDTO $frame): void
+    private function onPlacementOutcome(PlacementAsk $ask, PeerRequestOutcome $outcome, ?PlacementVerdictBasis $recoveryBasis): void
     {
-        if ($this->isLeader) {
+        $asks = $this->placementAsks;
+        if ($this->isLeader || !$asks?->isCurrent($ask)) {
             return;
         }
-
-        $term = $frame->authorityTerm;
-        if ($term === null || !$this->acceptsLeaderCommand($fromNodeId, $term)) {
+        $agentId = $ask->agentId;
+        if ($this->onDemandAuthority() !== [$ask->leaderNodeId, $ask->authorityTerm]) {
+            $this->forgetOnDemandAsk($agentId);
+            $this->retryWake?->__invoke($agentId);
             return;
         }
-
-        $agentId = $this->agentId($frame->agentType, $frame->agentIndex);
-        $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
-        $ask = $frame->requestId === null ? null
-            : $this->placementAsks?->takeVerdict($agentId, $fromNodeId, $term, $frame->requestId, $now);
-        if ($ask === null) {
+        $frame = $outcome->reply;
+        if ($outcome->outcome !== DeliveryOutcome::Done || !$frame instanceof PeerPlacementVerdictDTO
+            || $frame->authorityTerm !== $ask->authorityTerm || !$this->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm)
+            || $this->agentId($frame->agentType, $frame->agentIndex) !== $agentId
+            || ($frame->state === PlacementState::Started ? $frame->nodeId === null : $frame->reason === null)) {
+            unset($this->signalRecoveryAsks[$agentId]);
+            $asks->pauseUntil($agentId, $this->placementTime() + self::PLACEMENT_ASK_INTERVAL_SEC, $this->placementFactSequence);
+            $this->retryWake?->__invoke($agentId);
             return;
         }
-        $pending = $this->pendingSignalAsks[$agentId] ?? null;
+        $asks->forget($agentId);
         $scope = $this->signalRecoveryAsks[$agentId] ?? null;
-        unset($this->pendingSignalAsks[$agentId]);
         if ($frame->state !== PlacementState::Unplaced) {
             unset($this->signalRecoveryAsks[$agentId]);
         }
         if ($frame->state === PlacementState::Started) {
             $nodeId = $frame->nodeId;
-            if ($nodeId !== null) {
-                $this->placementHints[$agentId] = [$ask, $nodeId];
-                if (($scope[self::SIGNAL_WAITS_FOR_START] ?? false) && $scope[self::SIGNAL_AUTHORITY] === $this->authorityGeneration
-                    && $scope[self::SIGNAL_REQUEST]->requestId === $ask->requestId && $nodeId !== $this->selfNodeId) {
-                    $this->signalStartHints[$agentId] = [$ask, $nodeId, $scope[self::SIGNAL_ORDER]];
-                }
-                $this->holdWake?->__invoke($agentId);
+            $this->placementHints[$agentId] = [$ask, $nodeId];
+            $answers = ($this->localPlacementAnswers[$agentId] ?? null)?->get();
+            if ($answers !== null) {
+                $answers->latest = $ask;
             }
+            if (($scope[self::SIGNAL_WAITS_FOR_START] ?? false) && $scope[self::SIGNAL_AUTHORITY] === $this->authorityGeneration
+                && $scope[self::SIGNAL_REQUEST] === $ask && $nodeId !== $this->selfNodeId) {
+                $this->signalStartHints[$agentId] = [$ask, $nodeId, $scope[self::SIGNAL_ORDER]];
+            }
+            $this->holdWake?->__invoke($agentId);
 
-            return;
-        }
-
-        $reason = $frame->reason;
-        if ($reason === null) {
             return;
         }
 
         $current = $this->placementVerdictGuard($agentId, $ask);
-        if ($frame->state === PlacementState::Unplaced && $scope !== null && $scope[self::SIGNAL_REQUEST]->requestId === $ask->requestId
-            && ($basis = $pending[1] ?? $scope[self::SIGNAL_BASIS]->get()) !== null) {
+        if ($frame->state === PlacementState::Unplaced && ($scope[self::SIGNAL_REQUEST] ?? null) === $ask && $recoveryBasis !== null) {
             $this->signalRecoveryVerdicts ??= new WeakMap();
-            $this->signalRecoveryVerdicts[$current] = $basis;
-            if (!$basis->isCurrent()) {
+            $this->signalRecoveryVerdicts[$current] = $recoveryBasis;
+            if (!$recoveryBasis->isCurrent()) {
                 // A later view cannot admit a cutoff the original decision never acquired.
                 unset($this->signalRecoveryAsks[$agentId]);
             }
@@ -3550,10 +3628,14 @@ final class ClusterPlacement implements WorkerPlacement
         Hilos::$cluster?->placementVerdictSink()?->onAgentNotPlaced(
             $frame->agentType,
             $frame->agentIndex,
-            "{$frame->state->value}: {$reason}",
+            "{$frame->state->value}: {$frame->reason}",
             $this->placementRecoveryForVerdict($agentId),
             $current,
         );
+        if ($recoveryBasis === null) {
+            // A FIFO that joined this ordinary ask may still need a decision on its own local order.
+            $this->retryWake?->__invoke($agentId);
+        }
     }
 
     /**
@@ -3574,8 +3656,7 @@ final class ClusterPlacement implements WorkerPlacement
                     return false;
                 }
                 if ($ask !== null) {
-                    return $ask->leaderNodeId !== null && $ask->authorityTerm !== null
-                        && $placement->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm);
+                    return $placement->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm);
                 }
                 return $placement->ownsLocalPlacementAuthority() && $placement->registry->get($agentId) === $record;
             },
@@ -3685,6 +3766,9 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function onBecameLeader(float $now, int $term = 0): void
     {
+        if ($this->isLeader && $this->leaderTerm !== $term) {
+            $this->refusePlacementAskers();
+        }
         ++$this->authorityGeneration;
         $this->deferredPlacementReports = [];
         $this->clearLeaderTimers();
@@ -3722,6 +3806,8 @@ final class ClusterPlacement implements WorkerPlacement
         // now owns. Its retained snapshot survives while the original rebuilds.
         $this->placementView = [];
         $this->placementHints = [];
+        $this->placementAsks = null;
+        $this->signalRecoveryAsks = [];
         $this->signalStartHints = [];
         $this->placementVerdictEffects = [];
         $this->publishedViewRevision = null;
@@ -3810,7 +3896,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->peerStops = [];
         $this->retireStopOrders();
         $this->cleanupStops = [];
-        $this->placementVerdictWaiters = [];
+        $this->refusePlacementAskers();
         $this->lastPlacementRefusals = [];
         $this->retryAt = [];
         $this->retryTriggers = [];
@@ -4118,9 +4204,6 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function tick(float $now): void
     {
-        if ($this->eventLoop === null) {
-            $this->expireSignalAsks($now);
-        }
         if ($this->ownsPeerCleanup && $this->eventLoop === null) {
             $this->peerCleanup->advance();
         }
@@ -5045,8 +5128,7 @@ final class ClusterPlacement implements WorkerPlacement
         $hint = $this->placementHints[$agentId] ?? null;
         if ($includeHint && $hint !== null) {
             [$ask, $nodeId] = $hint;
-            if ($ask->leaderNodeId !== null && $ask->authorityTerm !== null
-                && $this->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm)) {
+            if ($this->acceptsLeaderCommand($ask->leaderNodeId, $ask->authorityTerm)) {
                 return $nodeId;
             }
         }
@@ -5229,7 +5311,7 @@ final class ClusterPlacement implements WorkerPlacement
 
             Logger::warning("Reconcile: node '{$fromNodeId}' no longer hosts '{$agentId}'; re-placing");
             if ($restart) {
-                $retired = $this->loseRestartAssignment($record, $entries[0] ?? null);
+                $retired = $this->loseRestartAssignment($record, $entries[0] ?? null, reconciling: true);
                 if (!$this->isCurrentPass($generation) || $this->registry->get($agentId) !== $retired) {
                     continue;
                 }
@@ -5472,9 +5554,17 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function degrade(PlacementRecord $record, PlacementRefusalSnapshot $failure): void
     {
+        $generation = $this->authorityGeneration;
         $this->keepUnplaced($record, $failure);
+        $unplaced = $this->registry->get($record->agentId());
         Logger::warning("Failover: no capable+online node for '{$record->agentId()}'; marked unplaced: {$failure->reason}");
-        $this->observer->onPlacementDegraded($record->agentType, $record->agentIndex);
+        try {
+            $this->observer->onPlacementDegraded($record->agentType, $record->agentIndex);
+        } finally {
+            if ($this->isCurrentPass($generation) && $unplaced?->state === PlacementState::Unplaced) {
+                $this->answerPlacementDiagnosis($unplaced);
+            }
+        }
     }
 
     /**
@@ -6019,10 +6109,10 @@ final class ClusterPlacement implements WorkerPlacement
         ?AgentStartSink $immediateStartSink = null,
     ): void
     {
-        if (!$this->isLeader) {
+        $agentId = $this->agentId($agentType, $agentIndex);
+        if (!$this->isLeader || !isset($this->placementVerdictWaiters[$agentId])) {
             return;
         }
-        $agentId = $this->agentId($agentType, $agentIndex);
         if ($this->rebuildHolds()) {
             $this->heldOnDemand[$agentId] = ['agentType' => $agentType, 'agentIndex' => $agentIndex];
             return;
@@ -6030,9 +6120,6 @@ final class ClusterPlacement implements WorkerPlacement
         $record = $this->registry->get($agentId);
         if ($record?->state === PlacementState::Stopped) {
             if ($record->nodeId !== null) {
-                if (!array_key_exists($agentId, $this->afterStopTargets)) {
-                    $this->afterStopTargets[$agentId] = null;
-                }
                 return;
             }
             $this->registry->forget($agentId);
@@ -6051,16 +6138,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         if ($record !== null && $record->state === PlacementState::Refused) {
-            $this->answerPlacementAskers(
-                $agentId,
-                PeerPlacementVerdictDTO::notPlaced(
-                    $agentType,
-                    $agentIndex,
-                    PlacementState::Refused,
-                    'the agent was refused an RT claim another node already holds',
-                ),
-                $immediateVerdict,
-            );
+            $this->answerPlacementDiagnosis($record, $immediateVerdict);
 
             return;
         }
@@ -6071,17 +6149,7 @@ final class ClusterPlacement implements WorkerPlacement
             $now = $this->placementTime();
             $this->scheduleWaiting($record, $now);
             if ($now < $this->retryAt[$agentId] || $this->rebuildAwaited !== []) {
-                $this->answerPlacementAskers(
-                    $agentId,
-                    PeerPlacementVerdictDTO::notPlaced(
-                        $agentType,
-                        $agentIndex,
-                        $record->state,
-                        $record->reason ?? 'the last placement attempt did not succeed',
-                        $record->refusals,
-                    ),
-                    $immediateVerdict,
-                );
+                $this->answerPlacementDiagnosis($record, $immediateVerdict);
                 return;
             }
             $this->beginRetry($record, $now, self::RETRY_REQUEST);
@@ -6159,6 +6227,24 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @param PlacementRecord $record Final negative decision for this attempt
+     * @param ?PlacementVerdictSink $immediateVerdict Local recipient for a synchronous ask
+     */
+    private function answerPlacementDiagnosis(PlacementRecord $record, ?PlacementVerdictSink $immediateVerdict = null): void
+    {
+        $agentId = $record->agentId();
+        if (!isset($this->placementVerdictWaiters[$agentId]) || $this->registry->get($agentId) !== $record) {
+            return;
+        }
+        $reason = $record->state === PlacementState::Refused
+            ? 'the agent was refused an RT claim another node already holds'
+            : ($record->reason ?? 'the last placement attempt did not succeed');
+        $this->answerPlacementAskers($agentId, PeerPlacementVerdictDTO::notPlaced(
+            $record->agentType, $record->agentIndex, $record->state, $reason, $record->refusals,
+        ), $immediateVerdict);
+    }
+
+    /**
      * Keeps cancellation after the named host confirms, then releases only newer demand.
      * An acknowledgement from another host cannot settle this stop or touch a fresh placement.
      *
@@ -6180,6 +6266,7 @@ final class ClusterPlacement implements WorkerPlacement
         unset($this->failoverDeadlines[$agentId]);
         $this->cancelTimer(PlacementDuty::Failover, $agentId);
         if (!array_key_exists($agentId, $this->afterStopTargets)) {
+            $this->placeOnDemand($record->agentType, $record->agentIndex);
             return;
         }
         $target = $this->afterStopTargets[$agentId];
@@ -6200,18 +6287,45 @@ final class ClusterPlacement implements WorkerPlacement
         }
     }
 
+    /** Release the previous authority's outstanding requests before it leaves its term or shuts down. */
+    public function refusePlacementAskers(): void
+    {
+        $waiters = $this->placementVerdictWaiters;
+        $this->placementVerdictWaiters = [];
+        foreach ($waiters as $group) {
+            foreach ($group as $waiter) {
+                if ($waiter !== null) {
+                    $waiter[1]->refuse(DeliveryRefusalReason::NotLeader);
+                }
+            }
+        }
+    }
+
     /**
      * Remembers a node that is owed a verdict for this agent's placement ask.
      *
-     * A new ask from the same node replaces its earlier incarnation.
-     *
      * @param string $agentId Agent id the ask is for
-     * @param string $nodeId Node id owed the verdict
-     * @param ?PeerPlacementRequestDTO $request Exact remote ask, absent for the leader's local sink
+     * @param ?PeerRequestReply $reply Remote request, absent for the leader's shared local sink
      */
-    private function rememberPlacementAsker(string $agentId, string $nodeId, ?PeerPlacementRequestDTO $request = null): void
+    private function rememberPlacementAsker(string $agentId, ?PeerRequestReply $reply = null): void
     {
-        $this->placementVerdictWaiters[$agentId][$nodeId] = $request;
+        if ($reply === null) {
+            $this->placementVerdictWaiters[$agentId][0] = null;
+        } else {
+            $this->placementVerdictWaiters[$agentId][spl_object_id($reply)] = [$this->leaderTerm, $reply];
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose demand may have ended
+     * @param int $key Reply handle of the departing requester
+     */
+    private function forgetPlacementAsker(string $agentId, int $key): void
+    {
+        unset($this->placementVerdictWaiters[$agentId][$key]);
+        if (($this->placementVerdictWaiters[$agentId] ?? []) === []) {
+            unset($this->placementVerdictWaiters[$agentId], $this->heldOnDemand[$agentId]);
+        }
     }
 
     /**
@@ -6238,11 +6352,14 @@ final class ClusterPlacement implements WorkerPlacement
         Logger::info("Answering the placement ask of '{$agentId}': {$verdict->state->value}{$suffix}");
 
         $generation = $this->authorityGeneration;
-        foreach ($waiters as $nodeId => $request) {
+        foreach ($waiters as $waiter) {
             if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-                return;
+                if ($waiter !== null) {
+                    $waiter[1]->refuse(DeliveryRefusalReason::NotLeader);
+                }
+                continue;
             }
-            if ($request === null) {
+            if ($waiter === null) {
                 if ($verdict->state === PlacementState::Started) {
                     $this->holdWake?->__invoke($agentId);
                 } elseif ($reason !== null) {
@@ -6258,8 +6375,11 @@ final class ClusterPlacement implements WorkerPlacement
                 continue;
             }
 
-            if ($request->authorityTerm === $this->leaderTerm) {
-                $this->mesh->sendToNode((string)$nodeId, $verdict->forRequest($request));
+            [$term, $reply] = $waiter;
+            if ($term === $this->leaderTerm) {
+                $reply->done($verdict->withAuthorityTerm($term));
+            } else {
+                $reply->refuse(DeliveryRefusalReason::NotLeader);
             }
         }
     }

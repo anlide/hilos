@@ -191,11 +191,21 @@ interface SignalDispatchHost
      */
     public function isSignalAgentStarted(string $agentId): bool;
 
+    /**
+     * @param ParkedAgentSignal $parked Original addressed envelope awaiting a placement decision
+     * @return bool Whether a release can still take the ordinary agent delivery path
+     */
+    public function canPlaceHeldSignal(ParkedAgentSignal $parked): bool;
+
     /** @param ?string $agentId Changed worker address, absent for a resume completion */
     public function noteSignalWorkerFact(?string $agentId): void;
 
-    /** @param ?string $agentId Changed placement address, absent for a new authority basis */
-    public function noteSignalPlacementFact(?string $agentId): void;
+    /**
+     * @param ?string $agentId Changed placement address, absent for a new authority basis
+     * @param ?int $fact Order already captured by the placement notification
+     * @throws EnvException When an inline retry of a refused page handoff reads invalid placement configuration
+     */
+    public function noteSignalPlacementFact(?string $agentId, ?int $fact = null): void;
 
     /** @return bool Whether the current lifecycle still accepts source delivery */
     public function acceptsSignalWork(): bool;

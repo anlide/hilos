@@ -1193,16 +1193,28 @@ Placement is resource accounting, not a pick by labels and head count.
   a live reservation being released makes `Unplaced` eligible sooner, without placing
   inside the event callback; `Failed` always keeps its five seconds. Diagnostic revisions
   release no capacity and cannot wake the queue. The periodic pass also covers missed events.
-  On-demand asks share this interval across all asking nodes and get the last negative
-  verdict immediately while it holds. `Placing` waits for its outcome; `Started` is reused;
-  `Refused` is terminal. Started, refused and explicitly stopped work leaves the local retry
-  schedule, and leadership loss drops that schedule. Waiting/retry/resumed log lines describe
-  transitions and actual attempts; an identical failed retry does not repeat the waiting entry
-  or `onPlacementDegraded()`.
+  On-demand asks share this interval across asking nodes and get the last negative verdict
+  immediately while it holds. For an address, `PlacementAsks` holds either one live
+  `PlacementAsk` or a monotonic retry deadline; only pauses enter its deadline queue. The ask
+  captures the leader and term. With no leader or term, no peer request is sent and the
+  address pauses for five seconds. Repeated addressing sends no duplicate while that same ask
+  is open, and its outcome callback applies only while that exact ask still owns the address.
+  Replacing the ask makes its late outcome inert. The peer transport separately matches
+  `requestId` in the inventory for the exact `PeerNodeSession` that carried the request.
+  A transport outcome without a valid placement reply closes the request without a placement
+  verdict and starts the five-second pause from that outcome. A placement fact wakes held
+  demand separately: it clears a pause for an immediate attempt, reuses an open ask to the
+  same leader and term, or replaces an ask when the authority changed. A leader asking for
+  its own placement takes the local path without a peer request. `Placing` waits for its
+  outcome; `Started` is reused; `Refused` is terminal. Started, refused and explicitly
+  stopped work leaves the local retry schedule, and leadership loss drops that schedule.
+  Waiting/retry/resumed log lines describe transitions and actual attempts; an identical
+  failed retry does not repeat the waiting entry or `onPlacementDegraded()`.
 - **Explicit cancellation and idle stops.** `stopAgentOnNode()` cancels the old intent,
   removes its local retry schedule, last refusal, placement asks and held demand, and answers
-  its waiters through the existing verdict sink with `Failed`, `placement canceled` and no
-  refusals. Null is a legitimate addressee for `Failed`/`Unplaced` work that runs nowhere:
+  its waiters once through the existing verdict sink with `Failed`, `placement canceled` and
+  no refusals. An outcome arriving later for the canceled `PlacementAsk` is discarded by its
+  identity check. Null is a legitimate addressee for `Failed`/`Unplaced` work that runs nowhere:
   no stop frame is sent. The registry keeps a `Stopped` tombstone, with no diagnosis,
   address, reservation or retry. With a real node it still awaits stop-ack; acknowledgement
   replaces that node with null and preserves cancellation. New explicit placement or request
@@ -1308,9 +1320,12 @@ node that does take it and has no slot free, or declares other capacities and no
   `peer_agent_status` `failed` with the text in `error` and the gate's refusal in
   `refusals`; a failure the gate did not raise goes with `refusals: []`, never with an
   invented code. The leader answers a node that asked for an agent with
-  `peer_placement_verdict`: placed with `refusals: []`, not placed with the text in
-  `reason` and the refusals behind it — every online node's when none fit, the gate's when
-  the node it tried refused. On the wire `shortfalls` is an object even when empty and
+  `peer_request_outcome`: `done` carries a nested `peer_placement_verdict`, placed
+  with `refusals: []` or not placed with the text in `reason` and the refusals
+  behind it — every online node's when none fit, the gate's when the node it tried
+  refused. A node that does not lead in the requested term returns `refused` with
+  `not_leader` and no placement reply. On the wire
+  `shortfalls` is an object even when empty and
   `missingCapabilities` a list. An unknown code, a missing or mistyped field, details that
   do not fit their code, or refusals on a success is a `PeerTransportException`, which
   drops the link. Peer protocol 20. What the asking node's verdict sink is told stays the

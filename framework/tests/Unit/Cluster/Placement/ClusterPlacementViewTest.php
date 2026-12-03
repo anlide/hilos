@@ -540,6 +540,8 @@ final class ClusterPlacementViewTest extends TestCase
  */
 final class PlacementViewTestMesh implements PlacementMesh
 {
+    use PlacementRequestFixture;
+
     /** @var string Capacity tag every node declares: room for the agents these cases host (HIL-447) */
     private const string SLOTS = 'slots=10';
 

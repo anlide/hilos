@@ -229,6 +229,9 @@ abstract class WorkerServer extends AbstractServer implements
     /** @var array<string, WorkerAgentRecovery> IPC FIFOs awaiting a placement answer or a change of authority */
     private array $placementWaits = [];
 
+    /** Identifies placement-wide wakes whose visits can straddle later request outcomes. */
+    private int $placementWakeGeneration = 0;
+
     /** @var array<string, PlacementId> Last local order while the bound master hosts, stops or holds this address */
     private array $signalPlacementOrders = [];
 
@@ -3774,6 +3777,25 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
+     * @param AgentDestination $destination Local agent that has not reported its start
+     * @param string $signalType Type of the addressed envelope
+     * @return ?LocalSignalWait Worker-side reason to hold the signal, absent when ordinary start handling applies
+     */
+    public function localSignalWait(AgentDestination $destination, string $signalType): ?LocalSignalWait
+    {
+        if ($signalType === SignalTypeConstants::CONNECTION_CLOSE
+            && $this->awaitsProtectedModeResume($destination->agentType, $destination->agentIndex)) {
+            return LocalSignalWait::ProtectedResume;
+        }
+        $agentId = $this->buildAgentId($destination->agentType, $destination->agentIndex);
+        if ($this->awaitsSignalPlacement($agentId, $signalType === SignalTypeConstants::AGENT_SIGNAL)
+            && $this->allowsPlacementRecovery($destination->agentType, $destination->agentIndex)) {
+            return LocalSignalWait::Placement;
+        }
+        return null;
+    }
+
+    /**
      * Records that the leader refused this agent the RT right it claimed here (HIL-696).
      *
      * Only the mark; the agent itself comes down through the ordinary revoke the leader orders
@@ -4360,9 +4382,26 @@ abstract class WorkerServer extends AbstractServer implements
         $this->deliveryCleanup->schedule($this->walkAgentRecovery($agentId, $recovery), $origin);
     }
 
-    /** Queues one guarded visit per IPC address that depended on the previous placement authority. */
-    public function wakePlacementWaits(): void
+    /**
+     * Records the notification order for recovery to check when it visits a live IPC wait.
+     *
+     * @param ?string $agentId Address affected by the placement fact, or null for all placement waits
+     * @param ?int $fact Original notification order, absent when this is the first observer
+     */
+    public function wakePlacementWaits(?string $agentId = null, ?int $fact = null): void
     {
+        $fact ??= Hilos::$cluster?->placement()?->captureOnDemandFact($agentId);
+        if ($agentId !== null) {
+            $recovery = $this->agentRecoveries[$agentId] ?? null;
+            if ($recovery !== null) {
+                if ($recovery->placementWakeSeen !== null) {
+                    $recovery->addressedPlacementFact = max($recovery->addressedPlacementFact, $fact);
+                }
+                $this->wakeAgentRecovery($agentId);
+            }
+            return;
+        }
+        ++$this->placementWakeGeneration;
         if ($this->placementWaits !== []) {
             $waits = $this->placementWaits;
             $this->placementWaits = [];
@@ -4378,7 +4417,8 @@ abstract class WorkerServer extends AbstractServer implements
     {
         yield;
         while (($key = array_key_last($waits)) !== null) {
-            if (($this->agentRecoveries[$key] ?? null) === $waits[$key]) {
+            $seen = $waits[$key]->placementWakeSeen;
+            if (($this->agentRecoveries[$key] ?? null) === $waits[$key] && $seen !== null && $seen < $this->placementWakeGeneration) {
                 $this->wakeAgentRecovery((string)$key);
             }
             unset($waits[$key]);
@@ -4427,8 +4467,14 @@ abstract class WorkerServer extends AbstractServer implements
 
                 // Leave the head in its FIFO until its first byte. Both a silent socket and
                 // a stalled RT turn still owe the same deadline, even without another write.
+                $fact = $recovery->addressedPlacementFact;
+                if ($recovery->placementWakeSeen !== null && $recovery->placementWakeSeen < $this->placementWakeGeneration) {
+                    $fact = max($fact, Hilos::$cluster?->placement()?->globalPlacementFact());
+                }
+                $recovery->placementWakeSeen = null;
+                $recovery->addressedPlacementFact = null;
                 if ($channel === null && !$admissions?->precedes($id)) {
-                    $client = $this->agentRecoveryWorker($agentId, $recovery);
+                    $client = $this->agentRecoveryWorker($agentId, $recovery, $fact);
                     if ($client !== null) {
                         $this->sendRecoveryHead($message, $recovery, $client);
                     }
@@ -4577,9 +4623,10 @@ abstract class WorkerServer extends AbstractServer implements
     /**
      * @param string $agentId Address whose earlier writes and lost admissions have settled
      * @param WorkerAgentRecovery $recovery Head that keeps its selected order until the first byte
+     * @param ?int $fact Latest common or addressed fact since this FIFO began waiting
      * @return ?WorkerClient Confirmed replacement, absent during a start or after a local refusal
      */
-    private function agentRecoveryWorker(string $agentId, WorkerAgentRecovery $recovery): ?WorkerClient
+    private function agentRecoveryWorker(string $agentId, WorkerAgentRecovery $recovery, ?int $fact): ?WorkerClient
     {
         $agent = $this->parseAgentId($agentId);
         try {
@@ -4598,6 +4645,7 @@ abstract class WorkerServer extends AbstractServer implements
                     $recovery->admittedOrder = $confirmed;
                     return $this->agentManager->getAgent($agentId)->getWorkerClient();
                 }
+                $recovery->placementWakeSeen = $this->placementWakeGeneration;
                 $this->placementWaits[$agentId] = $recovery;
                 $order = $placement->localPlacementId($agentId);
                 $destination = Hilos::$sr?->placeAgentDestination($local);
@@ -4610,6 +4658,9 @@ abstract class WorkerServer extends AbstractServer implements
                 if ($order !== null || $this->agentManager->getAgent($agentId)?->hasWorkerClient() === true
                     || $this->signalPlacementAskWaits($agentId)) {
                     return null;
+                }
+                if ($fact !== null && $placement->onDemandRetryAt($agentId) !== null) {
+                    $placement->invalidateOnDemandAsk($agentId, $fact);
                 }
                 $placement->requirePlacement($agent->type, $agent->index, admittedOrder: $recovery->admittedOrder);
                 $destination = Hilos::$sr?->placeAgentDestination($local);

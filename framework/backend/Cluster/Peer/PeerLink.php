@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Closure;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
@@ -340,6 +344,9 @@ final class PeerLink extends AbstractClient
      */
     public static function readsBehindRtWrites(PeerDTO $frame): bool
     {
+        if ($frame instanceof PeerRequestOutcomeDTO) {
+            return $frame->reply === null ? false : self::readsBehindRtWrites($frame->reply);
+        }
         if ($frame instanceof PeerSignalDTO) {
             return $frame->uploadReservation === null;
         }
@@ -362,9 +369,12 @@ final class PeerLink extends AbstractClient
      */
     private static function agentIdOf(PeerDTO $frame): ?string
     {
+        if ($frame instanceof PeerRequestOutcomeDTO) {
+            return $frame->reply === null ? null : self::agentIdOf($frame->reply);
+        }
         if (($frame instanceof PeerSignalDTO && $frame->uploadReservation === null) || $frame instanceof PeerAgentStatusDTO
             || $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO || $frame instanceof PeerAgentRestartDTO
-            || $frame instanceof PeerRtClaimRefusedDTO || $frame instanceof PeerPlacementVerdictDTO) {
+            || $frame instanceof PeerRtClaimRefusedDTO || $frame instanceof PeerPlacementVerdictDTO || $frame instanceof PeerPlacementRequestDTO) {
             return $frame->agentIndex !== null ? $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex : $frame->agentType;
         }
 
@@ -642,20 +652,26 @@ final class PeerLink extends AbstractClient
      * @param bool $refused Set on a local refusal known before this call returns
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of a single page release
      * @param ?Closure(): bool $mayAdmit Local permission checked after any RT wait, before admission
+     * @param ?PeerPendingRequest $request Local request awaiting session numbering
      * @return PeerSendAdmission Disposition at return, with a pending or withdrawn turn counted as accepted
      */
     public function sendPackedFrame(
-        PeerDTO $frame, string $frameJson, bool &$refused = false, ?Closure $positionAssigned = null, ?Closure $mayAdmit = null,
+        PeerDTO $frame,
+        string $frameJson,
+        bool &$refused = false,
+        ?Closure $positionAssigned = null,
+        ?Closure $mayAdmit = null,
+        ?PeerPendingRequest $request = null,
     ): PeerSendAdmission {
         $refused = true;
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
         }
         if ($this->frameRoute->successor !== null && !$frame instanceof PeerDrainDTO) {
-            return $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused, $positionAssigned, $mayAdmit)
+            return $this->frameRoute->current()?->sendPackedFrame($frame, $frameJson, $refused, $positionAssigned, $mayAdmit, $request)
                 ?? PeerSendAdmission::Refused;
         }
-        $turn = PeerPackedTurn::pack($this->server, $frame, $frameJson);
+        $turn = PeerPackedTurn::pack($this->server, $frame, $frameJson, $request);
         if ($turn === null) {
             return PeerSendAdmission::Refused;
         }
@@ -1255,13 +1271,17 @@ final class PeerLink extends AbstractClient
                     throw new PeerTransportException('Peer frame is not a JSON object');
                 }
                 $frame = PeerDTO::fromWireData($data, $message);
+                $request = PeerRequestWire::envelopeOf($data);
                 $envelope = $this->incomingEnvelope($frame, $data, $message);
+                if (($request !== null || $frame instanceof PeerRequestOutcomeDTO) && $envelope === null) {
+                    throw new PeerTransportException('Peer requests and outcomes require a numbered session');
+                }
                 if ($envelope === null) {
                     $this->handleFrame($frame);
                 } elseif ($envelope->isAcknowledgementOnly()) {
                     $this->nodeSession->session->receive($envelope);
                 } else {
-                    $this->nodeSession->receive($envelope, fn () => $this->handleFrame($frame));
+                    $this->nodeSession->receive($envelope, fn () => $this->handleFrame($frame, $request));
                 }
             } catch (PeerTransportException $e) {
                 Logger::warning("Peer link dropped: {$e->getMessage()}");
@@ -1638,10 +1658,11 @@ final class PeerLink extends AbstractClient
      * Routes a parsed frame to its handler.
      *
      * @param PeerDTO $frame Parsed peer frame
+     * @param ?PeerRequestWire $request Coordinates of a numbered request
      * @throws PeerTransportException When the frame is out of sequence or of an unknown type
      * @throws RandomException When peer activation cannot obtain entropy
      */
-    private function handleFrame(PeerDTO $frame): void
+    private function handleFrame(PeerDTO $frame, ?PeerRequestWire $request = null): void
     {
         match (true) {
             $frame instanceof PeerHelloDTO => $this->onHello($frame),
@@ -1662,9 +1683,9 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerPlacementReleaseDTO => $this->onPlacementRelease($frame),
             $frame instanceof PeerPlacementReportDTO => $this->onPlacementReport($frame),
             $frame instanceof PeerPlacementViewDTO => $this->onPlacementView($frame),
-            $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequest($frame),
+            $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequest($frame, $request),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestart($frame),
-            $frame instanceof PeerPlacementVerdictDTO => $this->onPlacementVerdict($frame),
+            $frame instanceof PeerRequestOutcomeDTO => $this->onRequestOutcome($frame),
             $frame instanceof PeerSignalDTO => $this->onSignal($frame),
             $frame instanceof PeerUploadReserveDTO, $frame instanceof PeerUploadGrantedDTO,
             $frame instanceof PeerUploadAcceptedDTO, $frame instanceof PeerUploadReleaseDTO => $this->onUploadControl($frame),
@@ -2049,12 +2070,16 @@ final class PeerLink extends AbstractClient
      * Hands a received placement request to the server so the leader places the wanted agent.
      *
      * @param PeerPlacementRequestDTO $frame Incoming placement-request frame
+     * @param PeerRequestWire $request Validated sender coordinates
      * @throws PeerTransportException When the frame arrives before the handshake
      */
-    private function onPlacementRequest(PeerPlacementRequestDTO $frame): void
+    private function onPlacementRequest(PeerPlacementRequestDTO $frame, PeerRequestWire $request): void
     {
         $this->requireHandshaked('placement request');
-        $this->server->onPlacementRequestReceived($this, $frame);
+        $this->server->receiveRequest(
+            $this->nodeSession, $request,
+            fn (PeerRequestReply $reply) => $this->server->onPlacementRequestReceived($this, $frame, $reply),
+        );
     }
 
     /**
@@ -2268,15 +2293,15 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Hands a received placement verdict to the server for this node to answer a waiting ask.
+     * Resolves a request of the session that received the outcome.
      *
-     * @param PeerPlacementVerdictDTO $frame Incoming placement-verdict frame
+     * @param PeerRequestOutcomeDTO $frame Recipient outcome
      * @throws PeerTransportException When the frame arrives before the handshake
      */
-    private function onPlacementVerdict(PeerPlacementVerdictDTO $frame): void
+    private function onRequestOutcome(PeerRequestOutcomeDTO $frame): void
     {
-        $this->requireHandshaked('placement verdict');
-        $this->server->onPlacementVerdictReceived($this, $frame);
+        $this->requireHandshaked('request outcome');
+        $this->server->receiveRequestOutcome($this->nodeSession, $frame);
     }
 
     /**

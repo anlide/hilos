@@ -1144,6 +1144,11 @@ final class AgentRestartsTestMesh implements PlacementMesh
     {
     }
 
+    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
+    {
+        $this->sendToNode($nodeId, $frame);
+    }
+
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $this->sent[] = [$nodeId, $frame];

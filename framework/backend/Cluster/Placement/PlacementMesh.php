@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Closure;
 use Hilos\Cluster\Consensus\ConsensusMesh;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -31,6 +32,13 @@ interface PlacementMesh
      * @return bool True when the peer transport accepted the main frame or queued its RT turn
      */
     public function sendToNode(string $nodeId, PeerDTO $frame): bool;
+
+    /**
+     * @param string $nodeId Destination of the peer request
+     * @param PeerDTO $frame Request payload
+     * @param Closure(PeerRequestOutcome): void $onOutcome Completion on a later master turn
+     */
+    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void;
 
     /**
      * Delivers a placement frame to every handshaked peer.

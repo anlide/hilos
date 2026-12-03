@@ -493,6 +493,11 @@ final class WorkerDeathTestPlacementMesh implements PlacementMesh
     /** @var list<array{string, ?PlacementState}> Node told, and the agent state it was told, in order */
     public array $told = [];
 
+    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
+    {
+        $this->sendToNode($nodeId, $frame);
+    }
+
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $this->told[] = [$nodeId, $frame instanceof PeerAgentStatusDTO ? $frame->state : null];

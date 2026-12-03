@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
@@ -19,11 +20,13 @@ final readonly class PeerPackedTurn
      * @param string $json Packed main frame
      * @param string|PeerFrameReply|null $slot Numbered type or compact refusal of the main frame, or null for a link-local line
      * @param PeerPlacementPrefix|PeerMixedTurn|null $batch Complete ordered turn including the main frame, when it has a prefix
+     * @param ?PeerPendingRequest $request Sender request to stamp at admission
      */
     private function __construct(
         public string $json,
         public string|PeerFrameReply|null $slot,
         public PeerPlacementPrefix|PeerMixedTurn|null $batch,
+        private ?PeerPendingRequest $request = null,
     ) {
     }
 
@@ -31,9 +34,10 @@ final readonly class PeerPackedTurn
      * @param PeerServer $server Owner of the mixed turn's release queue
      * @param PeerDTO $frame Main frame determining RT order and session numbering
      * @param string $json Main frame packed by the sender
+     * @param ?PeerPendingRequest $request Request waiting for this turn to be numbered
      * @return ?self Complete turn, or null if any of its frames could not be packed
      */
-    public static function pack(PeerServer $server, PeerDTO $frame, string $json): ?self
+    public static function pack(PeerServer $server, PeerDTO $frame, string $json, ?PeerPendingRequest $request = null): ?self
     {
         $prefix = $frame instanceof PeerPlacementQueryDTO ? $frame->orderedPrefix : [];
         if ($json === PeerDTO::JSON_ENCODING_FAILURE || ($prefix instanceof PeerPlacementPrefix && !$prefix->valid)) {
@@ -45,7 +49,7 @@ final readonly class PeerPackedTurn
             return new self($json, $slot, $prefix->withQuery($json, $frame->getType()));
         }
         if ($prefix === []) {
-            return new self($json, $slot, null);
+            return new self($json, $slot, null, $request);
         }
         $turn = $server->newMixedTurn();
         foreach ($prefix as $item) {
@@ -73,6 +77,9 @@ final readonly class PeerPackedTurn
         }
         if ($this->batch instanceof PeerMixedTurn) {
             return $this->batch->numbered->sendTo($session);
+        }
+        if ($this->request !== null) {
+            $this->request->sequence = $session->counters()->sent + 1;
         }
         return $this->batch?->sendTo($session) ?? $session->send($this->json, $this->slot);
     }

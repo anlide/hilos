@@ -7,6 +7,8 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
@@ -163,12 +165,18 @@ final class ClusterPlacementRestartTest extends TestCase
         self::assertInstanceOf(PeerPlaceAgentDTO::class, $place);
         $order = $place->placementId;
         $targetLost = PeerAgentStatusDTO::stopped('chat', '7', $order, $order->term);
+        $mesh->receivePlacementRequest($placement, 'reader', new PeerPlacementRequestDTO('chat', '7', $order->term));
+        self::assertSame([], $mesh->outcomes);
         $placement->onAgentStatus(self::HOST, $targetLost);
         $placement->onAgentStatus(self::HOST, $oldStopped);
         $placement->onAgentStatus(self::TARGET, PeerAgentStatusDTO::stopped('chat', '7', $order, $order->term, $stop->stopId));
         self::assertSame([], $sink->notPlaced);
 
         $placement->onAgentStatus(self::TARGET, $targetLost);
+        self::assertCount(1, $mesh->outcomes);
+        self::assertSame(DeliveryOutcome::Done, $mesh->outcomes[0][1]->outcome);
+        self::assertSame(PlacementState::Failed, $mesh->outcomes[0][1]->reply->state);
+        self::assertSame('its worker was lost', $mesh->outcomes[0][1]->reply->reason);
         self::assertSame([['chat', '7', 'its worker was lost']], $sink->notPlaced);
         self::assertFalse($placement->registry()->get('chat:7')?->state->hostsAgent() ?? false);
 
@@ -467,6 +475,7 @@ final class ClusterPlacementRestartTest extends TestCase
 final class RestartTestMesh implements PlacementMesh
 {
     use PlacementQueryFixture;
+    use PlacementRequestFixture;
 
     /** @var list<array{string, PeerDTO}> */
     public array $sent = [];

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
+use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -11,6 +13,7 @@ use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Throwable;
+use WeakReference;
 
 /** One master-owned pending obligation, including its released and active portions. */
 final class AgentSignalHold
@@ -24,8 +27,14 @@ final class AgentSignalHold
 
     public bool $released = false;
 
+    /** Weak identity of the placement walk that selected this hold before its address decision. */
+    public ?WeakReference $placementDiscovery = null;
+
     /** This placement ask must follow the departing local worker's stop fact. */
     public bool $awaitingLocalStop = false;
+
+    /** @var ?Closure(ClusterPlacement): bool Original local assignment under which the delivery began waiting for a verdict */
+    public ?Closure $waitingLocalPlacement = null;
 
     /** Captured originating stop-prefix identity. */
     public ?int $stopPrefixId = null;

@@ -52,8 +52,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
 
     public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
 
-    public const string FIELD_REQUEST_ID = PeerPlacementRequestDTO::FIELD_REQUEST_ID;
-
     /**
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -61,6 +59,7 @@ final class PeerPlacementVerdictDTO extends PeerDTO
      * @param ?string $nodeId Hosting node id, or null unless placed
      * @param ?string $reason Failure reason, or null unless not placed
      * @param list<PlacementRefusal> $refusals Gate refusals behind a not-placed verdict; empty otherwise
+     * @param ?int $authorityTerm Leader term, attached before the verdict goes on the wire
      */
     public function __construct(
         public readonly string $agentType,
@@ -70,7 +69,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
         public readonly ?string $reason,
         public readonly array $refusals = [],
         public readonly ?int $authorityTerm = null,
-        public readonly ?string $requestId = null,
     ) {
     }
 
@@ -108,14 +106,14 @@ final class PeerPlacementVerdictDTO extends PeerDTO
     }
 
     /**
-     * @param PeerPlacementRequestDTO $request Exact peer ask receiving this outcome
-     * @return self Verdict carrying that ask's correlation
+     * @param int $term Authority of the leader answering a remote ask
+     * @return self Verdict carrying the leader's authority
      */
-    public function forRequest(PeerPlacementRequestDTO $request): self
+    public function withAuthorityTerm(int $term): self
     {
         return new self(
             $this->agentType, $this->agentIndex, $this->state, $this->nodeId, $this->reason, $this->refusals,
-            $request->authorityTerm, $request->requestId,
+            $term,
         );
     }
 
@@ -157,7 +155,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
             self::FIELD_NODE_ID => $this->nodeId,
             self::FIELD_REASON => $this->reason,
             self::FIELD_AUTHORITY_TERM => $this->authorityTerm,
-            self::FIELD_REQUEST_ID => $this->requestId,
             self::FIELD_REFUSALS => array_map(
                 static fn(PlacementRefusal $refusal): array => $refusal->toArray(),
                 $this->refusals,
@@ -202,7 +199,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
         $refusals = self::readPlacementRefusals($data, self::FIELD_REFUSALS, 'placement-verdict');
 
         $authorityTerm = self::readAuthorityTerm($data);
-        $requestId = self::readCorrelationId($data, self::FIELD_REQUEST_ID);
         if ($state === PlacementState::Started) {
             if ($nodeId === null) {
                 throw new PeerTransportException('Peer placement-verdict frame is missing the node id');
@@ -218,7 +214,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
                 nodeId: $nodeId,
                 reason: null,
                 authorityTerm: $authorityTerm,
-                requestId: $requestId,
             );
         }
 
@@ -234,7 +229,6 @@ final class PeerPlacementVerdictDTO extends PeerDTO
             reason: $reason,
             refusals: $refusals,
             authorityTerm: $authorityTerm,
-            requestId: $requestId,
         );
     }
 

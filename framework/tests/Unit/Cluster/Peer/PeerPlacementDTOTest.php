@@ -132,7 +132,7 @@ final class PeerPlacementDTOTest extends TestCase
     public function testAPlacedVerdictRoundTripsWithTheNodeId(): void
     {
         $verdict = PeerPlacementVerdictDTO::placed('chat', '7', 'node-b')
-            ->forRequest(new PeerPlacementRequestDTO('chat', '7', 8, 'ask'));
+            ->withAuthorityTerm(8);
         $parsed = PeerDTO::fromWire($verdict->toJson());
 
         $this->assertInstanceOf(PeerPlacementVerdictDTO::class, $parsed);
@@ -147,7 +147,7 @@ final class PeerPlacementDTOTest extends TestCase
     {
         $parsed = PeerDTO::fromWire(
             PeerPlacementVerdictDTO::notPlaced('chat', null, PlacementState::Unplaced, 'no capable node')
-                ->forRequest(new PeerPlacementRequestDTO('chat', null, 8, 'ask'))->toJson(),
+                ->withAuthorityTerm(8)->toJson(),
         );
 
         $this->assertInstanceOf(PeerPlacementVerdictDTO::class, $parsed);
@@ -164,7 +164,7 @@ final class PeerPlacementDTOTest extends TestCase
             PeerPlacementVerdictDTO::TYPE => PeerPlacementVerdictDTO::MESSAGE_TYPE,
             PeerPlacementVerdictDTO::FIELD_AGENT_TYPE => 'chat',
             PeerPlacementVerdictDTO::FIELD_AUTHORITY_TERM => 8,
-            PeerPlacementVerdictDTO::FIELD_REQUEST_ID => 'ask',
+
             PeerPlacementVerdictDTO::FIELD_STATE => 'placing',
         ]);
     }
@@ -176,7 +176,7 @@ final class PeerPlacementDTOTest extends TestCase
             PeerPlacementVerdictDTO::TYPE => PeerPlacementVerdictDTO::MESSAGE_TYPE,
             PeerPlacementVerdictDTO::FIELD_AGENT_TYPE => 'chat',
             PeerPlacementVerdictDTO::FIELD_AUTHORITY_TERM => 8,
-            PeerPlacementVerdictDTO::FIELD_REQUEST_ID => 'ask',
+
             PeerPlacementVerdictDTO::FIELD_STATE => PlacementState::Started->value,
             PeerPlacementVerdictDTO::FIELD_REFUSALS => [],
         ]);
@@ -189,7 +189,7 @@ final class PeerPlacementDTOTest extends TestCase
             PeerPlacementVerdictDTO::TYPE => PeerPlacementVerdictDTO::MESSAGE_TYPE,
             PeerPlacementVerdictDTO::FIELD_AGENT_TYPE => 'chat',
             PeerPlacementVerdictDTO::FIELD_AUTHORITY_TERM => 8,
-            PeerPlacementVerdictDTO::FIELD_REQUEST_ID => 'ask',
+
             PeerPlacementVerdictDTO::FIELD_STATE => PlacementState::Failed->value,
             PeerPlacementVerdictDTO::FIELD_REFUSALS => [],
         ]);
@@ -231,7 +231,7 @@ final class PeerPlacementDTOTest extends TestCase
     {
         $other = PlacementRefusal::noDeclaredCapacity('a0');
         $frame = PeerPlacementVerdictDTO::notPlaced('worker', null, PlacementState::Unplaced, 'no node', [$other, $refusal])
-            ->forRequest(new PeerPlacementRequestDTO('worker', null, 8, 'ask'));
+            ->withAuthorityTerm(8);
         $parsed = PeerDTO::fromWire($frame->toJson());
 
         $this->assertInstanceOf(PeerPlacementVerdictDTO::class, $parsed);
@@ -274,7 +274,7 @@ final class PeerPlacementDTOTest extends TestCase
             PeerAgentStatusDTO::stopped('worker', '7'),
             PeerAgentStatusDTO::failed('worker', '7', 'no worker'),
             PeerPlacementVerdictDTO::placed('worker', '7', 's1')
-                ->forRequest(new PeerPlacementRequestDTO('worker', '7', 8, 'ask')),
+                ->withAuthorityTerm(8),
         ] as $frame) {
             $wire = json_decode($frame->toJson(), true);
             $this->assertArrayHasKey('refusals', $wire, 'The key is always written');
@@ -296,7 +296,7 @@ final class PeerPlacementDTOTest extends TestCase
     public function testAVerdictWithoutTheRefusalsKeyIsRefused(): void
     {
         $wire = PeerPlacementVerdictDTO::notPlaced('worker', '7', PlacementState::Failed, 'no worker')
-            ->forRequest(new PeerPlacementRequestDTO('worker', '7', 8, 'ask'))->toArray();
+            ->withAuthorityTerm(8)->toArray();
         unset($wire[PeerPlacementVerdictDTO::FIELD_REFUSALS]);
 
         $this->expectException(PeerTransportException::class);
@@ -327,7 +327,7 @@ final class PeerPlacementDTOTest extends TestCase
     public function testAPlacedVerdictWithRefusalsIsRefused(): void
     {
         $wire = PeerPlacementVerdictDTO::placed('worker', '7', 's1')
-            ->forRequest(new PeerPlacementRequestDTO('worker', '7', 8, 'ask'))->toArray();
+            ->withAuthorityTerm(8)->toArray();
         $wire[PeerPlacementVerdictDTO::FIELD_REFUSALS] = [$this->wireRefusal(PlacementRefusal::noOnlineNodes())];
 
         $this->expectException(PeerTransportException::class);
@@ -407,7 +407,7 @@ final class PeerPlacementDTOTest extends TestCase
     public function testANotPlacedVerdictRefusesMalformedRefusals(mixed $refusals, string $message): void
     {
         $wire = PeerPlacementVerdictDTO::notPlaced('worker', '7', PlacementState::Unplaced, 'no node')
-            ->forRequest(new PeerPlacementRequestDTO('worker', '7', 8, 'ask'))->toArray();
+            ->withAuthorityTerm(8)->toArray();
         $wire[PeerPlacementVerdictDTO::FIELD_REFUSALS] = $refusals;
 
         $this->expectException(PeerTransportException::class);
@@ -434,8 +434,8 @@ final class PeerPlacementDTOTest extends TestCase
     {
         $id = new PlacementId('leader', 7, 1);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $id);
-        $request = new PeerPlacementRequestDTO('render', '9', 8, 'ask');
-        $verdict = PeerPlacementVerdictDTO::placed('render', '9', 'host')->forRequest($request);
+        $request = new PeerPlacementRequestDTO('render', '9', 8);
+        $verdict = PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm($request->authorityTerm);
         $refusal = new PeerRtClaimRefusedDTO('render', [], 'render', '9', 'render:9', 'host', 'holder', 8);
         yield 'stop with string term' => [$stop, PeerStopAgentDTO::FIELD_AUTHORITY_TERM, '8'];
         yield 'stop with negative term' => [$stop, PeerStopAgentDTO::FIELD_AUTHORITY_TERM, -1];
@@ -447,8 +447,8 @@ final class PeerPlacementDTOTest extends TestCase
         yield 'spontaneous stop carrying only term' => [PeerAgentStatusDTO::stopped('render', '9'), PeerAgentStatusDTO::FIELD_AUTHORITY_TERM, 8];
         yield 'started with stop id' => [PeerAgentStatusDTO::started('render', '9', 2, $id, 8), PeerAgentStatusDTO::FIELD_STOP_ID, 'stop'];
         yield 'refusal with float term' => [$refusal, PeerRtClaimRefusedDTO::FIELD_AUTHORITY_TERM, 8.0];
-        yield 'request with null id' => [$request, PeerPlacementRequestDTO::FIELD_REQUEST_ID, null];
-        yield 'verdict with integer id' => [$verdict, PeerPlacementVerdictDTO::FIELD_REQUEST_ID, 8];
+        yield 'request with null term' => [$request, PeerPlacementRequestDTO::FIELD_AUTHORITY_TERM, null];
+        yield 'verdict with missing authority' => [$verdict, PeerPlacementVerdictDTO::FIELD_AUTHORITY_TERM, null];
     }
 
     #[DataProvider('invalidPlacementCoordinates')]

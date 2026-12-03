@@ -31,9 +31,11 @@ This page replaces "best-effort" with one rule, in three parts:
     (not in the code yet — HIL-2364).
 - A sender whose class owes it an outcome gets exactly one outcome:
   - a node that sends a request to another node
-    (not in the code yet — HIL-2359);
-  - a master that hands a confirmed signal to its worker, by the worker's
-    report, or `unknown` if the link closes after the first byte without a report;
+    by the recipient's outcome or the end of the captured session;
+  - a master that admits a confirmed signal for a worker receives the worker's
+    report, `not_delivered` if delivery ends before the first byte is written
+    to a worker link, or `unknown` if the link closes after that byte with the
+    report still outstanding;
   - a master whose worker no longer hosts the addressed agent receives
     `refused/agent_stopped`. Returning local refusals to the sender belongs
     to HIL-2362;
@@ -89,12 +91,13 @@ here.
 - **Lane** — `control` or `data` (`PeerLane`), declared on a peer frame type
   alongside its delivery class.
 - **Outcome** — what a sender is told, exactly once: `done`, `refused`,
-  `not_delivered`, `unknown`, `expired`. The peer transport reports
-  `not_delivered` and `unknown` for unacknowledged positions when a session
-  ends. The full request outcome contract is pending HIL-2359.
-- **Refusal reason** — what comes with `refused` when a node cannot hand a
-  message to its agent: `no_agent`, `agent_stopped`, `start_refused`,
-  `hold_full`, and `busy` with the moment `until`
+  `not_delivered`, `unknown`, `expired`. For a peer request, the recipient
+  reports `done`, `refused` or `expired`; the sender reports `not_delivered`
+  or `unknown` when no destination session exists or the captured session ends
+  before a reply.
+- **Refusal reason** — what comes with `refused` when a peer request is refused
+  or a node cannot hand a message to its agent: `no_agent`, `agent_stopped`,
+  `start_refused`, `hold_full`, `not_leader`, and `busy` with the moment `until`
   (not in the code yet — HIL-2362).
 - **Worker refusal reasons** — `handler_failed` when the handler threw,
   `agent_stopped` when the worker no longer hosts the addressee, and
@@ -127,8 +130,7 @@ earlier point leaves open whether the work was done.
 - For a confirmed local agent signal the worker reports to its master how
   the agent or page handler ended.
 - For a frame a master handles itself the handler is the master's own, and its
-  return is what the outcome `done` reports
-  (not in the code yet — HIL-2359).
+  return is what the outcome `done` reports.
 
 The local master consumes the worker's report. Returning it across nodes
 (not in the code yet — HIL-2363) and notifying the sending agent
@@ -163,10 +165,9 @@ nothing to do with an answer.
 **Request with an outcome (`request`).** The sender acts on how it ended.
 
 - The sender gets exactly one of the five outcomes of
-  [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed)
-  (not in the code yet — HIL-2359).
-- A request has a deadline: 30 seconds by default, and a type declares its own
-  (not in the code yet — HIL-2359).
+  [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed).
+- A request has a deadline: 30 seconds by default, with a type-specific
+  override in `PeerFrameDelivery::requestDeadlineMs`.
 
 **State topic (`state`).** The message is not an event but the current state of
 a fact that has one owner.
@@ -411,8 +412,10 @@ A fresh session offered by the other peer records an end that happened there.
   the same master turn share one portion, independent of the window size.
   Reusing payload capacity pays for the bytes of the retired leaf and leaves
   the remaining credit available for subsequent sends. After a failed step the first error
-  reaches the caller and independent work keeps a live ticket. A cut surrenders
-  unsent turns still belonging to that channel. Terminal shutdown releases
+  reaches the caller and independent work keeps a live ticket. A cut releases
+  the old writer's socket queue. The session keeps its RT operations and the
+  turns waiting behind them across a change of writer.
+  Ending the session surrenders those unsent turns. Terminal shutdown releases
   disconnected sessions and finishes surrendered work, including a running
   continuation. Outgoing upload receipts settle after the original link has
   physically removed their bytes and the last raw reference has gone.
@@ -545,9 +548,10 @@ Which types carry the mark is decided here, from today's list of twelve:
   `peer_agent_status`, `peer_placement_report` and `peer_rt_claim_refused` —
   the last one harmlessly, since no read of RT was found behind it
   (not in the code yet — HIL-2383).
-- The other three go without the mark and rely on the order of the control lane
-  alone: `peer_placement_query`, `peer_placement_release` and
-  `peer_placement_verdict`
+- The other three carry no mark. `peer_placement_query` and
+  `peer_placement_release` rely on control-lane order;
+  `peer_request_outcome` carrying a `peer_placement_verdict` reply also carries
+  the reply's `agent` order group.
   (not in the code yet — HIL-2383).
 
 The mark and the group of every type are in the table of
@@ -607,11 +611,28 @@ lets it conclude something different:
 
 | Outcome | What the sender may conclude | Status |
 |---|---|---|
-| `done` | the recipient's handler returned without throwing | (not in the code yet — HIL-2359) |
-| `refused` | the recipient's side said no and named a reason from the closed list below | (not in the code yet — HIL-2359) |
-| `not_delivered` | the recipient certainly never saw the message | reported for an unacknowledged position never handed to a writer |
-| `unknown` | the recipient may have carried out the request | reported for a written position in the unacknowledged suffix. An acknowledged request still awaiting a reply is pending HIL-2359 |
-| `expired` | the recipient did not carry it out before its deadline and will not | (not in the code yet — HIL-2359) |
+| `done` | the recipient's handler returned without throwing | today on the peer channel |
+| `refused` | the recipient's side said no and named a reason from the closed list below | today on the peer channel |
+| `not_delivered` | the recipient certainly never saw the message | today on the peer channel |
+| `unknown` | the recipient may have carried out the request | today on the peer channel |
+| `expired` | the recipient did not carry it out before its deadline and will not | today on the peer channel |
+
+On the peer channel, the request carries `requestId` and `deadlineAtMs`. The
+recipient returns `done`, `refused` or `expired` in `peer_request_outcome` with
+the same `requestId`. A refusal includes `reason`; the completed placement
+request carries its typed `peer_placement_verdict` in `reply`; `expired`
+carries neither. The sender assigns `not_delivered` or `unknown` locally when
+no destination session exists or the captured session ends. It matches the id
+in its inventory for that exact `PeerNodeSession`, so a later session cannot
+answer an earlier request.
+
+Only a control-lane reply may be nested. The outcome travels as reliable
+control and inherits the reply's after-write declaration and order groups.
+The handler prepares its answer while running. Successful return publishes
+that answer, including one prepared with a deferred handle before return.
+An exception publishes one `refused` with `handler_failed` and is logged.
+Actions already carried out stand. A handle still deferred at return can
+answer once while its original session lives.
 
 `unknown` is the honest outcome, not a failure of the transport: after it only
 the sender knows whether its operation may run twice, and so only the sender
@@ -619,16 +640,20 @@ decides whether to send again.
 
 **The deadline.**
 
-- `expired` is declared only by the recipient and only about what it did not
-  carry out; the sender's own clock can give it nothing but `unknown`
-  (not in the code yet — HIL-2359).
-- The deadline of a request travels as a moment of the sender's clock, and the
-  recipient judges by it
-  (not in the code yet — HIL-2359).
-- That form is the building leaf's to choose, and it must keep this: the
-  recipient does not carry out a request after its sender's deadline, even
-  when the frame waited to be sent again
-  (not in the code yet — HIL-2359).
+- `expired` is declared only by the recipient, before it calls the handler;
+  the sender has no request timer that can declare expiry.
+- `deadlineAtMs` travels with the request and is checked when the recipient is
+  ready to handle it. The sender sets this absolute UTC moment from its clock;
+  the recipient compares it with its own UTC clock. A request past its
+  deadline is not carried out, even if the frame waited to be written again or
+  behind its ordering mark.
+- On the peer channel, an unanswered request ends when its captured session
+  ends. A dead recipient therefore ends the wait through the session's
+  five-second silence limit; a live recipient answers through the request
+  outcome.
+- The master-worker channel follows the same rule: a worker that started the
+  handler before its deadline reports its actual outcome when it returns, and
+  no master timer replaces that report.
 
 The choice depends on how far the clocks of two nodes stand apart on a stand;
 `framework/backend/Cluster/Clock/ClusterClock.php` is what measures it today.
@@ -640,23 +665,22 @@ outcome:
 |---|---|---|
 | it was never handed to any link | `not_delivered` | reported for each such position in the suffix |
 | it was handed to a link at least once and remains unacknowledged | `unknown` | reported for each such position in the suffix |
-| it was acknowledged and the request still lacks an answer | `unknown` | (not in the code yet — HIL-2359) |
+| it was acknowledged and the request still lacks an answer | `unknown` | reported when its session ends |
 | the recipient accepted it and held it for its mark | `unknown` | (not in the code yet — HIL-2383) |
-| the recipient carried it out and the answer was lost with the session | `unknown`, though the fact is `done` | (not in the code yet — HIL-2359) |
+| the recipient carried it out and the answer was lost with the session | `unknown`, though the fact is `done` | reported when its session ends |
 
 The sign in the first row is sticky. It is "never handed to a link", not "was
 waiting when the session ended": a frame that went out once and was queued
 again is in the second row.
 
 - The request mechanism turns the end of a session into the outcome of every
-  request still open in it
-  (not in the code yet — HIL-2359).
+  request still open in it. The request id is matched in the inventory for
+  that exact session; a later session cannot settle an earlier request.
 - A signal to an agent on another node ends in one outcome at its sender by the
   same table
   (not in the code yet — HIL-2363).
 - The outcomes of a past session are not reconciled in the next one, even when
-  the start number is the same
-  (not in the code yet — HIL-2359).
+  the start number is the same.
 
 `PeerSession` records whether each payload was ever handed to the link writer.
 That mark stays set across replay. The master publishes the frozen suffix in
@@ -685,7 +709,8 @@ application wait open.
 | `start_refused` | the agent had to be started for the message, and its start was refused or failed | (not in the code yet — HIL-2362) |
 | `hold_full` | the bounded hold the master keeps for a starting agent is full | (not in the code yet — HIL-2362) |
 | `busy`, with `until` | the agent declared a long operation that ends after the message's deadline | (not in the code yet — HIL-2362) |
-| `handler_failed` | the handler threw | worker report today |
+| `not_leader` | the recipient does not lead placement in the term named by the request | today |
+| `handler_failed` | the handler threw | peer and worker reports today |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | worker report today |
 
 - When a handler throws, the outcome is `refused` with `handler_failed`, and
@@ -816,15 +841,19 @@ across a worker loss during that walk. A predecessor canceled after the call
 still counts for the original startup hold.
 
 The recovery FIFO supplies its last local order when it asks for placement.
-The sent request keeps its own deadline even after the last IPC head expires.
+The open request survives expiry of the last IPC head and waits for its outcome
+or the end of its peer session.
 An exact `Unplaced` reply can settle unwritten admissions and the agent
 signals held at that point while the view still names a strictly older
 confirmed remote worker. Placement checks the request, its leader and term,
 and the addressed order at receipt and at each guarded refusal. Republishing
 the older worker or changing another agent preserves the request. A new
 request, a current local order, a superseding assignment or a change of
-authority retires the old decision. The authority change wakes IPC demand
-in dispatch portions even when the address has no startup holds.
+authority retires the old decision. If an ordinary request was already open,
+the FIFO revisits its head after the answer and can ask with its own local order.
+A current request that closes without a verdict starts a five-second pause.
+A later placement fact lifts it even for a FIFO with no startup holds. A change
+of authority wakes those FIFOs in dispatch portions.
 
 The first accepted byte releases the address and cues guarded dispatch. Dispatch
 packs the next head and advances loss walks in bounded portions. A head timer
@@ -897,12 +926,13 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 | agents moved: end of the session plus the failover grace | 13 s | — | today |
 | election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
 | leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
-| deadline of a request, by default | 30 s | — | (not in the code yet — HIL-2359) |
+| default peer request deadline | 30 s | `PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS`, overridable by `requestDeadlineMs` | today |
+| confirmed master-to-worker signal deadline | 30 s | `WorkerServer::AGENT_DELIVERY_TIMEOUT_MS` | today |
 | worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | `MasterHeartbeat::STALE_SECONDS`, `MasterHeartbeat::STOP_GRACE_SECONDS` | today |
 | placement acknowledgment | 16 s | `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` | today |
 
-The values are the defaults of `framework/backend/Environment/EnvCatalogStub.php`;
-the names are documented in `framework/backend/Constants/EnvConstants.php`.
+For rows configured through environment variables, `framework/backend/Environment/EnvCatalogStub.php`
+sets the defaults and `framework/backend/Constants/EnvConstants.php` documents the variable names.
 
 - The order the ladder keeps, counted from the last input between the two
   nodes: a session ends at 5 s, a slave fences itself at 11 s, the leader moves
@@ -976,13 +1006,13 @@ How a row is read:
   numbers none of their frames and carries none of them over to another link.
 
 Today the order behind RT writes is two lists in `PeerLink`:
-`readsBehindRtWrites()` names the twelve types that wait — the nine of the
-**`after`** column and `peer_placement_query`, `peer_placement_release`,
-`peer_placement_verdict` — and `agentIdOf()` names the seven whose frames about
-one agent keep their order: the ordinary `peer_signal`, `peer_agent_status`,
+`readsBehindRtWrites()` names the nine types in the **`after`** column,
+`peer_placement_query`, `peer_placement_release`, and
+`peer_request_outcome` when it carries a `peer_placement_verdict` reply.
+`agentIdOf()` names the ordinary `peer_signal`, `peer_agent_status`,
 `peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
-`peer_rt_claim_refused` and `peer_placement_verdict`. A stop also follows the
-queries and releases that still wait.
+`peer_rt_claim_refused`, and `peer_request_outcome` when it carries that
+placement reply. A stop also follows the queries and releases that still wait.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -1015,8 +1045,9 @@ queries and releases that still wait.
 | `peer_placement_query` | asked again only when the node rejoins or the leader changes; on a live link nothing repeats it | `request`, until it leaves | `control` | no | `placement` | leaves with the topic of what a node hosts (not in the code yet — HIL-2375) |
 | `peer_placement_report` | as `peer_placement_query`: the leader's wait for it has no deadline | `state` — what a node hosts | `control` | yes | — | (not in the code yet — HIL-2375) |
 | `peer_placement_view` | the node routes by a stale picture until the picture changes again or the link is dialed anew | `state` — the placement picture | `control` | no | — | (not in the code yet — HIL-2375) |
-| `peer_placement_request` | asked again after 5 s while a signal is held for the agent | `request`, by a mechanism of its own | `control` | no | `agent` | today |
-| `peer_placement_verdict` | as `peer_placement_request`: the asker asks again | `request`, by a mechanism of its own | `control` | no | `agent` | today |
+| `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
+| `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
+| `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | an unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | the outcome across nodes (not in the code yet — HIL-2363); the signal's delivery (not in the code yet — HIL-2364) |
 | `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
@@ -1082,14 +1113,13 @@ Why a row stands as it does, where the row itself does not say:
   re-decide `peer_page_access_reassess` against their RT copy, where who is
   behind a connection is a row. A node takes `peer_source_interest_answered`
   as the word that every snapshot it is owed is already ahead of it.
-- **Three types of today's list read no RT.** `peer_placement_query` and
+- **Three entries of today's list read no RT.** `peer_placement_query` and
   `peer_placement_release` need their place among the orders of the same
   leader, not among writes: absence in a report judges an order only when the
   query follows that order, and a release that overtook an earlier order would
-  see that order restore the authority it ended. `peer_placement_verdict`
-  writes a routing hint or refuses the signals
-  held for an agent, and needs its place among the frames that name that
-  agent.
+  see that order restore the authority it ended. A `peer_request_outcome`
+  carrying `peer_placement_verdict` writes a routing hint or refuses signals
+  held for an agent, and keeps its place among frames that name that agent.
 - **A stop and a restart carry no mark and name both groups.** Neither is read
   against a write, and neither may overtake a frame that names the same agent
   or an earlier order of the same leader.
@@ -1106,9 +1136,9 @@ Why a row stands as it does, where the row itself does not say:
   stream's is the revision an operation was taken under.
 - **`peer_db_sync` is `reliable`, not a topic**: the base of a cached row is
   the database, and a node that may have missed a change reads the row again.
-- **`peer_placement_request` with `peer_placement_verdict`, and
-  `peer_db_rehydrate` with `peer_db_rehydrated`**, keep the request mechanisms
-  they have; [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) lists them.
+- **`peer_db_rehydrate` with `peer_db_rehydrated`** is the remaining exchange
+  with its own request mechanism;
+  [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) lists it.
 
 The table of the master-worker channel has a row per message type of the
 factory in `framework/backend/Socket/Worker/WorkerDTO.php`, grouped by what the
@@ -1223,9 +1253,8 @@ this section and marks it.
   The only ceiling is on the receiving side: a frame that grows the read buffer
   past `SocketConstants::MAX_READ_BUFFER_SIZE` (1 GiB) closes the link
   (`AbstractSocket::extractCompleteJsonMessage()`).
-- **Two exchanges keep request mechanisms of their own**, each with its
-  deadline: `peer_placement_request` with `peer_placement_verdict`, and
-  `peer_db_rehydrate` with `peer_db_rehydrated`. Both are candidates for the
+- **One exchange keeps its own request mechanism**, with its own deadline:
+  `peer_db_rehydrate` with `peer_db_rehydrated`. It is a candidate for the
   simplification pass of HIL-2371, which proposes and does not promise.
 
 ## Related
