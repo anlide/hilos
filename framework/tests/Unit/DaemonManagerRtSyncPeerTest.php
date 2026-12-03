@@ -40,6 +40,7 @@ use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterCommandConstants;
@@ -3802,25 +3803,22 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
      * A streamed operation is confirmed as of the arrival of its final part, not of its apply: a
      * loss of the origin noted while the master's pump of the link still waits in the effect queue
      * freezes the row the operation first creates - and the operation is still applied, frozen,
-     * when the link itself is gone by then.
+     * when the node's session itself is gone by then.
      *
-     * @param bool $linkGone Whether nothing holds the link any more when the pump applies
+     * @param bool $sessionGone Whether nothing holds the session any more when the pump applies
      */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testAStreamedOperationIsConfirmedAsOfItsFinalPartsArrival(bool $linkGone): void
+    public function testAStreamedOperationIsConfirmedAsOfItsFinalPartsArrival(bool $sessionGone): void
     {
         $previousCluster = Hilos::$cluster;
         $daemon = new DaemonManagerRtSyncPeerTestManager();
         $states = $daemon->mountCollection();
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerRtSyncSink($daemon);
-        $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
-        new ReflectionProperty(PeerLink::class, 'server')->setValue($link, $daemon->peerServer);
-        new ReflectionProperty(PeerLink::class, 'remoteIdentity')
-            ->setValue($link, NodeIdentity::of(self::REMOTE_NODE, 'Remote', NodeRole::Master, []));
-        // Its answers have no socket to go to; a draining link writes none.
-        new ReflectionProperty(PeerLink::class, 'draining')->setValue($link, true);
+        // Its answers have no socket to go to; a session between connections writes none.
+        $session = new PeerNodeSession($daemon->peerServer, self::REMOTE_NODE, 'streamed', 'start', static function (): void {
+        });
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
@@ -3846,12 +3844,12 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             while ($remote->pump(new RtWorkBudget())) {
             }
             $this->assertCount(1, $parts);
-            $link->rtSyncStream()->receive($parts[0]);
+            $session->rtSyncStream()->receive($parts[0]);
             $this->assertNull($states->get(self::ROW_ID), 'The pump waits behind an older effect');
 
             $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
-            if ($linkGone) {
-                unset($link);
+            if ($sessionGone) {
+                unset($session);
             }
             for ($portion = 0; $portion < 32; $portion++) {
                 $daemon->dispatch();
@@ -4454,15 +4452,12 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         Hilos::$cluster->registerRtSyncSink($daemon);
         try {
             $daemon->peerServer->announceSourceInterest(['elsewhere'], [], 1);
-            $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
-            new ReflectionProperty(PeerLink::class, 'remoteIdentity')
-                ->setValue($link, NodeIdentity::of(self::REMOTE_NODE, 'Remote', NodeRole::Master, []));
             $signal = $daemon->rtSyncCreated('late');
             $this->assertInstanceOf(RtSyncSignalDataInterface::class, $signal->data);
             $answers = [];
 
             $daemon->peerServer->onRtSyncStreamReceived(
-                $link,
+                self::REMOTE_NODE,
                 RtSyncStreamOperation::fromSignalData($signal->data, 1, self::REMOTE_NODE),
                 static function (bool $applied) use (&$answers): void {
                     $answers[] = $applied;
@@ -4478,7 +4473,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
 
     /**
      * @param DaemonManagerRtSyncPeerTestManager $daemon Real local sink and retained source FIFO
-     * @param PeerLink $link Typed peer callback context; these four callbacks do not inspect the link
+     * @param PeerLink $link Typed peer callback context of the offer door; it does not inspect the link
      * @param string $door RT source door to exercise
      * @param string $name Accepted row content
      * @param bool $existing Whether a delta updates an existing row
@@ -4492,14 +4487,12 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
     ): void {
         $rows = [self::ROW_ID => ['id' => self::ROW_ID, 'name' => $name]];
         if ($door === 'snapshot') {
-            new ReflectionProperty(PeerLink::class, 'remoteIdentity')
-                ->setValue($link, NodeIdentity::of(self::REMOTE_NODE, 'Remote', NodeRole::Master, []));
             $daemon->streamSnapshot(
                 DaemonManagerRtSyncPeerTestRtContext::ROWS,
                 $rows,
                 RtSnapshotScope::whole(),
                 static fn (RtSyncStreamSnapshot $snapshot, Closure $settled, ?object $receipt): ?Generator
-                    => $daemon->peerServer->onRtSyncStreamReceived($link, $snapshot, $settled),
+                    => $daemon->peerServer->onRtSyncStreamReceived(self::REMOTE_NODE, $snapshot, $settled),
                 $daemon->wakeRtSyncStream(...),
                 static fn (): RtReplicaConfirmation => $daemon->captureRtSyncReceipt(self::REMOTE_NODE),
             );
@@ -4512,10 +4505,8 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                 new RtSyncUpdatedSignalData(DaemonManagerRtSyncPeerTestRtContext::ROWS, self::ROW_ID, ['name' => $name]))
                 : $daemon->rtSyncCreated($name);
             $this->assertInstanceOf(RtSyncSignalDataInterface::class, $signal->data);
-            new ReflectionProperty(PeerLink::class, 'remoteIdentity')
-                ->setValue($link, NodeIdentity::of(self::REMOTE_NODE, 'Remote', NodeRole::Master, []));
             $daemon->peerServer->onRtSyncStreamReceived(
-                $link,
+                self::REMOTE_NODE,
                 RtSyncStreamOperation::fromSignalData($signal->data, 1, self::REMOTE_NODE),
                 static function (): void {
                 },

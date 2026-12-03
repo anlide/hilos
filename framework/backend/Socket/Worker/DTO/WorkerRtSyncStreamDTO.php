@@ -12,14 +12,14 @@ use Hilos\Socket\Worker\WorkerDTO;
 
 /**
  * One frame of the ordinary RT stream on a worker link, in either direction: a part of an
- * operation or the answer to one ({@see RtSyncStreamFrame}).
+ * operation, a skip of one or the answer to either ({@see RtSyncStreamFrame}).
  */
 final class WorkerRtSyncStreamDTO extends WorkerDTO
 {
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_RT_SYNC_STREAM;
 
     /**
-     * @param RtSyncStreamFrame $frame Part or answer
+     * @param RtSyncStreamFrame $frame Part, skip or answer
      */
     public function __construct(public readonly RtSyncStreamFrame $frame)
     {

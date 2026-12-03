@@ -212,13 +212,16 @@ final class PeerServerRestartTest extends TestCase
 
     /**
      * A pending socket write, an unsent RT change and its dependent frame belong to the first b.
-     * Departure and close observers can both raise while a reads the new b's acknowledgment.
+     * The old answer wait ends with the old session, and a tells it on its next pass: not inside the read of
+     * the new b's acknowledgment that retired that session, so behind the departure observers and the new
+     * link's takeover. The observer and the wait can both raise, and each failure is reported on its own.
      *
-     * @param bool $departRaises Whether the membership observer raises before close
-     * @param bool $closeRaises Whether the old answer wait raises during close
+     * @param bool $departRaises Whether the membership observer raises on the departure
+     * @param bool $closeRaises Whether the old answer wait raises when it is told
      */
     #[TestWith([false, false])]
     #[TestWith([false, true])]
+    #[TestWith([true, false])]
     #[TestWith([true, true])]
     public function testOldWorkEndsAtCloseBeforeTheNewLinkTakesOver(bool $departRaises, bool $closeRaises): void
     {
@@ -237,7 +240,7 @@ final class PeerServerRestartTest extends TestCase
             self::assertTrue($old->hasPendingWrite());
             $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
             $old->sendFrame(PeerAgentStatusDTO::stopped('old-agent', null));
-            $old->afterRtWritesAnswered(static function () use (&$ended, &$closeRaises, $closeFailure): void {
+            $old->nodeSession()->afterRtWritesAnswered(static function () use (&$ended, &$closeRaises, $closeFailure): void {
                 ++$ended;
                 if ($closeRaises) {
                     throw $closeFailure;
@@ -259,23 +262,29 @@ final class PeerServerRestartTest extends TestCase
             $observer->method('onNodeLeft')->willThrowException($departureFailure);
             $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
         }
-        $expectedFailure = $departRaises ? $departureFailure : ($closeRaises ? $closeFailure : null);
+        $departureFailures = $departRaises ? [$departureFailure] : [];
         try {
-            $this->relay($pipe, 'b', 'a');
-        } finally {
-            $closeRaises = false;
-            $this->network->within('a', fn () => Hilos::$cluster->registerMembershipObserver($this->network->membership('a')));
-        }
+            try {
+                $this->relay($pipe, 'b', 'a');
+            } finally {
+                $this->network->within('a', fn () => Hilos::$cluster->registerMembershipObserver($this->network->membership('a')));
+            }
 
-        self::assertSame($expectedFailure === null ? [] : [$expectedFailure], array_column($this->reports, 'failure'));
-        self::assertSame(1, $ended);
-        self::assertTrue($pendingAtClose, 'The old socket closed with its unflushed bytes');
-        self::assertFalse($old->hasPendingWrite());
-        self::assertNull($old->getSocket());
-        $new = $this->endpoint($pipe, 'a');
-        self::assertSame([$new], array_values($a->getClients()));
-        self::assertTrue($new->rtSyncStream()->isIdle());
-        $this->network->run();
+            self::assertSame($departureFailures, array_column($this->reports, 'failure'));
+            self::assertSame(0, $ended, 'The read that retired the old session tells none of its waits');
+            self::assertTrue($pendingAtClose, 'The old socket closed with its unflushed bytes');
+            self::assertFalse($old->hasPendingWrite());
+            self::assertNull($old->getSocket());
+            $new = $this->endpoint($pipe, 'a');
+            self::assertSame([$new], array_values($a->getClients()));
+            self::assertTrue($new->rtSyncStream()->isIdle());
+            $this->network->run();
+            self::assertSame(1, $ended, 'The wait is told on the pass behind that read');
+            self::assertSame([...$departureFailures, ...($closeRaises ? [$closeFailure] : [])], array_column($this->reports, 'failure'));
+        } finally {
+            // A wait this case did not get to is told as the network closes, and must not raise there.
+            $closeRaises = false;
+        }
         self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
         self::assertNotContains('p2 a>b peer_rt_sync_stream', $this->network->journal());
         self::assertNotContains('p2 a>b peer_agent_status', $this->network->journal());
@@ -284,7 +293,7 @@ final class PeerServerRestartTest extends TestCase
     /**
      * @param string $dialer Node opening the new pipe
      * @param string $acceptor Node accepting the new pipe
-     * @param bool $departRaises Whether the departure observer fails before the answer wait does
+     * @param bool $departRaises Whether the departure observer fails too, ahead of the answer wait told on the next pass
      */
     #[TestWith(['a', 'b', false])]
     #[TestWith(['b', 'a', true])]
@@ -298,7 +307,7 @@ final class PeerServerRestartTest extends TestCase
         $ended = 0;
         $this->network->within('a', static function () use ($old, &$ended, $closeFailure): void {
             $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
-            $old->afterRtWritesAnswered(static function () use (&$ended, $closeFailure): void {
+            $old->nodeSession()->afterRtWritesAnswered(static function () use (&$ended, $closeFailure): void {
                 ++$ended;
                 throw $closeFailure;
             });
@@ -330,10 +339,14 @@ final class PeerServerRestartTest extends TestCase
         self::assertContains("p2 {$acceptor}>{$dialer} peer_ready_ack", $this->network->journal());
         self::assertContains('p2 a>b peer_roster', $this->network->journal());
         self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
-        self::assertCount(1, $this->reports);
-        self::assertSame($departRaises ? $departureFailure : $closeFailure, $this->reports[0]->failure);
-        self::assertSame(MasterFailureUnit::CONNECTION, $this->reports[0]->unit);
-        self::assertSame('Peer Server', $this->reports[0]->address);
+        self::assertSame(
+            $departRaises ? [$departureFailure, $closeFailure] : [$closeFailure],
+            array_column($this->reports, 'failure'),
+            'The wait is told on the pass behind the read that retired its session, and each failure is reported on its own',
+        );
+        $waitReport = $this->reports[array_key_last($this->reports)];
+        self::assertSame(MasterFailureUnit::CONNECTION, $waitReport->unit);
+        self::assertSame('Peer Server', $waitReport->address);
     }
 
     /**
@@ -352,7 +365,7 @@ final class PeerServerRestartTest extends TestCase
         $closeFailure = new InvalidFormatException('old answer wait');
         $this->network->within('a', static function () use ($old, $closeFailure): void {
             $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
-            $old->afterRtWritesAnswered(static fn () => throw $closeFailure);
+            $old->nodeSession()->afterRtWritesAnswered(static fn () => throw $closeFailure);
         });
         $this->network->restart('b', silently: true);
         $pipe = $this->network->link($dialer, $acceptor);
@@ -376,9 +389,13 @@ final class PeerServerRestartTest extends TestCase
         ClientReadFailureLog::setSummaryWake($wake);
         $caught = null;
         try {
-            $this->network->run();
-        } catch (RandomException $raised) {
-            $caught = $raised;
+            try {
+                $this->network->run();
+            } catch (RandomException $raised) {
+                $caught = $raised;
+                // The refusal left through the read that retired the old session; that session's wait is told on the next pass.
+                $this->network->run();
+            }
         } finally {
             ClientReadFailureLog::removeSummaryWake($wake);
             ClientReadFailureLog::reset();

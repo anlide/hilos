@@ -54,6 +54,7 @@ use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
@@ -7224,12 +7225,14 @@ abstract class DaemonManager extends BaseManager implements
      * hand-over answers one ({@see RtSyncMesh::sendSourceInterestAnswered()}): the node reads it as
      * the word that they are ahead of it.
      *
-     * The walk goes to the link the node was reached through when the hand-over was asked for. A walk
-     * whose link was replaced meanwhile skips what is left - the area and the answer would reach the
-     * node out of turn on the new link - and leaves this node owing the node, while it is linked, a
-     * hand-over of everything it reads: the node's repeat of its announcement on the new link is
-     * answered behind it ({@see PeerServer::noteRtHandOverOwed()}). A walk asked for on the old link is
-     * ahead of that repeat in this master's FIFO.
+     * The walk goes to the session the node had when the hand-over was asked for
+     * ({@see PeerServer::nodeSessionGuard()}). A replacement of the session's link does not break it:
+     * the areas and the answer go into the session's RT stream, which carries on to the new link and
+     * keeps their turn. A walk whose session ended or stood without a link meanwhile skips what is
+     * left and leaves this node owing the node, while it is linked, a hand-over of everything it
+     * reads: the node's repeat of its announcement on the new link is answered behind it
+     * ({@see PeerServer::noteRtHandOverOwed()}). A walk asked for earlier is ahead of that repeat in
+     * this master's FIFO.
      *
      * Protected for the reason {@see broadcastRtSyncToPeers()} is: it is how a subclass sees
      * what this node hands over.
@@ -7251,7 +7254,7 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        $route = $mesh instanceof PeerServer ? $mesh->nodeRouteGuard($nodeId) : static fn(): bool => true;
+        $route = $mesh instanceof PeerServer ? $mesh->nodeSessionGuard($nodeId) : static fn(): bool => true;
         $mesh = WeakReference::create($mesh);
         $claims = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
         $routeLost = static function () use ($mesh, $nodeId): void {
@@ -7884,9 +7887,9 @@ abstract class DaemonManager extends BaseManager implements
      * another origin and of no known origin stay. A live change of a row of the area from the
      * snapshot's head on - between its parts as well, while the head of this master's FIFO serves
      * other links, this node's workers and holders' offers - is a writer the cut did not see: it
-     * cancels the generation, and the sender is asked for another; the link asks no more after a
+     * cancels the generation, and the sender is asked for another; its session asks no more after a
      * second such cancellation in a row, as that writer is a second owner of the area
-     * ({@see PeerLink::requestRtSnapshotAgain()}). A holder's offer of the collection made by the
+     * ({@see PeerNodeSession::requestRtSnapshotAgain()}). A holder's offer of the collection made by the
      * node whose snapshot of it stages here is passed over meanwhile
      * ({@see self::applyRemoteRtReplicaOffer()}). A snapshot whose runtime or owners changed since
      * its final part arrived is asked for again as well. One a row of which failed its validator is
@@ -8091,7 +8094,7 @@ abstract class DaemonManager extends BaseManager implements
             }
             $byLiveChange = $import->wasCanceledByLiveChange();
             Logger::warning("The RT snapshot of {$collectionKey} from node '{$originNodeId}' was canceled "
-                . ($byLiveChange ? 'by a write of its area here' : 'before its publication') . '; its link asks for another');
+                . ($byLiveChange ? 'by a write of its area here' : 'before its publication') . '; its session asks for another');
             // The node's answer to the announcement may already be on its way behind this snapshot,
             // and it would confirm a copy this cancellation left without the node's area: the copy
             // awaits the node's answer to an announcement made behind the request instead. With no
@@ -9834,9 +9837,9 @@ abstract class DaemonManager extends BaseManager implements
      * hands the rows to their streams there, so the thaw is queued behind it
      * ({@see self::thawOnWorkers()}).
      *
-     * The first row a peer link holds of a collection also asks the linked node for a snapshot of
-     * it; the link asks, as it is the one that knows the node and keeps one request per collection
-     * until a snapshot arrives ({@see PeerLink::requestRtSnapshot()}).
+     * The first row a node session's stream holds of a collection also asks the node for a snapshot
+     * of it; the session asks, as it is the one that knows the node and keeps one request per
+     * collection until a snapshot arrives ({@see PeerNodeSession::requestRtSnapshot()}).
      *
      * Implements the hold the worker and peer servers hand their links' streams.
      *

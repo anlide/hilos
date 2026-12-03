@@ -285,7 +285,7 @@ final class DaemonManagerWakeupTest extends TestCase
         });
         $key = DaemonManagerRtSyncPeerTestRtContext::ROWS;
         if ($door === 'RT sync') {
-            $peer->onRtSyncStreamReceived($link, RtSyncStreamOperation::fromSignalData(
+            $peer->onRtSyncStreamReceived('node-b', RtSyncStreamOperation::fromSignalData(
                 new RtSyncCreatedSignalData($key, '7', ['id' => '7', 'name' => 'bad']), 1, 'node-b',
             ), static function (): void {
             });
@@ -338,7 +338,7 @@ final class DaemonManagerWakeupTest extends TestCase
             $failed->agentsDelivered[] = $destination;
             unset($destination);
         }
-        $peer->onRtSyncStreamReceived($link, RtSyncStreamOperation::fromSignalData(
+        $peer->onRtSyncStreamReceived('node-b', RtSyncStreamOperation::fromSignalData(
             new RtSyncCreatedSignalData($key, '8', ['id' => '8', 'name' => 'healthy']), 2, 'node-b',
         ), static function (): void {
         });

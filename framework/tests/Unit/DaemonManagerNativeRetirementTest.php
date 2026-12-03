@@ -61,6 +61,7 @@ use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\Transport\TlsSocketTransport;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Utils\Logger;
@@ -310,25 +311,40 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $this->assertFalse($this->loop->hasReadyWork());
     }
 
+    /**
+     * The master goes while a link's socket refuses its detach: the node's session is retired all the
+     * same, so the turn that waited behind its RT write is surrendered and the waits for the stream's
+     * answers end, while the link keeps its socket and what its FIFO holds until it really closes.
+     *
+     * @param bool $masterRetire Whether the whole master retires, or its peer server stops alone
+     */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testPeerDetachRefusalReleasesOnlyUnsentTurns(bool $masterRetire): void
+    public function testPeerDetachRefusalStillRetiresTheSessionWithItsUnsentTurns(bool $masterRetire): void
     {
         $server = $this->server($this->peerServer());
         $socket = $this->pair();
         $link = new PeerLink($socket, $server, NodeIdentity::of('local', 'Local', NodeRole::Slave, []), false, new PlainSocketTransport($socket));
         $this->slot($server, $link);
-        $link->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+        $remote = NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []);
+        new ReflectionProperty(PeerLink::class, 'remoteStart')->setValue($link, PeerTestStart::SAME);
+        new ReflectionProperty(PeerLink::class, 'sessionPlan')
+            ->setValue($link, $server->planAcceptedSession($remote->nodeId, PeerTestStart::SAME, null));
+        $server->registerCandidate($link, $remote);
+        $server->activateCandidate($link, $remote);
+        $held = $link->nodeSession();
+        self::assertNotNull($held);
         $server->setRtSyncStreamWake(static function (): void {});
-        $channel = $link->rtSyncStream();
+        $channel = $held->rtSyncStream();
         $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'local');
         $prefix = $server->newPlacementPrefix();
         $prefix->append((new PeerPlacementQueryDTO('before', 0))->toJson(), PeerPlacementQueryDTO::MESSAGE_TYPE);
         $link->sendFrame(new PeerPlacementQueryDTO('waiting', 0, $prefix));
+        self::assertTrue($held->waitsForPlacementTurn());
         $behind = new ReflectionProperty($channel, 'behind');
         $pending = WeakReference::create($behind->getValue($channel)->bottom()[1]);
         $answered = false;
-        $link->afterRtWritesAnswered(static function () use (&$answered): void { $answered = true; });
+        $held->afterRtWritesAnswered(static function () use (&$answered): void { $answered = true; });
         [$pool, $raw] = $this->trackOutgoingByte($server, $link);
         unset($raw);
         $end = $link->uploadOutboundPosition();
@@ -348,14 +364,14 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         self::assertSame($socket, $link->getSocket());
         self::assertTrue(socket_getsockname($socket, $address));
         self::assertSame([$link], array_values($server->getClients()));
-        self::assertNull($pending->get());
+        self::assertNull($pending->get(), 'The waiting turn is surrendered with its session');
         self::assertTrue($behind->getValue($channel)->isEmpty());
+        self::assertFalse($held->waitsForPlacementTurn());
+        self::assertTrue($answered, 'The waits end with the session, whatever became of the socket');
         self::assertFalse($link->hasRemovedUploadThrough($end));
-        self::assertFalse($answered);
         self::assertSame(1, $pool->getUsedBytes());
         self::assertFalse(new ReflectionProperty($server, 'peerCleanup')->getValue($server)->hasPending());
         $server->dropClient($link);
-        self::assertTrue($answered);
         self::assertTrue($link->hasRemovedUploadThrough($end));
         self::assertSame(0, $pool->getUsedBytes());
     }

@@ -445,7 +445,8 @@ for the deltas to apply to. That hand-over **replaces** the owner's rows within
 what it speaks for: a row previously received from this owner that lies in the
 scope but is not sent is removed. Rows from another node, of unknown origin, or
 owned by the receiver remain. Each area is a snapshot cut into the stream of the
-link to the reader, so every write streamed there before it arrives ahead of it.
+node session with the reader, so every write streamed there before it arrives ahead
+of it.
 
 **A copy lives while its node reads it (HIL-1817).** A master holds the rows
 other nodes own of a collection only while a worker of its node reads that
@@ -461,30 +462,25 @@ here; the rows this node owns stay, as they are its own.
 of what a node reads is numbered, and every node it is written to answers that
 number behind the snapshots of its areas of the collections the announcement
 added, an answer with nothing behind it included. The copy waits for every such
-answer; a node whose link closes is struck out instead. A link replaced while an
-answer waits on it behind a snapshot it will never finish writing drops that
-answer - written on neither link, it would confirm a copy without the area. The
-node repeats its announcement on the new link, and the repeat is answered behind a
-hand-over of everything it names, as a handshake does, when this node owes the node
-what the old link lost: an answer dropped there, an operation of its stream not out
-whole when it began to drain, or a hand-over that found its route taken by the new
-link. Owing nothing, the repeat is answered as an ordinary announcement: a
-replacement is a routine step of a cluster's start, and a second hand-over on each
-would only repeat what was delivered. Unfinished ordinary operations move to the
-successor independently of that repeat, even after this node loses ownership of
-their area; their hand-over debt remains insurance, not a condition of delivery.
-Queued and encoder-owned snapshots are canceled, including a cursor already
-advanced before its first emitted part. A new cut never replaces that canceled
-operation in its old position. The incomplete snapshot this node was reading on
-the old link is given up when that link closes, so its staging cancels without
-waiting for parts that will never arrive. A fully sent ordinary operation is not
-replayed; replacement ends its old answer obligation without asserting that it
-applied. Application between the two incoming connections is ordered by the
-receiving fence ([rt-state.md](rt-state.md#what-waits-behind-the-writes)), not by
-this transfer. A snapshot canceled here
-and asked for again - on the link that replaced the one it came on, when that one
-drains - keeps its node awaited once more: the same list is announced
-again under the next number, behind the request, and the wait ends with the
+answer; a node whose link closes is struck out instead. A replacement of the link
+drops no answer: the RT stream is the node session's (`PeerNodeSession`), and it
+goes on on the new link from the same place - a part written to the old link and
+not answered is written again there, a write or a snapshot already begun is neither
+begun again nor canceled, and the answer behind a snapshot comes behind it. The
+node repeats its announcement on the new link, and the repeat is answered as an
+ordinary announcement: the replacement lost nothing the node was to read, and a
+second hand-over would only repeat what was delivered. Only a hand-over that found
+the session it was asked in ended, or left without a link at any moment since it
+was asked, leaves this node owing the node
+(`PeerServer::noteRtHandOverOwed()`): then the repeat is answered
+behind a hand-over of everything it names, as a handshake does. A snapshot this
+node is reading goes on when the link it came on closes - its rest comes on the
+session's next link - and only the end of the session gives it up, its staging
+canceled then. Application between the two incoming connections is still ordered
+by the receiving fence ([rt-state.md](rt-state.md#what-waits-behind-the-writes)).
+A snapshot canceled here and asked for again - through the node's session, on
+whichever link writes for it now - keeps its node awaited once more: the same
+list is announced again under the next number, behind the request, and the wait ends with the
 node's answer to it, which the node writes behind the snapshot the request asks
 for. Published or given up - canceled a second time, refused, lost, reaching for a
 second owner - no snapshot ends the wait itself, as none says which request it

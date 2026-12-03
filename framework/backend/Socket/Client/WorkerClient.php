@@ -534,8 +534,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * its turn behind its writes ({@see WorkerManager::sendToDaemon()}) - a signal to an agent, an access re-decision
      * of pages (by session as well), an agent's command reply and the outcome of a cron rule a console asked to fire,
      * the release of what a stopped agent owned in RT, the report of its stop - while the stream reads, and once one
-     * waits, every such frame behind it and every part of an operation written after it: that operation is not the one
-     * the held frame waits for. The stop report is the fence the master starts
+     * waits, every such frame behind it and every part or skip of an operation written after it: that operation is not
+     * the one the held frame waits for. The stop report is the fence the master starts
      * the agent elsewhere behind ({@see self::awaitsStopReport()}), so the old instance's writes are queued here ahead
      * of it; the release lets the master announce them to the peers as the agent's. A report of the
      * start or stop of an agent whose start or stop a held frame reports waits too, as the worker wrote it behind
@@ -554,7 +554,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     private function waitsForRtSyncStream(WorkerDTO $workerDTO): bool
     {
         if ($workerDTO instanceof WorkerRtSyncStreamDTO) {
-            return $this->heldForRtSyncStream !== '' && $workerDTO->frame->isPart();
+            return $this->heldForRtSyncStream !== '' && !$workerDTO->frame->isAnswer();
         }
         $orderKey = self::orderKeyOf($workerDTO);
         if ($orderKey !== null && isset($this->heldOrderKeys[$orderKey])) {

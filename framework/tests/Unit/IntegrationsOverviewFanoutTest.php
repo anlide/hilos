@@ -748,17 +748,14 @@ final class IntegrationsOverviewFanoutTest extends TestCase
                 $stream = $this->snapshotLink->rtSyncStream();
                 self::assertTrue($stream->isWriting());
                 self::assertSame([], $watches);
-                // Replacement can number its new source-interest announcement before the transferred turn.
+                // Replacement can number its new source-interest announcement before the waiting turn.
                 $sent = $held->session->counters()->sent;
             }
             $network->within('local', static fn () => $stream->pump(new RtWorkBudget()));
             $network->run();
             self::assertSame([], $watches);
             self::assertSame($sent, $held->session->counters()->sent);
-            self::assertArrayNotHasKey(
-                HilosAgentType::HILOS_DAEMON_COLLECTOR,
-                new ReflectionProperty(PeerLink::class, 'waitingInTurn')->getValue($this->snapshotLink),
-            );
+            self::assertFalse($held->waitsInTurn(HilosAgentType::HILOS_DAEMON_COLLECTOR));
 
             $this->worker->handleDaemonMessage($release);
             $this->subscribeThroughWorker($key, $key . ':2');

@@ -45,11 +45,14 @@ namespace Hilos\Cluster\Peer;
  *      all restarted elect above the term a surviving node took orders from (HIL-2368).
  * 34 — reliable control frames carry the session's seq and ack, peer_session_ack acknowledges alone,
  *      and hello/welcome name the node session (HIL-2354).
+ * 35 — peer_rt_sync_stream numbers an operation by the revision it was taken under, says kind skip for one
+ *      dropped before its first part, answers it skipped, and goes on across link changes within the node
+ *      session (HIL-2356).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 34;
+    public const int VERSION = 35;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

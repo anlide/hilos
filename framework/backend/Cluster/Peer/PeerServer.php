@@ -187,8 +187,9 @@ use WeakMap;
  * default — every peer learned through gossip, so two nodes that only know each
  * other transitively still raise a direct link. Both directions become framed
  * {@see PeerLink} connections that exchange hello/welcome, then ready/ack before
- * gossip membership. Replacement transfers unfinished ordinary RT writes and waiting frames to
- * the successor; bytes already queued on the old socket drain there before it closes.
+ * gossip membership. A replacement moves no RT stream: the stream and the frames waiting behind its
+ * writes are the node session's ({@see PeerNodeSession}), and its new writer carries them on from the
+ * same place; bytes already queued on the old socket drain there before it closes.
  * Every socket operation here is non-blocking, so the master
  * loop is never stalled. The server owns the membership side effects: it merges
  * peers into the master registry and fans out roster/announce gossip so every
@@ -436,12 +437,11 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @var array<string, true> Linked nodes this node owes a hand-over of everything they read
-     *      ({@see self::noteRtHandOverOwed()}): a replaced link lost what they were to read of it - an answer
-     *      to their announcement dropped there, an operation its stream had not written whole when it began to
-     *      drain - or a hand-over to them found its route taken by the replacement. The node's repeat of its
-     *      announcement on the new link takes the debt ({@see self::answeredCollections()}). Framework-first:
-     *      process-local state of this master's links, as {@see $announcedInterestNumber} is; only this
-     *      server reads it, and it dies with the process.
+     *      ({@see self::noteRtHandOverOwed()}): a hand-over to them found the session it was asked in gone.
+     *      The node's repeat of its announcement on the new link takes the debt
+     *      ({@see self::answeredCollections()}). Framework-first: process-local state of this master's
+     *      links, as {@see $announcedInterestNumber} is; only this server reads it, and it dies with the
+     *      process.
      */
     private array $rtHandOversOwed = [];
 
@@ -965,6 +965,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Release the master's session and placement roots and settle physically removed outgoing transfers.
+     * Every session ends its RT stream here, and nowhere else on the master's way out: the frames still
+     * waiting behind the stream's writes are surrendered - no transport is left to carry them - and the
+     * waits for its answers end ({@see PeerNodeSession::retire()}).
      *
      * @throws Throwable First failed release after independent cleanup steps have run
      */
@@ -972,13 +975,18 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->peerOwnersRetired = true;
         $this->sessionOutcomes->retire();
-        // A refused detach leaves this link and its native FIFO in the client roster.
-        foreach ($this->getClients() as $link) {
-            $link->discardUnsentTurns();
-        }
+        $failure = null;
         foreach ([$this->readerSessions, $this->sessions] as $sessions) {
             foreach ($sessions as $session) {
-                $session->retire();
+                $discard = $session->takeUnsentTurns();
+                if ($discard !== null) {
+                    $this->discardPeerData($discard);
+                }
+                try {
+                    $session->retire();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
             }
         }
         $this->sessions = [];
@@ -990,8 +998,14 @@ final class PeerServer extends AbstractTlsServer implements
         $this->activeLinks = [];
         $this->placement?->retireStopOrders(terminal: true);
         $settle = $this->uploadMemory === null ? null : $this->uploadMemory->settlePeerTransfers(...);
-        $this->sessionOutcomes->finish();
-        $this->peerCleanup->finish($settle);
+        try {
+            $this->sessionOutcomes->finish();
+            $this->peerCleanup->finish($settle);
+        } finally {
+            if ($failure !== null) {
+                throw $failure;
+            }
+        }
     }
 
     /** Terminal entrance retirement also cancels dial watches before closing their raw sockets. */
@@ -1940,12 +1954,13 @@ final class PeerServer extends AbstractTlsServer implements
             Hilos::$cluster?->clientSignalSink()?->handOverConnections($remote->nodeId);
             // The old transport's pending inbound report is canceled by its exact source guard.
             // Both writers therefore announce their last complete pair afresh after ready/ack,
-            // including an empty pair. The node's repeat arriving here is answered behind a hand-over
-            // of everything it names when this node owes it one - the old link lost on its drain what
-            // the node was to read ({@see PeerLink::beginDrain()}), or a hand-over found its route gone
-            // ({@see self::noteRtHandOverOwed()}) - and as an ordinary announcement otherwise
-            // ({@see self::answeredCollections()}). Unfinished ordinary writes and their continuations
-            // already moved; encoded bytes and the old stream's wire positions stay on its transport.
+            // including an empty pair. The node's repeat arriving here is answered as an ordinary
+            // announcement ({@see self::answeredCollections()}): the replacement lost nothing the node
+            // was to read. The RT stream is the session's and went on to this link when it became the
+            // writer - its unanswered parts sent again among the frames replayed, its unfinished writes
+            // and snapshots continued from where they stood, the frames and answers waiting behind them
+            // still in their turn. Only a hand-over that found its session gone leaves a debt the repeat
+            // takes ({@see self::noteRtHandOverOwed()}).
             $this->interestRepeatsDue[$remote->nodeId] = true;
             $link->sendFrame(new PeerSourceInterestDTO(
                 $this->localIdentity->nodeId,
@@ -1987,7 +2002,10 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Installs the sole writer and puts outstanding frames before any new bootstrap or transferred work.
+     * Installs the sole writer and puts outstanding frames before any new bootstrap or later work. A fresh
+     * session brings a new RT stream with it, opened on its first use; a resumed one keeps the stream it
+     * has, which sends its unanswered parts again among the frames replayed and goes on
+     * ({@see PeerNodeSession::attachTo()}).
      *
      * @param PeerLink $link Activated link
      * @param string $nodeId Certified node
@@ -2010,7 +2028,7 @@ final class PeerServer extends AbstractTlsServer implements
             return true;
         }
         $slot = ++$this->sessionSequence;
-        $session = new PeerNodeSession($nodeId, $plan->id, $start,
+        $session = new PeerNodeSession($this, $nodeId, $plan->id, $start,
             fn (PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover) =>
                 $this->onSessionEnded($slot, $ended, $reason, $leftover),
             $this->peerCleanup,
@@ -2054,7 +2072,10 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * A ready candidate or sender can run ahead of the disconnect timer in the master's FIFO.
+     * A ready candidate or sender can run ahead of the disconnect timer in the master's FIFO. Whoever finds the
+     * window run out first - one of them, or the timer - ends the session here, and none of them ended it by
+     * intent. As at any end of a session, the waits for its stream's answers are not told on that caller's
+     * stack, and their failure is not the caller's ({@see self::onSessionEnded()}).
      *
      * @param string $nodeId Certified peer
      * @param ?float $now Monotonic time already sampled by the timer
@@ -2070,6 +2091,41 @@ final class PeerServer extends AbstractTlsServer implements
         return $held;
     }
 
+    /**
+     * Takes the waits for the answers of an ending session's RT stream out of the session and hands them to the
+     * master's cleanup pass. A session ends on many stacks, and most of them are not its own: a send that
+     * overflowed the resend buffer, a sender, a fan-out or a candidate's ready decision that found the disconnect
+     * window run out, the window's timer, the read that retires the previous session of a restarted node, the
+     * close of a silent link. The facts behind the waits are a placement's: one of them told there would run in
+     * the middle of that send, fan-out or read, and its failure would leave through a call that neither declares
+     * it nor can answer for it. So no end tells them itself. On the pass the waits are told in the order they
+     * were asked, behind the end of the session; a failure is contained and reported as a failed cleanup of the
+     * session's connection is ({@see self::reportSessionEndFailure()}), and only an entropy refusal, which is the
+     * node's, goes on. A master past its last pass has no later one to hand them to: there they are told at once,
+     * contained and reported the same way, and never dropped.
+     *
+     * @param PeerNodeSession $ended Session whose end is being taken, its stream not yet closed
+     * @throws RandomException When a wait told at once on a master past its last pass cannot obtain entropy
+     */
+    private function endAnswerWaitsOnCleanup(PeerNodeSession $ended): void
+    {
+        $waits = $ended->takeRtAnswerWaits();
+        if ($waits === null) {
+            return;
+        }
+        // Not schedule(): a terminal cleanup drops what is scheduled, and a wait is owed its end even then.
+        $this->peerCleanup->discard(function () use ($ended, $waits): bool {
+            try {
+                $waits();
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                $this->reportSessionEndFailure($ended, $raised);
+            }
+            return false;
+        });
+    }
+
     /** @param bool $keepDeadline Whether these sessions will be rebound after loop detach */
     private function releaseDisconnectTimers(bool $keepDeadline): void
     {
@@ -2081,6 +2137,19 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * The one place a session's RT stream ends outside the master's own exit. The frames still waiting
+     * for their turn behind the stream's writes are surrendered in portions, beside the outcomes of the
+     * numbered frames the session kept: no writer of this session will carry them. The waits for the
+     * stream's answers leave the stream for the master's cleanup pass, whoever ended the session and
+     * why: none of them is told on that caller's stack, and what one raises is reported there and is
+     * never that caller's ({@see self::endAnswerWaitsOnCleanup()}). Then the stream is closed - a
+     * snapshot it was still reading is lost, and the staging of it cancels what it staged
+     * ({@see PeerNodeSession::closeRtSyncStream()}). What the stream had not delivered is repaired as
+     * after any lost link: the node's copies are marked stale, and the next session hands the snapshots
+     * over. A close of the stream that raises does not keep the rest of the end from running; that
+     * failure, which is the stream's own and no wait's, reaches whoever ended the session once the end
+     * is through. So does an entropy refusal met by a wait that a master past its last pass told at once.
+     *
      * @param int $slot Local generation slot assigned once at the fresh handshake
      * @param PeerNodeSession $ended Session that relinquished its resend buffer
      * @param PeerSessionEndReason $reason First reason for its end
@@ -2103,6 +2172,21 @@ final class PeerServer extends AbstractTlsServer implements
             $leaderId = $this->prepareRefusal !== null && count($leftover) > 0 ? $this->leaderAtSessionEnd() : null;
             $this->sessionOutcomes->enqueue($leftover->releaseOutcomes($end, $leaderId));
         }
+        $unsent = $ended->takeUnsentTurns();
+        if ($unsent !== null) {
+            $this->discardPeerData($unsent);
+        }
+        $failure = null;
+        try {
+            $this->endAnswerWaitsOnCleanup($ended);
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        try {
+            $ended->closeRtSyncStream();
+        } catch (Throwable $raised) {
+            $failure ??= $raised;
+        }
         if (($this->readerSessions[$ended->nodeId] ?? null) === $ended) {
             if ($ended->boundLink() === null) {
                 unset($this->readerSessions[$ended->nodeId]);
@@ -2116,6 +2200,9 @@ final class PeerServer extends AbstractTlsServer implements
             if (!$link->shouldClose()) {
                 $link->dropForEndedSession();
             }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -2259,7 +2346,33 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function reportRestartCleanupFailure(PeerLink $source, Throwable $failure): void
     {
-        $reader = "restart cleanup of peer link {$this->peerSlots[$source]}";
+        $this->reportPeerCleanupFailure(
+            "restart cleanup of peer link {$this->peerSlots[$source]}",
+            ClientReadFailureLog::connectionAddress($this->getServerName(), $source),
+            $failure,
+        );
+    }
+
+    /**
+     * Reports what a wait for the answers of an ended session's RT stream raised when it was told on the cleanup
+     * pass, the way a failed restart cleanup is reported. The session has no writer by then, so the failure
+     * is named by the session's node and addressed as any peer connection of this server is.
+     *
+     * @param PeerNodeSession $ended Session whose wait raised
+     * @param Throwable $failure First failure among its waits
+     */
+    private function reportSessionEndFailure(PeerNodeSession $ended, Throwable $failure): void
+    {
+        $this->reportPeerCleanupFailure("end of peer session to {$ended->nodeId}", $this->getServerName(), $failure);
+    }
+
+    /**
+     * @param string $reader What was being cleaned up, for the journal line
+     * @param string $address Address of the connection the failure belongs to
+     * @param Throwable $failure First contained cleanup failure
+     */
+    private function reportPeerCleanupFailure(string $reader, string $address, Throwable $failure): void
+    {
         try {
             ClientReadFailureLog::write(
                 $this->getServerName(),
@@ -2270,11 +2383,7 @@ final class PeerServer extends AbstractTlsServer implements
         } catch (Throwable $logFailure) {
             Logger::error("Failed to log {$reader}: {$logFailure->getMessage()}");
         }
-        $this->reportContainedFailure(new ContainedFailure(
-            MasterFailureUnit::CONNECTION,
-            ClientReadFailureLog::connectionAddress($this->getServerName(), $source),
-            $failure,
-        ));
+        $this->reportContainedFailure(new ContainedFailure(MasterFailureUnit::CONNECTION, $address, $failure));
     }
 
     /**
@@ -3848,8 +3957,8 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerNodeSession $held Exact generation receiving the frame
      * @param PeerDTO $frame Main frame determining RT order and session numbering
      * @param string $json Main frame encoded by the sender
-     * @param ?Closure(): bool $mayAdmit Local permission checked by the writer or before numbering across a cut
-     * @return PeerSendAdmission Disposition of the frame on the current writer or in the resend buffer
+     * @param ?Closure(): bool $mayAdmit Local permission checked by the writer, or as the frame takes its position without one
+     * @return PeerSendAdmission Disposition of the frame on the current writer, in the resend buffer or in its turn behind RT writes
      */
     private function sendPackedToSession(PeerNodeSession $held, PeerDTO $frame, string $json, ?Closure $mayAdmit = null): PeerSendAdmission
     {
@@ -3857,15 +3966,38 @@ final class PeerServer extends AbstractTlsServer implements
         if ($writer !== null && !$writer->shouldClose()) {
             return $writer->sendPackedFrame($frame, $json, mayAdmit: $mayAdmit);
         }
+        $turn = PeerPackedTurn::pack($this, $frame, $json);
+        if ($turn === null) {
+            return PeerSendAdmission::Refused;
+        }
+        return PeerLink::queueForSession($this, $held, $frame, $turn, $mayAdmit);
+    }
+
+    /**
+     * @internal Numbers one packed turn into a session that has no writer now, for its next connection to
+     *     carry. A link-local turn is refused: it needs a working link.
+     *
+     * @param PeerNodeSession $held Exact generation receiving the turn
+     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of a single page release
+     * @param ?Closure(): bool $mayAdmit Local permission checked before numbering
+     * @return PeerSendAdmission Disposition of the main frame in the resend buffer
+     */
+    public function admitToSession(PeerNodeSession $held, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
+    {
         if ($mayAdmit !== null && !$mayAdmit()) {
             return PeerSendAdmission::Accepted;
         }
         try {
-            $turn = PeerPackedTurn::pack($this, $frame, $json);
-            if ($turn === null || $this->sessionForAdmission($held->nodeId) !== $held) {
+            if ($this->peerOwnersRetired || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
             }
-            return $turn->sendTo($held->session);
+            $position = $held->session->nextPosition();
+            $admission = $turn->sendTo($held->session);
+            if ($positionAssigned !== null && $admission === PeerSendAdmission::Accepted) {
+                $positionAssigned($held->session, $position);
+            }
+            return $admission;
         } catch (InvalidArgumentException | SessionLogicException $failure) {
             Logger::warning("Peer session write refused: {$failure->getMessage()}");
             return PeerSendAdmission::Refused;
@@ -3994,10 +4126,11 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * Implements {@see RtSyncMesh}. A fact about an RT collection concerns every node alike, so
      * there is nobody to address:
-     * the fact goes to every handshaked link, and each receiver applies it to its read-only
-     * copy. Delivery is best-effort in the same sense as {@see sendSignalToNode()} — a node
-     * that is not linked right now simply does not get this fact; it is re-offered the whole
-     * collection when it joins, and durability is out of scope (HIL-183).
+     * the fact goes to the RT stream of every live node session whose node reads the collection, and
+     * each receiver applies it to its read-only copy. The stream is the session's, so a fact taken
+     * while a link is being replaced goes on the link that replaced it. A node that lost its link
+     * reads nothing until it announces its interest again, and is re-offered the whole collection
+     * when it does; durability is out of scope (HIL-183).
      *
      * @param string $signalType RT sync signal type being announced
      * @param SignalDTO $signal RT sync signal the other nodes apply
@@ -4015,10 +4148,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $nodeId = $this->localIdentity->nodeId;
         $delivery = $this->walkRtSyncFanout(
-            $this->clientCandidates(),
+            ($this->sessionIndex ??= new SignalHoldIndex())->candidates(),
             $data,
             $partialOwner,
-            fn (PeerLink $link): bool => $this->nodeReaderMap->holds($link->remoteIdentity()->nodeId, SourceChange::KIND_RT, $data->collectionKey),
+            fn (string $reader): bool => $this->nodeReaderMap->holds($reader, SourceChange::KIND_RT, $data->collectionKey),
             $nodeId,
             $origin,
         );
@@ -4032,18 +4165,18 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Hands one operation to the RT stream of every handshaked link that reads its collection.
+     * Hands one operation to the RT stream of every live node session whose node reads its collection.
      *
-     * @param Generator<int, ?PeerLink> $clients Original roster slots
+     * @param Generator<int, int> $slots Original generation slots, each assigned once
      * @param RtSyncSignalDataInterface $data RT sync carrier, shared by every stream that takes it
      * @param bool $partialOwner Whether this node holds only part of the right over the collection
-     * @param callable(PeerLink): bool $reaches Whether the operation reaches the given link
-     * @param string $nodeId This node, the origin every receiver checks against its link
+     * @param callable(string): bool $reaches Whether the operation reaches the given node
+     * @param string $nodeId This node, the origin every receiver checks against its session
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @return Generator<int, void> One link per step after the initial yield
+     * @return Generator<int, void> One session per step after the initial yield
      */
     private function walkRtSyncFanout(
-        Generator $clients,
+        Generator $slots,
         RtSyncSignalDataInterface $data,
         bool $partialOwner,
         callable $reaches,
@@ -4051,11 +4184,12 @@ final class PeerServer extends AbstractTlsServer implements
         ?SignalDispatch $origin = null,
     ): Generator {
         yield;
-        foreach ($clients as $client) {
-            $linkedNodeId = $client?->remoteIdentity()?->nodeId;
-            if ($linkedNodeId !== null && ($this->activeLinks[$linkedNodeId] ?? null) === $client && $reaches($client)) {
-                $client->rtSyncStream()->send($data, $nodeId, $partialOwner, $origin);
+        foreach ($slots as $slot) {
+            $held = $this->sessionsBySlot[$slot] ?? null;
+            if (!$this->peerOwnersRetired && $held !== null && ($this->sessions[$held->nodeId] ?? null) === $held && $reaches($held->nodeId)) {
+                $held->rtSyncStream()->send($data, $nodeId, $partialOwner, $origin);
             }
+            unset($held);
             yield;
         }
     }
@@ -4165,11 +4299,11 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Notes that this node owes a linked node a hand-over of everything it reads: what the node was to
-     * read of a link the replacement drains is lost there ({@see PeerLink::beginDrain()}), or a hand-over
-     * to it found the route it was asked on gone ({@see DaemonManager::sendRtSnapshotsToNode()}). The
-     * node's repeat of its announcement on the new link takes the debt ({@see self::answeredCollections()}).
-     * A node with no working link is owed nothing: its next link hands everything over on its handshake.
+     * Notes that this node owes a linked node a hand-over of everything it reads: a hand-over to it found
+     * the session it was asked in gone ({@see DaemonManager::sendRtSnapshotsToNode()}). The node's repeat
+     * of its announcement on the new link takes the debt ({@see self::answeredCollections()}). A
+     * replacement of the link owes nothing by itself: the RT stream is the session's and loses nothing on
+     * it. A node with no working link is owed nothing: its next link hands everything over on its handshake.
      *
      * @param string $nodeId Node owed the hand-over
      */
@@ -4181,17 +4315,17 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Asks a node for one more snapshot of an RT collection through its working link, for a link that
-     * replaced the one the canceled snapshot came on ({@see PeerLink::requestRtSnapshotAgain()}).
+     * Asks a node for one more snapshot of an RT collection through its live session, whichever link
+     * writes for it now ({@see PeerNodeSession::requestRtSnapshotAgain()}).
      *
      * @param string $nodeId Node asked
      * @param string $collectionKey Collection whose snapshot was canceled
      * @param bool $byLiveChange Whether a live change of the snapshot's area here canceled it
-     * @return bool Whether another snapshot of the collection is asked for and still to come; false with no working link
+     * @return bool Whether another snapshot of the collection is asked for and still to come; false with no live session
      */
     public function requestRtSnapshotAgain(string $nodeId, string $collectionKey, bool $byLiveChange): bool
     {
-        return $this->activeLinkToNode($nodeId)?->requestRtSnapshotAgain($collectionKey, $byLiveChange) ?? false;
+        return ($this->sessions[$nodeId] ?? null)?->requestRtSnapshotAgain($collectionKey, $byLiveChange) ?? false;
     }
 
     /**
@@ -4199,9 +4333,10 @@ final class PeerServer extends AbstractTlsServer implements
      * announcement: the ones the announcement added - or, for the first announcement on a link that
      * replaced another, everything it names when this node owes the node a hand-over
      * ({@see self::noteRtHandOverOwed()}). That one repeats the node's interest and adds nothing by now;
-     * what the old link lost - an answer, a snapshot, a delta - this node does not know the collections
-     * of, so it hands over all of them, as a handshake does. Owing nothing, the repeat is answered as an
-     * ordinary announcement: what the old link carried reached the node.
+     * what the hand-over that lost its session was to carry this node does not know the collections of,
+     * so it hands over all of them, as a handshake does. Owing nothing, the repeat is answered as an
+     * ordinary announcement: the session's RT stream carried on across the replacement, and what the old
+     * link was to bring reaches the node on the new one.
      *
      * @param PeerSourceInterestDTO $frame Announcement being answered
      * @param list<string> $added RT collections it added to what that node reads
@@ -4242,15 +4377,20 @@ final class PeerServer extends AbstractTlsServer implements
      * delivery to this node's workers queued ({@see RtSyncStreamSettle}); an unregistered port,
      * a refusal or a failing apply answers it refused, so a bad frame cannot end the daemon loop.
      *
-     * The apply confirms the rows as of the receipt taken when the final part arrived
-     * ({@see self::rtSyncReceipt()}), and a link closed since then still has its operation applied
-     * as the node that receipt was taken for: the loss it noted freezes what the operation writes.
+     * The node is the one of the session whose stream read the operation, not of a link: the apply
+     * confirms the rows as of the receipt taken when the final part arrived
+     * ({@see self::rtSyncReceipt()}), and a link closed since then changes neither - the operation is
+     * applied as that node's, and a loss the receipt noted freezes what the operation writes.
      *
-     * A snapshot of the linked node's area of a collection arrives at its head, with no receipt
-     * yet, and is checked against the link the same way; the port hands its staging back, and the
+     * A snapshot of the node's area of a collection arrives at its head, with no receipt yet, and is
+     * checked against the session's node the same way; the port hands its staging back, and the
      * stream advances it as the snapshot's rows arrive ({@see RtSyncSink::stageRemoteRtSnapshot()}).
-     * Its publication lifts the holds of the collection's rows on this link, and its cancellation
-     * asks the linked node for another ({@see PeerLink::requestRtSnapshotAgain()}).
+     * Its publication lifts the holds of the collection's rows in the session that read it, and its
+     * cancellation asks the node for another through that session
+     * ({@see PeerNodeSession::requestRtSnapshotAgain()}) - while that session is still the node's live
+     * one. A snapshot read whole goes on to its answer past the end of its session, and by then the node
+     * may have another: the rows that one holds were refused after this snapshot was cut, so it lifts
+     * none of them and asks that session for nothing.
      *
      * An operation of a collection this node no longer says it reads is answered applied and not
      * applied: the linked node streamed it before it learned of that, and this node's copy of the
@@ -4258,23 +4398,25 @@ final class PeerServer extends AbstractTlsServer implements
      * out the same way). The collections no snapshot hands over are applied as before, and so is
      * everything before this node's first announcement.
      *
-     * @param ?PeerLink $link Link the operation arrived on, or null once it closed after the final part arrived
+     * @param string $linkedNodeId Node of the session whose stream read the operation
      * @param RtSyncStreamOperation|RtSyncStreamSnapshot $operation Operation read from its parts, or a snapshot at its head
      * @param Closure(bool, ?SignalDispatch): void $settled The stream's answer
      * @param ?RtReplicaConfirmation $receipt Taken when the final part arrived, or null to take it at the apply
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?PeerNodeSession $reader Session whose stream read the operation, or null when none did: a snapshot
+     *        then lifts no hold and asks for no other
      * @return ?Generator<int, RtWork, int, void> The snapshot's staging, or null when answered here
      */
     public function onRtSyncStreamReceived(
-        ?PeerLink $link,
+        string $linkedNodeId,
         RtSyncStreamOperation|RtSyncStreamSnapshot $operation,
         Closure $settled,
         ?RtReplicaConfirmation $receipt = null,
         ?SignalDispatch $origin = null,
+        ?PeerNodeSession $reader = null,
     ): ?Generator {
-        $linkedNodeId = $link?->remoteIdentity()?->nodeId ?? $receipt?->nodeId;
-        if ($linkedNodeId === null || $operation->originNodeId !== $linkedNodeId) {
-            Logger::warning("Refusing a streamed RT write naming node '{$operation->originNodeId}' on the link of '{$linkedNodeId}'");
+        if ($operation->originNodeId !== $linkedNodeId) {
+            Logger::warning("Refusing a streamed RT write naming node '{$operation->originNodeId}' in the session of '{$linkedNodeId}'");
             $settled(false, $origin);
 
             return null;
@@ -4295,18 +4437,23 @@ final class PeerServer extends AbstractTlsServer implements
         }
         if ($operation instanceof RtSyncStreamSnapshot) {
             $collectionKey = $operation->collectionKey;
-            $source = $link === null ? null : WeakReference::create($link);
+            $server = WeakReference::create($this);
+            $read = $reader === null ? null : WeakReference::create($reader);
+            // The session that read the snapshot, while it is still the live session of its node.
+            $live = static function () use ($server, $read, $linkedNodeId): ?PeerNodeSession {
+                $session = $read?->get();
+
+                return $session !== null && ($server->get()?->sessions[$linkedNodeId] ?? null) === $session ? $session : null;
+            };
 
             return $sink->stageRemoteRtSnapshot(
                 $linkedNodeId,
                 $operation,
                 $settled,
-                static function () use ($source, $collectionKey, $origin): void {
-                    $source?->get()?->recoverRtSyncStream($collectionKey, $origin);
+                static function () use ($live, $collectionKey, $origin): void {
+                    $live()?->recoverRtSyncStream($collectionKey, $origin);
                 },
-                static function (bool $byLiveChange) use ($source, $collectionKey, $origin): bool {
-                    return $source?->get()?->requestRtSnapshotAgain($collectionKey, $byLiveChange) ?? false;
-                },
+                static fn (bool $byLiveChange): bool => $live()?->requestRtSnapshotAgain($collectionKey, $byLiveChange) ?? false,
                 $origin,
             );
         }
@@ -4323,36 +4470,35 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * The receipt of an operation whose final part arrives on a link now, for its apply to confirm
-     * the rows as of this moment ({@see RtSyncSink::captureRtSyncReceipt()}).
+     * The receipt of an operation whose final part arrives from a node now, for its apply to confirm
+     * the rows as of this moment ({@see RtSyncSink::captureRtSyncReceipt()}). Taken by the node of the
+     * session, so the link the part came on closing afterwards does not change it.
      *
-     * @param PeerLink $link Link the final part arrived on
-     * @return ?RtReplicaConfirmation Receipt, or null before the handshake or without a local sink
+     * @param string $nodeId Node of the session whose stream took the final part
+     * @return ?RtReplicaConfirmation Receipt, or null without a local sink
      */
-    public function rtSyncReceipt(PeerLink $link): ?RtReplicaConfirmation
+    public function rtSyncReceipt(string $nodeId): ?RtReplicaConfirmation
     {
-        $nodeId = $link->remoteIdentity()?->nodeId;
-
-        return $nodeId === null ? null : Hilos::$cluster?->rtSyncSink()?->captureRtSyncReceipt($nodeId);
+        return Hilos::$cluster?->rtSyncSink()?->captureRtSyncReceipt($nodeId);
     }
 
     /**
-     * @param ?Closure(RtSyncStreamChannel, ?SignalDispatch): void $wake The master's pass each link's RT stream is pumped on
+     * @param ?Closure(RtSyncStreamChannel, ?SignalDispatch): void $wake The master's pass each session's RT stream is pumped on
      */
     public function setRtSyncStreamWake(?Closure $wake): void
     {
         $this->rtSyncStreamWake = $wake;
     }
 
-    /** @return ?Closure(RtSyncStreamChannel, ?SignalDispatch): void The master's pass a link's RT stream is pumped on; null pumps at once */
+    /** @return ?Closure(RtSyncStreamChannel, ?SignalDispatch): void The master's pass a session's RT stream is pumped on; null pumps at once */
     public function rtSyncStreamWake(): ?Closure
     {
         return $this->rtSyncStreamWake;
     }
 
     /**
-     * @param ?Closure(?int, string, list<string>, ?float, ?SignalDispatch): void $hold The master's mark of rows each link's RT stream
-     *        holds, given the writing worker - none on a peer link
+     * @param ?Closure(?int, string, list<string>, ?float, ?SignalDispatch): void $hold The master's mark of rows each session's RT
+     *        stream holds, given the writing worker - none on a peer session
      */
     public function setRtSyncStreamHold(?Closure $hold): void
     {
@@ -4360,7 +4506,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @return ?Closure(?int, string, list<string>, ?float, ?SignalDispatch): void The master's mark of rows a link's RT stream holds;
+     * @return ?Closure(?int, string, list<string>, ?float, ?SignalDispatch): void The master's mark of rows a session's RT stream holds;
      *         null marks them in the master's process alone
      */
     public function rtSyncStreamHold(): ?Closure
@@ -4427,7 +4573,8 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * Hands one area this node owns of an RT collection to a node that reads it, as a snapshot cut
-     * into the stream of the link to that node.
+     * into the RT stream of the session with that node: begun on one link, it goes on from the same
+     * place on the link that replaces it.
      *
      * Implements {@see RtSyncMesh}. Addressed rather than broadcast: only the joining node, or
      * the one whose copy lost its base, is behind on this collection, and the others would be
@@ -4459,12 +4606,12 @@ final class PeerServer extends AbstractTlsServer implements
         ?SignalDispatch $origin = null,
     ): void
     {
-        $link = $this->activeLinks[$nodeId] ?? null;
-        if ($link === null || !$this->nodeReaderMap->holds($nodeId, SourceChange::KIND_RT, $collectionKey)) {
+        $held = $this->sessions[$nodeId] ?? null;
+        if ($held === null || !isset($this->activeLinks[$nodeId]) || !$this->nodeReaderMap->holds($nodeId, SourceChange::KIND_RT, $collectionKey)) {
             return;
         }
 
-        $link->rtSyncStream()->sendSnapshot($collectionKey, $scope, $this->localIdentity->nodeId, $partialOwner, origin: $origin);
+        $held->rtSyncStream()->sendSnapshot($collectionKey, $scope, $this->localIdentity->nodeId, $partialOwner, origin: $origin);
     }
 
     /**
@@ -4961,6 +5108,35 @@ final class PeerServer extends AbstractTlsServer implements
             $original = $link?->get();
             return $owner !== null && $original !== null && $slot !== null
                 && $owner->isCurrentClient($slot, $original) && ($owner->activeLinks[$nodeId] ?? null) === $original;
+        };
+    }
+
+    /**
+     * Captures the node's session before a retained hand-over of RT areas. What the hand-over sends
+     * goes into the session's RT stream and keeps its turn there through a change of link, so the
+     * guard holds across a replacement, unlike {@see self::nodeRouteGuard()}. It fails for good once
+     * that session ended or stood without a writer - at the moment it is asked, or at any moment since
+     * the capture ({@see PeerNodeSession::$writerLosses}): a session that resumes later is handed
+     * everything over on its handshake, and the rest of this hand-over would only follow it out of turn.
+     * A node with no working link at the capture is never valid.
+     *
+     * @param string $nodeId Original addressed node
+     * @return Closure(): bool Whether that exact session has carried the hand-over without a break so far
+     */
+    public function nodeSessionGuard(string $nodeId): Closure
+    {
+        $server = WeakReference::create($this);
+        $held = isset($this->activeLinks[$nodeId]) ? ($this->sessions[$nodeId] ?? null) : null;
+        $broken = $held === null;
+        $losses = $held?->writerLosses;
+        $held = $held === null ? null : WeakReference::create($held);
+        return static function () use ($server, $held, $losses, $nodeId, &$broken): bool {
+            if (!$broken) {
+                $original = $held?->get();
+                $broken = $original === null || $original->writer() === null || $original->writerLosses !== $losses
+                    || ($server->get()?->sessions[$nodeId] ?? null) !== $original;
+            }
+            return !$broken;
         };
     }
 
@@ -5603,26 +5779,28 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Tells $then once every active link - the route {@see self::walkRtSyncFanout()} hands each
-     * linked node its operations on - answered the RT operations up to the revision captured when
-     * its wait is registered. Later operations do not extend that boundary, including through
-     * replacements. Fully sent old writes are not replayed and their old obligations end; a real
-     * close or final drain ends the remaining wait.
-     * At once without a link. No timer: each link's liveness bounds its wait. Ready callbacks all run
-     * before their first failure reaches the caller of this door, an answer, close or drain.
+     * Tells $then once every live node session - whose RT stream {@see self::walkRtSyncFanout()} hands
+     * the node its operations on - answered the RT operations up to the revision captured when its
+     * wait is registered. Later operations do not extend that boundary. A cut or a replacement of a
+     * session's link does not end its wait: the stream goes on on the next link, and its answers come
+     * there. The end of a session ends its wait, and so does the master's exit.
+     * At once without a session. No timer: each session's own end bounds its wait. Ready callbacks all
+     * run before their first failure reaches the caller of this door or the read of an answer. A wait a
+     * session's end ended is told on the master's cleanup pass, and what it raises is reported there
+     * instead of reaching whoever ended the session ({@see self::onSessionEnded()}).
      *
      * @param Closure(): void $then Told the RT writes are answered
      */
     public function afterRtWritesAnswered(Closure $then): void
     {
-        $waiting = count($this->activeLinks);
+        $waiting = count($this->sessions);
         if ($waiting === 0) {
             $then();
 
             return;
         }
-        foreach ($this->activeLinks as $link) {
-            $link->afterRtWritesAnswered(static function () use (&$waiting, $then): void {
+        foreach ($this->sessions as $held) {
+            $held->afterRtWritesAnswered(static function () use (&$waiting, $then): void {
                 if (--$waiting === 0) {
                     $then();
                 }

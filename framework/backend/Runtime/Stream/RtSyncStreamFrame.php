@@ -11,13 +11,14 @@ use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 
 /**
  * One frame of an ordinary RT stream, the same on the worker link and on the peer link: a part of
- * an operation, or the receiver's answer to one.
+ * an operation, a skip of one, or the receiver's answer to either.
  *
  * A part carries at most {@see self::MAX_PART_BYTES} decoded bytes of its operation's logical
  * object; the bytes travel as strict base64, so this frame is the one bounded thing a transport
- * json-encodes. An answer carries no bytes, only its status. The transport adds its own type key
- * around these fields ({@see WorkerRtSyncStreamDTO},
- * {@see PeerRtSyncStreamDTO}).
+ * json-encodes. A skip takes the position of an operation dropped before its first part: it names
+ * the position and nothing else - no part, no final mark, no bytes. An answer carries no bytes,
+ * only its status; a skip is answered at part zero. The transport adds its own type key around
+ * these fields ({@see WorkerRtSyncStreamDTO}, {@see PeerRtSyncStreamDTO}).
  */
 final class RtSyncStreamFrame extends BaseDTO
 {
@@ -26,11 +27,11 @@ final class RtSyncStreamFrame extends BaseDTO
     /** @var int Most decoded payload bytes one part carries */
     public const int MAX_PART_BYTES = 16384;
 
-    /** @var string Payload key: part or answer */
+    /** @var string Payload key: part, skip or answer */
     public const string FIELD_KIND = 'kind';
     /** @var string Payload key: the stream of one direction of one channel instance */
     public const string FIELD_STREAM_ID = 'streamId';
-    /** @var string Payload key: the operation's position in its stream, from one */
+    /** @var string Payload key: the operation's position in its stream - the revision its sender took it under, from one */
     public const string FIELD_SEQUENCE = 'sequence';
     /** @var string Payload key: the part's position in its operation, from zero */
     public const string FIELD_PART = 'part';
@@ -43,20 +44,22 @@ final class RtSyncStreamFrame extends BaseDTO
 
     /** @var string Kind of a frame carrying a part of an operation */
     public const string KIND_PART = 'part';
-    /** @var string Kind of a frame answering a part */
+    /** @var string Kind of a frame answering a part or a skip */
     public const string KIND_ACK = 'ack';
+    /** @var string Kind of a frame taking the position of an operation dropped before its first part */
+    public const string KIND_SKIP = 'skip';
 
     /** @var string Shape of a stream id: 32 lowercase hex digits */
     private const string STREAM_ID_PATTERN = '/^[0-9a-f]{32}$/D';
 
     /**
-     * @param string $kind {@see self::KIND_PART} or {@see self::KIND_ACK}
+     * @param string $kind {@see self::KIND_PART}, {@see self::KIND_SKIP} or {@see self::KIND_ACK}
      * @param string $streamId Stream of one direction of one channel instance
-     * @param int $sequence Operation's position in its stream, from one
-     * @param int $part Part's position in its operation, from zero
-     * @param bool $final Whether a part is its operation's last; false on an answer
-     * @param string $data Decoded bytes of a part; empty on an answer
-     * @param ?RtSyncStreamStatus $status Status of an answer; null on a part
+     * @param int $sequence Operation's position in its stream: the revision its sender took it under, from one
+     * @param int $part Part's position in its operation, from zero; zero on a skip, which has none on the wire
+     * @param bool $final Whether a part is its operation's last; false on a skip and on an answer
+     * @param string $data Decoded bytes of a part; empty on a skip and on an answer
+     * @param ?RtSyncStreamStatus $status Status of an answer; null on a part and on a skip
      */
     private function __construct(
         public readonly string $kind,
@@ -87,9 +90,23 @@ final class RtSyncStreamFrame extends BaseDTO
     }
 
     /**
-     * @param string $streamId Stream the answered part belongs to
+     * @param string $streamId Stream the skipped operation belongs to
+     * @param int $sequence Position of the operation dropped before its first part
+     * @return self Skip frame
+     * @throws InvalidFormatException When a field is outside its domain
+     */
+    public static function skip(string $streamId, int $sequence): self
+    {
+        $frame = new self(self::KIND_SKIP, $streamId, $sequence, 0, false, '', null);
+        $frame->assertDomain();
+
+        return $frame;
+    }
+
+    /**
+     * @param string $streamId Stream the answered part or skip belongs to
      * @param int $sequence Answered operation
-     * @param int $part Answered part
+     * @param int $part Answered part; zero for a skip
      * @param RtSyncStreamStatus $status Answer
      * @return self Answer frame
      * @throws InvalidFormatException When a field is outside its domain
@@ -102,10 +119,22 @@ final class RtSyncStreamFrame extends BaseDTO
         return $frame;
     }
 
-    /** @return bool Whether this frame carries a part rather than an answer */
+    /** @return bool Whether this frame carries a part of an operation */
     public function isPart(): bool
     {
         return $this->kind === self::KIND_PART;
+    }
+
+    /** @return bool Whether this frame takes the position of an operation dropped before its first part */
+    public function isSkip(): bool
+    {
+        return $this->kind === self::KIND_SKIP;
+    }
+
+    /** @return bool Whether this frame answers a part or a skip rather than taking a position of the stream */
+    public function isAnswer(): bool
+    {
+        return $this->kind === self::KIND_ACK;
     }
 
     /**
@@ -117,8 +146,11 @@ final class RtSyncStreamFrame extends BaseDTO
             self::FIELD_KIND => $this->kind,
             self::FIELD_STREAM_ID => $this->streamId,
             self::FIELD_SEQUENCE => $this->sequence,
-            self::FIELD_PART => $this->part,
         ];
+        if ($this->kind === self::KIND_SKIP) {
+            return $fields;
+        }
+        $fields[self::FIELD_PART] = $this->part;
         if ($this->status === null) {
             $fields[self::FIELD_FINAL] = $this->final;
             $fields[self::FIELD_DATA] = base64_encode($this->data);
@@ -131,15 +163,24 @@ final class RtSyncStreamFrame extends BaseDTO
 
     /**
      * @param array<string, mixed> $data Wire fields
-     * @return static Part or answer
+     * @return static Part, skip or answer
      * @throws InvalidFormatException When a field is missing, of the wrong type or outside its domain,
-     *     or the bytes are not strict base64
+     *     a skip carries a part, a final mark or bytes, or the bytes are not strict base64
      */
     public static function fromArray(array $data): static
     {
         $kind = self::requireString($data, self::FIELD_KIND);
         $streamId = self::requireString($data, self::FIELD_STREAM_ID);
         $sequence = self::requireInt($data, self::FIELD_SEQUENCE);
+        if ($kind === self::KIND_SKIP) {
+            foreach ([self::FIELD_PART, self::FIELD_FINAL, self::FIELD_DATA] as $field) {
+                if (array_key_exists($field, $data)) {
+                    throw new InvalidFormatException("An RT stream skip names its position only and carries no {$field}");
+                }
+            }
+
+            return self::skip($streamId, $sequence);
+        }
         $part = self::requireInt($data, self::FIELD_PART);
         if ($kind === self::KIND_ACK) {
             $status = RtSyncStreamStatus::tryFrom(self::requireString($data, self::FIELD_STATUS))
@@ -148,7 +189,7 @@ final class RtSyncStreamFrame extends BaseDTO
             return self::ack($streamId, $sequence, $part, $status);
         }
         if ($kind !== self::KIND_PART) {
-            throw new InvalidFormatException('An RT stream frame is neither a part nor an answer');
+            throw new InvalidFormatException('An RT stream frame is neither a part, a skip nor an answer');
         }
         $encoded = self::requireString($data, self::FIELD_DATA);
         $bytes = base64_decode($encoded, true);

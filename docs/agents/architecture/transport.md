@@ -419,17 +419,22 @@ There is one link per pair of nodes, and it stays one. Today it is also one
 queue: data and control wait in the same line.
 
 **Two lanes.** The RT stream — operations and snapshots — already has positions
-of its own and answers every operation `applied`, `refused` or `gap`
-(`RtSyncStreamChannel`). Today it belongs to one link: its id is minted per
-channel instance, and a replaced link is a new epoch.
+of its own and answers every operation `applied`, `refused` or `gap`, and the
+skip in the place of an operation dropped before its first part `skipped`
+(`RtSyncStreamChannel`). It belongs to the node session (`PeerNodeSession`):
+one pair of directions per session, opened at the session's first use of it,
+with an id minted per session — a new session is a new stream.
 
 - The peer link submits `reliable`, `request` and `state` frames in the
   control lane to `PeerSession` for numbering. The data lane keeps its
   existing wire format.
-- A control frame that waited behind an RT write and reached the link writer
-  can replay before the snapshot that repairs the lost RT write. Continuing
-  the RT stream and its waiting turns across a cut is still pending
-  (not in the code yet — HIL-2356).
+- A control frame that waited behind an RT write keeps its place when the
+  link changes. The stream keeps the bytes of what went out unanswered, each
+  with the session position already admitted to the old writer's queue when it
+  was written (`PeerSession::admittedThrough()`), and the new writer is handed
+  the kept parts and the session's numbered frames in the order the old link
+  carried them (`PeerSession::attach()`). A frame waiting behind a write not yet
+  out waits in the session's stream, with a writer or without one.
 - Control frames travel in a lane of their own, so that a large RT write holds
   back no order, verdict or release
   (not in the code yet — HIL-2382).
@@ -437,8 +442,8 @@ channel instance, and a replaced link is a new epoch.
   gets no second row of session numbers
   (not in the code yet — HIL-2382).
 - The stream belongs to the session and goes on from the same place when the
-  link changes
-  (not in the code yet — HIL-2356).
+  link changes: a write or a snapshot already begun is not begun again, and no
+  snapshot is sent or asked for in its stead.
 - The upload family — `peer_upload_reserve`, `peer_upload_granted`,
   `peer_upload_accepted`, `peer_upload_release` and the portion of
   `peer_signal` that carries `uploadReservation` — is one ordered stream in the
@@ -462,8 +467,8 @@ checking that each returns a declaration with a list of distinct order groups.
 **The mark.** Some control frames are read against the receiver's copy of RT:
 a signal an agent sent right after its write must not be handled before that
 write is applied. Today a hand-written list decides which frames wait —
-`PeerLink::readsBehindRtWrites()`, twelve types — and they wait in the link's
-one queue behind the write itself.
+`PeerLink::readsBehindRtWrites()`, twelve types — and they wait in the
+session's RT stream behind the write itself (`PeerNodeSession::writeInTurn()`).
 
 - A frame that must be read after a write carries `after`: the number of the
   last operation the RT stream *took* before the frame, and the transport sets
@@ -472,11 +477,13 @@ one queue behind the write itself.
 - The receiver hands the frame to its handler once operation N is applied,
   refused or skipped
   (not in the code yet — HIL-2383).
-- The stream carries the number an operation was taken under
-  (not in the code yet — HIL-2356).
+- The stream carries the number an operation was taken under: its position is
+  the revision it was taken under, one count for writes and snapshots, spent
+  only once the operation is built.
 - The stream says an explicit "skipped" on the wire for an operation dropped
-  before its first part
-  (not in the code yet — HIL-2356).
+  before its first part: a skip
+  `{"kind":"skip","streamId":"<32 hex>","sequence":N}` takes its position and
+  is answered `skipped` at part zero.
 - An operation the stream skipped lifts the mark like one applied or refused
   (not in the code yet — HIL-2383).
 - A held frame holds the later frames of its order group and nothing else:
@@ -509,10 +516,15 @@ The mark and the group of every type are in the table of
 **What the mark does not do.** Two things stand next to it and are not it.
 
 An agent that moves between nodes is not kept in order by the mark. The fact
-that the old instance stopped leaves its node only after every active link to
-a peer answered the RT writes handed to it before (HIL-2108): `ClusterPlacement`
-wraps the stop's fact, and `afterRtWritesAnswered()` releases it. That stays as
-it is.
+that the old instance stopped leaves its node only after every live node
+session answered the RT writes handed to it before (HIL-2108): `ClusterPlacement`
+wraps the stop's fact, and `afterRtWritesAnswered()` releases it. A cut or a
+replacement of a session's link does not end that wait; the end of the session
+does. Whoever ended the session — a send that overflowed the resend buffer, a
+sender or the timer that found the disconnect window run out, the restart of
+the node, the close of a silent link — the fact leaves on the master's next
+pass, not inside that call, and what it raises is reported on the peer server's
+connection card. That stays as it is.
 
 One known defect is cured only in part, and the norm says so. Today the word by
 which a leader releases a node waits behind RT writes like any frame of the
@@ -983,7 +995,7 @@ queries and releases that still wait.
 | `peer_upload_accepted` | the transfer is settled anyway when the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | `peer_upload_release` | the receiver holds the capacity until the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | **RT** | | | | | | |
-| `peer_rt_sync_stream` | an operation lost with its link is not replayed: the receiver marks the origin's rows stale, and the next handshake hands snapshots over | `reliable`, by the stream's own positions and answers | `data` | no | — | (not in the code yet — HIL-2356) |
+| `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. Until HIL-2358 a cut still takes the node offline, and the handshake that resumes the session hands snapshots over too | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
 | `peer_rt_snapshot_query` | rows of unowned collections stay missing until the next handshake | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_snapshot_request` | the collection is not asked again on this link; its hold and its stale mark stay | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_replica_offer` | the rows stay missing until the next query | `state` — what a node reads | `control`, or `data` | yes in `control` | — | (not in the code yet — HIL-2377); the choice of mark or data lane (not in the code yet — HIL-2383) |
@@ -1051,7 +1063,8 @@ Why a row stands as it does, where the row itself does not say:
   the outcome of the request; the second cannot be a request's outcome and
   becomes part of what the node hosts.
 - **`peer_rt_sync_stream` and the upload family are `reliable` without session
-  numbers**: each is an ordered stream that keeps a count of its own.
+  numbers**: each is an ordered stream that keeps a count of its own — the RT
+  stream's is the revision an operation was taken under.
 - **`peer_db_sync` is `reliable`, not a topic**: the base of a cached row is
   the database, and a node that may have missed a change reads the row again.
 - **`peer_placement_request` with `peer_placement_verdict`, and

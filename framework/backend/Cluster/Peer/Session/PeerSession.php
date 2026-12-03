@@ -70,14 +70,24 @@ final class PeerSession
     }
 
     /**
+     * The owner may have frames of its own to send again on the new connection, outside this session's numbering,
+     * each of which first went out at a known place among the positions ({@see self::admittedThrough()}). Given
+     * those places, the replay is offered in runs with the owner's frames between them, so the new connection
+     * carries both rows in the order the old one did: every position through a frame's mark ahead of the frame,
+     * every later position behind it. A frame whose mark the peer already acknowledged goes ahead of the whole
+     * replay, and one marked at the last admitted position behind it.
+     *
      * @param Closure(PeerSessionEnvelope): void $write Writer for the new connection
      * @param int $peerReceivedThrough Position the peer reported when establishing this connection
      * @param Closure(self, int, int, int, bool, ?PeerPayloadSpan): void $offer Reserves positions and bytes, with pacing and the optional packed turn
+     * @param list<int> $marks Mark of each frame the owner sends again, in the order it wrote them: never descending
+     * @param ?Closure(int): void $interleave Writes the owner's frame at the given index of $marks to the new
+     *     connection, in its place among the runs offered; required with marks
      * @return bool Whether this writer still owns the session after its offer
      * @throws PeerTransportException If the peer claims a position never handed to a writer
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
-    public function attach(Closure $write, int $peerReceivedThrough, Closure $offer): bool
+    public function attach(Closure $write, int $peerReceivedThrough, Closure $offer, array $marks = [], ?Closure $interleave = null): bool
     {
         if ($this->retired || $this->endReason !== null || $this->overflowing) {
             return false;
@@ -87,7 +97,25 @@ final class PeerSession
         $this->offer = $offer;
         $this->lastAcknowledgementWritten = 0;
         $this->nextToWrite = $this->acknowledgedThrough + 1;
-        $this->offerThrough($this->nextToWrite, $this->resendBytes, true);
+        $first = $this->nextToWrite;
+        $offered = 0;
+        foreach ($marks as $index => $mark) {
+            $last = min($mark, $this->admittedThrough);
+            if ($last >= $first) {
+                $through = $this->outstanding->prefixBytes($last - $this->acknowledgedThrough);
+                $offer($this, $first, $last, $through - $offered, true, null);
+                if ($this->write !== $write) {
+                    // The offer ended the session or handed it to another writer: the rest is no longer this one's.
+                    return false;
+                }
+                $offered = $through;
+                $first = $last + 1;
+            }
+            $interleave($index);
+        }
+        if ($this->write === $write && $first <= $this->admittedThrough) {
+            $offer($this, $first, $this->admittedThrough, $this->resendBytes - $offered, true, null);
+        }
         return $this->write === $write;
     }
 
@@ -127,6 +155,12 @@ final class PeerSession
     }
 
     /**
+     * A span the session has no room for - behind a full resend window, past the room for the payloads waiting
+     * behind it - ends the session with {@see PeerSessionEndReason::ResendBufferFull} inside this call, once the
+     * writer was offered what did fit: the payload at the boundary is retained for its outcome, and the rest is
+     * refused. The sender did not end the session by intent, and the end is reported to the owner on the sender's
+     * stack all the same ({@see self::end()}); a failure of the offer is raised behind that report.
+     *
      * @param PeerPayloadSpan $span Validated consecutive payloads of one ordered turn
      * @param ?Closure(int, int, int, ?int): void $reserve Writer reserving interleaved lines at the exact admission boundary
      * @param ?PeerCleanup $packedBy Owner that already charged freshly packed input against retired capacity
@@ -231,6 +265,16 @@ final class PeerSession
     }
 
     /**
+     * @return int Last position admitted for transmission. While a writer is attached, every position through this
+     *     one already has its place in that writer's FIFO - taken by it or reserved as a range it takes later - so a
+     *     line the owner queues there now goes out behind all of them and ahead of every later position
+     */
+    public function admittedThrough(): int
+    {
+        return $this->admittedThrough;
+    }
+
+    /**
      * @param int $position Position assigned by this session
      * @return bool Whether the other node accepted the position into its session
      */
@@ -264,7 +308,10 @@ final class PeerSession
     }
 
     /**
-     * Report the first cause and the unacknowledged payloads to the owner once.
+     * Report the first cause and the unacknowledged payloads to the owner once. The report runs on the stack of
+     * whoever ended the session - a sender's own, when {@see self::sendSpan()} ends it on overflow - and what it
+     * raises reaches that caller: the owner keeps out of the report whatever is not the ender's to run or to
+     * answer for.
      * HIL-2358 detects five seconds without hearing from the node on any connection, or the node's voluntary departure.
      * HIL-2383 handles overflow of frames held while waiting for their mark.
      *

@@ -422,7 +422,7 @@ final class PeerSessionResumeTest extends TestCase
             array_column(array_map(static fn ($line) => json_decode($line, true), $lines), 'seq'));
     }
 
-    public function testBothDonorsAtAGapKeepTheirSessionAndTransferTheWaitingTurn(): void
+    public function testBothDonorsAtAGapKeepTheirSessionAndTheWaitingTurnStaysOnItsQueue(): void
     {
         $old = $this->network->link('b', 'a', $this->socketBufferLimit() * 2);
         $this->network->run();
@@ -446,7 +446,7 @@ final class PeerSessionResumeTest extends TestCase
         $oldA->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $sent = $a->session->counters()->sent;
         $this->send(new PeerPlacementQueryDTO('after-rt', 0, [$this->fact('after-rt')]));
-        self::assertSame($sent, $a->session->counters()->sent, 'The placement turn is still waiting on the original RT stream');
+        self::assertSame($sent, $a->session->counters()->sent, 'The placement turn waits on the session\'s RT stream');
         [$new, $dialer] = $this->replaceWithAckHeld();
         self::assertSame($oldA, $a->link());
         self::assertNotSame($oldB, $b->link());
@@ -1094,7 +1094,7 @@ final class PeerSessionResumeTest extends TestCase
         $candidate = $other->link();
         $ends = 0;
         $remainder = null;
-        $node = new PeerNodeSession('b', 'overflow', 'start',
+        $node = new PeerNodeSession($this->network->server('a'), 'b', 'overflow', 'start',
             static function (PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $left) use (&$ends, &$remainder): void {
                 ++$ends;
                 self::assertSame(PeerSessionEndReason::ResendBufferFull, $reason);
@@ -1849,7 +1849,8 @@ final class PeerSessionResumeTest extends TestCase
         $packed = false;
         $loop->createReadyWork(static function () use ($stream, $before, $held, &$packed): void {
             $queued = new ReflectionProperty($stream, 'behind')->getValue($stream)->bottom()[1];
-            $turn = (new ReflectionFunction($queued))->getStaticVariables()['turn']->batch;
+            $write = (new ReflectionFunction($queued))->getStaticVariables()['write'];
+            $turn = (new ReflectionFunction($write))->getStaticVariables()['turn']->batch;
             self::assertNotNull(new ReflectionProperty($turn->numbered, 'blocks')->getValue($turn->numbered));
             self::assertNull(new ReflectionProperty($turn->numbered, 'root')->getValue($turn->numbered));
             self::assertSame($before, $held->session->counters()->sent);
@@ -2002,7 +2003,7 @@ final class PeerSessionResumeTest extends TestCase
     #[TestWith([true])]
     public function testReadyCloseAndPendingTicketSpendOneFifoPortion(bool $native): void
     {
-        $this->network->link('a', 'b');
+        $pipe = $this->network->link('a', 'b');
         $this->network->run();
         $server = $this->network->server('a');
         $writer = $this->session('a', 'b')->link();
@@ -2014,10 +2015,13 @@ final class PeerSessionResumeTest extends TestCase
             }
         }
         $end = $writer->uploadOutboundPosition();
+        $reentered = 0;
         if (!$native) {
-            $server->setRtSyncStreamWake(static function (): void {});
-            $writer->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
-            $writer->afterRtWritesAnswered($server->onTick(...));
+            // The close of the socket enters the tick again while that tick is closing the link.
+            $pipe->afterCut(static function () use ($server, &$reentered): void {
+                ++$reentered;
+                $server->onTick();
+            });
         }
         $writer->markShouldClose();
         $loop = new EventLoop();
@@ -2038,6 +2042,7 @@ final class PeerSessionResumeTest extends TestCase
             }
             $this->network->within('a', $loop->tick(...));
             self::assertTrue($seen);
+            self::assertSame($native ? 0 : 1, $reentered);
             for ($i = 0; $i < 4 && !$writer->hasRemovedUploadThrough($end); ++$i) {
                 $this->network->within('a', $native ? $loop->tick(...) : $server->onTick(...));
             }
@@ -2294,10 +2299,15 @@ final class PeerSessionResumeTest extends TestCase
         self::assertFalse($cleanup->hasPending());
     }
 
-    /** @param bool $mixed Whether the waiting RT turn includes an ordinary line */
+    /**
+     * A turn waiting behind an RT write is the session's: a cut leaves it in the queue of the session's
+     * stream for the next writer, and only the end of the session surrenders it.
+     *
+     * @param bool $mixed Whether the waiting RT turn includes an ordinary line
+     */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testCutRetiresUntransferredPeerTurnWhileClosedChannelRemainsReachable(bool $mixed): void
+    public function testCutKeepsTheWaitingPeerTurnOnItsSessionAndTheSessionEndSurrendersIt(bool $mixed): void
     {
         $this->network->link('a', 'b');
         $this->network->run();
@@ -2312,8 +2322,9 @@ final class PeerSessionResumeTest extends TestCase
         $prefix = $mixed ? [$this->fact('unsent'), new PeerPingDTO('unsent')] : $server->newPlacementPrefix();
         $this->send(new PeerPlacementQueryDTO('waiting', 1, $prefix));
         $queued = Closure::bind(fn () => $this->behind->bottom()[1], $channel, $channel::class)();
-        $turn = WeakReference::create((new ReflectionFunction($queued))->getStaticVariables()['turn']->batch);
-        unset($queued, $prefix);
+        $write = (new ReflectionFunction($queued))->getStaticVariables()['write'];
+        $turn = WeakReference::create((new ReflectionFunction($write))->getStaticVariables()['turn']->batch);
+        unset($queued, $write, $prefix);
         $this->network->within('a', fn () => $server->dropClient($writer));
         self::assertSame($held->id, $server->sessionClaimFor('b')->id);
         self::assertNotNull($window->get());
@@ -2321,9 +2332,15 @@ final class PeerSessionResumeTest extends TestCase
         try {
             $this->network->within('a', fn () => $server->attachEventLoop($loop));
             $this->network->within('a', $loop->tick(...));
-            self::assertNull($turn->get());
-            $this->network->within('a', $server->stop(...));
+            self::assertNotNull($turn->get(), 'The cut leaves the waiting turn to the session\'s next writer');
+            self::assertTrue($held->waitsForPlacementTurn());
+            self::assertSame($channel, $held->rtSyncStream());
+            $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
+            self::assertFalse($held->waitsForPlacementTurn());
             self::assertNull($server->sessionClaimFor('b'));
+            $this->network->within('a', $loop->tick(...));
+            self::assertNull($turn->get(), 'The end of the session surrenders it');
+            $this->network->within('a', $server->stop(...));
             self::assertNull($held->lastReader);
             self::assertNull($window->get());
             $channel->releaseWaiting();
@@ -2335,7 +2352,7 @@ final class PeerSessionResumeTest extends TestCase
 
     public function testMixedSendFromCloseWaitsForItsNextWriter(): void
     {
-        $this->network->link('a', 'b');
+        $pipe = $this->network->link('a', 'b');
         $this->network->run();
         $server = $this->network->server('a');
         $server->setRtSyncStreamWake(static function (): void {});
@@ -2353,11 +2370,22 @@ final class PeerSessionResumeTest extends TestCase
         $sent = $node->session->counters()->sent;
         self::assertGreaterThan($written + $this->sessionFrameBudget(), $sent);
         $end = $link->uploadOutboundPosition();
-        $link->afterRtWritesAnswered(static fn () => $link->sendFrame($query));
+        // The socket's close sends the turn while the link is on its way out.
+        $pipe->afterCut(static fn () => $link->sendFrame($query));
         $this->network->within('a', fn () => $server->dropClient($link));
+        self::assertTrue($pipe->isCut());
         self::assertSame($end, $link->uploadOutboundPosition());
-        self::assertSame($sent + 2, $node->session->counters()->sent);
+        self::assertTrue($node->waitsForPlacementTurn(), 'The turn waits on the session, behind the RT write');
+        self::assertSame($sent, $node->session->counters()->sent);
         self::assertSame($written, $node->session->writtenThrough());
+
+        $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame($node, $this->session('a', 'b'));
+        $this->network->within('a', fn () => $channel->pump(new RtWorkBudget()));
+        $this->network->run();
+        self::assertFalse($node->waitsForPlacementTurn());
+        self::assertSame('held', $this->delivered[array_key_last($this->delivered)], 'Its numbered line reaches the node by the next writer');
     }
 
     public function testFatalEndedBindingContinuesWithTheNextBindingOnTheSameLoop(): void

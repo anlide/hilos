@@ -1800,7 +1800,7 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * Wraps a stop's fact so it leaves only behind the stopped instance and the peers' RT answers
      * (HIL-2108): the closure handed to the executor as `$stopped` waits, once called, for every
-     * active link to a peer to answer what this node handed it before. With nothing to wait for
+     * live node session to answer what this node handed it before. With nothing to wait for
      * the fact leaves on the same stack.
      *
      * @param Closure(): void $fact Sends or records the stop's fact, checking what may have changed meanwhile
@@ -1837,7 +1837,7 @@ final class ClusterPlacement implements WorkerPlacement
      * leader corrects it.
      *
      * The hosted set lets go at once; the fact itself - the report, or the leader forgetting its
-     * own record - waits until every active link to a peer answered the RT operations this node
+     * own record - waits until every live node session answered the RT operations this node
      * handed it before (HIL-2108), so a start elsewhere cannot overtake the agent's last writes.
      * The order and authority are captured before the worker's writes are handed on.
      *
@@ -2423,7 +2423,7 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * Node side: stops a leader-requested agent locally and confirms with a stopped status.
      *
-     * The confirmation leaves once the stopped instance is gone and every active link to a peer
+     * The confirmation leaves once the stopped instance is gone and every live node session
      * answered the RT operations this node handed it before (HIL-2108), so the leader cannot start
      * the agent elsewhere ahead of its last writes. A stop whose attempt or authority changed
      * during that wait owes no answer any more.

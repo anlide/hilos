@@ -2480,8 +2480,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Whether a daemon frame waits for the parts the RT stream took. What waits is what the master writes in its turn
      * behind its writes ({@see WorkerClient::sendInTurn()}) - a signal to an agent, an access re-decision of pages, an
      * agent's start, a row's thaw ({@see WorkerClient::sendRtStaleness()}) -
-     * while the stream reads, and once one waits, every such frame behind it and every part of an operation written
-     * after it: that operation is not the one the held frame waits for. A frame naming an agent a waiting frame names
+     * while the stream reads, and once one waits, every such frame behind it and every part or skip of an operation
+     * written after it: that operation is not the one the held frame waits for. A frame naming an agent a waiting frame names
      * waits too, so within one agent the order of arrival stays the order of handling (HIL-1012): a stop handled
      * ahead of a signal sent before it would leave the signal no agent to reach. A row's freeze waits behind a
      * waiting thaw of its collection the same way: handled ahead of it, the freeze would be undone by it. The other
@@ -2493,7 +2493,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private function waitsForRtSyncStream(WorkerDTO $message): bool
     {
         if ($message instanceof WorkerRtSyncStreamDTO) {
-            return $this->heldForRtSyncStream !== [] && $message->frame->isPart();
+            return $this->heldForRtSyncStream !== [] && !$message->frame->isAnswer();
         }
         if ($message instanceof DaemonAgentMessageDTO || $message instanceof WorkerPageAccessReassessMessageDTO
             || ($message instanceof DaemonWorkerSignalDTO && $message->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT)

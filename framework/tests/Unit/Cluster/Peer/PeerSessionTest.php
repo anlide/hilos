@@ -311,6 +311,46 @@ final class PeerSessionTest extends TestCase
         $this->a->send('after end');
     }
 
+    /**
+     * A replay goes to the new writer in runs cut at the marks its owner kept: each frame of the owner's
+     * is written behind the positions that went out before it and ahead of those that went out after
+     * it. A mark at the acknowledged position puts its frame ahead of the whole replay, one at the last
+     * admitted position behind it, and every run is offered with the bytes of its own positions.
+     */
+    public function testAttachOffersTheReplayInRunsCutAtTheOwnersMarks(): void
+    {
+        $session = new PeerSession(self::fail(...), self::fail(...));
+        foreach (['a', 'bb', 'ccc', 'dddd', 'eeeee'] as $payload) {
+            $session->send($payload);
+        }
+        $write = static function (): void {
+        };
+        // The first writer carried every position before it was cut.
+        $session->attach($write, 0, static fn (PeerSession $owner, int $first, int $last) => $owner->takeNext($last, 0));
+        $session->detach();
+        $order = [];
+        $offer = static function (PeerSession $owner, int $first, int $last, int $bytes) use (&$order): void {
+            $order[] = [$first, $last, $bytes];
+        };
+        $kept = static function (int $index) use (&$order): void {
+            $order[] = $index;
+        };
+
+        // The peer read position 1; the owner wrote its frames behind positions 1, 3, 3 and 5.
+        self::assertTrue($session->attach($write, 1, $offer, [1, 3, 3, 5], $kept));
+        self::assertSame([0, [2, 3, 5], 1, 2, [4, 5, 9], 3], $order);
+
+        $session->detach();
+        $order = [];
+        self::assertTrue($session->attach($write, 1, $offer, [3], $kept));
+        self::assertSame([[2, 3, 5], 0, [4, 5, 9]], $order, 'What follows the last mark is offered as the last run');
+
+        $session->detach();
+        $order = [];
+        self::assertTrue($session->attach($write, 1, $offer));
+        self::assertSame([[2, 5, 14]], $order, 'Without marks the replay is one run');
+    }
+
     /** An ended window has an immediate count and gives its owner one ordered portion per read. */
     public function testEndedWindowCanBeReadInPortions(): void
     {

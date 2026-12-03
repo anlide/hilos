@@ -24,11 +24,9 @@ use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
-use Hilos\Runtime\Row\RtRowKind;
 use Hilos\Runtime\Row\RtRowRole;
 use Hilos\Runtime\RtMutation;
 use Hilos\Runtime\RtRowValues;
-use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
@@ -59,6 +57,8 @@ use PHPUnit\Framework\TestCase;
 /** Real isolated Runtime mutations and the stream automaton between two channel ends the case moves frames between by hand. */
 final class RtOrdinaryDeliveryTest extends TestCase
 {
+    use UnwritableRtRowFixture;
+
     private const string SECOND_COLLECTION = 'ordinaryOtherNotes';
 
     private ?string $previousAgent = null;
@@ -707,7 +707,9 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $receiver->receive(RtSyncStreamFrame::part($stranger->streamId, 1, 0, true, '{}'));
         $this->drain($receiver);
         $this->assertCount(1, $this->delivered, 'A repeated final is not applied again; another generation is not read');
-        $this->assertSame([], $this->toSender);
+        $this->assertSame([[1, 0, RtSyncStreamStatus::Applied]], $this->answers($this->toSender),
+            'The repeated final is given the answer its position closed with, and the other generation none');
+        $this->toSender = [];
 
         $receiver->receive(RtSyncStreamFrame::part($sender->streamId, 5, 0, true, '{}'));
         $this->assertSame([[5, 0, RtSyncStreamStatus::Gap]], $this->answers($this->toSender));
@@ -837,9 +839,10 @@ final class RtOrdinaryDeliveryTest extends TestCase
     }
 
     /**
-     * A float JSON cannot carry is refused at the row door, before anything is sent; one that came
-     * past the door is dropped before its first part. Neither spends a sequence, and the ordinary
-     * operation after them is applied.
+     * A float JSON cannot carry is refused at the row door, before anything is sent, and takes no
+     * revision; one that came past the door took its revision and is dropped before its first part,
+     * so a skip goes out in its position. The ordinary operation after them is applied, in the
+     * position of its own revision.
      */
     public function testANonFiniteFloatIsRefusedBeforeItsOperationAndTheNextOneIsApplied(): void
     {
@@ -854,7 +857,8 @@ final class RtOrdinaryDeliveryTest extends TestCase
         }
         $sender->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w0', $this->rowPastTheDoor('')));
         $this->drain($sender);
-        $this->assertSame([], $this->toReceiver, 'One that came past the door is dropped before its first part');
+        $this->assertSame([[RtSyncStreamFrame::KIND_SKIP, 1]], array_map(static fn (RtSyncStreamFrame $frame) => [$frame->kind, $frame->sequence],
+            $this->toReceiver), 'One that came past the door is dropped before its first part, and a skip takes its position');
         $sender->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', ['jobsDone' => 1, 'ratio' => 0.5]));
         $this->drain($sender);
         foreach ($this->toReceiver as $part) {
@@ -863,8 +867,9 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->toReceiver = [];
         $this->drain($receiver);
 
-        $this->assertSame(['w1'], array_map(static fn (RtSyncStreamOperation $operation) => $operation->stateId, $this->delivered));
-        $this->assertSame([[1, 0, RtSyncStreamStatus::Applied]], $this->answers($this->toSender));
+        $this->assertSame([['w1', 2]], array_map(static fn (RtSyncStreamOperation $operation) => [$operation->stateId, $operation->revision],
+            $this->delivered), 'The refused floats took no revision: the write goes under the second one, behind the dropped one');
+        $this->assertSame([[1, 0, RtSyncStreamStatus::Skipped], [2, 0, RtSyncStreamStatus::Applied]], $this->answers($this->toSender));
     }
 
     /**
@@ -989,27 +994,6 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->drain($replacementReceiver);
         $this->assertSame(['w1', 'w5'], array_map(static fn (RtSyncStreamOperation $operation) => $operation->stateId, $this->delivered));
         $this->assertSame([[1, 0, RtSyncStreamStatus::Applied]], $this->answers($this->toSender));
-    }
-
-    /**
-     * A row no door admits - a text, then a NAN - built past the door, as only a broken writer
-     * could hand one to a stream.
-     *
-     * @param string $blob Text written before the float
-     * @return RtRowValues Field map whose float the encoder cannot write
-     */
-    private function rowPastTheDoor(string $blob): RtRowValues
-    {
-        $arena = RtRowArena::process();
-
-        return RtWorkDriver::runSynchronously((static function () use ($arena, $blob): Generator {
-            $writer = new RtRowWriter($arena, RtRowRole::Resident);
-            yield from $writer->write('blob', yield from RtRowWriter::encode($blob, $arena));
-            yield from $writer->write('ratio', new RtRowValues($arena, $arena->allocate(RtRowKind::Scalar, NAN, PHP_INT_SIZE),
-                RtRowRole::Transient));
-
-            return yield from $writer->finish();
-        })());
     }
 
     /**

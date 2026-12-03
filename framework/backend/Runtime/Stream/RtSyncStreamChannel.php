@@ -22,14 +22,33 @@ use Throwable;
 
 /**
  * Both directions of the ordinary RT stream on one channel instance - a worker's link to its
- * master, or one peer link - and the acknowledgement automaton of each.
+ * master, or one node session, whichever link carries it - and the acknowledgement automaton of each.
  *
  * Sending: an operation is cut into parts of at most {@see RtSyncStreamFrame::MAX_PART_BYTES}
  * bytes, and a non-final part is followed by the next only after the receiver answered it
  * `next` - one part of credit, never more. A new operation starts once the previous one's final
- * part is out, while fewer than {@see self::WINDOW_OPERATIONS} operations wait for their final
- * answer. Writing to the socket is not an acknowledgement: an operation is done when the
- * receiver answers `applied`, and `refused` or `gap` is logged as the loss it is.
+ * part is out, while its position is fewer than {@see self::WINDOW_OPERATIONS} past the earliest
+ * one still waiting for its closing answer: the window is measured as a distance between positions,
+ * not as a count of the ones waiting, so the sending end never runs further ahead of a position it
+ * waits for than the receiving end remembers. Writing to the socket is not an acknowledgement: an
+ * operation is done when the receiver answers `applied`, and `refused` or `gap` is logged as the
+ * loss it is.
+ *
+ * An operation's position in the stream is the revision it was taken under - one count for writes
+ * and snapshots, spent only once the operation is built - so the positions run in the order the host
+ * gave the operations in, and the receiver hears of every one of them: an operation that cannot be
+ * written before its first part leaves a skip in its position. The skip takes a place of the window
+ * until it is answered `skipped`, as an operation's final part does.
+ *
+ * What went out and is not answered is kept as bytes: the last part of every operation waiting for
+ * its closing answer, a skip waiting for its own, and the part waiting for its `next` - at most
+ * {@see self::WINDOW_OPERATIONS} frames, each with the mark the host gave when it was written
+ * ({@see RtSyncStreamKeptFrame}). An answer frees its frame. The host may say it has no writer for
+ * a while: then the channel cuts no new part - a part cut into nothing could not be cut again, a
+ * snapshot is read out of its cut once - and writes no answer, nor a skip: an operation is dropped
+ * only once it is cut. Once the host has a writer again it goes on through
+ * {@see self::resumeOnWriter()}: the frames kept are handed to it to be written again, and the
+ * stream goes on where it stood - a write or a snapshot already begun is not begun again.
  *
  * The link carries other frames too, and the host says which of them keep their order against
  * the operations - the signals to agents and other frames the far end reads against its RT copy:
@@ -43,16 +62,27 @@ use Throwable;
  * taken before it, whatever their kind - they share one revision - and holds until each of them is
  * answered: `applied`, `refused` or `gap`, before its end or to its final part; one closed with an
  * empty final part counts once that part is answered, and one dropped before its first part counts
- * at once. Writing a part is no answer, and an operation taken after the wait holds nothing. A link
- * that closes or drains without a successor ends its waits ({@see self::endAnswerWaits()}). Peer
- * replacement moves unfinished ordinary writes and their wait boundaries to the successor instead;
- * fully sent old operations end their obligations without replay or proof of apply. The channel
- * keeps no timer of its own - the current link's liveness bounds a wait.
+ * at once, whatever becomes of the skip written in its place. Writing a part is no answer, and an
+ * operation taken after the wait holds nothing. A host whose channel is over - a worker's link closed, a node session ended - ends its waits
+ * ({@see self::endAnswerWaits()}). A change of writer ends none: the channel and its waits go on on the
+ * next writer. The channel keeps no timer of its own - its host's own end bounds a wait.
  *
- * Receiving: only the expected part of the expected sequence moves the position. An old
+ * Receiving: only the expected part of the expected sequence moves the position, and a stream opens
+ * at the first one - part zero of sequence one, or a skip there. An old
  * generation (another stream id), a repeated or earlier part, a part from ahead and an answer
- * nobody waits for leave it where it is; a repeated final is never applied again. A part that
- * does not read is refused and closes its sequence. A final part is answered once the host has
+ * nobody waits for leave it where it is; a repeated final is never applied again. A repeat is
+ * answered all the same, as its first answer may have been lost on the way: the last part taken of
+ * the operation being received with `next` once it is read, a part or a skip of a position already
+ * closed with the closing answer that position got - the answers of the last
+ * {@see self::CLOSED_POSITIONS} positions this end went past are remembered, by position and
+ * whatever order they closed in, and `gap` is not among them, as it answers a position ahead and
+ * closes none - and the last part of an operation not answered yet with nothing, its answer coming
+ * once it is applied. Any other repeat is logged and left. A part that
+ * does not read is refused and closes its sequence. A skip in the expected position - the place of
+ * an operation its sender dropped before its first part - closes that position with nothing to
+ * apply and is answered `skipped`, in its turn among the parts received: its answer is written
+ * once it is read, as a part's is, never ahead of the reading of what came before it. A skip
+ * anywhere else is judged as a part there is. A final part is answered once the host has
  * applied its operation and queued its further delivery, through the settle callback. A host that
  * applies in portions hands the apply back as work: the channel advances it on the budget of its
  * pumps, the host answers at its end, and the next operation is read only after it.
@@ -75,44 +105,64 @@ use Throwable;
  * or through the host where others read this end's copy: a master tells the workers that read it.
  *
  * Framework-first: the positions, credit and queues - the frames of another kind waiting for their
- * turn and the waits for answers among them - are process-local state of this channel instance, as
+ * turn and the waits for answers among them - the frames kept for another writer and the closing
+ * answers remembered for a repeat are process-local state of this channel instance, as
  * a socket's write buffer is - not a Hilos::$rt collection. Only the local host reads this bookkeeping.
- * Peer replacement transfers logical work and its frame/answer boundaries; wire positions and credit
- * stay with the old channel. The stream id is minted per instance, so a replaced channel is a new
- * epoch. The id only has to not collide with the previous epoch of the
- * same link - nobody gains anything by guessing it - so it is drawn from the tolerant random axis.
+ * The stream id is minted per instance: a channel that outlives its writer keeps its id, positions and
+ * credit, and a new channel - a new node session, a new worker link - is a new epoch. The id only has
+ * to not collide with the previous epoch of the same host - nobody gains anything by guessing it - so
+ * it is drawn from the tolerant random axis.
  */
 final class RtSyncStreamChannel
 {
-    /** @var int Operations whose final part is out and whose answer is still awaited */
+    /**
+     * @var int Positions the sending direction may be out to past the earliest one whose closing answer is still
+     *      awaited, that one counted: no more operations than this wait for their final answer
+     */
     public const int WINDOW_OPERATIONS = 64;
     /** @var int Operations taken but not begun, beyond which the channel has no room for more */
     public const int OUTBOX_OPERATIONS = 128;
+    /**
+     * @var int Positions behind the expected one whose closing answer the receiving direction remembers for a
+     *      repeat: the sender's window, as every position a sender still waits for lies within it of the last
+     *      one it wrote, however many changes of writer lost its answer
+     */
+    private const int CLOSED_POSITIONS = self::WINDOW_OPERATIONS;
 
     /** Stream id of this instance's sending direction */
     public readonly string $streamId;
 
     /** @var SplQueue<RtSyncStreamOperation|RtSyncStreamSnapshot> Operations taken and not begun */
     private SplQueue $outbox;
+    /** Revision of the last operation taken, which is that operation's position in the stream */
     private int $revision = 0;
-    private int $nextSequence = 1;
     private ?RtSyncStreamEncoder $encoder = null;
-    /** Logical operation retained until its final part, so an ordinary write can restart in a new epoch */
+    /** Operation the encoder cuts, until its final part: a snapshot's stale rows may still change before its first */
     private RtSyncStreamOperation|RtSyncStreamSnapshot|null $sending = null;
-    /** Revision of the operation the encoder cuts */
+    /** Revision of the operation the encoder cuts: the position its parts, or the skip in its place, go out under */
     private int $sendingRevision = 0;
     /**
      * @var SplQueue<array{int, Closure(): void}> Frames of another kind not written yet, each with the revision of the
      *      last operation taken before it, in the order the host wrote them
      */
     private SplQueue $behind;
-    private int $sendingSequence = 0;
     private int $sentPart = -1;
     private bool $awaitingNext = false;
-    /** @var array<int, int> Final part of each operation sent whole, by sequence, until it is answered */
+    /**
+     * @var array<int, int> Part each position written to its end waits an answer to, by revision, until it is
+     *      answered: the final part of an operation sent whole, part zero of a skip
+     */
     private array $awaiting = [];
-    /** @var array<int, int> Revision of each operation sent whole, by sequence, until it is answered */
-    private array $awaitingRevisions = [];
+    /**
+     * @var array<int, true> The operations sent whole among them, by revision, until each is answered: the ones a
+     *      wait for answers holds for. A skip is not among them - the operation it stands for counted when it was dropped
+     */
+    private array $awaitingOperations = [];
+    /**
+     * @var array<int, RtSyncStreamKeptFrame> Last frame written of each position the receiver has not answered to
+     *      it, by revision: a final part or a skip until its closing answer, any other part until its `next`
+     */
+    private array $kept = [];
     /**
      * @var SplQueue<array{int, Closure(): void}> Waits for answers, each with the revision of the last operation taken
      *      before it, in the order the host asked
@@ -127,7 +177,14 @@ final class RtSyncStreamChannel
     private array $heldRows = [];
     /** @var array<int, ?object> Host receipts of final parts accepted and not yet settled, by sequence */
     private array $receipts = [];
-    /** @var SplQueue<RtSyncStreamFrame> Parts accepted and not yet read */
+    /** @var array<int, true> Positions accepted to their end - a final part, a skip - and not answered yet, by sequence */
+    private array $unanswered = [];
+    /**
+     * @var array<int, RtSyncStreamFrame> Closing answer of each closed position among the last
+     *      {@see self::CLOSED_POSITIONS} this end went past, by sequence
+     */
+    private array $closingAnswers = [];
+    /** @var SplQueue<RtSyncStreamFrame> Parts and skips accepted and not yet read */
     private SplQueue $incoming;
     private ?RtSyncStreamDecoder $decoder = null;
     /** @var ?Generator<int, RtWork, int, mixed> Reading of the part at the head of the incoming queue */
@@ -146,9 +203,9 @@ final class RtSyncStreamChannel
     private bool $pumping = false;
     private bool $pumpAgain = false;
     /**
-     * Whether the host's link closed, so no part comes any more ({@see self::close()}). Framework-first: state of
-     * this channel instance, as {@see $pumping} and {@see $emitting} are; only the channel reads it, and it ends
-     * with the channel - the link that owns it.
+     * Whether the host's channel is over - a worker's link closed, a node session ended - so no part comes any more
+     * ({@see self::close()}). Framework-first: state of this channel instance, as {@see $pumping} and {@see $emitting}
+     * are; only the channel reads it, and it ends with the channel - the worker link or the node session that owns it.
      */
     private bool $closed = false;
     /** Whether the channel is writing a frame of its own */
@@ -170,6 +227,12 @@ final class RtSyncStreamChannel
      * @param ?Closure(string, list<string>, ?float, ?SignalDispatch): void $staleness Marks this end's copy of held rows of a
      *        collection frozen since the given moment, or current again with null; null marks them in this
      *        process alone ({@see RtStaleness})
+     * @param ?Closure(): bool $hasWriter Whether the host has a writer for this channel's frames now; without one no
+     *        new part is cut and no answer is written, until the host goes on through {@see self::resumeOnWriter()}.
+     *        Null always has one: a worker's link to its master lives as long as the channel
+     * @param ?Closure(): int $mark What the host says of its own writing as a part is written, kept with the part
+     *        ({@see RtSyncStreamKeptFrame::$mark}): on a link that carries other frames it must send again, the place
+     *        among them the part went out at. Null gives no mark
      */
     public function __construct(
         private readonly Closure $write,
@@ -178,6 +241,8 @@ final class RtSyncStreamChannel
         private readonly ?Closure $readAll = null,
         private readonly ?Closure $receipt = null,
         private readonly ?Closure $staleness = null,
+        private readonly ?Closure $hasWriter = null,
+        private readonly ?Closure $mark = null,
     ) {
         $this->streamId = RandomHelper::hex(RtSyncStreamFrame::STREAM_ID_BYTES);
         $this->outbox = new SplQueue();
@@ -193,8 +258,9 @@ final class RtSyncStreamChannel
      * @param ?string $originNodeId Peer node the write happened on, or null on worker IPC
      * @param bool $partialOwner Whether the origin holds only part of the right over the collection
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @throws InvalidFormatException When the carrier is no RT sync one, or its row holds a value a runtime row cannot carry
-     * @throws LogicException When a segmented lease already closed
+     * @throws InvalidFormatException When the carrier is no RT sync one, or its row holds a value a runtime row cannot
+     *     carry; the write then takes no revision, so no position of the stream is left without a frame
+     * @throws LogicException When a segmented lease already closed; no revision is taken either
      * @throws InvalidArgumentException Never: a fresh allowance is valid
      */
     public function send(
@@ -204,7 +270,9 @@ final class RtSyncStreamChannel
         ?SignalDispatch $origin = null,
     ): void
     {
-        $this->outbox->enqueue(RtSyncStreamOperation::fromSignalData($data, ++$this->revision, $originNodeId, $partialOwner));
+        // The revision is spent once the operation is built: the receiver waits for every position in turn.
+        $this->outbox->enqueue(RtSyncStreamOperation::fromSignalData($data, $this->revision + 1, $originNodeId, $partialOwner));
+        ++$this->revision;
         $this->wakeUp($origin);
     }
 
@@ -222,8 +290,9 @@ final class RtSyncStreamChannel
      * @param ?int $announcement Number of the worker's interest report the snapshot answers; only a master's stream
      *     to its worker carries one
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @throws InvalidFormatException When a standalone row's set field is malformed
-     * @throws LogicException When the source's version pages have closed
+     * @throws InvalidFormatException When a standalone row's set field is malformed; the snapshot then takes no
+     *     revision, so no position of the stream is left without a frame
+     * @throws LogicException When the source's version pages have closed; no revision is taken either
      * @throws InvalidArgumentException Never: a fresh allowance is valid
      */
     public function sendSnapshot(
@@ -235,9 +304,11 @@ final class RtSyncStreamChannel
         ?int $announcement = null,
         ?SignalDispatch $origin = null,
     ): void {
+        // The revision is spent once the snapshot is cut: the receiver waits for every position in turn.
         $this->outbox->enqueue(
-            RtSyncStreamSnapshot::cut(++$this->revision, $collectionKey, $scope, $originNodeId, $partialOwner, $staleRows, $announcement),
+            RtSyncStreamSnapshot::cut($this->revision + 1, $collectionKey, $scope, $originNodeId, $partialOwner, $staleRows, $announcement),
         );
+        ++$this->revision;
         $this->wakeUp($origin);
     }
 
@@ -290,89 +361,10 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * @internal Moves unfinished ordinary writes and their exact frame/answer boundaries to an unused sending
-     * direction. Fully sent operations are not replayed; their old answer obligations end. Snapshots are canceled,
-     * including queued cuts: the host must renew their interest/debt and close the old transport so remote staging
-     * cancels. Frame callbacks must already route through the successor; this door only preserves their boundaries.
-     * Original revisions and their high-water mark survive, so later writes do not extend transferred waits.
-     * A callback failure is rethrown after the other ready callbacks and the successor's wake.
-     *
-     * @param self $replacement Successor whose incoming direction may already be in use
-     * @param Closure(RtSyncStreamSnapshot): void $cancelSnapshot Reports each canceled cut, without claiming delivery
-     * @throws LogicException When the successor is this channel, closed, has used its sending direction, or a lease/work protocol broke
-     * @throws InvalidFormatException Never: the successor writes valid parts and answers
-     * @throws InvalidArgumentException Never: a fresh allowance is valid
-     */
-    public function moveUnsentTo(self $replacement, Closure $cancelSnapshot): void
-    {
-        if ($replacement === $this) {
-            throw new LogicException('An RT stream cannot transfer its sending direction to itself');
-        }
-        if (!$this->isWriting() && $this->awaiting === [] && $this->behind->isEmpty() && $this->answerWaits->isEmpty()) {
-            return;
-        }
-        if ($replacement->closed || $replacement->revision !== 0 || $replacement->nextSequence !== 1
-            || $replacement->isWriting() || $replacement->awaiting !== []
-            || !$replacement->behind->isEmpty() || !$replacement->answerWaits->isEmpty()) {
-            throw new LogicException('An RT stream successor must have an unused sending direction');
-        }
-
-        $canceled = new SplQueue();
-        $replacement->revision = $this->revision;
-        if ($this->sending instanceof RtSyncStreamOperation) {
-            $replacement->sending = $this->sending;
-            $replacement->sendingRevision = $this->sendingRevision;
-            $replacement->encoder = new RtSyncStreamEncoder($this->sending);
-        } elseif ($this->sending instanceof RtSyncStreamSnapshot) {
-            $canceled->enqueue($this->sending);
-        }
-        while (!$this->outbox->isEmpty()) {
-            $operation = $this->outbox->dequeue();
-            if ($operation instanceof RtSyncStreamSnapshot) {
-                $canceled->enqueue($operation);
-            } else {
-                $replacement->outbox->enqueue($operation);
-            }
-        }
-        $replacement->behind = $this->behind;
-        $replacement->answerWaits = $this->answerWaits;
-        $this->behind = new SplQueue();
-        $this->answerWaits = new SplQueue();
-        $this->encoder = null;
-        $this->sending = null;
-        $this->awaitingNext = false;
-        $this->awaiting = [];
-        $this->awaitingRevisions = [];
-
-        // Commit every ownership change before any callback can pump or transfer again.
-        $failure = null;
-        while (!$canceled->isEmpty()) {
-            try {
-                $cancelSnapshot($canceled->dequeue());
-            } catch (Throwable $raised) {
-                $failure ??= $raised;
-            }
-        }
-        try {
-            $replacement->writeBehind();
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
-        try {
-            $replacement->endAnsweredAndWake();
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
-        if ($failure !== null) {
-            throw $failure;
-        }
-    }
-
-    /**
      * Writes at once every frame of another kind still waiting for its turn, in the order the host
-     * wrote them: the host's link carries no more of this channel's parts and has no successor to
-     * carry its unfinished work. Peer replacement transfers the waiting frames through moveUnsentTo()
-     * instead, preserving each frame's boundary on the new route.
+     * wrote them: the host's link carries no more of this channel's parts and nothing will carry its
+     * unfinished work. A change of writer releases none - the frames keep their turn here and go to
+     * the writer the host has when it comes.
      */
     public function releaseWaiting(): void
     {
@@ -383,8 +375,9 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * The physical link calls this at cut, before its close observers can pump or move old writes.
-     * Writes already transferred to a successor belong to that channel.
+     * Takes away every frame of another kind still waiting for its turn, unwritten: the host's channel
+     * is over - a worker's link closed, a node session ended - and no writer will carry them. The host
+     * calls this before anything can pump the channel again, and discards what it took in portions.
      *
      * @internal
      * @return ?Closure(): bool Discards one unsent host write per call until empty
@@ -403,7 +396,31 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Takes the closure of the host's link: no part comes any more. A snapshot whose parts are still
+     * Goes on with the sending direction on the writer the host has now - another link, or the same one after
+     * a cut. The frames kept unanswered are handed to the host first, in ascending position, each with the mark
+     * it was written under: what went out to the old writer may not have arrived, and only these bytes can be
+     * sent again - a part already cut is not cut twice. The host writes them, in their place among the frames of
+     * its own it sends again, before it returns; then the pump is woken and the stream goes on where it stood:
+     * the operation being cut continues with its next part once the part kept is answered `next`, and nothing
+     * begins again. The frames stay kept until they are answered, so another change of writer hands them over
+     * again. The receiver answers each one it had taken already as a repeat.
+     *
+     * @param Closure(list<RtSyncStreamKeptFrame>): void $resend Writes the kept frames again on the host's writer
+     * @throws LogicException When a segmented lease closed or a work protocol broke
+     * @throws InvalidFormatException Never: the parts and answers this end writes are valid
+     * @throws InvalidArgumentException Never: a fresh allowance is valid
+     */
+    public function resumeOnWriter(Closure $resend): void
+    {
+        $kept = $this->kept;
+        ksort($kept);
+        $resend(array_values($kept));
+        $this->wakeUp();
+    }
+
+    /**
+     * Takes the end of the host's channel - a worker's link closed, a node session ended: no part comes any more.
+     * A change of a node session's link is no such end. A snapshot whose parts are still
      * being read is given up once the parts that did arrive are read and its staging waits for the
      * next one: the snapshot is lost, and the staging the host handed back runs on to its end and
      * cancels what it staged, instead of standing until the stream is let go of. A snapshot read
@@ -422,8 +439,8 @@ final class RtSyncStreamChannel
     /**
      * Tells the host once every operation this channel took before the call is answered - `applied`,
      * `refused` or `gap` - or dropped before its first part, at once when none is left. Operations
-     * are bounded by the revision captured when this wait is enqueued; later operations hold nothing,
-     * including after transfer to a successor. Waits end in the order the host asked for them. $then may
+     * are bounded by the revision captured when this wait is enqueued; later operations hold nothing.
+     * A change of writer leaves a wait where it is. Waits end in the order the host asked for them. $then may
      * raise: what it raises reaches whoever ended the wait - this call when nothing is left, the
      * answer read, or the end of every wait ({@see self::endAnswerWaits()}) - once the other waits ready
      * on that same answer or at that end are told all the same.
@@ -438,9 +455,8 @@ final class RtSyncStreamChannel
 
     /**
      * Ends every wait for answers still held here, in the order the host asked for them: the host's
-     * link closed, drains without a successor, or has only fully sent old work left on replacement.
-     * Unfinished ordinary writes and their waits move through moveUnsentTo() instead; ending the
-     * donor's remaining waits cannot end a transferred wait. Unlike {@see self::releaseWaiting()}
+     * channel is over - its link closed for good, its node session ended, or its last writer drains with
+     * nothing to follow - and no answer comes any more. Unlike {@see self::releaseWaiting()}
      * it writes no frame. A wait that raises does not keep the others from being told, nor those
      * asked from inside: the first failure is raised once the queue is empty, to whoever ended the waits.
      */
@@ -461,8 +477,41 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Takes one frame the other end wrote: a part for this end to read, or an answer to a part
-     * this end sent.
+     * Hands the waits for answers still held here over to the host, for a host whose channel is ending on a
+     * stack that is not its own - inside somebody's send, read or timer - to end them on its own time.
+     * The channel holds none of them afterwards, so its end tells nobody. What is returned tells every wait
+     * taken, in the order the host asked for them, as {@see self::endAnswerWaits()} would have: a wait that
+     * raises does not keep the others from being told, and the first failure is raised once all are.
+     *
+     * @return ?Closure(): void Ends the waits taken, or null when none was held
+     */
+    public function takeAnswerWaits(): ?Closure
+    {
+        if ($this->answerWaits->isEmpty()) {
+            return null;
+        }
+        $waits = $this->answerWaits;
+        $this->answerWaits = new SplQueue();
+
+        return static function () use ($waits): void {
+            $failure = null;
+            while (!$waits->isEmpty()) {
+                [, $then] = $waits->dequeue();
+                try {
+                    $then();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+            }
+            if ($failure !== null) {
+                throw $failure;
+            }
+        };
+    }
+
+    /**
+     * Takes one frame the other end wrote: a part or a skip for this end to read, or an answer to
+     * one this end sent.
      *
      * @param RtSyncStreamFrame $frame Received frame
      * @throws InvalidFormatException Never: the answers this end writes are within their domain
@@ -471,10 +520,10 @@ final class RtSyncStreamChannel
      */
     public function receive(RtSyncStreamFrame $frame): void
     {
-        if ($frame->isPart()) {
-            $this->accept($frame);
-        } else {
+        if ($frame->isAnswer()) {
             $this->answered($frame);
+        } else {
+            $this->accept($frame);
         }
     }
 
@@ -551,7 +600,7 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * @param RtSyncStreamFrame $part Received part
+     * @param RtSyncStreamFrame $part Received part or skip
      * @throws InvalidFormatException Never: the answers this end writes are within their domain
      * @throws LogicException When a segmented lease closed or a work protocol broke
      * @throws InvalidArgumentException Never: a fresh allowance is valid
@@ -560,7 +609,7 @@ final class RtSyncStreamChannel
     {
         if ($this->incomingStreamId === null) {
             if ($part->sequence !== 1 || $part->part !== 0) {
-                $this->refuse($part, RtSyncStreamStatus::Gap, 'a stream must open at its first part');
+                $this->answerGap($part, 'a stream must open at its first part');
 
                 return;
             }
@@ -573,18 +622,21 @@ final class RtSyncStreamChannel
         }
         if ($part->sequence < $this->expectedSequence
             || ($part->sequence === $this->expectedSequence && $part->part < $this->expectedPart)) {
-            Logger::warning("Ignoring a repeated RT stream part [sequence={$part->sequence}] [part={$part->part}]");
+            $this->answerRepeated($part);
 
             return;
         }
         if ($part->sequence !== $this->expectedSequence || $part->part !== $this->expectedPart) {
-            $this->refuse($part, RtSyncStreamStatus::Gap, "expected sequence {$this->expectedSequence} part {$this->expectedPart}");
+            $this->answerGap($part, "expected sequence {$this->expectedSequence} part {$this->expectedPart}");
 
             return;
         }
-        if ($part->final) {
-            ++$this->expectedSequence;
-            $this->expectedPart = 0;
+        if ($part->isSkip()) {
+            $this->passPosition();
+            $this->unanswered[$part->sequence] = true;
+        } elseif ($part->final) {
+            $this->passPosition();
+            $this->unanswered[$part->sequence] = true;
             if ($this->receipt !== null) {
                 $this->receipts[$part->sequence] = ($this->receipt)();
             }
@@ -605,9 +657,10 @@ final class RtSyncStreamChannel
     {
         $status = $answer->status;
         if ($answer->streamId === $this->streamId && $this->encoder !== null && $this->awaitingNext
-            && $answer->sequence === $this->sendingSequence && $answer->part === $this->sentPart
+            && $answer->sequence === $this->sendingRevision && $answer->part === $this->sentPart
             && $status !== RtSyncStreamStatus::Applied) {
             $this->awaitingNext = false;
+            unset($this->kept[$answer->sequence]);
             if ($status !== RtSyncStreamStatus::Next) {
                 $this->encoder = null;
                 $this->sending = null;
@@ -621,15 +674,16 @@ final class RtSyncStreamChannel
         }
         if ($answer->streamId === $this->streamId && ($this->awaiting[$answer->sequence] ?? null) === $answer->part
             && $status !== RtSyncStreamStatus::Next) {
-            unset($this->awaiting[$answer->sequence], $this->awaitingRevisions[$answer->sequence]);
-            if ($status !== RtSyncStreamStatus::Applied) {
+            unset($this->awaiting[$answer->sequence], $this->awaitingOperations[$answer->sequence], $this->kept[$answer->sequence]);
+            if ($status !== RtSyncStreamStatus::Applied && $status !== RtSyncStreamStatus::Skipped) {
                 Logger::warning("An RT stream operation was not applied: {$status->value} [sequence={$answer->sequence}]");
             }
             $this->endAnsweredAndWake();
 
             return;
         }
-        Logger::warning("Ignoring an RT stream answer nobody awaits [sequence={$answer->sequence}] [part={$answer->part}]");
+        // Ordinary once a writer changed: a frame sent again is answered again, and the first answer may have arrived too.
+        Logger::debug("Ignoring an RT stream answer nobody awaits [sequence={$answer->sequence}] [part={$answer->part}]");
     }
 
     /**
@@ -668,6 +722,12 @@ final class RtSyncStreamChannel
                 }
             }
             $part = $this->incoming->bottom();
+            if ($part->isSkip()) {
+                // Nothing to read: the position closed when the skip was accepted, and its answer keeps its turn.
+                $this->incoming->dequeue();
+                $this->answerClosing($part, RtSyncStreamStatus::Skipped);
+                continue;
+            }
             try {
                 $this->step ??= $this->read($part);
                 if (!self::advance($this->step, $budget)) {
@@ -702,11 +762,13 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Cuts and writes the parts of the operations taken, one sequence at a time. A sequence number
-     * is issued with an operation's first part, so an operation that cannot be written before it
-     * leaves no number behind; one that fails after parts went out closes its sequence with an
-     * empty final part, which the receiver cannot read and refuses, and the stream goes on. Frames
-     * of another kind whose operations are out go between two operations.
+     * Cuts and writes the parts of the operations taken, one position at a time, each under the
+     * revision it was taken with. An operation that cannot be written before its first part leaves a
+     * skip in its position, as the receiver waits for every position in turn; one that fails after
+     * parts went out closes its position with an empty final part, which the receiver cannot read and
+     * refuses. Either way the stream goes on. Frames of another kind whose operations are out go
+     * between two operations. While the host has no writer nothing is cut: the operations wait where
+     * they are, a snapshot's cut unread.
      *
      * @param RtWorkBudget $budget Allowance of the current RT pass
      * @return bool Whether the budget ran out before a part was whole
@@ -718,8 +780,11 @@ final class RtSyncStreamChannel
     {
         while (true) {
             $this->writeBehind();
+            if (!$this->canWrite()) {
+                return false;
+            }
             if ($this->encoder === null) {
-                if ($this->outbox->isEmpty() || count($this->awaiting) >= self::WINDOW_OPERATIONS) {
+                if ($this->outbox->isEmpty() || !$this->windowAdmits($this->outbox->bottom()->revision)) {
                     return false;
                 }
                 $operation = $this->outbox->dequeue();
@@ -737,41 +802,42 @@ final class RtSyncStreamChannel
                 $this->encoder = null;
                 $this->sending = null;
                 if ($this->sentPart < 0) {
-                    Logger::warning('An RT stream operation cannot be written and is dropped before its first part: '
-                        . $unwritable->getMessage());
+                    Logger::warning('An RT stream operation cannot be written and is dropped before its first part; a skip takes'
+                        . " its sequence {$this->sendingRevision}: " . $unwritable->getMessage());
+                    $this->writeSkip();
                     $this->endAnswered();
                     continue;
                 }
                 Logger::warning("An RT stream operation cannot be written past part {$this->sentPart}; its sequence"
-                    . " {$this->sendingSequence} closes with a final part the receiver refuses: " . $unwritable->getMessage());
+                    . " {$this->sendingRevision} closes with a final part the receiver refuses: " . $unwritable->getMessage());
                 $this->writePart(true, '');
                 continue;
             }
             if ($bytes === null) {
                 return true;
             }
-            if ($this->sentPart < 0) {
-                $this->sendingSequence = $this->nextSequence++;
-            }
             $this->writePart($this->encoder->isFinished(), $bytes);
         }
     }
 
     /**
-     * Writes the next part of the sequence being sent: a final one waits for its answer in the
-     * window, any other for the credit of its `next`.
+     * Writes the next part of the operation being sent, in the position of its revision: a final one
+     * waits for its answer in the window, any other for the credit of its `next`. Either is kept, with
+     * the host's mark as of now, until that answer comes, in place of the part of its operation kept
+     * before it.
      *
-     * @param bool $final Whether the part closes its sequence
+     * @param bool $final Whether the part closes its position
      * @param string $bytes Bytes of the part
-     * @throws InvalidFormatException Never: the part names an issued sequence and bounded bytes
+     * @throws InvalidFormatException Never: the part names a taken revision and bounded bytes
      */
     private function writePart(bool $final, string $bytes): void
     {
         $part = ++$this->sentPart;
-        $frame = RtSyncStreamFrame::part($this->streamId, $this->sendingSequence, $part, $final, $bytes);
+        $frame = RtSyncStreamFrame::part($this->streamId, $this->sendingRevision, $part, $final, $bytes);
+        $this->kept[$this->sendingRevision] = new RtSyncStreamKeptFrame($frame, $this->mark === null ? null : ($this->mark)());
         if ($final) {
-            $this->awaiting[$this->sendingSequence] = $part;
-            $this->awaitingRevisions[$this->sendingSequence] = $this->sendingRevision;
+            $this->awaiting[$this->sendingRevision] = $part;
+            $this->awaitingOperations[$this->sendingRevision] = true;
             $this->encoder = null;
             $this->sending = null;
         } else {
@@ -781,19 +847,46 @@ final class RtSyncStreamChannel
     }
 
     /**
+     * Writes a skip in the position of the operation just dropped before its first part. As a final
+     * part does, it takes a place of the window and is kept, with the host's mark as of now, until its
+     * answer comes; unlike one it stands for no operation a wait for answers holds for - the dropped
+     * operation counts at once.
+     *
+     * @throws InvalidFormatException Never: the skip names a taken revision
+     */
+    private function writeSkip(): void
+    {
+        $frame = RtSyncStreamFrame::skip($this->streamId, $this->sendingRevision);
+        $this->kept[$this->sendingRevision] = new RtSyncStreamKeptFrame($frame, $this->mark === null ? null : ($this->mark)());
+        $this->awaiting[$this->sendingRevision] = $frame->part;
+        $this->emit($frame);
+    }
+
+    /**
      * Writes one frame of this channel's own, a part or an answer: never in the turn the frames of
      * another kind keep, even when the host's writer comes back through {@see self::writeInTurn()}.
+     * Without a writer nothing is written, and nothing is lost by it: a part is kept for the next
+     * writer, and an answer is given again to the repeat the other end sends for want of it.
      *
      * @param RtSyncStreamFrame $frame Frame to write
      */
     private function emit(RtSyncStreamFrame $frame): void
     {
+        if (!$this->canWrite()) {
+            return;
+        }
         $this->emitting = true;
         try {
             ($this->write)($frame);
         } finally {
             $this->emitting = false;
         }
+    }
+
+    /** @return bool Whether the host has a writer for this channel's own frames now */
+    private function canWrite(): bool
+    {
+        return $this->hasWriter === null || ($this->hasWriter)();
     }
 
     /**
@@ -870,11 +963,23 @@ final class RtSyncStreamChannel
         }
     }
 
+    /**
+     * @param int $position Position of the next operation to cut
+     * @return bool Whether it lies within the window: fewer than {@see self::WINDOW_OPERATIONS} past the earliest
+     *     position still waiting for its closing answer - an operation's final part or a skip alike - however few
+     *     wait beside that one. The receiver remembers the closing answers of as many positions behind the one it
+     *     expects, so the answer of a position waited for here is still there to be given to its repeat
+     */
+    private function windowAdmits(int $position): bool
+    {
+        return $this->awaiting === [] || $position < min(array_keys($this->awaiting)) + self::WINDOW_OPERATIONS;
+    }
+
     /** @return int Revision of the earliest operation taken and not answered, or the next one when none is left */
     private function unansweredRevision(): int
     {
         return match (true) {
-            $this->awaitingRevisions !== [] => min($this->awaitingRevisions),
+            $this->awaitingOperations !== [] => min(array_keys($this->awaitingOperations)),
             $this->encoder !== null => $this->sendingRevision,
             !$this->outbox->isEmpty() => $this->outbox->bottom()->revision,
             default => $this->revision + 1,
@@ -927,13 +1032,13 @@ final class RtSyncStreamChannel
         unset($this->receipts[$final->sequence]);
         if ($operation->revision <= $this->lastRevision) {
             $this->hold($operation, $origin);
-            $this->refuse($final, RtSyncStreamStatus::Refused, 'its revision does not follow the last one');
+            $this->refuse($final, 'its revision does not follow the last one');
 
             return;
         }
         $this->lastRevision = $operation->revision;
         if (isset($this->heldRows[$operation->collectionKey][$operation->stateId])) {
-            $this->refuse($final, RtSyncStreamStatus::Refused, 'an earlier operation of its row was refused and the row waits for recovery');
+            $this->refuse($final, 'an earlier operation of its row was refused and the row waits for recovery');
 
             return;
         }
@@ -946,12 +1051,7 @@ final class RtSyncStreamChannel
             if (!$applied) {
                 $this->hold($operation, $origin);
             }
-            $this->emit(RtSyncStreamFrame::ack(
-                $final->streamId,
-                $final->sequence,
-                $final->part,
-                $applied ? RtSyncStreamStatus::Applied : RtSyncStreamStatus::Refused,
-            ));
+            $this->answerClosing($final, $applied ? RtSyncStreamStatus::Applied : RtSyncStreamStatus::Refused);
         };
         $work = ($this->deliver)($operation, $answer, $receipt, $origin);
         if ($work instanceof Generator) {
@@ -1073,12 +1173,7 @@ final class RtSyncStreamChannel
             return;
         }
         $this->endSnapshot();
-        $this->emit(RtSyncStreamFrame::ack(
-            $final->streamId,
-            $final->sequence,
-            $final->part,
-            $applied ? RtSyncStreamStatus::Applied : RtSyncStreamStatus::Refused,
-        ));
+        $this->answerClosing($final, $applied ? RtSyncStreamStatus::Applied : RtSyncStreamStatus::Refused);
     }
 
     /**
@@ -1094,15 +1189,14 @@ final class RtSyncStreamChannel
         $this->step = null;
         $this->decoder = null;
         if (!$part->final && $part->sequence === $this->expectedSequence) {
-            ++$this->expectedSequence;
-            $this->expectedPart = 0;
+            $this->passPosition();
         }
         unset($this->receipts[$part->sequence]);
         if ($this->readsSnapshot()) {
             $this->receiving->lose();
             $this->endSnapshot();
         }
-        $this->refuse($part, RtSyncStreamStatus::Refused, $reason);
+        $this->refuse($part, $reason);
     }
 
     /** Lets go of the snapshot handed to the host: answered, or given up. */
@@ -1191,15 +1285,98 @@ final class RtSyncStreamChannel
     }
 
     /**
+     * Answers a part `refused`, which closes its position.
+     *
      * @param RtSyncStreamFrame $part Part refused
-     * @param RtSyncStreamStatus $status Refused or gap
      * @param string $reason What was wrong with it, for the log
      * @throws InvalidFormatException Never: the answer names a received, valid position
      */
-    private function refuse(RtSyncStreamFrame $part, RtSyncStreamStatus $status, string $reason): void
+    private function refuse(RtSyncStreamFrame $part, string $reason): void
     {
+        $status = RtSyncStreamStatus::Refused;
+        Logger::warning("Answering an RT stream part {$status->value} [sequence={$part->sequence}] [part={$part->part}]: {$reason}");
+        $this->answerClosing($part, $status);
+    }
+
+    /**
+     * Answers a part or a skip from ahead `gap`. This end's position does not move and nothing closes, so the
+     * answer is not remembered: the position gets its own answer once it is reached.
+     *
+     * @param RtSyncStreamFrame $part Part or skip that is not the expected one
+     * @param string $reason What was expected, for the log
+     * @throws InvalidFormatException Never: the answer names a received, valid position
+     */
+    private function answerGap(RtSyncStreamFrame $part, string $reason): void
+    {
+        $status = RtSyncStreamStatus::Gap;
         Logger::warning("Answering an RT stream part {$status->value} [sequence={$part->sequence}] [part={$part->part}]: {$reason}");
         $this->emit(RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, $status));
+    }
+
+    /**
+     * Writes the closing answer of a position - `applied`, `refused` or `skipped` - and remembers it for a
+     * repeat of the position: every closing answer of the receiving direction leaves through here. It is
+     * remembered by the number of its position while that position is among the last
+     * {@see self::CLOSED_POSITIONS} this end went past ({@see self::passPosition()}), not by its turn among
+     * the closings: positions do not close in their order where the host settles them on its own time.
+     *
+     * @param RtSyncStreamFrame $part Part or skip the position closes at
+     * @param RtSyncStreamStatus $status Closing answer
+     * @throws InvalidFormatException Never: the answer names a received, valid position
+     */
+    private function answerClosing(RtSyncStreamFrame $part, RtSyncStreamStatus $status): void
+    {
+        $answer = RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, $status);
+        unset($this->unanswered[$part->sequence]);
+        if ($part->sequence >= $this->expectedSequence - self::CLOSED_POSITIONS) {
+            $this->closingAnswers[$part->sequence] = $answer;
+        }
+        $this->emit($answer);
+    }
+
+    /**
+     * Moves the receiving direction past the position it expected - accepted to its end, or given up - to the
+     * first part of the next one. The closing answer of the position {@see self::CLOSED_POSITIONS} behind the
+     * one passed is forgotten with it: that position falls out of the last ones remembered.
+     */
+    private function passPosition(): void
+    {
+        unset($this->closingAnswers[$this->expectedSequence - self::CLOSED_POSITIONS]);
+        ++$this->expectedSequence;
+        $this->expectedPart = 0;
+    }
+
+    /**
+     * Answers a part or a skip of a position this end is past already. Its sender writes it again when the
+     * answer did not reach it, so it is given the answer again and the position does not move: the closing
+     * answer of a closed position while it is remembered; `next` for the last part taken of the operation being
+     * received, once that part is read. A position accepted to its end and not answered yet, and a part not read
+     * yet, get nothing here: their answer is written when it is due, on the writer the host has then. Any other
+     * repeat is logged and left.
+     *
+     * @param RtSyncStreamFrame $part Part or skip received again
+     * @throws InvalidFormatException Never: the answer names a received, valid position
+     */
+    private function answerRepeated(RtSyncStreamFrame $part): void
+    {
+        $closing = $this->closingAnswers[$part->sequence] ?? null;
+        if ($closing !== null) {
+            $this->emit($closing);
+
+            return;
+        }
+        if (isset($this->unanswered[$part->sequence])) {
+            return;
+        }
+        if ($part->sequence === $this->expectedSequence && $part->part === $this->expectedPart - 1 && $part->isPart() && !$part->final) {
+            // It is the last frame accepted, so the queue holds it until it is read, and its `next` is written then.
+            if ($this->incoming->isEmpty()) {
+                $this->emit(RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Next));
+            }
+
+            return;
+        }
+        Logger::warning("Ignoring a repeated RT stream part [sequence={$part->sequence}] [part={$part->part}]");
     }
 
     /**

@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
-use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
-use Generator;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -108,18 +106,13 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
-use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
-use Hilos\Runtime\Stream\RtSyncStreamFrame;
-use Hilos\Runtime\Stream\RtSyncStreamOperation;
-use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\Transport\SocketWriteRetention;
-use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
 use Random\RandomException;
@@ -162,27 +155,7 @@ final class PeerLink extends AbstractClient
 
     /** @var PeerServer Owning peer server, driven for membership fan-out */
     private PeerServer $server;
-    /** The ordinary RT stream of this link instance */
-    private ?RtSyncStreamChannel $rtSyncStream = null;
-    /**
-     * @var array<string, true> RT collections the linked node was asked one more snapshot of, until a snapshot of the
-     *      collection reaches the stream's host ({@see self::requestRtSnapshot()}); process-local like the stream, and
-     *      ending with this link instance as the stream does
-     */
-    private array $rtSnapshotsAsked = [];
-    /**
-     * @var array<string, true> RT collections whose last snapshot from the linked node a live change here canceled,
-     *      until one of them is published ({@see self::requestRtSnapshotAgain()}); ending with this link instance
-     */
-    private array $rtSnapshotsContested = [];
-    /**
-     * @var array<string, int> Frames naming each agent that wait for their turn behind this link's RT stream, until
-     *      written; transferred with their callbacks before the successor stream can wake
-     */
-    private array $waitingInTurn = [];
-    /** Placement announcements that a following Stop must not overtake. */
-    private int $waitingPlacementTurns = 0;
-    /** Weak endpoint route shared by waiting callbacks across successive replacements */
+    /** Weak endpoint route a frame sent through a replaced link follows to the link that replaced it */
     private readonly PeerFrameRoute $frameRoute;
 
     /** @var NodeIdentity Local node identity announced to the remote peer */
@@ -601,10 +574,10 @@ final class PeerLink extends AbstractClient
     /**
      * Queues one peer frame for delivery to this link.
      *
-     * A signal to an agent goes in its turn among the operations of this link's RT stream, once the
-     * stream is open ({@see RtSyncStreamChannel::writeInTurn()}): an RT write this node streamed to
-     * the linked node before it is out whole first, so the linked node takes the signal behind the
-     * write's final part. There the part's arrival queues the master's read of it, and the signal is
+     * A signal to an agent goes in its turn among the operations of the RT stream of this link's
+     * session, once the stream is open ({@see PeerNodeSession::writeInTurn()}): an RT write this node
+     * streamed to the linked node before it is out whole first, so the linked node takes the signal behind
+     * the write's final part. There the part's arrival queues the master's read of it, and the signal is
      * queued for the agent behind that read, in the same order ({@see DaemonManager::deliverSignalToAgent()}).
      * The status of an agent of this node ({@see PeerAgentStatusDTO}) goes the same way: told the
      * agent stopped here or failed to start, the leader places it anew, so the status must not reach
@@ -615,7 +588,8 @@ final class PeerLink extends AbstractClient
      * ({@see self::queueFrame()}). A frame packed once by its fan-out chooses the same way
      * ({@see self::sendPackedFrame()}). Every other frame - keepalive, consensus, the drain marker, the
      * budgeted portions of an upload, DB sync - is queued at once: none of them waits for a part's
-     * credit. Replacement transfers waiting frames; a final drain releases them.
+     * credit. A waiting frame waits on the session, so a replacement of this link neither moves nor drops
+     * it; a final drain releases them.
      *
      * @param PeerDTO $frame Frame to send
      */
@@ -655,7 +629,7 @@ final class PeerLink extends AbstractClient
      * Queues one frame its fan-out packed once for every link it reaches, choosing its turn as a frame
      * of this link's own does ({@see self::sendFrame()}): a frame the linked node reads behind the
      * writes before it ({@see self::readsBehindRtWrites()}) goes in its turn among the operations of
-     * this link's RT stream, once the stream is open. An access re-decision of pages
+     * the RT stream of this link's session, once the stream is open. An access re-decision of pages
      * ({@see PeerPageAccessReassessDTO}): the linked node's workers re-decide against their RT copy -
      * who is behind a connection is a row this node streams there - so a write streamed before the
      * re-decision is out whole first, and the linked node queues the re-decision for its workers behind
@@ -783,14 +757,15 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Queues one frame at once, or in its turn among the operations of this link's RT stream once the
-     * stream is open ({@see RtSyncStreamChannel::writeInTurn()}): in its turn when the linked node reads
-     * it behind the writes streamed before it ({@see self::readsBehindRtWrites()}), and when it names an
-     * agent a frame still waiting for its turn names ({@see self::agentIdOf()}) - then it goes behind that
-     * frame, as on a worker's link ({@see WorkerClient::sendInTurn()}). The agent counts as waited for
-     * until the frame naming it is written; the stream writes every frame waiting in it in the end,
-     * behind an operation dropped or refused as well. Replacement moves their endpoint and agent counts
-     * before the stream wakes; answers queued in the old generation are dropped on either kind of drain.
+     * Queues one frame at once, or in its turn among the operations of the RT stream of this link's
+     * session once the stream is open ({@see PeerNodeSession::writeInTurn()}): in its turn when the linked
+     * node reads it behind the writes streamed before it ({@see self::readsBehindRtWrites()}), and when it
+     * names an agent a frame still waiting for its turn names ({@see self::agentIdOf()}) - then it goes
+     * behind that frame, as on a worker's link ({@see WorkerClient::sendInTurn()}). The agent counts as
+     * waited for until the frame naming it is written; the stream writes every frame waiting in it in the
+     * end, behind an operation dropped or refused as well. The queue and its counts are the session's, so
+     * a frame waiting there outlives this link: its turn finds the writer the session has by then
+     * ({@see self::queueForSession()}).
      *
      * @param PeerDTO $frame Main frame that determines the turn
      * @param PeerPackedTurn $turn Packed prefix and main frame
@@ -800,57 +775,74 @@ final class PeerLink extends AbstractClient
      */
     private function queueFrame(PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
-        $agentId = self::agentIdOf($frame);
-        $answers = $frame instanceof PeerSourceInterestAnsweredDTO;
-        $placementTurn = $frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerPlacementReleaseDTO;
-        $inTurn = self::readsBehindRtWrites($frame) || ($agentId !== null && isset($this->waitingInTurn[$agentId]))
-            || ($frame instanceof PeerStopAgentDTO && $this->waitingPlacementTurns > 0);
-        if ($this->rtSyncStream === null || !$inTurn || $this->getSocket() === null) {
+        if ($this->nodeSession === null || $this->getSocket() === null || !self::goesInTurn($this->nodeSession, $frame)) {
             return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $positionAssigned, $mayAdmit);
         }
-        if ($agentId !== null) {
-            $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
-        }
-        if ($placementTurn) {
-            ++$this->waitingPlacementTurns;
-        }
-        $route = $this->frameRoute;
-        $admission = PeerSendAdmission::Accepted;
-        $this->rtSyncStream->writeInTurn(static function () use (
-            $route, $turn, $agentId, $answers, $placementTurn, $positionAssigned, $mayAdmit, &$admission,
-        ): void {
-            $owner = $route->current();
-            if ($owner === null) {
-                $admission = PeerSendAdmission::Refused;
-                return;
-            }
-            if ($agentId !== null && --$owner->waitingInTurn[$agentId] === 0) {
-                unset($owner->waitingInTurn[$agentId]);
-            }
-            if ($placementTurn) {
-                --$owner->waitingPlacementTurns;
-            }
-            if ($answers && $route->dropsAnswers) {
-                $owner->oweHandOver();
-
-                return;
-            }
-            $admission = $owner->queueSent($turn, false, $positionAssigned, $mayAdmit);
-        });
-        return $admission;
+        return self::queueInTurn($this->server, $this->nodeSession, $frame, $turn, $positionAssigned, $mayAdmit);
     }
 
     /**
-     * Tells the server this link loses on its drain what the linked node was to read: the node's repeat
-     * of its announcement on the replacement link is answered behind a hand-over of everything it names
-     * ({@see PeerServer::noteRtHandOverOwed()}).
+     * Takes one packed turn for a node session that has no writer now - between connections, or while
+     * its writer is closing. A frame the node reads behind the writes streamed before it, or behind a
+     * frame still waiting there, takes its turn in the session's RT stream exactly as it would on a
+     * link ({@see self::queueFrame()}): sent at once it would be replayed on the next connection ahead of
+     * the operations and frames it must follow. Any other numbered frame takes its session position now.
+     *
+     * @param PeerServer $server Server that numbers a turn into a session without a writer
+     * @param PeerNodeSession $held Session the turn is for
+     * @param PeerDTO $frame Main frame that determines the turn
+     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param ?Closure(): bool $mayAdmit Local permission checked before the turn takes a position
+     * @return PeerSendAdmission Disposition of the main frame, with a waiting turn counted as accepted
      */
-    private function oweHandOver(): void
+    public static function queueForSession(
+        PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedTurn $turn, ?Closure $mayAdmit,
+    ): PeerSendAdmission {
+        return self::goesInTurn($held, $frame)
+            ? self::queueInTurn($server, $held, $frame, $turn, null, $mayAdmit)
+            : $server->admitToSession($held, $turn, null, $mayAdmit);
+    }
+
+    /**
+     * @param PeerNodeSession $held Session the frame is for
+     * @param PeerDTO $frame Frame to send
+     * @return bool Whether the frame waits for its turn among the operations of the session's RT stream
+     */
+    private static function goesInTurn(PeerNodeSession $held, PeerDTO $frame): bool
     {
-        $nodeId = $this->remoteIdentity?->nodeId;
-        if ($nodeId !== null) {
-            $this->server->noteRtHandOverOwed($nodeId);
-        }
+        return self::readsBehindRtWrites($frame) || $held->waitsInTurn(self::agentIdOf($frame))
+            || ($frame instanceof PeerStopAgentDTO && $held->waitsForPlacementTurn());
+    }
+
+    /**
+     * Puts one packed turn into the queue of the session's RT stream. When its turn comes it goes to the
+     * writer the session has then - numbered by the session as any frame of its class is - and without
+     * one a numbered turn takes its session position for the next connection to carry, while a
+     * link-local one is refused: it needs a working link.
+     *
+     * @param PeerServer $server Server that numbers a turn into a session without a writer
+     * @param PeerNodeSession $held Session whose stream orders the turn
+     * @param PeerDTO $frame Main frame that determines the turn
+     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param ?Closure(PeerSession, int): void $positionAssigned Reports the position after the RT turn runs
+     * @param ?Closure(): bool $mayAdmit Local permission checked when the turn comes
+     * @return PeerSendAdmission Admission of a turn that ran at once, or acceptance into the RT stream
+     */
+    private static function queueInTurn(
+        PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit,
+    ): PeerSendAdmission {
+        $admission = PeerSendAdmission::Accepted;
+        $held->writeInTurn(
+            static function () use ($server, $held, $turn, $positionAssigned, $mayAdmit, &$admission): void {
+                $writer = $held->writer();
+                $admission = $writer !== null
+                    ? $writer->queueSent($turn, false, $positionAssigned, $mayAdmit)
+                    : $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit);
+            },
+            self::agentIdOf($frame),
+            $frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerPlacementReleaseDTO,
+        );
+        return $admission;
     }
 
     /** @return int Absolute FIFO end, including staged bytes that have not reached the native buffer */
@@ -1007,19 +999,19 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Transfers unfinished ordinary writes, frame routes and answer waits before the old transport's
-     * drain marker. Snapshots are canceled and old interest answers dropped; their repeat renews the
-     * base through the existing hand-over debt. Ordinary writes retain that debt as insurance.
-     * Without a successor, waiting frames are released and answer waits end. A ready callback's
-     * failure reaches the caller after the other ready callbacks, marker and liveness cleanup.
+     * Queues this old transport's drain marker and points the frames still sent through it at its
+     * successor. The RT stream is not this link's to move: it belongs to the session, whose writer the
+     * successor already is, and goes on there from the same place - nothing of it is transferred,
+     * canceled or owed a hand-over. Without a successor, on the session's writer, the frames waiting
+     * behind the stream's writes are released and the waits for its answers end: no transport is left to
+     * carry the rest. A ready callback's failure reaches the caller after the other ready callbacks,
+     * marker and liveness cleanup.
      * This does not hold the successor's inbound: the caller does, just before, with {@see self::holdIncomingBehind()},
      * so the successor parses nothing until this link's inbound ends - the peer's marker or this link's close.
      *
-     * @param ?self $successor Replacement with an unused sending direction, or null for a final drain
+     * @param ?self $successor Replacement that already writes for the session, or null for a final drain
      * @throws EventLoopException When the remaining silence deadline cannot be armed
-     * @throws LogicException When the successor is this link or its sending direction is already used
-     * @throws InvalidFormatException Never: the stream transfers valid parts and answers
-     * @throws InvalidArgumentException Never: the successor's stream allowance is valid
+     * @throws LogicException When the successor is this link
      */
     public function beginDrain(?self $successor = null): void
     {
@@ -1029,42 +1021,17 @@ final class PeerLink extends AbstractClient
         if ($this->draining) {
             return;
         }
-        if ($this->rtSyncStream?->isWriting() === true) {
-            $this->oweHandOver();
-        }
-        $this->frameRoute->dropsAnswers = true;
         $this->peerDrainAllowed = true;
         $this->draining = true;
         $failure = null;
         if ($successor !== null) {
             $this->waitForPeerDrainAtGap = !$successor->isDialer();
             $this->frameRoute->successor = $successor->frameRoute;
-            foreach ($this->waitingInTurn as $agentId => $count) {
-                $successor->waitingInTurn[$agentId] = ($successor->waitingInTurn[$agentId] ?? 0) + $count;
-            }
-            $this->waitingInTurn = [];
-            $successor->waitingPlacementTurns += $this->waitingPlacementTurns;
-            $this->waitingPlacementTurns = 0;
-        }
-        if ($successor !== null && $this->rtSyncStream?->isWriting() === true) {
+        } elseif ($this->nodeSession?->link() === $this) {
             try {
-                $this->rtSyncStream->moveUnsentTo($successor->rtSyncStream(), function (RtSyncStreamSnapshot $snapshot): void {
-                    $this->oweHandOver();
-                });
+                $this->nodeSession->drainRtSyncStream();
             } catch (Throwable $raised) {
                 $failure = $raised;
-            }
-        } else {
-            // With no unfinished writes, old answer obligations end without opening a successor stream.
-            try {
-                $this->rtSyncStream?->releaseWaiting();
-            } catch (Throwable $raised) {
-                $failure = $raised;
-            }
-            try {
-                $this->rtSyncStream?->endAnswerWaits();
-            } catch (Throwable $raised) {
-                $failure ??= $raised;
             }
         }
         $this->queueOutbound((new PeerDrainDTO())->toJson(), false, drain: true);
@@ -1391,22 +1358,12 @@ final class PeerLink extends AbstractClient
         $this->armLiveness();
     }
 
-    /** Surrender only unsent peer turns that still belong to this channel. */
-    public function discardUnsentTurns(): void
-    {
-        $discard = $this->rtSyncStream?->takeUnsentWrites();
-        if ($discard !== null) {
-            $this->server->discardPeerData($discard);
-        }
-    }
-
     /**
-     * Gives up the snapshot the RT stream was still reading - its rest will never come, and the
-     * staging of it here cancels what it staged ({@see RtSyncStreamChannel::close()}). Ends the
-     * waits for the RT stream's answers - a closed link brings no more
-     * ({@see self::afterRtWritesAnswered()}) - and notifies the server so it can mark the peer offline.
-     * The waits and server notification finish even when the stream's close or a ready callback raises;
-     * the first failure reaches the closer. A stale donor's close leaves its successor and transferred waits intact.
+     * Notifies the server so it can mark the peer offline. The RT stream is the session's and is left as
+     * it is: its frames waiting behind a write, its waits for answers and a snapshot it is reading all
+     * go on on the session's next writer, and only the end of the session gives them up
+     * ({@see PeerServer::onSessionEnded()}). The server notification finishes even when an earlier step
+     * raises; the first failure reaches the closer.
      * On an ordinary cut the node session keeps numbered payloads after this link discards its outbound FIFO.
      * First the successor inherits any earlier reader still holding this link. Otherwise it can parse on its next pass.
      *
@@ -1416,7 +1373,6 @@ final class PeerLink extends AbstractClient
     {
         $this->shouldClose = true;
         $this->waitingActivation = null;
-        $this->discardUnsentTurns();
         $this->readBuffer = '';
         if (!$this->inputChunks->isEmpty()) {
             $chunks = $this->inputChunks;
@@ -1439,16 +1395,6 @@ final class PeerLink extends AbstractClient
         }
         try {
             $this->releaseHeldSuccessor();
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
-        try {
-            $this->rtSyncStream?->close();
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
-        try {
-            $this->rtSyncStream?->endAnswerWaits();
         } catch (Throwable $raised) {
             $failure ??= $raised;
         }
@@ -2186,7 +2132,9 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Hands a part or an answer of the ordinary RT stream to this link's stream.
+     * Hands a part or an answer of the ordinary RT stream to the stream of this link's session: the
+     * stream reads what either of the session's links brings as one row, and a repeat of what the old
+     * link already brought is answered as a repeat.
      *
      * @param PeerRtSyncStreamDTO $frame Incoming RT stream frame
      * @throws PeerTransportException When the frame arrives before the handshake
@@ -2194,186 +2142,30 @@ final class PeerLink extends AbstractClient
     private function onRtSyncStream(PeerRtSyncStreamDTO $frame): void
     {
         $this->requireHandshaked('RT sync');
-        $this->rtSyncStream()->receive($frame->frame);
+        $this->nodeSession?->rtSyncStream()->receive($frame->frame);
     }
 
     /**
-     * The ordinary RT stream of this link instance, both directions: this node's writes out, and
-     * the linked node's in, each applied only as that node's own. Opened on first use, so a
-     * replaced link is a new epoch.
+     * The ordinary RT stream this link carries: the stream of its session
+     * ({@see PeerNodeSession::rtSyncStream()}), shared with every other link of that session and going on
+     * past this one.
      *
-     * An operation is received with the receipt taken when its final part arrived, and applied
-     * by the server even if this link closed in between: a loss of its node then freezes it. A
-     * snapshot of a collection is handed to the server at its head, and the server hands its
-     * staging back as the stream's work ({@see PeerServer::onRtSyncStreamReceived()}).
-     *
-     * A row the stream holds after refusing the linked node's write is marked by the master, which
-     * tells the workers that read the row, since their copies came from this node's and froze with
-     * it; there is no writing worker to leave out. Without a master's mark it is marked in this
-     * process alone. Either way the first row held of a collection asks the linked node for a
-     * snapshot of it ({@see self::requestRtSnapshot()}).
-     *
-     * A draining link writes nothing more of its stream. Its positions belong to this instance:
-     * handed to the replacement route as other frames are, a part would open the new link's
-     * incoming epoch under this stream id, or read there as another generation.
-     *
-     * @return RtSyncStreamChannel Stream of this link
+     * @return ?RtSyncStreamChannel Stream of this link's session, or null before the link joined one
      */
-    public function rtSyncStream(): RtSyncStreamChannel
+    public function rtSyncStream(): ?RtSyncStreamChannel
     {
-        if ($this->rtSyncStream === null) {
-            $link = WeakReference::create($this);
-            $server = $this->server;
-            $hold = $this->server->rtSyncStreamHold();
-            $this->rtSyncStream = new RtSyncStreamChannel(
-                static function (RtSyncStreamFrame $frame) use ($link): void {
-                    $owner = $link->get();
-                    if ($owner === null || $owner->draining) {
-                        return;
-                    }
-                    $owner->sendFrame(new PeerRtSyncStreamDTO($frame));
-                },
-                static function (
-                    RtSyncStreamOperation|RtSyncStreamSnapshot $operation,
-                    Closure $settled,
-                    ?RtReplicaConfirmation $receipt = null,
-                    ?SignalDispatch $origin = null,
-                ) use ($link, $server): ?Generator {
-                    $owner = $link->get();
-                    if ($owner !== null && $operation instanceof RtSyncStreamSnapshot) {
-                        unset($owner->rtSnapshotsAsked[$operation->collectionKey]);
-                    }
-
-                    return $server->onRtSyncStreamReceived($owner, $operation, $settled, $receipt, $origin);
-                },
-                $this->server->rtSyncStreamWake(),
-                null,
-                static function () use ($link, $server): ?RtReplicaConfirmation {
-                    $owner = $link->get();
-
-                    return $owner === null ? null : $server->rtSyncReceipt($owner);
-                },
-                static function (string $collectionKey, array $stateIds, ?float $since, ?SignalDispatch $origin = null) use ($link, $hold): void {
-                    if ($hold !== null) {
-                        $hold(null, $collectionKey, $stateIds, $since, $origin);
-                    } elseif ($since === null) {
-                        RtStaleness::clear($collectionKey, $stateIds);
-                    } else {
-                        RtStaleness::mark($collectionKey, $stateIds, $since);
-                    }
-                    if ($since !== null) {
-                        $link->get()?->requestRtSnapshot($collectionKey);
-                    }
-                },
-            );
-        }
-
-        return $this->rtSyncStream;
+        return $this->nodeSession?->rtSyncStream();
     }
 
     /**
-     * Lifts the hold this link's stream keeps on the rows of a collection whose operation it
-     * refused, once the linked node's snapshot of the collection was applied here; the snapshot
-     * also ends a run of its canceled predecessors ({@see self::requestRtSnapshotAgain()}). A link
-     * that never opened its stream holds nothing.
-     *
-     * @param string $collectionKey Collection the snapshot replaced
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     */
-    public function recoverRtSyncStream(string $collectionKey, ?SignalDispatch $origin = null): void
-    {
-        unset($this->rtSnapshotsContested[$collectionKey]);
-        $this->rtSyncStream?->recover($collectionKey, $origin);
-    }
-
-    /**
-     * Asks the linked node for one more snapshot of an RT collection whose last snapshot was canceled
-     * here before its publication ({@see self::requestRtSnapshot()}). A live change of the area that
-     * cancels the second snapshot in a row is a writer here every cut of that node misses - a second
-     * owner of the area - and asking again would only be canceled again: that one is not asked
-     * again, and the next event asks (a hold, a hand-over), as after a refusal. A publication of the
-     * collection's snapshot ends the run ({@see self::recoverRtSyncStream()}), and so does a
-     * cancellation for another cause.
-     *
-     * A draining link asks through the link that replaced it, and the run is that link's: the next
-     * snapshot comes there ({@see PeerServer::requestRtSnapshotAgain()}). Without one nothing is asked,
-     * and nothing is to come: the node is struck out of what the copies wait for once its last link closed.
-     *
-     * @param string $collectionKey Collection whose snapshot was canceled
-     * @param bool $byLiveChange Whether a live change of the snapshot's area here canceled it
-     * @return bool Whether another snapshot of the collection is asked for and still to come
-     */
-    public function requestRtSnapshotAgain(string $collectionKey, bool $byLiveChange): bool
-    {
-        if ($this->draining) {
-            $nodeId = $this->remoteIdentity?->nodeId;
-
-            return $nodeId !== null && $this->server->requestRtSnapshotAgain($nodeId, $collectionKey, $byLiveChange);
-        }
-        if ($byLiveChange && isset($this->rtSnapshotsContested[$collectionKey])) {
-            Logger::warning("A write here canceled the RT snapshot of {$collectionKey} from node '{$this->remoteIdentity?->nodeId}'"
-                . ' twice in a row: two owners of its area; another is asked for on the next event only');
-
-            return false;
-        }
-        if ($byLiveChange) {
-            $this->rtSnapshotsContested[$collectionKey] = true;
-        } else {
-            unset($this->rtSnapshotsContested[$collectionKey]);
-        }
-        $this->requestRtSnapshot($collectionKey);
-
-        return isset($this->rtSnapshotsAsked[$collectionKey]);
-    }
-
-    /**
-     * Asks the linked node for one more snapshot of an RT collection, this node's copy of its rows
-     * having lost its base: the stream holds a row of it after refusing its operation, or a
-     * snapshot of it was canceled before its publication. One request waits per collection, until
-     * a snapshot of it reaches the stream's host; a draining or closed link asks nothing - a snapshot
-     * canceled on a draining link is asked for on its replacement ({@see self::requestRtSnapshotAgain()}),
-     * and a new link after a closed one hands the collection over on its handshake. A linked node that
-     * owns nothing of the collection any more answers with no snapshot, and the request goes on waiting
-     * until the next hand-over of the collection on this link or the link's replacement.
+     * Writes the request for one more snapshot of an RT collection to the linked node
+     * ({@see PeerNodeSession::requestRtSnapshot()}).
      *
      * @param string $collectionKey Collection to ask a snapshot of
      */
-    public function requestRtSnapshot(string $collectionKey): void
+    public function sendRtSnapshotRequest(string $collectionKey): void
     {
-        if (isset($this->rtSnapshotsAsked[$collectionKey]) || $this->draining || $this->shouldClose || $this->remoteIdentity === null) {
-            return;
-        }
-        $this->rtSnapshotsAsked[$collectionKey] = true;
         $this->sendFrame(new PeerRtSnapshotRequestDTO($this->localIdentity->nodeId, $collectionKey));
-    }
-
-    /**
-     * Waits for the operations accepted before this call, following replacements even through an old
-     * link reference. Transferred writes keep their answer boundary; fully sent old writes are not
-     * replayed and their old answer obligations end. A real close or drain without a successor ends
-     * the wait. An unopened stream answers at once without opening one. Ready callbacks all run
-     * before their first failure is rethrown.
-     *
-     * @param Closure(): void $then Told the writes are answered
-     */
-    public function afterRtWritesAnswered(Closure $then): void
-    {
-        if ($this->frameRoute->successor !== null) {
-            $owner = $this->frameRoute->current();
-            if ($owner !== null) {
-                $owner->afterRtWritesAnswered($then);
-            } else {
-                $then();
-            }
-
-            return;
-        }
-        if ($this->rtSyncStream === null || $this->draining || $this->shouldClose) {
-            $then();
-
-            return;
-        }
-        $this->rtSyncStream->afterAnswered($then);
     }
 
     /**

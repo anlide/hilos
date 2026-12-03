@@ -13,7 +13,8 @@ use Hilos\Socket\DeliveryClass;
 
 /**
  * One frame of the ordinary RT stream on a peer link, in either direction: a part of an
- * operation written on the sending node, or the answer to one ({@see RtSyncStreamFrame}).
+ * operation written on the sending node, a skip of one it dropped before its first part, or the
+ * answer to either ({@see RtSyncStreamFrame}).
  *
  * The operation names the node it was written on; the receiver applies it only when that is the
  * node the link was handshaked with, and never announces it on - one hop, as before.
@@ -24,7 +25,7 @@ final class PeerRtSyncStreamDTO extends PeerDTO
     public const string MESSAGE_TYPE = 'peer_rt_sync_stream';
 
     /**
-     * @param RtSyncStreamFrame $frame Part or answer
+     * @param RtSyncStreamFrame $frame Part, skip or answer
      */
     public function __construct(public readonly RtSyncStreamFrame $frame)
     {

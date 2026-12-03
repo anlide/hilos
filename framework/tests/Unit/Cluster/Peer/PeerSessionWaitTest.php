@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
@@ -32,6 +33,7 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Hilos;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -276,7 +278,12 @@ final class PeerSessionWaitTest extends TestCase
         self::assertSame($held->session->counters()->sent, $held->session->counters()->acknowledged);
     }
 
-    public function testClosingWriterLeavesAddressedAndBroadcastPositionsForRedial(): void
+    /**
+     * Placement frames sent while the writer is closing and an RT write is still unsent wait on the
+     * session behind that write, as they would on a working link: numbered at once they would be
+     * replayed to the redial ahead of the write they are read behind.
+     */
+    public function testClosingWriterLeavesAddressedAndBroadcastTurnsForRedial(): void
     {
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
@@ -284,28 +291,39 @@ final class PeerSessionWaitTest extends TestCase
         $held = $this->session('a', 'b');
         $writer = $held->link();
         $server->setRtSyncStreamWake(static function (): void {});
-        $writer->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
-        $before = $held->session->writtenThrough();
+        $stream = $writer->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $before = $held->session->counters()->sent;
         $writer->markShouldClose();
         $addressed = new PeerPlacementQueryDTO('addressed', 1);
         $broadcast = new PeerPlacementQueryDTO('broadcast', 1);
         self::assertTrue($server->sendToNode('b', $addressed));
         $server->broadcastToNodes($broadcast);
-        self::assertSame($before + 2, $held->session->counters()->sent);
-        self::assertSame($before, $held->session->writtenThrough());
+        self::assertTrue($held->waitsForPlacementTurn(), 'Both wait behind the RT write the closing writer never carried');
+        self::assertSame($before, $held->session->counters()->sent);
         $pipe->cut();
         $this->network->run();
         $redial = $this->network->link('a', 'b');
         $this->network->run();
         self::assertSame($held, $this->session('a', 'b'));
-        $queries = [];
+        self::assertSame($stream, $held->rtSyncStream());
+        $this->network->within('a', fn () => $stream->pump(new RtWorkBudget()));
+        $this->network->run();
+        self::assertFalse($held->waitsForPlacementTurn());
+        $order = [];
+        $positions = [];
         foreach ($redial->deliveredFrames('a') as $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                $queries[] = [json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE], $frame->toJson()];
+            if ($frame instanceof PeerRtSyncStreamDTO) {
+                $order[] = PeerRtSyncStreamDTO::MESSAGE_TYPE;
+            } elseif ($frame instanceof PeerPlacementQueryDTO && in_array($frame->toJson(), [$addressed->toJson(), $broadcast->toJson()], true)) {
+                $order[] = $frame->toJson();
+                $positions[] = json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE];
             }
         }
-        self::assertSame([[$before + 1, $addressed->toJson()], [$before + 2, $broadcast->toJson()]], $queries);
+        self::assertSame([PeerRtSyncStreamDTO::MESSAGE_TYPE, $addressed->toJson(), $broadcast->toJson()], $order,
+            'The redial carries the write, then the frames that waited behind it, in the order they were sent');
+        self::assertSame($positions[0] + 1, $positions[1]);
     }
 
     public function testMissingSessionAndLinkLocalFramesRefuseImmediately(): void

@@ -23,6 +23,7 @@ use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -383,11 +384,52 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->assertSame(1, $requests(), 'A cancellation for another cause asks again, and ends the run');
         $snapshot();
         $this->assertSame(1, $requests(), 'A write here canceling the next one is the first of a new run');
-        $link->recoverRtSyncStream('unitRows');
+        $link->nodeSession()->recoverRtSyncStream('unitRows');
         $sink->cancellations = [true];
         $snapshot();
         $this->assertSame(1, $requests(), 'A publication ends the run as well');
         RtStaleness::clear('unitRows', ['7', '8', '9']);
+    }
+
+    /**
+     * A snapshot read whole goes on to its publication past the end of the session that read it. By then
+     * the node may be back in another session, whose stream refused a write of the collection and holds
+     * its row: that write is later than the snapshot, so the snapshot lifts no hold of the new session and
+     * its cancellation asks the new session for nothing. The session that read a snapshot still lifts its own.
+     *
+     * @throws SocketException When the pair under test refuses the queued frames
+     * @throws HilosException When a queued frame refuses to become wire input
+     */
+    public function testASnapshotReadByAnEndedSessionLiftsNoHoldOfTheNodesNextSessionAndAsksItForNothing(): void
+    {
+        $sink = $this->registerSink();
+        $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->handshake($link, $far);
+        $earlier = $this->streamOfNodeB($link, $far);
+        $earlier->sendSnapshot('unitRows', RtSnapshotScope::rows(['7']), 'node-b', true);
+        $this->assertCount(1, $sink->doors, 'The first session read a snapshot of the collection');
+        [$recover, $askAgain] = $sink->doors[0];
+
+        $link->nodeSession()->session->end(PeerSessionEndReason::NewStart);
+        [$next, $farNext] = $this->makeLinkedPair($server, $local);
+        $this->handshake($next, $farNext);
+        $session = $next->nodeSession();
+        $this->assertNotSame($link->nodeSession(), $session, 'The node is back in another session');
+        $later = $this->streamOfNodeB($next, $farNext);
+        // A write naming a third node is refused in this session, and its row is held.
+        $later->send(new RtSyncUpdatedSignalData('unitRows', '7', ['name' => 'x']), 'node-x');
+        $this->assertSame(['7'], $session->rtSyncStream()->heldRows('unitRows'));
+
+        $recover();
+        $this->assertSame(['7'], $session->rtSyncStream()->heldRows('unitRows'),
+            'The snapshot of the ended session is older than the refused write: the row stays held');
+        $this->assertFalse($askAgain(false), 'and its cancellation asks the new session for nothing');
+
+        $later->sendSnapshot('unitRows', RtSnapshotScope::rows(['7']), 'node-b', true);
+        $sink->doors[1][0]();
+        $this->assertSame([], $session->rtSyncStream()->heldRows('unitRows'), 'A snapshot the session read itself lifts its hold');
     }
 
     /**
@@ -567,9 +609,10 @@ final class PeerServerRtHandOverTest extends TestCase
 
     /**
      * The other half of D4: the only way a second road could exist is a duplicate link, and a
-     * link that lost the tie-break gets neither frame. Both sends look the remote identity up,
-     * and {@see PeerLink::discardAsDuplicate()} clears it - which is also why the collapse has to
-     * happen before the hand-over, as {@see PeerServer::onHandshakeComplete()} orders it.
+     * link that lost the tie-break gets neither frame. Both sends go to the stream of the node's
+     * session, which writes to the session's writer only, and a link that
+     * {@see PeerLink::discardAsDuplicate()} closes is no writer - which is also why the collapse has
+     * to happen before the hand-over, as {@see PeerServer::onHandshakeComplete()} orders it.
      *
      * @throws SocketException When the pair under test refuses the queued frames
      * @throws HilosException When a queued frame refuses to become wire input
@@ -589,6 +632,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $link->discardAsDuplicate();
         $server->streamRtSnapshotToNode('node-b', 'unitRows', RtSnapshotScope::rows(['7']), true);
         $server->broadcastRtSync(SignalTypeConstants::RT_SYNC_UPDATED, $this->rtSyncUpdated(), partialOwner: true);
+        $link->write();
 
         $this->assertSame([], $this->frameTypesOf($far), 'A discarded link is nobody\'s address any more');
     }
@@ -751,6 +795,23 @@ final class PeerServerRtHandOverTest extends TestCase
             PeerSourceInterestDTO::MESSAGE_TYPE,
             $this->frameTypesOf($far),
             'A peer that linked up after the announcement hears it on its handshake',
+        );
+    }
+
+    /**
+     * Stands in for node-b's end of the RT stream of one session: what it writes is fed to the link at once.
+     *
+     * @param PeerLink $link Accepting side of the pair, the writer of the session
+     * @param Socket $far Far end, standing in for node-b
+     * @return RtSyncStreamChannel Sending end whose every frame arrives on the link as it is written
+     */
+    private function streamOfNodeB(PeerLink $link, Socket $far): RtSyncStreamChannel
+    {
+        return new RtSyncStreamChannel(
+            function (RtSyncStreamFrame $frame) use ($link, $far): void {
+                $this->feed($link, $far, new PeerRtSyncStreamDTO($frame));
+            },
+            static fn (): null => null,
         );
     }
 
@@ -1015,6 +1076,12 @@ final class PeerServerRtHandOverTest extends TestCase
             public array $cancellations = [];
 
             /**
+             * @var list<array{Closure(): void, Closure(bool): bool}> What each snapshot staged was handed to lift the
+             *      holds of its collection and to ask for another with, in order
+             */
+            public array $doors = [];
+
+            /**
              * Takes the snapshot's rows as they arrive and keeps them with its area once it is whole.
              *
              * @param string $originNodeId Id of the node that owns the area
@@ -1033,6 +1100,7 @@ final class PeerServerRtHandOverTest extends TestCase
                 Closure $askAgain,
         ?SignalDispatch $origin = null,
     ): Generator {
+                $this->doors[] = [$recover, $askAgain];
                 $rows = [];
                 while (!$snapshot->isWhole() || $snapshot->hasRows()) {
                     $portion = $snapshot->takeRows();

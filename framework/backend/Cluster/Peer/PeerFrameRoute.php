@@ -7,15 +7,14 @@ namespace Hilos\Cluster\Peer;
 use WeakReference;
 
 /**
- * @internal Process-local continuation of waiting peer frames. Forward links retain no socket owner;
- * callbacks can outlive the donor without keeping a closed transport alive.
+ * @internal Process-local route from a replaced peer link to the link that replaced it, for a frame
+ * still sent through the old one. Forward links retain no socket owner, so a route can outlive its
+ * donor without keeping a closed transport alive.
  */
 final class PeerFrameRoute
 {
-    /** Next generation, set before transferring any callback */
+    /** Next generation, set when the endpoint begins to drain behind its replacement */
     public ?self $successor = null;
-    /** Only answers queued in this generation are discarded on replacement */
-    public bool $dropsAnswers = false;
     /** @var WeakReference<PeerLink> Endpoint of this generation */
     private readonly WeakReference $endpoint;
 

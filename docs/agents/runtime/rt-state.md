@@ -432,13 +432,21 @@ and system signals; a row's freeze; and protected mode, which cuts by its own qu
 and sync. A reader that must see a write before it acts is told by a signal to its
 agent.
 
-A replacement transfers unfinished ordinary operations and their waiting frames to
-the new route before accepting later writes (`PeerLink::beginDrain()`). A partial
-ordinary operation restarts at its first part; a waiting frame keeps exactly the
-boundary it followed, including through another replacement. Snapshots are canceled
-and old interest answers dropped, so their repeat must renew the base. Without a
-successor, drain releases the waiting frames before its end marker. The budgeted
-portion of an upload keeps its own count of the link's bytes.
+A replacement of the link moves nothing: the RT stream and the frames waiting behind
+its writes are the node session's (`PeerNodeSession::writeInTurn()`), and the
+session's new writer carries them on from the same place
+(`PeerNodeSession::attachTo()`). What went out and is not answered is kept as bytes - the last part of every operation
+waiting for its closing answer, a skip waiting for its own, the part waiting for its
+`next` - each with the session position already admitted to the old writer when it
+was written. On the new writer the kept parts and the session's numbered frames go
+out again in the order the old link carried them (`PeerSession::attach()`), and the
+stream goes on where it stood: a write or a snapshot already begun is not begun
+again, and no snapshot is canceled or sent in its stead. A frame waiting behind a
+write not yet out waits in the session's stream, with a writer or without one, and
+only the end of the session surrenders it (`PeerServer::onSessionEnded()`). Without
+a successor, drain releases the waiting frames before its end marker and ends the
+waits for the stream's answers. The budgeted portion of an upload keeps its own
+count of the link's bytes.
 
 The receiving side is fenced too. A node parses no frame of the new connection until
 the old one has read its end marker or closed (`PeerLink::holdIncomingBehind()`,
@@ -447,7 +455,7 @@ socket, and the bytes it reads keep its own wait for silence from running out; w
 sends goes out as usual, but none of its frames is parsed - no RT stream part, signal,
 status or service frame such as a ping or a heartbeat - so the peer gets no answer on
 it, not even a pong, until the fence lifts. The frames wait in its buffer.
-So a fully sent old operation applies before the transferred and the new writes, once,
+So what the old connection carried applies before what the new one carries, once,
 and a frame that waited behind a write is handled after it: by the old end marker
 everything the old connection carried stands in the master's effect queue ahead of
 whatever the new one parses once the fence lifts - the same queue that keeps the order
@@ -458,10 +466,11 @@ marker, and if it falls silent, until its silence timeout. As on one connection,
 tail delays everything behind it, a ping and a heartbeat included.
 A replacement of a fenced replacement waits behind it, so the whole chain keeps the
 order. An old connection that closes without its marker lifts the fence: what it had
-not read is lost, neither reordered nor repeated. A marker refused as out of place
+not read of the RT stream and of the session's numbered frames comes again on the new
+connection, in the order the old one carried it, and the receiver answers a repeat of
+what it already took instead of applying it twice. A marker refused as out of place
 lifts nothing. The fence is not set when there was no old connection, when its marker
-was parsed before the new one became active, or when it is already closing. The old
-operation is still not replayed on the new route.
+was parsed before the new one became active, or when it is already closing.
 
 What names an agent keeps its order too. A master writing to a worker puts what it
 writes for an agent a waiting frame names - its stop, the answer to its protected-mode
@@ -513,18 +522,15 @@ is announced to the peers only while an agent of its node owns the collection, s
 claim dropped ahead of the agent's last writes would keep them from the other
 nodes. A claim the agent reports anew meanwhile stands. A node's word that an agent
 stopped - its status to the leader, the leader's own note of an agent it hosted, the
-report of a node that fenced itself - leaves only once every active link to a peer
+report of a node that fenced itself - leaves only once every live node session
 has answered the RT operations the node handed it before
 (`PlacementMesh::afterRtWritesAnswered()`, `RtSyncStreamChannel::afterAnswered()`) - a
-snapshot the node handed a link's stream before counts among them: it is answered once
-the peer published or refused it. Replacement carries unfinished ordinary writes
-and the exact answer boundary to the new route; a later write does not extend it.
-Fully sent old operations end their obligations without replay, and canceled
-snapshots end theirs without claiming publication. Neither late old answers nor
-the donor's close completes a transferred wait. A real close of the current route
-ends it, as does an answer to its last awaited operation; no timer does. This is
-an answer barrier for the transferred work, not a guarantee that a fully sent old
-operation has applied before work on the new connection. On the leader's order
+snapshot the node handed a session's stream before counts among them: it is answered
+once the peer published or refused it, and an operation dropped before its first part
+counts at once. The wait counts the operations taken before it; a later write does
+not extend it. A cut or a replacement of the session's link ends no wait: the stream
+goes on on the next link, and its answers come there. The end of the session ends
+it, as does an answer to its last awaited operation; no timer does. On the leader's order
 the answer first waits for the worker's report of the stop
 (`PlacementExecutor::revokePlacement()`).
 

@@ -9,6 +9,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
@@ -405,8 +406,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertFalse($this->loop->hasReadyWork());
     }
 
-    /** A replaced link's RT stream ends with its drain: none of its frames reach the replacement route, whose own stream runs. */
-    public function testADrainingLinkKeepsItsRtStreamOffTheReplacementRoute(): void
+    /** The RT stream is the session's: a write taken through the draining link leaves by the replacement, and the next one follows it there. */
+    public function testAWriteTakenThroughADrainingLinkLeavesByTheReplacementInTheSameStream(): void
     {
         [$old, $oldFar] = $this->plain();
         $this->bind($old);
@@ -415,18 +416,26 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->bind($current);
         $this->activateCandidate($current);
         $this->assertTrue($old->isDraining());
+        $this->assertSame($current->rtSyncStream(), $old->rtSyncStream(), 'Both links reach the one stream of their session');
+        $parts = static function (string $bytes): array {
+            $frames = $bytes === '' ? [] : array_map(PeerDTO::fromWire(...), explode("\n", rtrim($bytes, "\n")));
+
+            return array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO));
+        };
 
         $old->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', ['jobsDone' => 1]), 'node-a');
         $old->write();
         $current->write();
-        $this->assertStringNotContainsString(PeerRtSyncStreamDTO::MESSAGE_TYPE, $this->readAvailable($far),
-            'The old epoch is not handed to the new route');
-        $this->assertStringNotContainsString(PeerRtSyncStreamDTO::MESSAGE_TYPE, $this->readAvailable($oldFar),
-            'Nothing follows the drain marker on the old route');
+        $this->assertSame([], $parts($this->readAvailable($oldFar)), 'Nothing follows the drain marker on the old route');
+        $first = $parts($this->readAvailable($far));
+        $this->assertCount(1, $first, 'The write leaves by the session\'s writer');
 
         $current->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w2', ['jobsDone' => 2]), 'node-a');
         $current->write();
-        $this->assertStringContainsString(PeerRtSyncStreamDTO::MESSAGE_TYPE, $this->readAvailable($far), 'The new route opens its own stream');
+        $second = $parts($this->readAvailable($far));
+        $this->assertCount(1, $second);
+        $this->assertSame([$first[0]->frame->streamId, $first[0]->frame->sequence + 1], [$second[0]->frame->streamId, $second[0]->frame->sequence],
+            'The next write is the next operation of the same stream');
     }
 
     /** Isolate facade state; native cases always use the unmodified positive production intervals. */

@@ -1279,7 +1279,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $relay->onUnreachableSubscription = static function () use ($relayIndex, $acceptKey, $deliveryId, &$refused): void {
                     $refused = $relayIndex->get($acceptKey, $deliveryId);
                 };
-                $held = new PeerNodeSession('remote', '0000000000000001', 'start', static fn () => $link->dropForEndedSession());
+                $held = new PeerNodeSession($peer, 'remote', '0000000000000001', 'start', static fn () => $link->dropForEndedSession());
                 $held->attachTo($link, 0);
                 $payload = str_pad($firstHop->toJson(), PeerSession::RESEND_LIMIT_BYTES, ' ');
                 $held->session->send($payload);

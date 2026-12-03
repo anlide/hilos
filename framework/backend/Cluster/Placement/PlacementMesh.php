@@ -67,14 +67,13 @@ interface PlacementMesh
     public function onlineNodeIds(): array;
 
     /**
-     * $then once every active peer route answers the RT operations taken before its wait was registered,
-     * or really closes; at once when nobody is awaited. Replacement transfers unfinished ordinary writes and
-     * their wait boundaries. Fully sent old operations end their answer obligations without replay,
-     * and canceled snapshots end theirs without claiming delivery. Each stream captures its operation
-     * revision when its wait is registered; later writes do not extend that boundary.
-     * Link liveness bounds it; no timer does. A ready callback's failure follows the other ready waits
-     * and cleanup. This is a barrier on answers; the order of application across the two connections is
-     * held by the receiving fence ({@see PeerLink::holdIncomingBehind()}).
+     * $then once every live node session answers the RT operations taken before its wait was registered,
+     * or ends; at once when nobody is awaited. Each stream captures its operation revision when its wait is
+     * registered; later writes do not extend that boundary. A cut or a replacement of a session's link ends
+     * no wait: the session's stream goes on on the next link, and its answers come there. The end of the
+     * session bounds it; no timer does. A ready callback's failure follows the other ready waits and
+     * cleanup. This is a barrier on answers; the order of application across the two connections is held
+     * by the receiving fence ({@see PeerLink::holdIncomingBehind()}).
      *
      * @param Closure(): void $then Told the RT writes are answered
      */

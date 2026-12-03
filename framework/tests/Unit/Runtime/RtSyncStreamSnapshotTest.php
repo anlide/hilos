@@ -6,7 +6,6 @@ namespace Hilos\Tests\Unit\Runtime;
 
 use Closure;
 use Generator;
-use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\RtSnapshot;
@@ -216,6 +215,59 @@ final class RtSyncStreamSnapshotTest extends TestCase
         $this->assertSame($this->texts($source), $this->texts($receiver), 'The retry brings the new cut');
     }
 
+    public function testASnapshotBegunOnOneWriterGoesOnOnAnotherFromWhereItStood(): void
+    {
+        $receiver = $this->mounted();
+        $receiver->notes->add(HilosProbeNote::create('n1', 'node-b', 'an old copy'));
+        $source = $this->source();
+        $hasWriter = true;
+        $sender = $this->sender(static function () use (&$hasWriter): bool {
+            return $hasWriter;
+        });
+        $sender->sendSnapshot(SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole());
+        $expected = $this->texts($source);
+        Hilos::$rt = $receiver;
+        $end = $this->receiver();
+
+        // The first part goes over and is credited; the second is cut and lost with its writer.
+        $this->cutParts($sender, 1);
+        foreach (array_splice($this->toReceiver, 0) as $frame) {
+            $end->receive($frame);
+        }
+        while ($end->pump(new RtWorkBudget(8, 2048))) {
+        }
+        foreach (array_splice($this->toSender, 0) as $frame) {
+            $sender->receive($frame);
+        }
+        $this->cutParts($sender, 2);
+        $this->assertSame([[1, 1, false]], array_map(
+            static fn (RtSyncStreamFrame $frame) => [$frame->sequence, $frame->part, $frame->final],
+            $this->toReceiver,
+        ));
+        $this->toReceiver = [];
+        $hasWriter = false;
+        $this->assertFalse($sender->pump(new RtWorkBudget(8, 2048)), 'Without a writer the cut is read no further');
+        $this->assertSame(2, $this->sent[1][0]);
+
+        $hasWriter = true;
+        $again = [];
+        $sender->resumeOnWriter(function (array $kept) use (&$again): void {
+            foreach ($kept as $one) {
+                $again[] = [$one->frame->sequence, $one->frame->part];
+                $this->toReceiver[] = $one->frame;
+            }
+        });
+        $this->assertSame([[1, 1]], $again, 'The part that may not have arrived is sent again as it was cut');
+        $this->exchange($sender, $end);
+
+        $this->assertSame(['staging', 'published'], $this->applied, 'The snapshot is staged once: it did not begin again');
+        $this->assertGreaterThan(2, $this->sent[1][0], 'The rest of the cut followed the part sent again');
+        $this->assertSame($expected, $this->texts($receiver), 'The copy is the cut taken with the snapshot');
+        $this->assertSame([[1, $this->sent[1][0] - 1, true, RtSyncStreamStatus::Applied]], $this->answers);
+        $this->assertTrue($sender->isIdle());
+        $this->assertTrue($end->isIdle());
+    }
+
     public function testAGapAheadOfASnapshotLeavesItUnreadAndTheSenderGivesItUp(): void
     {
         $receiver = $this->mounted();
@@ -238,165 +290,6 @@ final class RtSyncStreamSnapshotTest extends TestCase
         $this->assertSame([1, false], $this->sent[2], 'The snapshot answered gap at its first part goes no further');
         $this->assertSame([[2, 0, false, RtSyncStreamStatus::Gap], [3, 0, true, RtSyncStreamStatus::Gap]], $this->answers);
         $this->assertFalse($sender->isIdle(), 'The lost write is never answered on this channel');
-    }
-
-    public function testTransferCancelsQueuedSnapshotsWithoutInsertingAFreshCutAheadOfLaterWrites(): void
-    {
-        $this->source();
-        $donor = $this->sender();
-        $donor->send(new RtSyncCreatedSignalData(self::WRITES, 'before', ['value' => 1]));
-        $scope = RtSnapshotScope::sets(['node-b']);
-        $donor->sendSnapshot(SnapshotStreamRtContext::NOTES, $scope, 'node-b', true, announcement: 7);
-        $donor->writeInTurn(function (): void {
-            $this->applied[] = 'frame';
-        });
-        $donor->send(new RtSyncCreatedSignalData(self::WRITES, 'after', ['value' => 2]));
-        $donor->afterAnswered(function (): void {
-            $this->applied[] = 'answered';
-        });
-        $successor = $this->sender();
-        $canceled = [];
-        $donor->moveUnsentTo($successor, static function (RtSyncStreamSnapshot $snapshot) use (&$canceled): void {
-            $canceled[] = $snapshot;
-        });
-        $this->assertCount(1, $canceled);
-        $this->assertSame([SnapshotStreamRtContext::NOTES, $scope, 'node-b', true, 7], [$canceled[0]->collectionKey,
-            $canceled[0]->scope, $canceled[0]->originNodeId, $canceled[0]->partialOwner, $canceled[0]->announcement]);
-        $this->assertSame([], $this->applied);
-        $this->mounted();
-        $this->exchange($successor, $this->receiver());
-        $this->assertSame(['frame', 'write before', 'write after', 'answered'], $this->applied,
-            'The canceled snapshot is not delivered or replaced; the later delta keeps its place');
-        $this->assertSame([1, 2], array_keys($this->sent), 'Only the ordinary writes occupy the new epoch');
-        $this->assertTrue($donor->isIdle());
-    }
-
-    public function testTransferCancelsASnapshotWhoseEncoderConsumedCutBeforeItsFirstPart(): void
-    {
-        $this->source();
-        $donor = $this->sender();
-        $donor->sendSnapshot(SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole());
-        $this->assertTrue($donor->pump(new RtWorkBudget(128, 4096)));
-        $this->assertSame([], $this->toReceiver, 'The encoder spent its allowance before its first part');
-        $donor->send(new RtSyncCreatedSignalData(self::WRITES, 'after', ['value' => 1]));
-        $successor = $this->sender();
-        $canceled = [];
-        $donor->moveUnsentTo($successor, static function (RtSyncStreamSnapshot $snapshot) use (&$canceled): void {
-            $canceled[] = $snapshot;
-        });
-        $this->assertCount(1, $canceled, 'An encoder-owned cut is canceled even though no part went out');
-        $rest = $canceled[0]->nextRows(new RtWorkBudget());
-        $this->assertNotNull($rest);
-        $this->assertNotContains('n0', $rest->ids, 'The sending cut really advanced before any part went out');
-        $this->mounted();
-        $this->exchange($successor, $this->receiver());
-        $this->assertSame(['write after'], $this->applied, 'The consumed cursor is never replayed as a snapshot');
-        $this->assertTrue($donor->isIdle());
-    }
-
-    /** Old EOF discards the staging; cancellation releases the snapshot's boundary while the transferred write keeps its own wait. */
-    public function testTransferCancelsAPartialSnapshotAndOldEofCancelsRemoteStaging(): void
-    {
-        $this->source();
-        $donor = $this->sender();
-        $donor->sendSnapshot(SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole());
-        while ($donor->pump(new RtWorkBudget())) {
-        }
-        $this->assertCount(1, $this->toReceiver);
-        $first = array_shift($this->toReceiver);
-        $this->assertFalse($first->final);
-        $runtime = $this->mounted();
-        $runtime->notes->add(HilosProbeNote::create('old', 'node-b', 'the current base'));
-        $before = $this->texts($runtime);
-        $oldReceiver = $this->receiver();
-        $oldReceiver->receive($first);
-        while ($oldReceiver->pump(new RtWorkBudget())) {
-        }
-        $this->assertSame(['staging'], $this->applied);
-        $told = [];
-        $donor->writeInTurn(static function () use (&$told): void {
-            $told[] = 'snapshot frame';
-        });
-        $donor->afterAnswered(static function () use (&$told): void {
-            $told[] = 'snapshot ended';
-        });
-        $donor->send(new RtSyncCreatedSignalData(self::WRITES, 'after', ['value' => 1]));
-        $donor->writeInTurn(static function () use (&$told): void {
-            $told[] = 'write frame';
-        });
-        $donor->afterAnswered(static function () use (&$told): void {
-            $told[] = 'write answered';
-        });
-        $canceled = [];
-        $successor = $this->sender();
-        $donor->moveUnsentTo($successor, static function (RtSyncStreamSnapshot $snapshot) use (&$canceled): void {
-            $canceled[] = $snapshot->collectionKey;
-        });
-        $this->assertSame(['snapshot frame', 'snapshot ended'], $told,
-            'Only the canceled snapshot boundary is ready; the later ordinary write still holds its frame and wait');
-        foreach (array_splice($this->toSender, 0) as $credit) {
-            $donor->receive($credit);
-        }
-        $donor->pump(new RtWorkBudget());
-        $this->assertSame([], $this->toReceiver, 'Late old credit cannot resume the canceled snapshot');
-        $oldReceiver->close();
-        while ($oldReceiver->pump(new RtWorkBudget())) {
-        }
-        $this->assertSame([SnapshotStreamRtContext::NOTES], $canceled);
-        $this->assertSame(['staging', 'lost'], $this->applied);
-        $this->assertSame($before, $this->texts($runtime), 'The partial snapshot was never published');
-        $this->assertTrue($oldReceiver->isIdle(), 'EOF runs the old staging through its cancellation');
-        $this->assertSame(['snapshot frame', 'snapshot ended'], $told, 'Old EOF cannot end the transferred ordinary wait');
-        $this->exchange($successor, $this->receiver());
-        $this->assertSame(['staging', 'lost', 'write after'], $this->applied);
-        $this->assertSame(['snapshot frame', 'snapshot ended', 'write frame', 'write answered'], $told);
-        $this->assertTrue($donor->isIdle());
-    }
-
-    public function testACancellationFailureDoesNotHideOtherCutsReadyFramesWaitsOrTheSuccessorWake(): void
-    {
-        $this->source();
-        $donor = $this->sender();
-        $donor->sendSnapshot(SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole());
-        $donor->sendSnapshot(SnapshotStreamRtContext::NOTES, RtSnapshotScope::sets(['node-b']));
-        $donor->writeInTurn(function (): void {
-            $this->applied[] = 'frame-1';
-            throw new EventLoopException('The first frame failed');
-        });
-        $donor->writeInTurn(function (): void {
-            $this->applied[] = 'frame-2';
-        });
-        $donor->afterAnswered(function (): void {
-            $this->applied[] = 'wait';
-        });
-        $donor->send(new RtSyncCreatedSignalData(self::WRITES, 'after', ['value' => 1]));
-        $successor = new RtSyncStreamChannel(
-            function (RtSyncStreamFrame $frame): void {
-                $this->toReceiver[] = $frame;
-            },
-            static fn (): null => null,
-        );
-        $failure = new EventLoopException('The first canceled snapshot failed');
-        $cuts = [];
-        try {
-            $donor->moveUnsentTo($successor, static function (RtSyncStreamSnapshot $snapshot) use (&$cuts, $failure): void {
-                $cuts[] = $snapshot->revision;
-                throw $failure;
-            });
-            $this->fail('Transfer must return the first failure after completing the transfer');
-        } catch (EventLoopException $raised) {
-            $this->assertSame($failure, $raised);
-        }
-        $this->assertSame([1, 2], $cuts, 'Every canceled cut is reported despite the failure');
-        $this->assertSame(['frame-1', 'frame-2', 'wait'], $this->applied);
-        $this->assertCount(1, $this->toReceiver, 'The successor was woken despite callback failures');
-        $this->assertTrue($this->toReceiver[0]->final);
-        $successor->receive(RtSyncStreamFrame::ack($successor->streamId, 1, 0, RtSyncStreamStatus::Applied));
-        $donor->releaseWaiting();
-        $donor->endAnswerWaits();
-        $this->assertTrue($successor->isIdle());
-        $this->assertTrue($donor->isIdle());
-        $this->assertSame(['frame-1', 'frame-2', 'wait'], $this->applied, 'No callback runs twice');
     }
 
     /**
@@ -440,8 +333,11 @@ final class RtSyncStreamSnapshotTest extends TestCase
         return $texts;
     }
 
-    /** @return RtSyncStreamChannel Sending end, pumped only by the case */
-    private function sender(): RtSyncStreamChannel
+    /**
+     * @param ?Closure(): bool $hasWriter Whether the sending host has a writer; null always has one
+     * @return RtSyncStreamChannel Sending end, pumped only by the case
+     */
+    private function sender(?Closure $hasWriter = null): RtSyncStreamChannel
     {
         return new RtSyncStreamChannel(
             function (RtSyncStreamFrame $frame): void {
@@ -451,7 +347,23 @@ final class RtSyncStreamSnapshotTest extends TestCase
             static fn (): null => null,
             static function (): void {
             },
+            hasWriter: $hasWriter,
         );
+    }
+
+    /**
+     * Pumps the sending end under small allowances until it has cut the given number of parts of its first sequence.
+     *
+     * @param RtSyncStreamChannel $sender Sending end
+     * @param int $parts Parts of the first sequence to have out
+     */
+    private function cutParts(RtSyncStreamChannel $sender, int $parts): void
+    {
+        $passes = 0;
+        while (($this->sent[1][0] ?? 0) < $parts) {
+            $sender->pump(new RtWorkBudget(8, 2048));
+            $this->assertLessThan(5000, ++$passes, 'The stream must keep progressing');
+        }
     }
 
     /**
