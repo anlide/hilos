@@ -3,21 +3,27 @@ import { z } from 'zod'
 import { formatBytes } from '../../format/bytes.js'
 import { formatCalendarMonth, formatMoment } from '../../format/moment.js'
 import { formatNumber } from '../../format/number.js'
+import { isHiddenValue, type Hideable } from '../../state/hiddenValue.js'
 import { hideable } from '../../state/hideableSchema.js'
 
 /** Page-data section containing the change-log snapshot. */
 export const CHANGE_LOG_OVERVIEW_SECTION = 'changeLogOverview'
 
+const calendarMonthSchema = z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/u)
 const changeLogArchiveSummarySchema = z.object({
   batchCount: z.number().int().nonnegative(),
   databaseBytes: z.number().int().nonnegative(),
   fileBytes: z.number().int().nonnegative().nullable(),
-  oldestMonth: z
-    .string()
-    .regex(/^\d{4}-(?:0[1-9]|1[0-2])$/u)
-    .nullable(),
+  oldestMonth: calendarMonthSchema.nullable(),
 })
 const retentionMonthsSchema = z.literal([0, 3, 6, 12, 24, 60])
+const changeLogRetentionPreviewSchema = z.array(
+  z.object({
+    months: z.literal([3, 6, 12, 24, 60]),
+    batches: z.number().int().nonnegative(),
+    newestMonth: calendarMonthSchema.nullable(),
+  }),
+)
 
 /** Journal snapshot with the additional fields carried only by the Overview. */
 export const changeLogOverviewSchema = z.looseObject({
@@ -28,10 +34,21 @@ export const changeLogOverviewSchema = z.looseObject({
   liveTables: z.number().int(),
   archive: changeLogArchiveSummarySchema.optional(),
   retentionMonths: hideable(retentionMonthsSchema).optional(),
+  retentionPreview: changeLogRetentionPreviewSchema.optional(),
 })
 
 /** Validated change-log snapshot. */
 export type HilosChangeLogOverview = z.infer<typeof changeLogOverviewSchema>
+
+/** A database retention term in months; zero keeps the journal forever. */
+export type HilosChangeLogRetentionMonths = z.infer<
+  typeof retentionMonthsSchema
+>
+
+/** What each finite term would send to the archive tonight, by ascending term. */
+export type HilosChangeLogRetentionPreview = z.infer<
+  typeof changeLogRetentionPreviewSchema
+>
 
 /** Explains where the journal comes from and what this section can do. */
 export const CHANGE_LOG_SECTION_NOTE =
@@ -124,6 +141,113 @@ export function formatChangeLogRetention(
   const duration = months < 12 ? months : months / 12
   const unit = months < 12 ? 'months' : duration === 1 ? 'year' : 'years'
   return `Keep in the database for ${formatNumber(duration)} ${unit}; older batches go to the archive`
+}
+
+/** The terms the retention window offers, in the order it lists them. */
+export const CHANGE_LOG_RETENTION_OPTIONS: readonly {
+  readonly months: HilosChangeLogRetentionMonths
+  readonly label: string
+}[] = [
+  { months: 0, label: 'Forever — the default' },
+  { months: 3, label: '3 months' },
+  { months: 6, label: '6 months' },
+  { months: 12, label: '1 year' },
+  { months: 24, label: '2 years' },
+  { months: 60, label: '5 years' },
+]
+
+/** The words of the retention window and of the button that opens it. */
+export const CHANGE_LOG_RETENTION_COPY = {
+  edit: 'Change',
+  title: 'How long to keep the journal in the database',
+  intro:
+    'Journal entries older than this term leave the database for the archive at night, one batch per month. Nothing is deleted: the archive is kept forever, and any batch can be brought back.',
+  /**
+   * Name the term in force.
+   *
+   * @param months The configured term, zero for forever.
+   */
+  current(months: HilosChangeLogRetentionMonths): string {
+    return months === 0
+      ? 'Currently: forever'
+      : `Currently: ${changeLogRetentionLabel(months)}`
+  },
+  save: 'Save',
+} as const
+
+/**
+ * Name a term the way the retention window lists it.
+ *
+ * @param months The term.
+ */
+export function changeLogRetentionLabel(
+  months: HilosChangeLogRetentionMonths,
+): string {
+  return (
+    CHANGE_LOG_RETENTION_OPTIONS.find((option) => option.months === months)
+      ?.label ?? String(months)
+  )
+}
+
+/**
+ * Whether a value is one of the terms the retention window offers.
+ *
+ * @param value The value to check.
+ */
+export function isChangeLogRetentionMonths(
+  value: unknown,
+): value is HilosChangeLogRetentionMonths {
+  return CHANGE_LOG_RETENTION_OPTIONS.some((option) => option.months === value)
+}
+
+/** The strip under the retention choice: what the chosen term does tonight. */
+export interface HilosChangeLogRetentionNotice {
+  readonly kind: 'transfer' | 'nothing' | 'forever'
+  readonly text: string
+}
+
+/**
+ * Say what the chosen term does tonight, or null when there is nothing to say.
+ *
+ * @param selected The term chosen in the window, or the hidden mark.
+ * @param current The term in force, the hidden mark, or undefined while unknown.
+ * @param preview What each finite term would send to the archive tonight.
+ */
+export function changeLogRetentionNotice(
+  selected: Hideable<HilosChangeLogRetentionMonths>,
+  current: Hideable<HilosChangeLogRetentionMonths> | undefined,
+  preview: HilosChangeLogRetentionPreview | undefined,
+): HilosChangeLogRetentionNotice | null {
+  if (isHiddenValue(selected)) return null
+  if (selected === 0) {
+    return typeof current === 'number' && current !== 0
+      ? {
+          kind: 'forever',
+          text: 'Back to forever, the batches in the archive stay there: they do not return on their own, and you bring back the one you need from its row.',
+        }
+      : null
+  }
+
+  const entry = preview?.find((term) => term.months === selected)
+  if (entry === undefined) return null
+  if (entry.batches === 0) {
+    return {
+      kind: 'nothing',
+      text: 'Nothing leaves for the archive tonight: no month is older than this term.',
+    }
+  }
+
+  const month =
+    entry.newestMonth === null ? null : formatCalendarMonth(entry.newestMonth)
+  if (month === null) return null
+
+  return {
+    kind: 'transfer',
+    text:
+      entry.batches === 1
+        ? `Tonight 1 batch will leave for the archive: ${month}. It will not be in the feed or table history until you bring it back.`
+        : `Tonight ${formatNumber(entry.batches)} batches will leave for the archive: ${month} and older. They will not be in the feed or table history until you bring the one you need back.`,
+  }
 }
 
 /**

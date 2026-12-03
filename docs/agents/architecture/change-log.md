@@ -908,9 +908,13 @@ is in the archive.
   Use the same two numbers in the Overview's “In archive” tile.
 - Give the Overview an “In archive” tile and the retention rule.
   In the retention modal, use the nightly transfer's own rule to count the
-  batches leaving tonight (not in the code yet — HIL-2404).
+  batches leaving tonight. The Overview's data carries that count for each
+  finite term, taken as of the next nightly run (`dueMonthsByRetention` at
+  `nextRunMs`), so the modal reads it without asking the server.
+  Saving a new term writes `change_log.retention_months` through the settings
+  library, which judges the value; the Overview is sent again with the new rule.
 - Follow [What A New Admin Section Owes](admin-view-mode.md#what-a-new-admin-section-owes)
-  for viewers in admin view mode. Refuse a viewer's retention change (not in the code yet — HIL-2404).
+  for viewers in admin view mode. Refuse a viewer's retention change.
   Refuse a viewer's request to return a batch (not in the code yet — HIL-2405).
   Refuse a viewer's request to send a batch back (not in the code yet — HIL-2406).
 - Give React the same behavior as Vue (not in the code yet — HIL-2407).

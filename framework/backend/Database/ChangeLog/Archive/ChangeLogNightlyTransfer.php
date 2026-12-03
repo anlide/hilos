@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Database\ChangeLog\Archive;
 
 use Generator;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\CollectionNotFoundException;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 
 /** Shares the UTC retention boundary and nightly month selection with retention previews. */
@@ -51,6 +53,55 @@ final class ChangeLogNightlyTransfer
     public static function dueMonths(int $retentionMonths, int $atMs): array
     {
         return iterator_to_array(self::eligibleMonths($retentionMonths, $atMs, []), false);
+    }
+
+    /**
+     * The schedule is read in the project time zone, so the night may fall on another UTC day.
+     *
+     * @param int $nowMs Current moment in Unix epoch milliseconds
+     * @return int Start of the next nightly transfer in Unix epoch milliseconds
+     * @throws EnvException When the project time zone cannot be read
+     */
+    public static function nextRunMs(int $nowMs): int
+    {
+        $nextRun = CronRule::nextRunAfter(self::SCHEDULE, intdiv($nowMs, TimeConstants::MS_PER_SECOND));
+
+        // The schedule is a valid daily expression, so null cannot come back; now stands in for it.
+        return $nextRun === null ? $nowMs : $nextRun * TimeConstants::MS_PER_SECOND;
+    }
+
+    /**
+     * One journal scan at the shortest finite term answers every longer term too:
+     * a month due under a longer term lies before the shorter term's boundary as well.
+     *
+     * @param int $atMs Evaluation moment in Unix epoch milliseconds
+     * @return array<int, list<ChangeLogMonth>> Due months, oldest first, by every finite term in ascending order
+     * @throws InvalidArgumentException When a retention term is negative
+     * @throws InvalidFormatException When a journal month or boundary has no YYYY-MM key
+     * @throws DatabaseException When the journal or batch facts cannot be read
+     * @throws CollectionNotFoundException When change log batches are not mounted
+     * @throws DbCollectionNotReadableException When this process cannot read change log batches
+     */
+    public static function dueMonthsByRetention(int $atMs): array
+    {
+        $terms = array_values(array_diff(ChangeLogRetention::MONTHS, [ChangeLogRetention::FOREVER]));
+        sort($terms);
+        $limits = [];
+        $dueByTerm = [];
+        foreach ($terms as $term) {
+            $limits[$term] = self::keptFrom($term, $atMs);
+            $dueByTerm[$term] = [];
+        }
+
+        foreach (self::eligibleMonths($terms[0], $atMs, []) as $month) {
+            foreach ($limits as $term => $limit) {
+                if ($limit !== null && $month->isBefore($limit)) {
+                    $dueByTerm[$term][] = $month;
+                }
+            }
+        }
+
+        return $dueByTerm;
     }
 
     /**

@@ -315,6 +315,7 @@ export {
   expectChangeLogDashboardCard,
   expectChangeLogSectionHead,
   expectChangeLogOverview,
+  setChangeLogRetention,
   expectChangeLogFeed,
   expectChangeLogNoisyColumns,
   expectChangeLogArchive,

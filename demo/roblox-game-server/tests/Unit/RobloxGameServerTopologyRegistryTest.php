@@ -130,6 +130,7 @@ use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreCloseActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreOpenActionDTO;
 use Hilos\Pages\Maintenance\DTO\MaintenanceRestorePassActionDTO;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use Hilos\Tables\Analytics\HilosAnalyticsActionsTable;
 use Hilos\Tables\Analytics\HilosAnalyticsBrowserSessionsTable;
 use Hilos\Tables\Backup\HilosBackupHistoryTable;
@@ -435,7 +436,9 @@ final class RobloxGameServerTopologyRegistryTest extends TestCase
         self::assertTrue((new DemoHilosChangeLogArchiverAgentDaemon())->requiresMonopolisticProcess());
         self::assertArrayNotHasKey(ChangeLogDashboardPage::PAGE, Hilos::PAGE_TABLES);
         self::assertArrayNotHasKey(ChangeLogTablePage::PAGE, Hilos::PAGE_TABLES);
-        self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_FEED,
             ChangeLogFeedPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_NOISY,

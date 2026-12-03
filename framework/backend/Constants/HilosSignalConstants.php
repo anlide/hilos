@@ -666,6 +666,12 @@ final class HilosSignalConstants
     /** Client → server: read a full journal entry written without a receipt. */
     public const string HILOS_CHANGE_LOG_ENTRY_READ = 'hilos_change_log_entry_read';
 
+    /** Client → server: set the change log retention term. */
+    public const string HILOS_CHANGE_LOG_RETENTION_SET = 'hilos_change_log_retention_set';
+
+    /** Settings library answer routed back to the change log overview. */
+    public const string HILOS_CHANGE_LOG_SETTING_WRITE_DONE = 'hilos_change_log_setting_write_done';
+
     /** Wire signal name for incremental table row mutations. */
     public const string TABLE_MUTATION = 'table_mutation';
 

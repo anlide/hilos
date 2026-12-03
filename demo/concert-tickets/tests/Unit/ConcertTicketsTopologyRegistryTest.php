@@ -132,6 +132,7 @@ use Hilos\Notification\Delivery\DeliveryChannelSettings;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\ConcertTickets\Agents\Hilos\DemoHilosDaemonAgent;
@@ -1556,7 +1557,9 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
             ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
-        self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(HilosChangeLogBatchesTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogBatches]);
         self::assertSame(HilosChangeLogNoisyColumnsTable::class, Hilos::TABLES[ConcertTicketsTableContext::hilosChangeLogNoisyColumns]);
         self::assertSame([ConcertTicketsTableContext::hilosChangeLogNoisyColumns => []], Hilos::PAGE_TABLES[ChangeLogNoisyPage::PAGE]);

@@ -265,6 +265,7 @@ use Hilos\Pages\Communications\DTO\HilosChannelSettingResetActionDTO;
 use Hilos\Pages\Communications\DTO\HilosChannelSettingUpdateActionDTO;
 use Hilos\Pages\Communications\DTO\HilosChannelTestActionDTO;
 use Hilos\Pages\Communications\DTO\HilosDeliveryRetryActionDTO;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use Hilos\Tables\Communications\HilosCommunicationsChannelFieldsTable;
 use Hilos\Tables\Communications\HilosCommunicationsChannelsTable;
 use Hilos\Tables\Communications\HilosNotificationDeliveriesTable;
@@ -861,7 +862,9 @@ final class PollsTopologyRegistryTest extends TestCase
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
             ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
-        self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(ChangeLogArchivePage::class, Hilos::PAGES[ChangeLogArchivePage::PAGE]);

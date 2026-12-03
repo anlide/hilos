@@ -158,7 +158,10 @@ final class ChangeLogSectionPagesIntegrationTest extends ChangeLogSectionPagesEn
                 'oldestMonth' => '2025-08',
             ], $data['archive']);
             self::assertSame(0, $data['retentionMonths']);
-            self::assertSame($feed->payload->data['changeLogOverview'], array_diff_key($data, array_flip(['archive', 'retentionMonths'])));
+            self::assertSame(
+                $feed->payload->data['changeLogOverview'],
+                array_diff_key($data, array_flip(['archive', 'retentionMonths', 'retentionPreview'])),
+            );
             $tables = $this->subscribe(ChangeLogSectionWireTablesPage::class);
             self::assertArrayNotHasKey('changeLogNoisyColumns', $tables->payload->data);
             self::assertSame([HilosChangeLogTablesTable::TABLE], array_keys($tables->payload->windows));
@@ -243,6 +246,27 @@ final class ChangeLogSectionPagesIntegrationTest extends ChangeLogSectionPagesEn
             'oldestMonth' => null,
         ], $data['archive']);
         self::assertSame(12, $data['retentionMonths']);
+    }
+
+    public function testOverviewPreviewsEveryFiniteTermForAdminAndViewerOverAnEmptyJournal(): void
+    {
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sqlRun("DELETE FROM {$journal}.hilos_change_log");
+        Database::sqlRun("DELETE FROM {$journal}.hilos_change_log_receipt");
+
+        foreach ([false, true] as $viewer) {
+            ChangeLogSectionWireHilos::initBrowser(new ChangeLogSectionWireBrowser($viewer));
+
+            $data = $this->subscribe(ChangeLogSectionWireOverviewPage::class)->payload->data['changeLogOverview'];
+
+            self::assertSame([
+                ['months' => 3, 'batches' => 0, 'newestMonth' => null],
+                ['months' => 6, 'batches' => 0, 'newestMonth' => null],
+                ['months' => 12, 'batches' => 0, 'newestMonth' => null],
+                ['months' => 24, 'batches' => 0, 'newestMonth' => null],
+                ['months' => 60, 'batches' => 0, 'newestMonth' => null],
+            ], $data['retentionPreview'], $viewer ? 'viewer' : 'admin');
+        }
     }
 
     public function testArchiveFactsResendTheOpenOverviewOnceAndLeaveFeedAlone(): void

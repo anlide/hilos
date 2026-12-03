@@ -2,19 +2,26 @@ import { mount } from '@vue/test-utils'
 import { markRaw, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ActionLifecycle,
   HIDDEN_VALUE,
+  HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
   ScopeManager,
+  bindAdminAccess,
+  bindSessionScope,
   createSignal,
+  hilosToasts,
   ingest,
+  type HilosConnection,
   type HilosPageIdentity,
   type HilosRouter,
   type PageRouteMatch,
+  type ProjectSignal,
 } from '@hilos/core/base'
 import {
   CHANGE_LOG_OVERVIEW_SECTION,
-  type HilosChangeLogContext,
   type HilosChangeLogOverview,
+  type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
 
 import HilosChangeLogPage from './HilosChangeLogPage.vue'
@@ -64,24 +71,134 @@ const ARCHIVE = {
   oldestMonth: '2025-09',
 }
 
+const PREVIEW: HilosChangeLogOverview['retentionPreview'] = [
+  { months: 3, batches: 4, newestMonth: '2026-08' },
+  { months: 6, batches: 1, newestMonth: '2026-05' },
+  { months: 12, batches: 0, newestMonth: null },
+  { months: 24, batches: 0, newestMonth: null },
+  { months: 60, batches: 0, newestMonth: null },
+]
+
 const mounted: ReturnType<typeof mount>[] = []
+const releases: (() => void)[] = []
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) wrapper.unmount()
+  for (const release of releases.splice(0)) release()
+  document.body.classList.remove('modal-open')
+  hilosToasts.clear()
 })
+
+/**
+ * An action lifecycle that records every action sent and answers the last one
+ * on demand.
+ */
+function recordedActions() {
+  const sent: Array<{
+    action: string
+    payload: Record<string, unknown>
+    requestId?: string
+  }> = []
+  const replyListeners = new Map<
+    string,
+    Set<(signal: Record<string, unknown>) => void>
+  >()
+  const actions = new ActionLifecycle({
+    sendAction: (
+      action: string,
+      payload: Record<string, unknown>,
+      requestId?: string,
+    ) => {
+      sent.push({ action, payload, requestId })
+      return true
+    },
+    on: (
+      event: string,
+      listener: (signal: Record<string, unknown>) => void,
+    ) => {
+      const listeners = replyListeners.get(event) ?? new Set()
+      listeners.add(listener)
+      replyListeners.set(event, listeners)
+      return () => listeners.delete(listener)
+    },
+  } as unknown as ConstructorParameters<typeof ActionLifecycle>[0])
+
+  return {
+    actions,
+    sent,
+    answer(outcome: 'success' | 'fail', message: string): void {
+      const last = sent[sent.length - 1]
+      const event = outcome === 'success' ? 'actionSuccess' : 'actionError'
+      for (const listener of replyListeners.get(event) ?? []) {
+        listener({
+          kind: event,
+          action: last?.action,
+          requestId: last?.requestId,
+          ...(outcome === 'success' ? { message } : { reason: message }),
+        })
+      }
+    },
+  }
+}
+
+/** Put a guest on a node in the admin view mode behind the page's scopes. */
+function viewAsGuest(scopes: ScopeManager): void {
+  const listeners: ((signal: ProjectSignal) => void)[] = []
+  const connection = {
+    on(event: string, listener: (payload: never) => void): () => void {
+      if (event === 'projectSignal') {
+        listeners.push(listener as (signal: ProjectSignal) => void)
+      }
+      return () => {}
+    },
+  } as unknown as HilosConnection
+  bindSessionScope(connection, scopes)
+  releases.push(bindAdminAccess(scopes))
+  const signal = {
+    kind: 'project',
+    type: 'handshake_response',
+    data: {
+      entities: { currentUser: null },
+      data: { adminViewMode: true },
+    },
+    envelope: {},
+  } as unknown as ProjectSignal
+  for (const listener of listeners) listener(signal)
+}
+
+function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
+  return document.querySelector<T>(`[data-id="${id}"]`)
+}
+
+function option(months: number): HTMLInputElement | null {
+  return el<HTMLInputElement>(`hilos-change-log-retention-option-${months}`)
+}
+
+function saveButton(): HTMLButtonElement {
+  const button = el<HTMLButtonElement>('hilos-change-log-retention-save')
+  if (button === null) throw new Error('The retention Save button is missing.')
+  return button
+}
+
+async function settled(): Promise<void> {
+  for (let tick = 0; tick < 4; tick++) await nextTick()
+}
 
 async function mountPage({
   unresolved,
   unserved,
   projectRoot = '/hilos',
   snapshot = OVERVIEW,
+  viewer = false,
 }: {
   unresolved?: string
   unserved?: string
   projectRoot?: string
   snapshot?: HilosChangeLogOverview | null
+  viewer?: boolean
 } = {}) {
   const scopes = new ScopeManager()
   const scope = scopes.openPage(HilosPages.CHANGE_LOG)
+  if (viewer) viewAsGuest(scopes)
   if (snapshot !== null) {
     ingest(scope, { data: { [CHANGE_LOG_OVERVIEW_SECTION]: snapshot } })
   }
@@ -90,9 +207,12 @@ async function mountPage({
     sendTableViewport: vi.fn(),
     sendAction: vi.fn(),
   }
-  const context: HilosChangeLogContext = {
-    connection: connection as unknown as HilosChangeLogContext['connection'],
+  const recorded = recordedActions()
+  const context: HilosChangeLogReceiptContext = {
+    connection:
+      connection as unknown as HilosChangeLogReceiptContext['connection'],
     scopes,
+    actions: recorded.actions,
   }
   const identity: HilosPageIdentity = {
     label: 'Change Log',
@@ -143,7 +263,14 @@ async function mountPage({
   })
   mounted.push(wrapper)
   await nextTick()
-  return { wrapper, connection, router, scope }
+  return {
+    wrapper,
+    connection,
+    router,
+    scope,
+    sent: recorded.sent,
+    answer: recorded.answer,
+  }
 }
 
 describe('HilosChangeLogPage', () => {
@@ -406,5 +533,148 @@ describe('HilosChangeLogPage', () => {
     expect(document.activeElement).toBe(link.element)
     expect(router.currentPath.get()).toBe('/hilos/change-log')
     expect(router.navigate).not.toHaveBeenCalled()
+  })
+})
+
+describe('HilosChangeLogPage retention window', () => {
+  const RETAINED: HilosChangeLogOverview = {
+    ...OVERVIEW,
+    retentionMonths: 6,
+    retentionPreview: PREVIEW,
+  }
+
+  it('opens on the term in force from Change and closes an unchanged term on Enter without a write', async () => {
+    const { sent } = await mountPage({ snapshot: RETAINED })
+    const edit = el<HTMLButtonElement>('hilos-change-log-retention-edit')
+    expect(edit?.textContent?.trim()).toBe('Change')
+    expect(edit?.getAttribute('aria-describedby')).toBe(
+      'hilos-change-log-retention-rule',
+    )
+    edit?.click()
+    await settled()
+
+    const modal = el('modal')
+    expect(modal?.textContent).toContain(
+      'How long to keep the journal in the database',
+    )
+    expect(modal?.textContent).toContain(
+      'Journal entries older than this term leave the database for the archive at night',
+    )
+    expect(el('hilos-change-log-retention-current')?.textContent?.trim()).toBe(
+      'Currently: 6 months',
+    )
+    expect(
+      [0, 3, 6, 12, 24, 60].map((months) => option(months)?.checked),
+    ).toEqual([false, false, true, false, false, false])
+    expect(option(6)?.closest('fieldset')).not.toBeNull()
+
+    // Nothing changed: Save stays unavailable, and Enter closes without a write.
+    expect(saveButton().disabled).toBe(true)
+    el('modal')
+      ?.querySelector('form')
+      ?.dispatchEvent(new Event('submit', { cancelable: true }))
+    await settled()
+    expect(sent).toEqual([])
+    expect(el('modal')).toBeNull()
+  })
+
+  it('changes the strip with the chosen term from the preview', async () => {
+    await mountPage({ snapshot: RETAINED })
+    el<HTMLButtonElement>('hilos-change-log-retention-edit')?.click()
+    await settled()
+
+    const notice = () => el('hilos-change-log-retention-notice')
+    expect(notice()?.textContent?.trim()).toBe(
+      'Tonight 1 batch will leave for the archive: May 2026. It will not be in the feed or table history until you bring it back.',
+    )
+    expect(notice()?.querySelector('i')?.getAttribute('aria-hidden')).toBe(
+      'true',
+    )
+    expect(notice()?.closest('[role="status"]')).not.toBeNull()
+
+    option(3)?.click()
+    await settled()
+    expect(notice()?.textContent?.trim()).toBe(
+      'Tonight 4 batches will leave for the archive: August 2026 and older. They will not be in the feed or table history until you bring the one you need back.',
+    )
+
+    option(12)?.click()
+    await settled()
+    expect(notice()?.textContent?.trim()).toBe(
+      'Nothing leaves for the archive tonight: no month is older than this term.',
+    )
+
+    option(0)?.click()
+    await settled()
+    expect(notice()?.textContent?.trim()).toBe(
+      'Back to forever, the batches in the archive stay there: they do not return on their own, and you bring back the one you need from its row.',
+    )
+  })
+
+  it('sends the chosen term and closes on success', async () => {
+    const { sent, answer } = await mountPage({ snapshot: RETAINED })
+    el<HTMLButtonElement>('hilos-change-log-retention-edit')?.click()
+    await settled()
+    option(24)?.click()
+    await settled()
+
+    saveButton().click()
+    await settled()
+    expect(sent.map(({ action, payload }) => ({ action, payload }))).toEqual([
+      {
+        action: 'hilos_change_log_retention_set',
+        payload: { retentionMonths: 24 },
+      },
+    ])
+    expect(el('modal')).not.toBeNull()
+
+    answer('success', 'Rule saved — the transfer runs tonight.')
+    await settled()
+    expect(el('modal')).toBeNull()
+  })
+
+  it('keeps a refused term in the window with the refusal', async () => {
+    const { sent, answer } = await mountPage({ snapshot: RETAINED })
+    el<HTMLButtonElement>('hilos-change-log-retention-edit')?.click()
+    await settled()
+    option(3)?.click()
+    await settled()
+
+    saveButton().click()
+    await settled()
+    answer('fail', 'Retention must be 0 (forever), 3, 6, 12, 24 or 60 months')
+    await settled()
+
+    expect(sent).toHaveLength(1)
+    expect(el('modal')).not.toBeNull()
+    expect(el('modal')?.textContent).toContain(
+      'Retention must be 0 (forever), 3, 6, 12, 24 or 60 months',
+    )
+    expect(option(3)?.checked).toBe(true)
+    expect(saveButton().disabled).toBe(false)
+  })
+
+  it('leaves Change live for a viewer and disables Save under the view-mode strip', async () => {
+    const { sent } = await mountPage({
+      viewer: true,
+      snapshot: { ...RETAINED, retentionMonths: HIDDEN_VALUE },
+    })
+    const edit = el<HTMLButtonElement>('hilos-change-log-retention-edit')
+    expect(edit?.disabled).toBe(false)
+    edit?.click()
+    await settled()
+
+    expect(el('modal')).not.toBeNull()
+    expect(option(6)).toBeNull()
+    expect(
+      el('modal')?.querySelector('[data-id="hilos-hidden"]'),
+    ).not.toBeNull()
+    expect(saveButton().disabled).toBe(true)
+    expect(saveButton().getAttribute('aria-describedby')).toContain(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    saveButton().click()
+    await settled()
+    expect(sent).toEqual([])
   })
 })

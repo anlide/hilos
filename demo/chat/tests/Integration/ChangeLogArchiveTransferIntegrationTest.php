@@ -632,6 +632,46 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         });
     }
 
+    /** One scan for every finite term answers each term exactly as its own due-month search does. */
+    public function testDueMonthsByRetentionMatchDueMonthsOfEveryFiniteTerm(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $transferring = '2000-12';
+            $oldestDue = '2001-01';
+            foreach ([$transferring, $oldestDue, self::EARLIER, self::MONTH, self::NEIGHBOR, self::EMPTY] as $month) {
+                $this->entry(ChangeLogMonth::fromString($month)->startMs(), null);
+            }
+            $this->batchState($transferring, ChangeLogBatchState::Transferring);
+            $this->batchState(self::EARLIER, ChangeLogBatchState::Archived);
+            $this->batchState(self::MONTH, ChangeLogBatchState::Returning);
+            $this->batchState(self::NEIGHBOR, ChangeLogBatchState::Returned, protected: true);
+            $this->batchState(self::EMPTY, ChangeLogBatchState::Returned);
+
+            $monthKeys = static fn (array $months): array => array_map(
+                static fn (ChangeLogMonth $month): string => $month->toString(),
+                $months,
+            );
+            foreach (['2001-08', '2001-09', '2002-06', '2003-02', '2006-07'] as $evaluated) {
+                $atMs = ChangeLogMonth::fromString($evaluated)->startMs();
+                $byTerm = ChangeLogNightlyTransfer::dueMonthsByRetention($atMs);
+                self::assertSame([3, 6, 12, 24, 60], array_keys($byTerm), $evaluated);
+                foreach ($byTerm as $term => $months) {
+                    self::assertSame(
+                        $monthKeys(ChangeLogNightlyTransfer::dueMonths($term, $atMs)),
+                        $monthKeys($months),
+                        "{$term} months at {$evaluated}",
+                    );
+                }
+            }
+            self::assertSame(
+                [[$oldestDue, self::EMPTY], [$oldestDue], [], [], []],
+                array_map($monthKeys, array_values(
+                    ChangeLogNightlyTransfer::dueMonthsByRetention(ChangeLogMonth::fromString('2001-09')->startMs()),
+                )),
+            );
+        });
+    }
+
     /** The nightly pass archives eligible months one at a time, oldest first. */
     public function testNightlyTransferKeepsYoungAndProtectedMonthsInTheDatabase(): void
     {

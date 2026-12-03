@@ -1,15 +1,19 @@
 import { expectBreadcrumbLabels } from './breadcrumb.js'
 import type { Expect, Locator, Page } from '@playwright/test'
 import {
+  CHANGE_LOG_RETENTION_COPY,
+  CHANGE_LOG_RETENTION_OPTIONS,
   HILOS_CHANGE_LOG_RECEIPT_READ,
   changeLogReceiptReadReplySchema,
 } from '../core/src/admin/changeLog/index.js'
 import { resolveHilosPath } from '../core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../core/src/routing/hilosPages.js'
+import { clickSubmit } from './input.js'
 import { watchClientDocument } from './lazyBundles.js'
 import { readerMoment } from './moments.js'
 import type { SocketFrame } from './socket.js'
 import { shownByTestId, tableRowKeyByText } from './table.js'
+import { dismissToasts } from './toasts.js'
 
 /**
  * Change Log section checks all three kits must meet alike. Tests, their order
@@ -198,6 +202,48 @@ export async function expectChangeLogOverview(
   await expect(page.getByTestId('hilos-viewport-table')).toHaveCount(0)
   await expect(page.getByTestId('hilos-change-log-feed-empty')).toHaveCount(0)
   await expect(page.getByTestId('modal')).toHaveCount(0)
+}
+
+/**
+ * Change the retention term from Overview: open the window, pick the term by
+ * the label the window lists it under, save, and wait for the window to close
+ * and hand focus back. The reply and the new rule stay the spec's to check.
+ *
+ * @param expect The spec's assertion instance.
+ * @param page The administrator's Overview.
+ * @param label The term's label, as the window lists it.
+ */
+export async function setChangeLogRetention(
+  expect: Expect,
+  page: Page,
+  label: string,
+): Promise<void> {
+  const term = CHANGE_LOG_RETENTION_OPTIONS.find(
+    (option) => option.label === label,
+  )
+  if (term === undefined) {
+    throw new Error(`The retention window lists no term "${label}".`)
+  }
+
+  await dismissToasts(page)
+  const edit = page.getByTestId('hilos-change-log-retention-edit')
+  await clickSubmit(expect, edit)
+  const modal = page.getByTestId('modal')
+  await expect(modal).toBeVisible()
+  await expect(modal).toHaveAccessibleName(CHANGE_LOG_RETENTION_COPY.title)
+
+  const option = modal.getByTestId(
+    `hilos-change-log-retention-option-${term.months}`,
+  )
+  await option.check()
+  await expect(option).toBeChecked()
+
+  await clickSubmit(
+    expect,
+    modal.getByTestId('hilos-change-log-retention-save'),
+  )
+  await expect(modal).toBeHidden()
+  await expect(edit).toBeFocused()
 }
 
 /** The standalone feed owns its first window and uses the page heading. */

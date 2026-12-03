@@ -2,6 +2,8 @@ import type { Page } from '@playwright/test'
 import { expect, test } from '../test.js'
 
 import {
+  borrowSetting,
+  setChangeLogRetention,
   CHANGE_LOG_BLOCK_ACTION,
   CHANGE_LOG_PATH,
   CHANGE_LOG_ARCHIVE_PATH,
@@ -252,6 +254,28 @@ test('shows the empty archive and default retention on Overview and navigates it
     observed.stop()
   }
 })
+
+archiveTest(
+  'the administrator changes the retention on Overview and the rule says the new term',
+  async ({ page, cleanup }) => {
+    await borrowSetting(cleanup, 'change_log.retention_months')
+    await grantAdminToSelf(expect, page)
+    await gotoPage(expect, page, CHANGE_LOG_PATH)
+    await expectChangeLogOverview(expect, page)
+
+    await setChangeLogRetention(expect, page, '1 year')
+    await expect(
+      page
+        .getByTestId('hilos-toasts')
+        .getByText('Rule saved — the transfer runs tonight.'),
+    ).toBeVisible()
+    await expect(
+      page.getByTestId('hilos-change-log-retention-rule'),
+    ).toHaveText(
+      'Keep in the database for 1 year; older batches go to the archive',
+    )
+  },
+)
 
 archiveTest(
   'shows a month the nightly transfer moved on Overview and the Archive tab',

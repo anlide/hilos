@@ -1917,6 +1917,11 @@ first response carries only the `hilosChangeLogBatches` window. The Vue test,
 `framework/frontend/vue/src/admin/changeLog/HilosChangeLogArchivePage.test.ts`,
 checks batch values and the empty state. The Archive route opens independently
 of whether a batch exists.
+`setChangeLogRetention(expect, page, label)` changes the retention term from
+Overview: it opens the window from Change, checks the radio of the term the
+window lists under `label`, saves and waits for the window to close and return
+focus. The reply's toast and the new rule stay the spec's to check; the Roblox
+spec borrows `change_log.retention_months` before it.
 `expectChangeLogReceiptWriter(expect, page, actorLabel, action, agentId)` checks
 the exact Who, Action and Agent values in the receipt's first attribution `dl`.
 It returns the complete visible header with whitespace normalized, including

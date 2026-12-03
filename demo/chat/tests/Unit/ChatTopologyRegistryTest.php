@@ -96,6 +96,7 @@ use Demo\Chat\Pages\Hilos\Moderation\ModerationKindPage;
 use Demo\Chat\Pages\Hilos\Moderation\ModerationKindRulesPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
@@ -997,7 +998,9 @@ final class ChatTopologyRegistryTest extends TestCase
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
             ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
-        self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(ChangeLogArchivePage::class, Hilos::PAGES[ChangeLogArchivePage::PAGE]);
@@ -1993,6 +1996,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosPageConstants::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => HilosPageConstants::HILOS_CHANGE_LOG_FEED,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => HilosPageConstants::HILOS_TERMS,
@@ -2104,6 +2108,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_SET => AgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET_INFO => AgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET => AgentType::HILOS_INDEX,
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_RECEIPT_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_CHANGE_LOG_ENTRY_READ => AgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::HILOS_TERMS_REVISION_TEXT => AgentType::HILOS_INDEX,
@@ -2151,6 +2156,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_OAUTH_REDIRECT_WRITE_DONE => HilosPageConstants::HILOS_SECURITY_OAUTH,
                 HilosSignalConstants::HILOS_SIGN_IN_METHODS_WRITE_DONE => HilosPageConstants::HILOS_SECURITY_SIGN_IN_METHODS,
                 HilosSignalConstants::HILOS_IMPERSONATION_SETTING_WRITE_DONE => HilosPageConstants::HILOS_SECURITY_IMPERSONATION,
+                HilosSignalConstants::HILOS_CHANGE_LOG_SETTING_WRITE_DONE => HilosPageConstants::HILOS_CHANGE_LOG,
                 HilosSignalConstants::HILOS_STATUS_WRITE_DONE => HilosPageConstants::HILOS_STATUS,
                 HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_WRITE_DONE => HilosPageConstants::HILOS_STATUS_SUBSCRIBERS,
                 HilosSignalConstants::HILOS_STATUS_WORK_WRITE_DONE => HilosPageConstants::HILOS_STATUS_WORKS,
@@ -2188,6 +2194,7 @@ final class ChatTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_OAUTH_REDIRECT_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_SIGN_IN_METHODS_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_IMPERSONATION_SETTING_WRITE_DONE => AgentType::HILOS_INDEX,
+                HilosSignalConstants::HILOS_CHANGE_LOG_SETTING_WRITE_DONE => AgentType::HILOS_CHANGE_LOG,
                 HilosSignalConstants::HILOS_STATUS_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_STATUS_SUBSCRIBER_WRITE_DONE => AgentType::HILOS_INDEX,
                 HilosSignalConstants::HILOS_STATUS_WORK_WRITE_DONE => AgentType::HILOS_INDEX,

@@ -149,10 +149,24 @@ export {
   changeLogJournalNote,
   formatChangeLogArchive,
   formatChangeLogRetention,
+  CHANGE_LOG_RETENTION_OPTIONS,
+  CHANGE_LOG_RETENTION_COPY,
+  changeLogRetentionNotice,
   formatChangeLogCoverage,
   changeLogFeedEmpty,
   type HilosChangeLogOverview,
+  type HilosChangeLogRetentionMonths,
+  type HilosChangeLogRetentionPreview,
+  type HilosChangeLogRetentionNotice,
 } from './hilosChangeLogOverview.js'
+export {
+  CHANGE_LOG_RETENTION_SET_ACTION,
+  createHilosChangeLogRetentionActions,
+  createHilosChangeLogRetentionEdit,
+  type HilosChangeLogRetentionActions,
+  type HilosChangeLogRetentionEditFields,
+  type HilosChangeLogRetentionRow,
+} from './hilosChangeLogRetentionEdit.js'
 export {
   CHANGE_LOG_NOISY_COLUMN_FIELD,
   CHANGE_LOG_NOISY_REASON_FIELD,

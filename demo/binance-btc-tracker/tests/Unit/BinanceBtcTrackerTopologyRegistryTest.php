@@ -262,6 +262,7 @@ use Hilos\I18n\Library\I18nLibraryAgentDaemon;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
 use Hilos\Pages\Users\HilosUserSessionsBrowserList;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use Hilos\Core\Agent\Daemon\StatusAgentDaemon;
@@ -649,7 +650,9 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
             ChangeLogNoisyPage::BROWSER[BrowserConfigKey::SIGNAL]);
         self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_CHANGE_LOG_ARCHIVE,
             ChangeLogArchivePage::BROWSER[BrowserConfigKey::SIGNAL]);
-        self::assertSame([], ChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], ChangeLogDashboardPage::ACTIONS);
         self::assertSame(ChangeLogFeedPage::class, Hilos::PAGES[ChangeLogFeedPage::PAGE]);
         self::assertSame(ChangeLogNoisyPage::class, Hilos::PAGES[ChangeLogNoisyPage::PAGE]);
         self::assertSame(ChangeLogArchivePage::class, Hilos::PAGES[ChangeLogArchivePage::PAGE]);

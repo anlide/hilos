@@ -30,6 +30,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
 use Hilos\Status\StatusSettingsCatalog;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -59,7 +60,9 @@ final class HilosChangeLogSectionPagesTest extends TestCase
             self::assertSame(PageAccessLevel::ADMIN, $class::ACCESS_LEVEL);
             self::assertSame([BrowserConfigKey::SIGNAL => $signal], $class::BROWSER);
         }
-        self::assertSame([], AbstractHilosChangeLogDashboardPage::ACTIONS);
+        self::assertSame([
+            HilosSignalConstants::HILOS_CHANGE_LOG_RETENTION_SET => HilosChangeLogRetentionSetActionDTO::class,
+        ], AbstractHilosChangeLogDashboardPage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogDashboardPage::READING_ACTIONS);
         self::assertSame([], AbstractHilosChangeLogArchivePage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogArchivePage::READING_ACTIONS);
