@@ -101,6 +101,7 @@ final class HilosChangeLogDetailWire
                 HilosChangeLogHistoryTableRow::changeNewPresent => $change->newPresent,
                 HilosChangeLogHistoryTableRow::changeOldValue => $change->oldValue,
                 HilosChangeLogHistoryTableRow::changeNewValue => $change->newValue,
+                HilosChangeLogHistoryTableRow::changeCustomTriggerName => $change->customTriggerName,
                 HilosChangeLogHistoryTableRow::changeBodyOmitted => $change->bodyOmitted,
             ];
         }

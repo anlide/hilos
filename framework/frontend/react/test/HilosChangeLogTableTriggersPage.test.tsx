@@ -22,7 +22,7 @@ const PAGE = HilosPages.CHANGE_LOG_TABLE_TRIGGERS
 const TABLE = 'hilosChangeLogTableTriggers'
 const ROWS = BOT.triggers.map((trigger) => ({
   rowKey: trigger.name,
-  slots: { trigger: { ...trigger, owner: 'service', writesTo: 'journal' } },
+  slots: { trigger },
 }))
 const SESSION = {
   ...BOT,

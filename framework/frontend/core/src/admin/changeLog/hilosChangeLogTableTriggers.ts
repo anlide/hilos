@@ -8,32 +8,35 @@ import {
   CHANGE_LOG_FILTER_TABLE,
   type HilosChangeLogContext,
 } from './hilosChangeLog.js'
-import { type HilosChangeLogTableTrigger } from './hilosChangeLogTable.js'
+import {
+  changeLogTriggerTargetsSchema,
+  type HilosChangeLogTableTrigger,
+} from './hilosChangeLogTable.js'
 
 const CHANGE_LOG_TABLE_TRIGGERS_TABLE = 'hilosChangeLogTableTriggers'
 const CHANGE_LOG_TABLE_TRIGGERS_SLOT = 'trigger'
 
 /** Row payload key of the trigger's name. */
 export const CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD = 'name'
-/** Row payload key of the trigger's service owner. */
+/** Row payload key of the trigger's owner. */
 export const CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD = 'owner'
 /** Row payload key of the event firing the trigger. */
 export const CHANGE_LOG_TABLE_TRIGGERS_EVENT_FIELD = 'event'
-/** Row payload key of the trigger's journal destination. */
+/** Row payload key of the trigger's declared write targets. */
 export const CHANGE_LOG_TABLE_TRIGGERS_WRITES_TO_FIELD = 'writesTo'
 /** Row payload key of the migration introducing the trigger. */
 export const CHANGE_LOG_TABLE_TRIGGERS_MIGRATION_FIELD = 'validFromMigration'
 /** Row payload key of the trigger's source table. */
 const CHANGE_LOG_TABLE_TRIGGERS_TABLE_FIELD = 'table'
+/** Row payload key of whether the trigger runs before or after its event. */
+const CHANGE_LOG_TABLE_TRIGGERS_TIMING_FIELD = 'timing'
 
-/** One service trigger's public interface, without its SQL body. */
+/** One trigger's public interface, without its SQL body. */
 export interface HilosChangeLogTableTriggersRow extends HilosChangeLogTableTrigger {
   readonly rowKey: string
-  readonly owner: 'service'
-  readonly writesTo: 'journal'
 }
 
-/** Browser controller and mount lifecycle of one table's service triggers. */
+/** Browser controller and mount lifecycle of one table's triggers. */
 export interface HilosChangeLogTableTriggersTable {
   readonly controller: TableViewportController<HilosChangeLogTableTriggersRow>
   start(): void
@@ -41,7 +44,7 @@ export interface HilosChangeLogTableTriggersTable {
 }
 
 /**
- * Resolve one inline service trigger; its key belongs to the envelope.
+ * Resolve one inline trigger; its key belongs to the envelope.
  *
  * @param row Raw table row in the page scope.
  */
@@ -54,13 +57,19 @@ export function resolveHilosChangeLogTableTriggersRow(
       ? (raw as Record<string, unknown>)
       : {}
   const event = readString(slot, CHANGE_LOG_TABLE_TRIGGERS_EVENT_FIELD)
+  const owner = readString(slot, CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD)
+  const timing = readString(slot, CHANGE_LOG_TABLE_TRIGGERS_TIMING_FIELD)
+  const writesTo = changeLogTriggerTargetsSchema.safeParse(
+    slot[CHANGE_LOG_TABLE_TRIGGERS_WRITES_TO_FIELD],
+  )
   return {
     rowKey: String(row.rowKey),
     name: readString(slot, CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD),
-    owner: 'service',
+    owner: owner === 'custom' ? 'custom' : 'service',
+    timing: timing === 'BEFORE' ? 'BEFORE' : 'AFTER',
     event: event === 'UPDATE' || event === 'DELETE' ? event : 'INSERT',
     table: readString(slot, CHANGE_LOG_TABLE_TRIGGERS_TABLE_FIELD),
-    writesTo: 'journal',
+    writesTo: writesTo.success ? writesTo.data : [],
     validFromMigration: readNumber(
       slot,
       CHANGE_LOG_TABLE_TRIGGERS_MIGRATION_FIELD,

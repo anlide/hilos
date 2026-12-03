@@ -131,6 +131,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: '<b>before</b>',
                 newValue: '<img src=x>',
+                customTriggerName: null,
                 bodyOmitted: false,
               },
               {
@@ -140,6 +141,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'private old',
                 newValue: 'private new',
+                customTriggerName: null,
                 bodyOmitted: false,
               },
               {
@@ -149,6 +151,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'long old body',
                 newValue: 'long new body',
+                customTriggerName: null,
                 bodyOmitted: false,
               },
             ],

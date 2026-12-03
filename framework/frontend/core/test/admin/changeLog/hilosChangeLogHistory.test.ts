@@ -83,6 +83,7 @@ describe('change-log history row', () => {
             newPresent: true,
             oldValue: 'before',
             newValue: 'after',
+            customTriggerName: 'SetBotName',
             bodyOmitted: false,
           },
           {
@@ -92,6 +93,7 @@ describe('change-log history row', () => {
             newPresent: true,
             oldValue: null,
             newValue: null,
+            customTriggerName: null,
             bodyOmitted: true,
           },
         ],
@@ -108,6 +110,9 @@ describe('change-log history row', () => {
     expect(row.rowKey).toBe(9)
     expect(row.recordKey).toEqual([57, 'en'])
     expect(row.changes).toHaveLength(2)
+    expect(
+      row.changes.map(({ customTriggerName }) => customTriggerName),
+    ).toEqual(['SetBotName', null])
     expect(row.changes[1]?.bodyOmitted).toBe(true)
     expect(row.actorLabel).toBe(HIDDEN_VALUE)
     expect(row.subjectLabel).toBe(HIDDEN_VALUE)

@@ -17,17 +17,19 @@ use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\Exception\TableSearchNotSupportedException;
 use Hilos\Core\Table\TableAnchorDirection;
+use Hilos\Database\ChangeLog\CustomTriggerHeader;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableOwner;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableSummary;
 use Hilos\Database\ChangeLog\Section\ChangeLogTrigger;
+use Hilos\Database\ChangeLog\Section\ChangeLogTriggerOwner;
 use Hilos\HilosException;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTableRow;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-/** Service trigger windows retain their source order and table-scoped metadata. */
+/** Trigger windows retain their source order and table-scoped metadata. */
 final class HilosChangeLogTableTriggersTableTest extends TestCase
 {
     public function testColdPresetComesFromTypedRouteParamsWithoutReadingMetadata(): void
@@ -52,15 +54,26 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
     public function testProjectionRoundtripEnvelopeAndNotPersonalFields(): void
     {
         $row = HilosChangeLogTableTriggersTableRow::fromTrigger(new ChangeLogTrigger(
-            'hilos_cl_sample_after_insert', 'INSERT', 'sample', 42,
+            'sample_rollup',
+            ChangeLogTriggerOwner::CUSTOM,
+            'BEFORE',
+            'UPDATE',
+            'sample',
+            new CustomTriggerHeader(['totals' => ['count', 'last_change']], ['copies'], ['totals']),
+            42,
         ));
         $expected = [
-            'name' => 'hilos_cl_sample_after_insert', 'owner' => 'service', 'event' => 'INSERT',
-            'table' => 'sample', 'writesTo' => 'journal', 'validFromMigration' => 42,
+            'name' => 'sample_rollup', 'owner' => 'custom', 'timing' => 'BEFORE', 'event' => 'UPDATE', 'table' => 'sample',
+            'writesTo' => [
+                ['table' => 'totals', 'statement' => 'UPDATE', 'columns' => ['count', 'last_change']],
+                ['table' => 'copies', 'statement' => 'INSERT', 'columns' => []],
+                ['table' => 'totals', 'statement' => 'DELETE', 'columns' => []],
+            ],
+            'validFromMigration' => 42,
         ];
         self::assertSame($expected, $row->toArray());
         self::assertSame($expected, HilosChangeLogTableTriggersTableRow::fromArray($expected)->toArray());
-        self::assertSame('hilos_cl_sample_after_insert', $row->getRowKey());
+        self::assertSame('sample_rollup', $row->getRowKey());
         self::assertSame('name', $row::keyField());
 
         $table = new HilosChangeLogTableTriggersTable();
@@ -69,7 +82,7 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
         self::assertSame('table', $table::FILTER_TABLE);
         self::assertSame(HilosChangeLogTableTriggersTableRow::class, $table->getRowClass());
         self::assertSame([
-            'rowKey' => 'hilos_cl_sample_after_insert', 'sources' => ['trigger' => $expected],
+            'rowKey' => 'sample_rollup', 'sources' => ['trigger' => $expected],
         ], $table->browserRow($row));
         self::assertArrayNotHasKey('id', $row->toArray());
         self::assertArrayNotHasKey('rowKey', $row->toArray());
@@ -91,12 +104,12 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
         HilosChangeLogTableTriggersTableRow::fromArray($payload);
     }
 
-    /** @return iterable<string, array{array<string, mixed>}> Required strings and strict integer migration */
+    /** @return iterable<string, array{array<string, mixed>}> Required strings, write targets, and integer migration */
     public static function malformedRows(): iterable
     {
         $valid = [
-            'name' => 'hilos_cl_sample_after_insert', 'owner' => 'service', 'event' => 'INSERT',
-            'table' => 'sample', 'writesTo' => 'journal', 'validFromMigration' => 42,
+            'name' => 'hilos_cl_sample_after_insert', 'owner' => 'service', 'timing' => 'AFTER', 'event' => 'INSERT',
+            'table' => 'sample', 'writesTo' => [], 'validFromMigration' => 42,
         ];
         foreach (array_keys($valid) as $field) {
             $missing = $valid;
@@ -104,7 +117,7 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
             yield $field . ' missing' => [$missing];
             yield $field . ' null' => [array_replace($valid, [$field => null])];
             yield $field . ' boolean' => [array_replace($valid, [$field => false])];
-            yield $field . ' array' => [array_replace($valid, [$field => []])];
+            yield $field . ' wrong shape' => [array_replace($valid, [$field => $field === 'writesTo' ? 'journal' : []])];
             if ($field !== 'validFromMigration') {
                 yield $field . ' integer' => [array_replace($valid, [$field => 1])];
             }
@@ -134,7 +147,8 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
         self::assertNull($snapshot->frame?->after);
         foreach ($snapshot->rows as $row) {
             self::assertSame('service', $row->owner);
-            self::assertSame('journal', $row->writesTo);
+            self::assertSame('AFTER', $row->timing);
+            self::assertSame([], $row->writesTo);
             self::assertSame('sample', $row->table);
         }
     }
@@ -339,13 +353,14 @@ final class HilosChangeLogTableTriggersTableTest extends TestCase
      */
     private static function detail(string $name, bool $journaled = true): ChangeLogTableDetail
     {
+        $header = new CustomTriggerHeader([], [], []);
         return new ChangeLogTableDetail(
-            new ChangeLogTableSummary($name, ChangeLogTableOwner::FRAMEWORK, $journaled, [], null, null),
+            new ChangeLogTableSummary($name, ChangeLogTableOwner::FRAMEWORK, $journaled, [], null, null, 0, 0),
             [],
             $journaled ? [
-                new ChangeLogTrigger('hilos_cl_' . $name . '_after_insert', 'INSERT', $name, 42),
-                new ChangeLogTrigger('hilos_cl_' . $name . '_after_update', 'UPDATE', $name, 43),
-                new ChangeLogTrigger('hilos_cl_' . $name . '_after_delete', 'DELETE', $name, 44),
+                new ChangeLogTrigger('hilos_cl_' . $name . '_after_insert', ChangeLogTriggerOwner::SERVICE, 'AFTER', 'INSERT', $name, $header, 42),
+                new ChangeLogTrigger('hilos_cl_' . $name . '_after_update', ChangeLogTriggerOwner::SERVICE, 'AFTER', 'UPDATE', $name, $header, 43),
+                new ChangeLogTrigger('hilos_cl_' . $name . '_after_delete', ChangeLogTriggerOwner::SERVICE, 'AFTER', 'DELETE', $name, $header, 44),
             ] : [],
         );
     }

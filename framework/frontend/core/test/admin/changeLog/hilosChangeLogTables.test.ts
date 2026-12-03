@@ -80,9 +80,18 @@ describe('change-log tables row', () => {
         name: 'bot',
         owner: 'project',
         journaled: true,
-        columns: { value: 2, personal: 3, binary: 1, secret: 4, noise: 5 },
+        columns: {
+          value: 2,
+          personal: 3,
+          binary: 1,
+          secret: 4,
+          noise: 5,
+          trig: 6,
+        },
         changesLast24h: 7,
         lastChangeAt: '2026-10-09T10:11:12.123Z',
+        customTriggersOn: 2,
+        customTriggersInto: 3,
         changesSort: 7,
         lastChangeSort: '2026-10-09T10:11:12.123Z',
       }),
@@ -92,9 +101,18 @@ describe('change-log tables row', () => {
       name: 'bot',
       owner: 'project',
       journaled: true,
-      columns: { value: 2, personal: 3, binary: 1, secret: 4, noise: 5 },
+      columns: {
+        value: 2,
+        personal: 3,
+        binary: 1,
+        secret: 4,
+        noise: 5,
+        trig: 6,
+      },
       changesLast24h: 7,
       lastChangeAt: '2026-10-09T10:11:12.123Z',
+      customTriggersOn: 2,
+      customTriggersInto: 3,
     })
   })
 
@@ -108,6 +126,8 @@ describe('change-log tables row', () => {
           columns: null,
           changesLast24h: null,
           lastChangeAt: null,
+          customTriggersOn: 1,
+          customTriggersInto: 0,
         }),
       ),
     ).toEqual({
@@ -118,6 +138,8 @@ describe('change-log tables row', () => {
       columns: null,
       changesLast24h: null,
       lastChangeAt: null,
+      customTriggersOn: 1,
+      customTriggersInto: 0,
     })
   })
 
@@ -127,9 +149,18 @@ describe('change-log tables row', () => {
         name: 'hilos_setting',
         owner: 'framework',
         journaled: true,
-        columns: { value: 1, personal: 0, binary: 0, secret: 0, noise: 0 },
+        columns: {
+          value: 1,
+          personal: 0,
+          binary: 0,
+          secret: 0,
+          noise: 0,
+          trig: 0,
+        },
         changesLast24h: 0,
         lastChangeAt: null,
+        customTriggersOn: 0,
+        customTriggersInto: 0,
       }),
     )
     expect(row.journaled).toBe(true)
@@ -146,7 +177,7 @@ describe('change-log tables row', () => {
     },
   )
 
-  it.each(['value', 'personal', 'binary', 'secret', 'noise'])(
+  it.each(['value', 'personal', 'binary', 'secret', 'noise', 'trig'])(
     'requires a number for the %s mode',
     (field) => {
       const columns: Record<string, unknown> = {
@@ -155,6 +186,7 @@ describe('change-log tables row', () => {
         binary: 3,
         secret: 4,
         noise: 5,
+        trig: 6,
       }
       columns[field] = '1'
       expect(
@@ -176,6 +208,8 @@ describe('change-log tables row', () => {
           journaled: 'true',
           changesLast24h: '3',
           lastChangeAt: 3,
+          customTriggersOn: '1',
+          customTriggersInto: null,
         }),
       ),
     ).toEqual({
@@ -186,6 +220,8 @@ describe('change-log tables row', () => {
       columns: null,
       changesLast24h: null,
       lastChangeAt: null,
+      customTriggersOn: 0,
+      customTriggersInto: 0,
     })
     expect(
       resolveHilosChangeLogTablesRow({ rowKey: 'bot', slots: {} }),
@@ -210,6 +246,7 @@ describe('change-log table labels', () => {
         binary: 4,
         secret: 5,
         noise: 6,
+        trig: 0,
       }),
     ).toBe('with value 2 · as fact 7 · noisy 6 · secret 5')
   })
@@ -222,6 +259,7 @@ describe('change-log table labels', () => {
         binary: 2,
         secret: 3,
         noise: 0,
+        trig: 0,
       }),
     ).toBe('as fact 2 · secret 3')
     expect(
@@ -231,6 +269,7 @@ describe('change-log table labels', () => {
         binary: 0,
         secret: 0,
         noise: 0,
+        trig: 0,
       }),
     ).toBe('with value 1')
   })
@@ -244,6 +283,7 @@ describe('change-log table labels', () => {
         binary: 0,
         secret: 0,
         noise: 0,
+        trig: 0,
       }),
     ).toBe('—')
     expect(formatChangeLogTableChanges(null)).toBe('—')

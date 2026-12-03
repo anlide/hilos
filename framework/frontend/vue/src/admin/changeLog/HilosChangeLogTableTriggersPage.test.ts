@@ -24,7 +24,7 @@ const PAGE = HilosPages.CHANGE_LOG_TABLE_TRIGGERS
 const TABLE = 'hilosChangeLogTableTriggers'
 const rows = BOT.triggers.map((trigger) => ({
   rowKey: trigger.name,
-  slots: { trigger: { ...trigger, owner: 'service', writesTo: 'journal' } },
+  slots: { trigger },
 }))
 
 describe('HilosChangeLogTableTriggersPage', () => {
@@ -192,9 +192,10 @@ describe('HilosChangeLogTableTriggersPage', () => {
             trigger: {
               name: 'server_trigger',
               owner: 'service',
+              timing: 'AFTER',
               event: 'DELETE',
               table: 'server_table',
-              writesTo: 'journal',
+              writesTo: [],
               validFromMigration: 109,
             },
           },

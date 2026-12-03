@@ -5,9 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Database\Object\Collection;
 
 use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerFile;
+use Hilos\Database\ChangeLog\CustomTriggerFiles;
+use Hilos\Database\ChangeLog\CustomTriggerHeader;
+use Hilos\Database\ChangeLog\CustomTriggerJournal;
 use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\Section\ChangeLogColumn;
@@ -18,19 +23,24 @@ use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableOwner;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableSummary;
 use Hilos\Database\ChangeLog\Section\ChangeLogTrigger;
+use Hilos\Database\ChangeLog\Section\ChangeLogTriggerOwner;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Collection\ChangeLogTables as EntityChangeLogTables;
 use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
+use Hilos\Database\Migration;
 use Hilos\Database\Object\Item\ChangeLogTable as ObjectChangeLogTable;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
 use Hilos\Database\Schema\JournalColumnMode;
+use Hilos\Database\Schema\JournalColumnPlacement;
 use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\Schema\JournaledTables;
+use Hilos\Database\Schema\LiveTableNames;
+use Hilos\Database\Schema\PrimaryTableNames;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -83,68 +93,16 @@ class ChangeLogTables extends Objects
 
     /**
      * @return ChangeLogReadCollection<ChangeLogTableSummary> Every live base table in name order
-     * @throws HilosException When journal SQL, live schema, or placement cannot be read
+     * @throws HilosException When journal SQL, live schema, trigger files, or placement cannot be read
      */
     public function sectionTables(): ChangeLogReadCollection
     {
         return $this->preservingConnection(function (): ChangeLogReadCollection {
-            $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
-            $tables = $binding->getSqlTableName($this->getTableName());
-            $entries = $binding->getSqlTableName(EntityChangeLogEntry::_table);
-            $rows = Database::sql(
-                "SELECT t.`name`, COUNT(*) AS recent_count FROM {$entries} l"
-                . " JOIN {$tables} t ON t.`id` = l.`table_id`"
-                . ' WHERE l.`created_at` >= ? GROUP BY t.`id`, t.`name`',
-                [TimeHelper::nowMs() - TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND],
-                index: $binding->connectionIndex,
-            )->rows();
-            $recent = [];
-            foreach ($rows as $row) {
-                $recent[(string)$row['name']] = (int)$row['recent_count'];
-            }
-            $rows = Database::sql(
-                "SELECT t.`name`, (SELECT MAX(l.`created_at`) FROM {$entries} l"
-                . ' WHERE l.`table_id` = t.`id`) AS last_change_at'
-                . " FROM {$tables} t",
-                index: $binding->connectionIndex,
-            )->rows();
-            $last = [];
-            foreach ($rows as $row) {
-                $last[(string)$row['name']] = $row['last_change_at'] === null ? null : (int)$row['last_change_at'];
-            }
-
-            $live = EntitySchemaAudit::liveTables(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            $framework = array_fill_keys(FrameworkTablesWithoutEntity::tables(), true);
-            foreach (EntitySchemaAudit::frameworkEntities() as $entityClass) {
-                $framework[$entityClass::_table] = true;
-            }
-            $mounted = [];
-            foreach (JournaledTables::mounted() as $entityClass) {
-                $mounted[$entityClass::_table] = $entityClass;
-            }
-            $schemas = $mounted === [] ? [] : LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            $pii = $mounted === [] ? null : PiiRegistry::collect();
-
-            $summaries = [];
-            foreach ($live as $name) {
-                $entityClass = $mounted[$name] ?? null;
-                $modeCounts = [];
-                if ($entityClass !== null) {
-                    foreach (JournalColumnPolicy::forTable($entityClass, $schemas[$name], $pii) as $placement) {
-                        $mode = $placement->mode->value;
-                        $modeCounts[$mode] = ($modeCounts[$mode] ?? 0) + 1;
-                    }
-                }
-                $summaries[] = new ChangeLogTableSummary(
-                    $name,
-                    isset($framework[$name]) ? ChangeLogTableOwner::FRAMEWORK : ChangeLogTableOwner::PROJECT,
-                    $entityClass !== null,
-                    $modeCounts,
-                    $entityClass === null ? null : ($recent[$name] ?? 0),
-                    $entityClass === null ? null : ($last[$name] ?? null),
-                );
-            }
-            return ChangeLogReadCollection::fromArray($summaries);
+            $live = EntitySchemaAudit::liveTableNamesWithCaseMode(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $schemas = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $files = $this->activeCustomFiles();
+            $placements = $this->sectionPlacements($live->names, $schemas, $files);
+            return $this->sectionSummaries($live->names, $placements, $files, $this->customTriggerSources($live, $files));
         });
     }
 
@@ -187,52 +145,40 @@ class ChangeLogTables extends Objects
      */
     public function sectionTable(string $name): ?ChangeLogTableDetail
     {
-        $summary = null;
-        foreach ($this->sectionTables() as $candidate) {
-            if ($candidate->name === $name) {
-                $summary = $candidate;
-                break;
+        return $this->preservingConnection(function () use ($name): ?ChangeLogTableDetail {
+            $live = EntitySchemaAudit::liveTableNamesWithCaseMode(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            if (!in_array($name, $live->names, true)) {
+                return null;
             }
-        }
-        if ($summary === null) {
-            return null;
-        }
 
-        return $this->preservingConnection(function () use ($name, $summary): ChangeLogTableDetail {
-            $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX)[$name];
-            $placements = [];
-            $types = null;
-            if ($summary->journaled) {
-                foreach (JournaledTables::mounted() as $entityClass) {
-                    if ($entityClass::_table === $name) {
-                        $placements = JournalColumnPolicy::forTable($entityClass, $schema, PiiRegistry::collect());
-                        break;
-                    }
+            $schemas = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $files = $this->activeCustomFiles();
+            $placements = $this->sectionPlacements($live->names, $schemas, $files);
+            $sources = $this->customTriggerSources($live, $files);
+            foreach ($this->sectionSummaries($live->names, $placements, $files, $sources) as $summary) {
+                if ($summary->name !== $name) {
+                    continue;
                 }
-                $types = JournalTriggerColumnTypes::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            }
-            $columns = [];
-            foreach (array_keys($schema->columns) as $column) {
-                $placement = $placements[$column] ?? null;
-                $kind = $placement === null ? null : $types->kindFor($schema, $column, $placement);
-                $columns[] = new ChangeLogColumn(
-                    $column,
-                    (string)$schema->typeOf($column),
-                    $placement?->mode,
-                    $kind === 'key' ? null : $kind,
-                    $placement?->reason,
-                );
-            }
-            $triggers = [];
-            if ($summary->journaled) {
-                foreach (['INSERT', 'UPDATE', 'DELETE'] as $event) {
-                    $triggerName = 'hilos_cl_' . $name . '_after_' . strtolower($event);
-                    $triggers[] = new ChangeLogTrigger(
-                        $triggerName, $event, $name, JournalTriggerFiles::validFrom($triggerName),
+
+                $schema = $schemas[$name];
+                $types = $summary->journaled ? JournalTriggerColumnTypes::read(DatabaseConnectionDefaults::PRIMARY_INDEX) : null;
+                $columns = [];
+                foreach (array_keys($schema->columns) as $column) {
+                    $placement = $placements[$name][$column] ?? null;
+                    $kind = $placement === null ? null : $types->kindFor($schema, $column, $placement);
+                    $columns[] = new ChangeLogColumn(
+                        $column,
+                        (string)$schema->typeOf($column),
+                        $placement?->mode,
+                        $kind === 'key' ? null : $kind,
+                        $placement?->reason,
                     );
                 }
+
+                return new ChangeLogTableDetail($summary, $columns, $this->sectionTriggers($summary, $files, $sources)->toArray());
             }
-            return new ChangeLogTableDetail($summary, $columns, $triggers);
+
+            return null;
         });
     }
 
@@ -253,6 +199,211 @@ class ChangeLogTables extends Objects
             index: $binding->connectionIndex,
         )->row();
         return $row === null ? null : (int)$row['id'];
+    }
+
+    /**
+     * @return ChangeLogReadCollection<CustomTriggerFile> Active custom trigger declarations in filename order
+     * @throws DatabaseException When migration history or the trigger files cannot be read
+     */
+    private function activeCustomFiles(): ChangeLogReadCollection
+    {
+        $applied = Migration::appliedIndices();
+        $files = CustomTriggerFiles::readAll($applied === [] ? 0 : max($applied));
+
+        return ChangeLogReadCollection::fromArray(array_values(array_filter(
+            $files,
+            static fn(CustomTriggerFile $file): bool => !$file->tombstone,
+        )));
+    }
+
+    /**
+     * Resolve source names for this read. An absent source keeps its declaration available on target tables.
+     *
+     * @param LiveTableNames $live Live primary base table names and case mode
+     * @param ChangeLogReadCollection<CustomTriggerFile> $files Active custom trigger declarations
+     * @return array<string, string> Source table names by trigger name
+     */
+    private function customTriggerSources(LiveTableNames $live, ChangeLogReadCollection $files): array
+    {
+        if ($files->isEmpty()) {
+            return [];
+        }
+
+        $index = PrimaryTableNames::index($live->names, $live->foldCase);
+        $sources = [];
+        foreach ($files as $file) {
+            $declared = (string)$file->table;
+            $sources[$file->name] = PrimaryTableNames::resolve($declared, $index, $live->foldCase) ?? $declared;
+        }
+        return $sources;
+    }
+
+    /**
+     * @param list<string> $live Live primary base tables
+     * @param iterable<string, LiveTableSchema> $schemas Live schemas keyed by table name
+     * @param ChangeLogReadCollection<CustomTriggerFile> $files Active custom trigger declarations
+     * @return array<string, array<string, JournalColumnPlacement>> Placed columns by journaled live table
+     * @throws HilosException When an Entity, column policy, or custom trigger write cannot be placed
+     */
+    private function sectionPlacements(array $live, iterable $schemas, ChangeLogReadCollection $files): array
+    {
+        $liveTables = array_fill_keys($live, true);
+        $entities = [];
+        foreach (JournaledTables::mounted() as $entityClass) {
+            if (isset($liveTables[$entityClass::_table])) {
+                $entities[$entityClass::_table] = $entityClass;
+            }
+        }
+
+        $placements = [];
+        if ($entities !== []) {
+            $pii = PiiRegistry::collect();
+            foreach ($schemas as $table => $schema) {
+                if (isset($entities[$table])) {
+                    $placements[$table] = JournalColumnPolicy::forTable($entities[$table], $schema, $pii);
+                }
+            }
+        }
+
+        return CustomTriggerJournal::place($files->toArray(), $placements, $liveTables, $entities);
+    }
+
+    /**
+     * @param list<string> $live Live primary base tables in name order
+     * @param array<string, array<string, JournalColumnPlacement>> $placements Placed columns by journaled live table
+     * @param ChangeLogReadCollection<CustomTriggerFile> $files Active custom trigger declarations
+     * @param array<string, string> $sources Source table names by trigger name
+     * @return ChangeLogReadCollection<ChangeLogTableSummary> Table declarations and current activity
+     * @throws DatabaseException When journal SQL or the framework table inventory cannot be read
+     */
+    private function sectionSummaries(
+        array $live,
+        array $placements,
+        ChangeLogReadCollection $files,
+        array $sources,
+    ): ChangeLogReadCollection {
+        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+        $tables = $binding->getSqlTableName($this->getTableName());
+        $entries = $binding->getSqlTableName(EntityChangeLogEntry::_table);
+        $rows = Database::sql(
+            "SELECT t.`name`, COUNT(*) AS recent_count FROM {$entries} l"
+            . " JOIN {$tables} t ON t.`id` = l.`table_id`"
+            . ' WHERE l.`created_at` >= ? GROUP BY t.`id`, t.`name`',
+            [TimeHelper::nowMs() - TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND],
+            index: $binding->connectionIndex,
+        )->rows();
+        $recent = [];
+        foreach ($rows as $row) {
+            $recent[(string)$row['name']] = (int)$row['recent_count'];
+        }
+        $rows = Database::sql(
+            "SELECT t.`name`, (SELECT MAX(l.`created_at`) FROM {$entries} l"
+            . ' WHERE l.`table_id` = t.`id`) AS last_change_at'
+            . " FROM {$tables} t",
+            index: $binding->connectionIndex,
+        )->rows();
+        $last = [];
+        foreach ($rows as $row) {
+            $last[(string)$row['name']] = $row['last_change_at'] === null ? null : (int)$row['last_change_at'];
+        }
+
+
+        $framework = array_fill_keys(FrameworkTablesWithoutEntity::tables(), true);
+        foreach (EntitySchemaAudit::frameworkEntities() as $entityClass) {
+            $framework[$entityClass::_table] = true;
+        }
+
+        $on = [];
+        $into = [];
+        foreach ($files as $file) {
+            $source = $sources[$file->name];
+            $on[$source] = ($on[$source] ?? 0) + 1;
+            foreach ($this->targetTables($file->header) as $table) {
+                if ($table !== $source) {
+                    $into[$table] = ($into[$table] ?? 0) + 1;
+                }
+            }
+        }
+
+        $summaries = [];
+        foreach ($live as $name) {
+            $journaled = isset($placements[$name]);
+            $modeCounts = [];
+            foreach ($placements[$name] ?? [] as $placement) {
+                $mode = $placement->mode->value;
+                $modeCounts[$mode] = ($modeCounts[$mode] ?? 0) + 1;
+            }
+            $summaries[] = new ChangeLogTableSummary(
+                $name,
+                isset($framework[$name]) ? ChangeLogTableOwner::FRAMEWORK : ChangeLogTableOwner::PROJECT,
+                $journaled,
+                $modeCounts,
+                $journaled ? ($recent[$name] ?? 0) : null,
+                $journaled ? ($last[$name] ?? null) : null,
+                $on[$name] ?? 0,
+                $into[$name] ?? 0,
+            );
+        }
+
+        return ChangeLogReadCollection::fromArray($summaries);
+    }
+
+    /**
+     * @param ChangeLogTableSummary $summary The table receiving the snapshot
+     * @param ChangeLogReadCollection<CustomTriggerFile> $files Active custom trigger declarations in filename order
+     * @param array<string, string> $sources Source table names by trigger name
+     * @return ChangeLogReadCollection<ChangeLogTrigger> Service triggers, custom triggers on the table, then incoming custom triggers
+     * @throws DatabaseException When a service trigger file cannot be read
+     */
+    private function sectionTriggers(
+        ChangeLogTableSummary $summary,
+        ChangeLogReadCollection $files,
+        array $sources,
+    ): ChangeLogReadCollection {
+        $triggers = [];
+        if ($summary->journaled) {
+            foreach (['INSERT', 'UPDATE', 'DELETE'] as $event) {
+                $triggerName = 'hilos_cl_' . $summary->name . '_after_' . strtolower($event);
+                $triggers[] = new ChangeLogTrigger(
+                    $triggerName,
+                    ChangeLogTriggerOwner::SERVICE,
+                    'AFTER',
+                    $event,
+                    $summary->name,
+                    new CustomTriggerHeader([], [], []),
+                    JournalTriggerFiles::validFrom($triggerName),
+                );
+            }
+        }
+
+        $incoming = [];
+        foreach ($files as $file) {
+            $source = $sources[$file->name];
+            $onTable = $source === $summary->name;
+            if (!$onTable && !in_array($summary->name, $this->targetTables($file->header), true)) {
+                continue;
+            }
+
+            $trigger = new ChangeLogTrigger(
+                $file->name, ChangeLogTriggerOwner::CUSTOM, $file->timing, $file->event, $source, $file->header, $file->migrationIndex,
+            );
+            if ($onTable) {
+                $triggers[] = $trigger;
+            } else {
+                $incoming[] = $trigger;
+            }
+        }
+
+        return ChangeLogReadCollection::fromArray(array_merge($triggers, $incoming));
+    }
+
+    /**
+     * @param CustomTriggerHeader $header Declared UPDATE, INSERT, and DELETE targets
+     * @return array<int, string> Distinct tables receiving writes
+     */
+    private function targetTables(CustomTriggerHeader $header): array
+    {
+        return array_unique(array_merge(array_keys($header->writes), $header->inserts, $header->deletes));
     }
 
     /**

@@ -69,6 +69,8 @@ const CHANGE_LOG_CHANGE_NEW_PRESENT_FIELD = 'newPresent'
 const CHANGE_LOG_CHANGE_OLD_VALUE_FIELD = 'oldValue'
 /** Row payload key of the new inline value. */
 const CHANGE_LOG_CHANGE_NEW_VALUE_FIELD = 'newValue'
+/** Row payload key of the custom trigger name recorded for this change. */
+export const CHANGE_LOG_CHANGE_CUSTOM_TRIGGER_NAME_FIELD = 'customTriggerName'
 /** Row payload key of the omitted-long-body flag. */
 const CHANGE_LOG_CHANGE_BODY_OMITTED_FIELD = 'bodyOmitted'
 
@@ -80,6 +82,7 @@ export interface HilosChangeLogFieldChange {
   readonly newPresent: boolean
   readonly oldValue: string | null
   readonly newValue: string | null
+  readonly customTriggerName: string | null
   readonly bodyOmitted: boolean
 }
 
@@ -149,6 +152,10 @@ function changesList(value: unknown): readonly HilosChangeLogFieldChange[] {
         newPresent: readBoolean(item, CHANGE_LOG_CHANGE_NEW_PRESENT_FIELD),
         oldValue: readStringOrNull(item, CHANGE_LOG_CHANGE_OLD_VALUE_FIELD),
         newValue: readStringOrNull(item, CHANGE_LOG_CHANGE_NEW_VALUE_FIELD),
+        customTriggerName: readStringOrNull(
+          item,
+          CHANGE_LOG_CHANGE_CUSTOM_TRIGGER_NAME_FIELD,
+        ),
         bodyOmitted: readBoolean(item, CHANGE_LOG_CHANGE_BODY_OMITTED_FIELD),
       }
     })

@@ -91,6 +91,7 @@ class HilosChangeLogHistoryTable extends TableDefinition implements ViewportTabl
                 HilosChangeLogHistoryTableRow::changeNewPresent => WireField::notPersonal(),
                 HilosChangeLogHistoryTableRow::changeOldValue => WireField::notPersonal(),
                 HilosChangeLogHistoryTableRow::changeNewValue => WireField::notPersonal(),
+                HilosChangeLogHistoryTableRow::changeCustomTriggerName => WireField::notPersonal(),
                 HilosChangeLogHistoryTableRow::changeBodyOmitted => WireField::notPersonal(),
             ]),
             HilosChangeLogHistoryTableRow::receiptId => WireField::notPersonal(),

@@ -130,6 +130,7 @@ final class ChangeLogTablesIntegrationTest extends IntegrationTestCase
             HilosChangeLogTablesTableRow::columnsBinary,
             HilosChangeLogTablesTableRow::columnsSecret,
             HilosChangeLogTablesTableRow::columnsNoise,
+            HilosChangeLogTablesTableRow::columnsTrig,
         ], 0);
         foreach (JournalColumnPolicy::forTable($mounted[HilosDbContext::settings], $schemas['hilos_setting'], PiiRegistry::collect()) as $placement) {
             if ($placement->mode !== JournalColumnMode::RECORD_KEY) {

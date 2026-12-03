@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Utils\Helpers\TimeHelper;
 use Demo\Chat\Database\Database;
+use Demo\Chat\Database\Entity\Item\Bot;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -31,6 +32,8 @@ use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogNoisyColumn;
+use Hilos\Database\ChangeLog\Section\ChangeLogTrigger;
+use Hilos\Database\ChangeLog\Section\ChangeLogTriggerOwner;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
@@ -146,13 +149,14 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         $this->assertGreaterThanOrEqual(1, $tables['hilos_setting']->changesLast24h);
         $this->assertNotNull($tables['hilos_setting']->lastChangeAt);
         $this->assertSame(1, $tables['hilos_setting']->modeCounts[JournalColumnMode::RECORD_KEY->value]);
-        foreach (['bot' => 13, 'hilos_moderation_rule' => 2] as $table => $valueColumns) {
+        foreach (['bot' => 12, 'hilos_moderation_rule' => 2] as $table => $valueColumns) {
             $this->assertSame($table === 'bot' ? 'project' : 'framework', $tables[$table]->owner->value);
             $this->assertTrue($tables[$table]->journaled);
             $this->assertSame(1, $tables[$table]->modeCounts[JournalColumnMode::RECORD_KEY->value]);
             $this->assertSame($valueColumns, $tables[$table]->modeCounts[JournalColumnMode::VALUE->value]);
             $this->assertNotNull($tables[$table]->changesLast24h);
         }
+        $this->assertSame(1, $tables[Bot::_table]->modeCounts[JournalColumnMode::TRIG->value]);
         $this->assertFalse($tables['event']->journaled);
         $this->assertFalse($tables['event_message']->journaled);
     }
@@ -270,6 +274,11 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         ));
         foreach ($detail->triggers as $trigger) {
             $this->assertGreaterThan(0, $trigger->validFromMigration);
+            $this->assertSame('service', $trigger->owner->value);
+            $this->assertSame('AFTER', $trigger->timing);
+            $this->assertSame([], $trigger->writes->writes);
+            $this->assertSame([], $trigger->writes->inserts);
+            $this->assertSame([], $trigger->writes->deletes);
         }
 
         foreach ([
@@ -278,10 +287,32 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         ] as $table => $versions) {
             $project = Hilos::$db->changeLogTables->sectionTable($table);
             $this->assertNotNull($project);
-            $this->assertCount(3, $project->triggers);
-            $this->assertSame($versions, array_column($project->triggers, 'validFromMigration', 'event'));
+            $this->assertCount($table === Bot::_table ? 4 : 3, $project->triggers);
+            $serviceTriggers = array_filter(
+                $project->triggers,
+                static fn (ChangeLogTrigger $trigger): bool => $trigger->owner === ChangeLogTriggerOwner::SERVICE,
+            );
+            $this->assertSame($versions, array_column($serviceTriggers, 'validFromMigration', 'event'));
             $this->assertSame(JournalColumnMode::RECORD_KEY, $project->columns[0]->mode);
-            foreach (array_slice($project->columns, 1) as $column) {
+            $valueColumns = array_column(array_slice($project->columns, 1), null, 'name');
+            if ($table === Bot::_table) {
+                $incoming = $project->triggers[3];
+                $this->assertSame('chat_bot_message_count', $incoming->name);
+                $this->assertSame(ChangeLogTriggerOwner::CUSTOM, $incoming->owner);
+                $this->assertSame('AFTER', $incoming->timing);
+                $this->assertSame('INSERT', $incoming->event);
+                $this->assertSame('event_message', $incoming->table);
+                $this->assertSame(['bot' => ['message_count']], $incoming->writes->writes);
+                $this->assertSame([], $incoming->writes->inserts);
+                $this->assertSame([], $incoming->writes->deletes);
+                $this->assertSame(183, $incoming->validFromMigration);
+
+                $this->assertArrayHasKey(Bot::message_count, $valueColumns);
+                $this->assertSame(JournalColumnMode::TRIG, $valueColumns[Bot::message_count]->mode);
+                $this->assertSame('inline', $valueColumns[Bot::message_count]->storage);
+                unset($valueColumns[Bot::message_count]);
+            }
+            foreach ($valueColumns as $column) {
                 $this->assertSame(JournalColumnMode::VALUE, $column->mode);
             }
         }

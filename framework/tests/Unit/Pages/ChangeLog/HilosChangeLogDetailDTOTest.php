@@ -104,9 +104,16 @@ final class HilosChangeLogDetailDTOTest extends TestCase
             'source' => 'session #9', 'entryCount' => 2,
         ], $header);
         $entry = HilosChangeLogDetailWire::entry(new ChangeLogEntry(
-            51, 1791972794000, 12, 'bot', null, 'delete', [],
+            51, 1791972794000, 12, 'bot', null, 'update', [
+                new ChangeLogFieldChange('name', 'fact', true, true, null, null, false, customTriggerName: 'SetBotName'),
+                new ChangeLogFieldChange('style', 'inline', true, true, null, 'friendly', false),
+            ],
         ));
         self::assertNull($entry['archivedReceiptMonth']);
+        self::assertSame(['SetBotName', null], array_column($entry['changes'], 'customTriggerName'));
+        self::assertSame('fact', $entry['changes'][0]['kind']);
+        self::assertNull($entry['changes'][0]['oldValue']);
+        self::assertNull($entry['changes'][0]['newValue']);
         foreach ([false, true] as $hidden) {
             if ($hidden) {
                 $header['actorLabel'] = HiddenValue::mark();

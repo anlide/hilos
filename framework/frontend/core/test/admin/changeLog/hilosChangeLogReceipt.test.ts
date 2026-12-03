@@ -130,6 +130,7 @@ function change(
     newPresent: true,
     oldValue: 'Before\n\n<em>plain text</em>',
     newValue: 'After\n  with indentation',
+    customTriggerName: null,
     bodyOmitted: false,
     ...overrides,
   }
@@ -231,6 +232,35 @@ describe('change-log detail schemas', () => {
       changeLogReceiptReadReplySchema.parse(portion(1)).entries[0]
         ?.archivedReceiptMonth,
     ).toBeNull()
+  })
+
+  it('requires a trigger name or explicit null in both entry and receipt changes', () => {
+    const namedChange = change({ customTriggerName: 'SetBotPrompt' })
+    const changes = [namedChange, change({ field: 'description' })]
+    const bare = entry(5, { receiptId: null, changes })
+    const receiptEntry = entry(5, { changes })
+    const receipt = { ...portion(1), entries: [receiptEntry] }
+
+    expect(
+      changeLogEntryReadReplySchema.parse({ entry: bare }).entry.changes,
+    ).toEqual(changes)
+    expect(
+      changeLogReceiptReadReplySchema.parse(receipt).entries[0]?.changes,
+    ).toEqual(changes)
+
+    const missingName: Record<string, unknown> = { ...namedChange }
+    delete missingName.customTriggerName
+    expect(
+      changeLogEntryReadReplySchema.safeParse({
+        entry: { ...bare, changes: [missingName] },
+      }).success,
+    ).toBe(false)
+    expect(
+      changeLogReceiptReadReplySchema.safeParse({
+        ...receipt,
+        entries: [{ ...receiptEntry, changes: [missingName] }],
+      }).success,
+    ).toBe(false)
   })
 
   it('requires every header, entry, change, and reply field without coercing defaults', () => {

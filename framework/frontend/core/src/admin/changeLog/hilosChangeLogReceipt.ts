@@ -17,7 +17,10 @@ import {
   type HilosChangeLogContext,
   type HilosChangeLogPersonFields,
 } from './hilosChangeLog.js'
-import { type HilosChangeLogFieldChange } from './hilosChangeLogHistory.js'
+import {
+  CHANGE_LOG_CHANGE_CUSTOM_TRIGGER_NAME_FIELD,
+  type HilosChangeLogFieldChange,
+} from './hilosChangeLogHistory.js'
 
 /** Reading action for one receipt portion on the Change Log feed. */
 export const HILOS_CHANGE_LOG_RECEIPT_READ = 'hilos_change_log_receipt_read'
@@ -33,6 +36,7 @@ const fieldChangeSchema: z.ZodType<HilosChangeLogFieldChange> = z.strictObject({
   newPresent: z.boolean(),
   oldValue: z.string().nullable(),
   newValue: z.string().nullable(),
+  [CHANGE_LOG_CHANGE_CUSTOM_TRIGGER_NAME_FIELD]: z.string().nullable(),
   bodyOmitted: z.boolean(),
 })
 const receiptHeaderSchema = z.strictObject({

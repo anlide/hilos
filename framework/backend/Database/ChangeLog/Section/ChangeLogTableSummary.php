@@ -14,6 +14,8 @@ final readonly class ChangeLogTableSummary
      * @param array<string, int> $modeCounts Counts by JournalColumnMode value
      * @param ?int $changesLast24h Recent writes, or null outside the journal
      * @param ?int $lastChangeAt Most recent journal write
+     * @param int $customTriggersOn Custom triggers on this table
+     * @param int $customTriggersInto Custom triggers on other tables with this table as a write target
      */
     public function __construct(
         public string $name,
@@ -22,6 +24,8 @@ final readonly class ChangeLogTableSummary
         public array $modeCounts,
         public ?int $changesLast24h,
         public ?int $lastChangeAt,
+        public int $customTriggersOn,
+        public int $customTriggersInto,
     ) {
     }
 }

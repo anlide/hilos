@@ -216,6 +216,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: '<b>old</b>',
               newValue: '<script>new</script>',
+              customTriggerName: null,
               bodyOmitted: false,
             },
             {
@@ -225,6 +226,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: null,
               newValue: '',
+              customTriggerName: null,
               bodyOmitted: false,
             },
             {
@@ -234,6 +236,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: null,
               newValue: 'yes',
+              customTriggerName: null,
               bodyOmitted: false,
             },
             {
@@ -243,6 +246,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: 'private old',
               newValue: 'private new',
+              customTriggerName: null,
               bodyOmitted: false,
             },
           ],
@@ -297,6 +301,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: 'private old',
               newValue: 'private new',
+              customTriggerName: null,
               bodyOmitted: false,
             },
           ],
@@ -331,6 +336,7 @@ describe('HilosChangeLogReceiptModal', () => {
               newPresent: true,
               oldValue: oldText,
               newValue: newText,
+              customTriggerName: null,
               bodyOmitted: false,
             },
           ],
@@ -370,6 +376,7 @@ describe('HilosChangeLogReceiptModal', () => {
         newPresent: false,
         oldValue: 'saved snapshot',
         newValue: null,
+        customTriggerName: null,
         bodyOmitted: false,
       },
     ]

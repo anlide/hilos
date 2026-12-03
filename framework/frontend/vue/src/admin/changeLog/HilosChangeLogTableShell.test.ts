@@ -244,7 +244,7 @@ describe('HilosChangeLogTableShell', () => {
           BOT.triggers.map((trigger) => ({
             rowKey: trigger.name,
             slots: {
-              trigger: { ...trigger, owner: 'service', writesTo: 'journal' },
+              trigger,
             },
           })),
         )

@@ -131,6 +131,7 @@ export {
   type HilosChangeLogTableDetail,
   type HilosChangeLogTableColumn,
   type HilosChangeLogTableTrigger,
+  type HilosChangeLogTriggerTarget,
   type HilosChangeLogTriggerText,
 } from './hilosChangeLogTable.js'
 export {

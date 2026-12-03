@@ -32,6 +32,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
     public const string changeNewPresent = 'newPresent';
     public const string changeOldValue = 'oldValue';
     public const string changeNewValue = 'newValue';
+    public const string changeCustomTriggerName = 'customTriggerName';
     public const string changeBodyOmitted = 'bodyOmitted';
 
     /** @param list<array<string, mixed>> $changes Journal field changes */
@@ -67,6 +68,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
                 self::changeNewPresent => $change->newPresent,
                 self::changeOldValue => $change->oldValue,
                 self::changeNewValue => $change->newValue,
+                self::changeCustomTriggerName => $change->customTriggerName,
                 self::changeBodyOmitted => $change->bodyOmitted,
             ];
         }
@@ -146,6 +148,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
                 self::changeNewPresent => self::requireBool($change, self::changeNewPresent),
                 self::changeOldValue => self::optionalString($change, self::changeOldValue),
                 self::changeNewValue => self::optionalString($change, self::changeNewValue),
+                self::changeCustomTriggerName => self::requireNullableString($change, self::changeCustomTriggerName),
                 self::changeBodyOmitted => self::requireBool($change, self::changeBodyOmitted),
             ];
         }

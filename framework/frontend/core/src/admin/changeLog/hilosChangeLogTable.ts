@@ -16,7 +16,18 @@ export const CHANGE_LOG_TABLE_ROUTE_PARAM = 'tableId'
 /** Optional route parameter narrowing the history to one record. */
 export const CHANGE_LOG_RECORD_ROUTE_PARAM = 'record'
 
-/** One live table's journal declaration, columns, and service triggers. */
+const triggerEventSchema = z.enum(['INSERT', 'UPDATE', 'DELETE'])
+
+/** Targets declared by one trigger, in header order by statement kind. */
+export const changeLogTriggerTargetsSchema = z.array(
+  z.object({
+    table: z.string().min(1),
+    statement: triggerEventSchema,
+    columns: z.array(z.string().min(1)),
+  }),
+)
+
+/** One live table's journal declaration, columns, and triggers. */
 export const changeLogTableSchema = z.object({
   name: z.string().min(1),
   owner: z.enum(['framework', 'project']),
@@ -28,7 +39,15 @@ export const changeLogTableSchema = z.object({
       name: z.string().min(1),
       sqlType: z.string().min(1),
       mode: z
-        .enum(['value', 'personal', 'secret', 'noise', 'binary', 'record_key'])
+        .enum([
+          'value',
+          'personal',
+          'secret',
+          'noise',
+          'binary',
+          'trig',
+          'record_key',
+        ])
         .nullable(),
       storage: z.enum(['inline', 'long', 'fact', 'ignored']).nullable(),
       noiseReason: z.string().nullable(),
@@ -37,8 +56,11 @@ export const changeLogTableSchema = z.object({
   triggers: z.array(
     z.object({
       name: z.string().min(1),
-      event: z.enum(['INSERT', 'UPDATE', 'DELETE']),
+      owner: z.enum(['service', 'custom']),
+      timing: z.enum(['BEFORE', 'AFTER']),
+      event: triggerEventSchema,
       table: z.string().min(1),
+      writesTo: changeLogTriggerTargetsSchema,
       validFromMigration: z.number().int(),
     }),
   ),
@@ -49,9 +71,12 @@ export type HilosChangeLogTableDetail = z.infer<typeof changeLogTableSchema>
 /** One column of the table in live-schema order. */
 export type HilosChangeLogTableColumn =
   HilosChangeLogTableDetail['columns'][number]
-/** One service trigger writing the table's journal. */
+/** One service or custom trigger in a table's snapshot. */
 export type HilosChangeLogTableTrigger =
   HilosChangeLogTableDetail['triggers'][number]
+/** One write destination declared by a custom trigger. */
+export type HilosChangeLogTriggerTarget =
+  HilosChangeLogTableTrigger['writesTo'][number]
 
 /** Texts of one service trigger's row, without its body. */
 export interface HilosChangeLogTriggerText {
@@ -112,7 +137,10 @@ export function changeLogTableJournalSince(
 ): number | null {
   let since: number | null = null
   for (const trigger of detail.triggers) {
-    if (since === null || trigger.validFromMigration < since) {
+    if (
+      trigger.owner === 'service' &&
+      (since === null || trigger.validFromMigration < since)
+    ) {
       since = trigger.validFromMigration
     }
   }
@@ -127,7 +155,14 @@ export function changeLogTableJournalSince(
 export function changeLogTableColumnCounts(
   detail: HilosChangeLogTableDetail,
 ): HilosChangeLogColumnCounts {
-  const counts = { value: 0, personal: 0, binary: 0, secret: 0, noise: 0 }
+  const counts = {
+    value: 0,
+    personal: 0,
+    binary: 0,
+    secret: 0,
+    noise: 0,
+    trig: 0,
+  }
   for (const { mode } of detail.columns) {
     if (mode !== null && mode !== 'record_key') counts[mode]++
   }

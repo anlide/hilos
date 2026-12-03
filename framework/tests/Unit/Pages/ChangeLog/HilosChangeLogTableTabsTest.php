@@ -11,11 +11,13 @@ use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Database\ChangeLog\CustomTriggerHeader;
 use Hilos\Database\ChangeLog\Section\ChangeLogColumn;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableOwner;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableSummary;
 use Hilos\Database\ChangeLog\Section\ChangeLogTrigger;
+use Hilos\Database\ChangeLog\Section\ChangeLogTriggerOwner;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\View\Collection\ChangeLogTables;
@@ -59,7 +61,10 @@ final class HilosChangeLogTableTabsTest extends TestCase
                     ['name' => 'name', 'sqlType' => 'varchar', 'mode' => 'personal', 'storage' => 'fact', 'noiseReason' => null],
                 ],
                 'triggers' => [
-                    ['name' => 'service_insert', 'event' => 'INSERT', 'table' => 'sample', 'validFromMigration' => 7],
+                    [
+                        'name' => 'service_insert', 'owner' => 'service', 'timing' => 'AFTER', 'event' => 'INSERT',
+                        'table' => 'sample', 'writesTo' => [], 'validFromMigration' => 7,
+                    ],
                 ],
             ]], $payload->data);
             self::assertSame($payload->data, ViewerFields::hide($payload->data,
@@ -149,9 +154,12 @@ final class HilosChangeLogTableTabsTest extends TestCase
     private static function detail(bool $journaled): ChangeLogTableDetail
     {
         return new ChangeLogTableDetail(
-            new ChangeLogTableSummary('sample', ChangeLogTableOwner::PROJECT, $journaled, [], $journaled ? 0 : null, null),
+            new ChangeLogTableSummary('sample', ChangeLogTableOwner::PROJECT, $journaled, [], $journaled ? 0 : null, null, 0, 0),
             [new ChangeLogColumn('name', 'varchar', $journaled ? JournalColumnMode::PERSONAL : null, $journaled ? 'fact' : null, null)],
-            $journaled ? [new ChangeLogTrigger('service_insert', 'INSERT', 'sample', 7)] : [],
+            $journaled ? [
+                new ChangeLogTrigger('service_insert', ChangeLogTriggerOwner::SERVICE, 'AFTER', 'INSERT', 'sample',
+                    new CustomTriggerHeader([], [], []), 7),
+            ] : [],
         );
     }
 

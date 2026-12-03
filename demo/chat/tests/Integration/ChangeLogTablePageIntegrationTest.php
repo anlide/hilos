@@ -142,11 +142,11 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
         );
     }
 
-    /** A journaled project table answers its activity, every column in schema order with its placement, and three triggers. */
+    /** A journaled project table answers its activity, column placement, and service and incoming triggers. */
     public function testJournaledProjectTableSection(): void
     {
-        Database::sqlRun('INSERT INTO `bot` (`name`) VALUES (?)', [self::BOT_NAME]);
-        $this->botIds[] = Database::lastInsertId();
+        Database::sql('INSERT INTO `bot` (`name`) VALUES (?)', [self::BOT_NAME], index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $this->botIds[] = Database::lastInsertId(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $summary = Hilos::$db->changeLogTables->sectionTable('bot')?->summary;
         self::assertNotNull($summary?->lastChangeAt);
         self::assertGreaterThanOrEqual(1, $summary->changesLast24h);
@@ -173,12 +173,27 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                 self::column('topic_match_required', 'tinyint', 'value', 'inline'),
                 self::column('cooldown_after_message', 'int', 'value', 'inline'),
                 self::column('priority', 'int', 'value', 'inline'),
-                self::column('message_count', 'int', 'value', 'inline'),
+                self::column('message_count', 'int', 'trig', 'inline'),
             ],
             'triggers' => [
-                ['name' => 'hilos_cl_bot_after_insert', 'event' => 'INSERT', 'table' => 'bot', 'validFromMigration' => 174],
-                ['name' => 'hilos_cl_bot_after_update', 'event' => 'UPDATE', 'table' => 'bot', 'validFromMigration' => 183],
-                ['name' => 'hilos_cl_bot_after_delete', 'event' => 'DELETE', 'table' => 'bot', 'validFromMigration' => 183],
+                [
+                    'name' => 'hilos_cl_bot_after_insert', 'owner' => 'service', 'timing' => 'AFTER', 'event' => 'INSERT',
+                    'table' => 'bot', 'writesTo' => [], 'validFromMigration' => 174,
+                ],
+                [
+                    'name' => 'hilos_cl_bot_after_update', 'owner' => 'service', 'timing' => 'AFTER', 'event' => 'UPDATE',
+                    'table' => 'bot', 'writesTo' => [], 'validFromMigration' => 183,
+                ],
+                [
+                    'name' => 'hilos_cl_bot_after_delete', 'owner' => 'service', 'timing' => 'AFTER', 'event' => 'DELETE',
+                    'table' => 'bot', 'writesTo' => [], 'validFromMigration' => 183,
+                ],
+                [
+                    'name' => 'chat_bot_message_count', 'owner' => 'custom', 'timing' => 'AFTER', 'event' => 'INSERT',
+                    'table' => 'event_message',
+                    'writesTo' => [['table' => 'bot', 'statement' => 'UPDATE', 'columns' => ['message_count']]],
+                    'validFromMigration' => 183,
+                ],
             ],
         ], $section);
     }
@@ -323,8 +338,13 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                 self::assertSame('id', $response->payload->windows[$tableKey]['rows'][0]['slots']['column']['name']);
             }
             if ($tableKey === ChatTableContext::hilosChangeLogTableTriggers) {
-                self::assertCount(3, $response->payload->windows[$tableKey]['rows']);
-                self::assertSame('service', $response->payload->windows[$tableKey]['rows'][0]['slots']['trigger']['owner']);
+                $rows = $response->payload->windows[$tableKey][TableConstants::RESULT_KEY_ROWS];
+                self::assertCount(4, $rows);
+                self::assertSame('service', $rows[0]['slots']['trigger']['owner']);
+                self::assertSame($expected['triggers'], array_map(
+                    static fn (array $row): array => $row['slots']['trigger'],
+                    $rows,
+                ));
             }
         }
     }
@@ -359,13 +379,10 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                     self::assertCount(4, $response->payload->data['pageTabs']);
                     $window = $this->windowWithoutFilter($response->payload->windows[$tableKey], ['table' => $table]);
                     $metadata = $section[$sectionKey];
-                    $expected = array_map(static function (array $row) use ($slot): array {
-                        if ($slot === 'trigger') {
-                            $row = ['name' => $row['name'], 'owner' => 'service', 'event' => $row['event'],
-                                'table' => $row['table'], 'writesTo' => 'journal', 'validFromMigration' => $row['validFromMigration']];
-                        }
-                        return ['rowKey' => $row['name'], 'slots' => [$slot => $row]];
-                    }, array_slice($metadata, 0, 25));
+                    $expected = array_map(
+                        static fn (array $row): array => ['rowKey' => $row['name'], 'slots' => [$slot => $row]],
+                        array_slice($metadata, 0, 25),
+                    );
                     self::assertNotEmpty($expected);
                     self::assertSame($expected, $window['rows']);
                     self::assertSame(25, $window['limit']);
@@ -424,8 +441,8 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
         $receiptId = JournalReceiptScope::run(
             JournalReceiptData::web($this->userIds[0], null, $this->sessionIds[0], 'table_history_fixture', self::TEST_AGENT),
             function (): ?int {
-                Database::sqlRun('INSERT INTO `bot` (`name`) VALUES (?)', [self::BOT_NAME]);
-                $this->botIds[] = Database::lastInsertId();
+                Database::sql('INSERT INTO `bot` (`name`) VALUES (?)', [self::BOT_NAME], index: DatabaseConnectionDefaults::PRIMARY_INDEX);
+                $this->botIds[] = Database::lastInsertId(DatabaseConnectionDefaults::PRIMARY_INDEX);
                 return JournalReceiptScope::currentId();
             },
         );

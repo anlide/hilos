@@ -1,6 +1,7 @@
 import { HilosPages } from '../../routing/hilosPages.js'
 import {
   readBoolean,
+  readNumber,
   readNumberOrNull,
   readString,
   readStringOrNull,
@@ -45,6 +46,10 @@ export const CHANGE_LOG_TABLES_COLUMNS_FIELD = 'columns'
 export const CHANGE_LOG_TABLES_CHANGES_FIELD = 'changesLast24h'
 /** Row payload key of the last write instant. */
 export const CHANGE_LOG_TABLES_LAST_CHANGE_FIELD = 'lastChangeAt'
+/** Row payload key of the number of custom triggers on the table. */
+const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD = 'customTriggersOn'
+/** Row payload key of the number of custom triggers from other tables writing into this one. */
+const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_INTO_FIELD = 'customTriggersInto'
 
 /** Row payload key of the value-mode column count. */
 const CHANGE_LOG_COLUMNS_VALUE_FIELD = 'value'
@@ -56,6 +61,8 @@ const CHANGE_LOG_COLUMNS_BINARY_FIELD = 'binary'
 const CHANGE_LOG_COLUMNS_SECRET_FIELD = 'secret'
 /** Row payload key of the noise-mode column count. */
 const CHANGE_LOG_COLUMNS_NOISE_FIELD = 'noise'
+/** Row payload key of the trigger-mode column count. */
+const CHANGE_LOG_COLUMNS_TRIG_FIELD = 'trig'
 
 /** Label of the recent writes, shared by the column and the activity line. */
 const CHANGES_LABEL = 'Last 24 hours'
@@ -72,6 +79,7 @@ export interface HilosChangeLogColumnCounts {
   readonly binary: number
   readonly secret: number
   readonly noise: number
+  readonly trig: number
 }
 
 /** One live table's journal declaration and activity, keyed by its name. */
@@ -83,6 +91,8 @@ export interface HilosChangeLogTablesRow {
   readonly columns: HilosChangeLogColumnCounts | null
   readonly changesLast24h: number | null
   readonly lastChangeAt: string | null
+  readonly customTriggersOn: number
+  readonly customTriggersInto: number
 }
 
 /** Browser controller and mount lifecycle of the tables list. */
@@ -99,7 +109,7 @@ function recordSlot(slot: unknown): Record<string, unknown> {
     : {}
 }
 
-/** Read all five column counts, or null when any count is malformed. */
+/** Read the column counts, or null when any count is malformed. */
 function columnCounts(columns: unknown): HilosChangeLogColumnCounts | null {
   const slot = recordSlot(columns)
   const value = readNumberOrNull(slot, CHANGE_LOG_COLUMNS_VALUE_FIELD)
@@ -107,13 +117,15 @@ function columnCounts(columns: unknown): HilosChangeLogColumnCounts | null {
   const binary = readNumberOrNull(slot, CHANGE_LOG_COLUMNS_BINARY_FIELD)
   const secret = readNumberOrNull(slot, CHANGE_LOG_COLUMNS_SECRET_FIELD)
   const noise = readNumberOrNull(slot, CHANGE_LOG_COLUMNS_NOISE_FIELD)
+  const trig = readNumberOrNull(slot, CHANGE_LOG_COLUMNS_TRIG_FIELD)
   return value === null ||
     personal === null ||
     binary === null ||
     secret === null ||
-    noise === null
+    noise === null ||
+    trig === null
     ? null
-    : { value, personal, binary, secret, noise }
+    : { value, personal, binary, secret, noise, trig }
 }
 
 /**
@@ -136,6 +148,14 @@ export function resolveHilosChangeLogTablesRow(
     columns: columnCounts(slot[CHANGE_LOG_TABLES_COLUMNS_FIELD]),
     changesLast24h: readNumberOrNull(slot, CHANGE_LOG_TABLES_CHANGES_FIELD),
     lastChangeAt: readStringOrNull(slot, CHANGE_LOG_TABLES_LAST_CHANGE_FIELD),
+    customTriggersOn: readNumber(
+      slot,
+      CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
+    ),
+    customTriggersInto: readNumber(
+      slot,
+      CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_INTO_FIELD,
+    ),
   }
 }
 

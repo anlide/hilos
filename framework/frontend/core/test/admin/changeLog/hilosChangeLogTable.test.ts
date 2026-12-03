@@ -22,6 +22,7 @@ import { formatChangeLogColumnCounts } from '../../../src/admin/changeLog/hilosC
 import {
   changeLogHistoryChangeLines,
   type HilosChangeLogHistoryChangeLine,
+  type HilosChangeLogTriggerTarget,
 } from '../../../src/admin/changeLog/index.js'
 import {
   HilosPages,
@@ -39,9 +40,28 @@ const nameColumn: HilosChangeLogTableColumn = {
 
 const insertTrigger: HilosChangeLogTableTrigger = {
   name: 'hilos_cl_bot_after_insert',
+  owner: 'service',
+  timing: 'AFTER',
   event: 'INSERT',
   table: 'bot',
+  writesTo: [],
   validFromMigration: 71,
+}
+
+const counterUpdate: HilosChangeLogTriggerTarget = {
+  table: 'bot',
+  statement: 'UPDATE',
+  columns: ['message_count'],
+}
+
+const customTrigger: HilosChangeLogTableTrigger = {
+  name: 'update_counter',
+  owner: 'custom',
+  timing: 'BEFORE',
+  event: 'INSERT',
+  table: 'event_message',
+  writesTo: [counterUpdate],
+  validFromMigration: 2,
 }
 
 const journaled: HilosChangeLogTableDetail = {
@@ -125,8 +145,21 @@ describe('change-log table section', () => {
   })
 
   it('reads a journaled and an untracked table as sent', () => {
-    expect(readHilosChangeLogTable(journaled)).toEqual(journaled)
-    expect(readHilosChangeLogTable(untracked)).toEqual(untracked)
+    const target = {
+      ...journaled,
+      columns: [
+        ...journaled.columns,
+        { ...nameColumn, name: 'message_count', sqlType: 'int', mode: 'trig' },
+      ],
+      triggers: [insertTrigger, customTrigger],
+    }
+    const source = {
+      ...untracked,
+      name: customTrigger.table,
+      triggers: [customTrigger],
+    }
+    expect(readHilosChangeLogTable(target)).toEqual(target)
+    expect(readHilosChangeLogTable(source)).toEqual(source)
   })
 
   it('reads a damaged section as null', () => {
@@ -162,24 +195,28 @@ describe('change-log table section', () => {
     ).toBeNull()
   })
 
-  it('finds the earliest trigger migration independently of declaration order', () => {
+  it('finds the earliest service migration independently of declaration order', () => {
     const detail = {
       ...journaled,
       triggers: [
         { ...insertTrigger, validFromMigration: 82 },
         { ...insertTrigger, event: 'UPDATE' as const, validFromMigration: 9 },
         { ...insertTrigger, event: 'DELETE' as const, validFromMigration: 71 },
+        customTrigger,
       ],
     }
     expect(changeLogTableJournalSince(detail)).toBe(9)
     expect(
       detail.triggers.map(({ validFromMigration }) => validFromMigration),
-    ).toEqual([82, 9, 71])
+    ).toEqual([82, 9, 71, 2])
     expect(changeLogTableJournalSince(journaled)).toBe(71)
     expect(
       changeLogTableJournalSince({ ...journaled, triggers: [] }),
     ).toBeNull()
     expect(changeLogTableJournalSince(untracked)).toBeNull()
+    expect(
+      changeLogTableJournalSince({ ...untracked, triggers: [customTrigger] }),
+    ).toBeNull()
   })
 
   it('counts each journal mode and lets the formatter combine personal and binary as facts', () => {
@@ -192,6 +229,7 @@ describe('change-log table section', () => {
       'binary',
       'noise',
       'secret',
+      'trig',
       null,
     ]
     const detail = {
@@ -210,11 +248,12 @@ describe('change-log table section', () => {
       binary: 2,
       secret: 1,
       noise: 1,
+      trig: 1,
     })
     expect(formatChangeLogColumnCounts(counts)).toBe(
       'with value 2 · as fact 3 · noisy 1 · secret 1',
     )
-    expect(detail.columns).toHaveLength(9)
+    expect(detail.columns).toHaveLength(10)
     expect(detail).toEqual(before)
   })
 
@@ -230,6 +269,7 @@ describe('change-log table section', () => {
         binary: 0,
         secret: 0,
         noise: 0,
+        trig: 0,
       })
       expect(
         formatChangeLogColumnCounts(changeLogTableColumnCounts(detail)),
@@ -360,9 +400,9 @@ describe('change-log trigger formatting', () => {
     })
     expect(
       formatChangeLogTrigger({
+        ...insertTrigger,
         name: 'hilos_cl_bot_after_delete',
         event: 'DELETE',
-        table: 'bot',
         validFromMigration: 1204,
       }),
     ).toEqual({
@@ -384,6 +424,7 @@ describe('change-log history changes cell', () => {
           newPresent: true,
           oldValue: 'before',
           newValue: 'after',
+          customTriggerName: null,
           bodyOmitted: false,
         },
         {
@@ -393,6 +434,7 @@ describe('change-log history changes cell', () => {
           newPresent: true,
           oldValue: null,
           newValue: '',
+          customTriggerName: null,
           bodyOmitted: false,
         },
         {
@@ -402,6 +444,7 @@ describe('change-log history changes cell', () => {
           newPresent: false,
           oldValue: null,
           newValue: null,
+          customTriggerName: null,
           bodyOmitted: false,
         },
         {
@@ -411,6 +454,7 @@ describe('change-log history changes cell', () => {
           newPresent: true,
           oldValue: null,
           newValue: null,
+          customTriggerName: null,
           bodyOmitted: true,
         },
       ],
@@ -454,6 +498,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: 'a',
           newValue: 'b',
+          customTriggerName: null,
           bodyOmitted: false,
         },
         {
@@ -463,6 +508,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: before,
           newValue: after,
+          customTriggerName: null,
           bodyOmitted: false,
         },
         {
@@ -472,6 +518,7 @@ describe('typed change-log history lines', () => {
           newPresent: true,
           oldValue: 'old@example.test',
           newValue: 'new@example.test',
+          customTriggerName: null,
           bodyOmitted: false,
         },
       ],
@@ -504,6 +551,7 @@ describe('typed change-log history lines', () => {
                 newPresent: true,
                 oldValue: 'private old value',
                 newValue: 'private new value',
+                customTriggerName: null,
                 bodyOmitted,
               },
             ],
@@ -527,6 +575,7 @@ describe('typed change-log history lines', () => {
                 newPresent: true,
                 oldValue: 'Full old body\n<em>literal markup</em>',
                 newValue: 'Full new body\nwith indentation',
+                customTriggerName: null,
                 bodyOmitted,
               },
             ],
@@ -568,6 +617,7 @@ describe('typed change-log history lines', () => {
                 newPresent: present,
                 oldValue: value,
                 newValue: value,
+                customTriggerName: null,
                 bodyOmitted,
               },
             ],
@@ -605,6 +655,7 @@ describe('typed change-log history lines', () => {
                 newPresent: true,
                 oldValue: 'snapshot stays in the receipt',
                 newValue: 'creation values stay in the record',
+                customTriggerName: null,
                 bodyOmitted: false,
               },
             ],

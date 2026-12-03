@@ -11,6 +11,7 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\MysqlClientErrorCode;
+use Hilos\Database\Schema\PrimaryTableNames;
 use Hilos\Hilos;
 use Hilos\HilosException;
 
@@ -133,21 +134,19 @@ final class JournalTriggerInstaller
             $session = null;
             [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
                 static function (int $migrationIndex, array $liveTables, array $schemas) use (&$session, $readOnly): array {
-                    $tableNames = array_keys($liveTables);
-                    $baseTables = array_combine($tableNames, $tableNames);
+                    $baseTables = [];
                     return CustomTriggerFiles::readForInstallation(
                         $migrationIndex,
                         static function (CustomTriggerFile $file, string $body) use (
                             &$session,
                             &$baseTables,
+                            $liveTables,
                             $schemas,
                         ): CustomTriggerFile|string {
                             if ($session === null) {
                                 // The schema has been read. Pin the session before the first body check.
                                 $session = self::customTriggerSession(tryReconnect: true);
-                                if ($session[self::SESSION_FOLDS_TABLE_NAMES]) {
-                                    $baseTables = array_change_key_case($baseTables);
-                                }
+                                $baseTables = PrimaryTableNames::index(array_keys($liveTables), $session[self::SESSION_FOLDS_TABLE_NAMES]);
                             }
                             [, $sqlMode, $clientCharset] = $session;
                             return CustomTriggerBody::installationProblem($body, $sqlMode, $clientCharset)
@@ -211,14 +210,14 @@ final class JournalTriggerInstaller
     {
         $row = Database::sql(
             'SELECT CONNECTION_ID() AS id, @@SESSION.sql_mode AS mode, @@SESSION.character_set_client AS charset,'
-            . ' @@GLOBAL.lower_case_table_names AS table_name_case, DATABASE() AS schema_name',
+            . ' ' . PrimaryTableNames::FOLDING_PROJECTION . ', DATABASE() AS schema_name',
             tryReconnect: $tryReconnect,
         )->row();
         if ($row === null) {
             throw new DatabaseException('The primary session returned no SQL mode');
         }
 
-        return [(int)$row['id'], $row['mode'], $row['charset'], (int)$row['table_name_case'] !== 0, $row['schema_name']];
+        return [(int)$row['id'], $row['mode'], $row['charset'], (bool)$row[PrimaryTableNames::FOLDING_FIELD], $row['schema_name']];
     }
 
     /**
@@ -239,7 +238,7 @@ final class JournalTriggerInstaller
     ): CustomTriggerFile|string {
         [, $sqlMode, $clientCharset, $foldTableNames, $primarySchema] = $session;
         $table = (string)$file->table;
-        $onTable = $baseTables[$foldTableNames ? strtolower($table) : $table] ?? null;
+        $onTable = PrimaryTableNames::resolve($table, $baseTables, $foldTableNames);
         if ($onTable === null) {
             return "the ON table {$table} is not a primary-schema base table";
         }

@@ -498,7 +498,10 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             foreach ($detail->triggers as $trigger) {
                 $this->assertSame(JournalTriggerFiles::validFrom($trigger->name), $trigger->validFromMigration);
                 $this->assertGreaterThan(0, $trigger->validFromMigration);
-                $this->assertSame(['name', 'event', 'table', 'validFromMigration'], array_keys(get_object_vars($trigger)));
+                $this->assertSame(
+                    ['name', 'owner', 'timing', 'event', 'table', 'writes', 'validFromMigration'],
+                    array_keys(get_object_vars($trigger)),
+                );
             }
             $framework = Hilos::$db->changeLogTables->sectionTable('hilos_moderation_rule');
             $this->assertSame('framework', $framework->summary->owner->value);

@@ -16,12 +16,13 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogTablePageSubscribeParams;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableParts;
+use Hilos\Tables\ChangeLog\HilosChangeLogTableTriggersTableRow;
 
 /**
  * Change Log single-table page served by the hilos_change_log agent.
  * Its subscription answers with a snapshot of one live table: its journal declaration and activity,
- * its columns in live schema order with their placement, and its service triggers.
- * A table outside the journal answers the same section with no placement and no triggers.
+ * its columns in live schema order with their placement, and its trigger declarations.
+ * A table outside the journal has no column placement or service triggers.
  */
 abstract class AbstractHilosChangeLogTableContextPage extends AbstractHilosPage
 {
@@ -52,7 +53,7 @@ abstract class AbstractHilosChangeLogTableContextPage extends AbstractHilosPage
     /**
      * @param string $acceptKey Subscribing connection, unused for this schema snapshot
      * @param PageRouteParams $params Raw route parameters
-     * @return PagePayload One live table's header, columns, and service triggers for the opening response
+     * @return PagePayload One live table's header, columns, and trigger declarations for the opening response
      * @throws MissingPageRouteParamException When the table name is absent or empty
      * @throws PageResourceNotFoundException When the table is absent or this tab requires its missing journal label
      * @throws HilosException When schema, placement, or trigger files cannot be read
@@ -79,12 +80,10 @@ abstract class AbstractHilosChangeLogTableContextPage extends AbstractHilosPage
                 'storage' => $column->storage,
                 'noiseReason' => $column->noiseReason,
             ], $detail->columns),
-            'triggers' => array_map(static fn(ChangeLogTrigger $trigger): array => [
-                'name' => $trigger->name,
-                'event' => $trigger->event,
-                'table' => $trigger->table,
-                'validFromMigration' => $trigger->validFromMigration,
-            ], $detail->triggers),
+            'triggers' => array_map(
+                static fn(ChangeLogTrigger $trigger): array => HilosChangeLogTableTriggersTableRow::fromTrigger($trigger)->toArray(),
+                $detail->triggers,
+            ),
         ]]);
     }
 

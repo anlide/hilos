@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use Hilos\AdminViewMode\WireField;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
@@ -28,7 +29,7 @@ final class HilosChangeLogHistoryTableTest extends TestCase
     {
         $time = 1791540672123;
         $entry = new ChangeLogEntry(9, $time, 7, 'bot', [3], 'update', [
-            new ChangeLogFieldChange('name', 'inline', true, true, 'old', 'new', false),
+            new ChangeLogFieldChange('name', 'inline', true, true, 'old', 'new', false, customTriggerName: 'SetBotName'),
             new ChangeLogFieldChange('body', 'long', true, true, null, null, true),
         ]);
         $header = new ChangeLogReceiptHeader(
@@ -40,10 +41,13 @@ final class HilosChangeLogHistoryTableTest extends TestCase
         self::assertTrue($row->actorDeleted);
         self::assertSame('long', $row->changes[1]['kind']);
         self::assertTrue($row->changes[1]['bodyOmitted']);
+        self::assertSame(['SetBotName', null], array_column($row->changes, 'customTriggerName'));
         self::assertNull($row->archivedReceiptMonth);
         self::assertArrayNotHasKey('id', $row->toArray());
         self::assertSame($row->toArray(), HilosChangeLogHistoryTableRow::fromArray($row->toArray())->toArray());
-        self::assertSame(array_keys($row->toArray()), array_keys(new HilosChangeLogHistoryTable()->wireFields()));
+        $wireFields = new HilosChangeLogHistoryTable()->wireFields();
+        self::assertSame(array_keys($row->toArray()), array_keys($wireFields));
+        self::assertEquals(WireField::notPersonal(), $wireFields[HilosChangeLogHistoryTableRow::changes]->fields['customTriggerName']);
         self::assertSame(TableConstants::ORDER_DESC, new HilosChangeLogHistoryTable()->defaultSort()->last()->direction);
     }
 

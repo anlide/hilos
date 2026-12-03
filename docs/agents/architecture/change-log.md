@@ -1090,9 +1090,15 @@ through `namesByIds()` and retain the numeric id or `Deleted user #N` fallback.
 These fresh scalar projections do not depend on warmed User wrappers and do
 not join the primary and journal databases. Table metadata comes from
 `sectionTables()`, `sectionNoisyColumns()` and `sectionTable()` without
-exposing journal dictionary row numbers. A service trigger's valid-from
-migration comes from the header of its project SQL file, never from the SQL
-body sent to a browser.
+exposing journal dictionary row numbers. The table snapshots read trigger
+headers from the files at the latest applied migration. The table list counts
+custom triggers on a table and those on other tables that declare it as a
+write target. Each trigger counts once per destination table across updates,
+inserts and deletes. The column snapshot applies the custom write declarations
+after the Entity's journal policy. A column written by a custom trigger has
+mode `trig` and keeps its underlying storage policy, including fact-only
+storage for personal columns. History and receipt field changes carry the
+custom trigger name when the journal attributed the change to one.
 
 Feed and receipt person search and current names use
 `Hilos::$db->users->idsMatchingName()` and `namesByIds()` without SQL joining
@@ -1218,12 +1224,14 @@ The Tracked table Overview answers in its opening `page_response`, and again on
 `page_update_subscription`, with `payload.data.changeLogTable`: the table's
 name, owner, journal label, writes in the last 24 hours and last change, its
 columns in live-schema order with their SQL type, journal mode and storage, and
-its three service triggers with the migration each body is valid from. The
+the trigger declarations for the table. The three service triggers of a
+journaled table come first, followed by custom triggers on the table and custom
+triggers on other tables that write into it. Each custom group follows filename
+order. A trigger on the table that also writes into it appears once. The
 section is schema metadata, declared `WireField::notPersonal()`, so an admin and
 a view-mode viewer receive the same one. An unknown name is refused as not
 found; an untracked table answers with `journaled` false, no modes and no service
-triggers. An untracked table a custom trigger hangs on also carries that
-trigger (not in the code yet — HIL-2427).
+triggers. It carries any custom triggers declared on it.
 Overview draws the table details without a list window. The Vue, React and
 Angular table shells supply the shared entity head and its row: journaled tables
 show Overview, Columns, Triggers and History; untracked tables show Overview
@@ -1695,9 +1703,11 @@ and announcement timing.
 ### What The Section Shows
 
 - By the owner's decision of 2026-09-29, keep the body out of the section's
-  snapshots by showing only the trigger's interface, including the table it
-  hangs on, its event and timing, the tables it writes into and the migration it
-  is valid from (not in the code yet — HIL-2427).
+  snapshots. The trigger interface names its owner, source table, event,
+  timing, valid-from migration and declared write targets. Targets come in
+  header order by statement kind: updates with their columns, then inserts
+  and deletes with empty column lists. Service triggers have an empty target
+  list. The Triggers window and Overview snapshot carry the same metadata.
 - In the Tables tab, count custom triggers on each table and into it, and open
   a table without the journal label when a custom trigger hangs on it (not in the code yet — HIL-2428).
 - In a table's Triggers tab, list custom triggers on the table and into it, and

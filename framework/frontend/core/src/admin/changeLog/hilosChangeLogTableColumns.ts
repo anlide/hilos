@@ -61,6 +61,7 @@ export function resolveHilosChangeLogTableColumnsRow(
       mode === 'secret' ||
       mode === 'noise' ||
       mode === 'binary' ||
+      mode === 'trig' ||
       mode === 'record_key'
         ? mode
         : null,

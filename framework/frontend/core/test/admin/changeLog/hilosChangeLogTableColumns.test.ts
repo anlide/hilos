@@ -132,6 +132,9 @@ describe('table columns viewport', () => {
     ['binary', 'fact', null],
     ['secret', 'ignored', null],
     ['noise', 'ignored', 'Automatic timestamp'],
+    ['trig', 'inline', null],
+    ['trig', 'long', null],
+    ['trig', 'fact', null],
     ['record_key', null, null],
     [null, null, null],
   ])(

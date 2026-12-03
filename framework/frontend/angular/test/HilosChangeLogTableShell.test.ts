@@ -45,8 +45,24 @@ const table: HilosChangeLogTableDetail = {
   lastChangeAt: null,
   columns: [],
   triggers: [
-    { name: 'insert', table: 'bot', event: 'INSERT', validFromMigration: 92 },
-    { name: 'update', table: 'bot', event: 'UPDATE', validFromMigration: 7 },
+    {
+      name: 'insert',
+      owner: 'service',
+      timing: 'AFTER',
+      event: 'INSERT',
+      table: 'bot',
+      writesTo: [],
+      validFromMigration: 92,
+    },
+    {
+      name: 'update',
+      owner: 'service',
+      timing: 'AFTER',
+      event: 'UPDATE',
+      table: 'bot',
+      writesTo: [],
+      validFromMigration: 7,
+    },
   ],
 }
 

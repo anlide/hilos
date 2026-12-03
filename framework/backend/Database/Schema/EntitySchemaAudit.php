@@ -248,6 +248,17 @@ final class EntitySchemaAudit
      */
     public static function liveTables(?int $index = null): array
     {
+        return self::liveTableNamesWithCaseMode($index)->names;
+    }
+
+    /**
+     * @internal
+     * @param ?int $index Connection index (default: current)
+     * @return LiveTableNames Sorted base table names with this connection's case mode
+     * @throws DatabaseException When the introspection query fails
+     */
+    public static function liveTableNamesWithCaseMode(?int $index = null): LiveTableNames
+    {
         $index = $index ?? Database::getCurrentIndex();
 
         $originalIndex = Database::getCurrentIndex();
@@ -255,18 +266,19 @@ final class EntitySchemaAudit
 
         try {
             Database::sql(
-                'SELECT ' . self::COL_TABLE_NAME
+                'SELECT ' . self::COL_TABLE_NAME . ', ' . PrimaryTableNames::FOLDING_PROJECTION
                 . ' FROM information_schema.TABLES'
                 . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = ?'
                 . ' ORDER BY ' . self::COL_TABLE_NAME,
                 SqlParamCollection::fromArray([self::TABLE_TYPE_BASE]),
             );
 
+            $rows = Database::rows();
             $tables = [];
-            foreach (Database::rows() as $row) {
+            foreach ($rows as $row) {
                 $tables[] = (string) $row[self::COL_TABLE_NAME];
             }
-            return $tables;
+            return new LiveTableNames($tables, $rows !== [] && (bool)$rows[0][PrimaryTableNames::FOLDING_FIELD]);
         } finally {
             Database::useConnection($originalIndex);
         }

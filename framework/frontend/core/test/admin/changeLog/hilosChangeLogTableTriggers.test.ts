@@ -14,9 +14,10 @@ const TABLE = 'hilosChangeLogTableTriggers'
 const slot = {
   name: 'hilos_cl_bot_after_insert',
   owner: 'service',
+  timing: 'AFTER',
   event: 'INSERT',
   table: 'bot',
-  writesTo: 'journal',
+  writesTo: [],
   validFromMigration: 71,
 }
 
@@ -135,6 +136,24 @@ describe('table triggers viewport', () => {
     },
   )
 
+  it('keeps a custom trigger and its ordered write targets', () => {
+    const trigger = {
+      ...slot,
+      name: 'update_counter',
+      owner: 'custom',
+      timing: 'BEFORE',
+      table: 'event_message',
+      writesTo: [
+        { table: 'bot', statement: 'UPDATE', columns: ['message_count'] },
+        { table: 'events', statement: 'INSERT', columns: [] },
+        { table: 'events', statement: 'DELETE', columns: [] },
+      ],
+    }
+    expect(
+      resolveHilosChangeLogTableTriggersRow(rawRow('custom', trigger)),
+    ).toEqual({ rowKey: 'custom', ...trigger })
+  })
+
   it.each([undefined, null, [], 'bad'])(
     'reads only the trigger slot (%j)',
     (trigger) => {
@@ -147,9 +166,10 @@ describe('table triggers viewport', () => {
         rowKey: 'envelope',
         name: '',
         owner: 'service',
+        timing: 'AFTER',
         event: 'INSERT',
         table: '',
-        writesTo: 'journal',
+        writesTo: [],
         validFromMigration: 0,
       })
     },

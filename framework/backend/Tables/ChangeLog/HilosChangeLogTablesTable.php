@@ -76,9 +76,12 @@ class HilosChangeLogTablesTable extends TableDefinition implements ViewportTable
                 HilosChangeLogTablesTableRow::columnsBinary => WireField::notPersonal(),
                 HilosChangeLogTablesTableRow::columnsSecret => WireField::notPersonal(),
                 HilosChangeLogTablesTableRow::columnsNoise => WireField::notPersonal(),
+                HilosChangeLogTablesTableRow::columnsTrig => WireField::notPersonal(),
             ]),
             HilosChangeLogTablesTableRow::changesLast24h => WireField::notPersonal(),
             HilosChangeLogTablesTableRow::lastChangeAt => WireField::notPersonal(),
+            HilosChangeLogTablesTableRow::customTriggersOn => WireField::notPersonal(),
+            HilosChangeLogTablesTableRow::customTriggersInto => WireField::notPersonal(),
             HilosChangeLogTablesTableRow::changesSort => WireField::notPersonal(),
             HilosChangeLogTablesTableRow::lastChangeSort => WireField::notPersonal(),
         ];

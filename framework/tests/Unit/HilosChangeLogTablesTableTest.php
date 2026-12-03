@@ -35,16 +35,19 @@ final class HilosChangeLogTablesTableTest extends TestCase
                 JournalColumnMode::BINARY->value => 3,
                 JournalColumnMode::SECRET->value => 4,
                 JournalColumnMode::NOISE->value => 5,
+                JournalColumnMode::TRIG->value => 6,
                 JournalColumnMode::RECORD_KEY->value => 1,
             ],
-            12, 1791540672123,
+            12, 1791540672123, 2, 3,
         ));
 
         self::assertSame('hilos_setting', $row->getRowKey());
         self::assertSame(HilosChangeLogTablesTableRow::name, $row::keyField());
         self::assertSame('framework', $row->owner);
         self::assertTrue($row->journaled);
-        self::assertSame(['value' => 2, 'personal' => 1, 'binary' => 3, 'secret' => 4, 'noise' => 5], $row->columns);
+        self::assertSame(['value' => 2, 'personal' => 1, 'binary' => 3, 'secret' => 4, 'noise' => 5, 'trig' => 6], $row->columns);
+        self::assertSame(2, $row->customTriggersOn);
+        self::assertSame(3, $row->customTriggersInto);
         self::assertSame(12, $row->changesLast24h);
         self::assertSame(12, $row->changesSort);
         self::assertSame('2026-10-09T10:11:12.123Z', $row->lastChangeAt);
@@ -67,10 +70,10 @@ final class HilosChangeLogTablesTableTest extends TestCase
     public function testNeverWrittenTableRetainsZeroActivityAndNoTime(): void
     {
         $row = HilosChangeLogTablesTableRow::fromSummary(new ChangeLogTableSummary(
-            'new_table', ChangeLogTableOwner::PROJECT, true, [], 0, null,
+            'new_table', ChangeLogTableOwner::PROJECT, true, [], 0, null, 0, 0,
         ));
         self::assertSame('project', $row->owner);
-        self::assertSame(['value' => 0, 'personal' => 0, 'binary' => 0, 'secret' => 0, 'noise' => 0], $row->columns);
+        self::assertSame(['value' => 0, 'personal' => 0, 'binary' => 0, 'secret' => 0, 'noise' => 0, 'trig' => 0], $row->columns);
         self::assertSame(0, $row->changesLast24h);
         self::assertSame(0, $row->changesSort);
         self::assertNull($row->lastChangeAt);
@@ -78,15 +81,17 @@ final class HilosChangeLogTablesTableTest extends TestCase
         self::assertSame($row->toArray(), HilosChangeLogTablesTableRow::fromArray($row->toArray())->toArray());
     }
 
-    public function testUntrackedTableCarriesNoCountsOrTime(): void
+    public function testUntrackedTableCarriesTriggerCountsWithoutJournalActivity(): void
     {
         $row = HilosChangeLogTablesTableRow::fromSummary(new ChangeLogTableSummary(
-            'hilos_session', ChangeLogTableOwner::FRAMEWORK, false, [], null, null,
+            'hilos_session', ChangeLogTableOwner::FRAMEWORK, false, [], null, null, 1, 0,
         ));
         self::assertFalse($row->journaled);
         self::assertNull($row->columns);
         self::assertNull($row->changesLast24h);
         self::assertNull($row->lastChangeAt);
+        self::assertSame(1, $row->customTriggersOn);
+        self::assertSame(0, $row->customTriggersInto);
         self::assertSame(-1, $row->changesSort);
         self::assertSame('', $row->lastChangeSort);
         self::assertSame($row->toArray(), HilosChangeLogTablesTableRow::fromArray($row->toArray())->toArray());
@@ -110,10 +115,10 @@ final class HilosChangeLogTablesTableTest extends TestCase
     public static function malformedColumns(): iterable
     {
         yield 'scalar' => ['broken'];
-        yield 'list' => [[1, 2, 3, 4, 5]];
-        yield 'missing mode' => [['value' => 1, 'personal' => 0, 'binary' => 0, 'secret' => 0]];
-        yield 'string count' => [['value' => '1', 'personal' => 0, 'binary' => 0, 'secret' => 0, 'noise' => 0]];
-        yield 'null count' => [['value' => 1, 'personal' => null, 'binary' => 0, 'secret' => 0, 'noise' => 0]];
+        yield 'list' => [[1, 2, 3, 4, 5, 6]];
+        yield 'missing mode' => [['value' => 1, 'personal' => 0, 'binary' => 0, 'secret' => 0, 'noise' => 0]];
+        yield 'string count' => [['value' => '1', 'personal' => 0, 'binary' => 0, 'secret' => 0, 'noise' => 0, 'trig' => 0]];
+        yield 'null count' => [['value' => 1, 'personal' => null, 'binary' => 0, 'secret' => 0, 'noise' => 0, 'trig' => 0]];
     }
 
     public function testOpeningOrderFiltersAndViewerSearch(): void
@@ -200,7 +205,7 @@ final class HilosChangeLogTablesTableTest extends TestCase
         $summaries = [];
         for ($index = 0; $index < 507; $index++) {
             $summaries[] = new ChangeLogTableSummary(
-                sprintf('table_%03d', $index), ChangeLogTableOwner::PROJECT, true, [], 0, null,
+                sprintf('table_%03d', $index), ChangeLogTableOwner::PROJECT, true, [], 0, null, 0, 0,
             );
         }
         $table = new ChangeLogTablesFixtureTable(array_reverse($summaries));
@@ -248,12 +253,12 @@ final class HilosChangeLogTablesTableTest extends TestCase
     private static function fixtures(): array
     {
         return [
-            new ChangeLogTableSummary('z_untracked', ChangeLogTableOwner::PROJECT, false, [], null, null),
-            new ChangeLogTableSummary('d_tied', ChangeLogTableOwner::PROJECT, true, [], 2, 1791633600000),
-            new ChangeLogTableSummary('b_never', ChangeLogTableOwner::FRAMEWORK, true, [], 0, null),
-            new ChangeLogTableSummary('e_old', ChangeLogTableOwner::FRAMEWORK, true, [], 12, 1791547200000),
-            new ChangeLogTableSummary('a_untracked', ChangeLogTableOwner::FRAMEWORK, false, [], null, null),
-            new ChangeLogTableSummary('c_recent', ChangeLogTableOwner::PROJECT, true, [], 2, 1791633600000),
+            new ChangeLogTableSummary('z_untracked', ChangeLogTableOwner::PROJECT, false, [], null, null, 0, 0),
+            new ChangeLogTableSummary('d_tied', ChangeLogTableOwner::PROJECT, true, [], 2, 1791633600000, 0, 0),
+            new ChangeLogTableSummary('b_never', ChangeLogTableOwner::FRAMEWORK, true, [], 0, null, 0, 0),
+            new ChangeLogTableSummary('e_old', ChangeLogTableOwner::FRAMEWORK, true, [], 12, 1791547200000, 0, 0),
+            new ChangeLogTableSummary('a_untracked', ChangeLogTableOwner::FRAMEWORK, false, [], null, null, 0, 0),
+            new ChangeLogTableSummary('c_recent', ChangeLogTableOwner::PROJECT, true, [], 2, 1791633600000, 0, 0),
         ];
     }
 }

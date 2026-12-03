@@ -33,6 +33,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
@@ -42,6 +43,7 @@ use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Database\Settings\SettingsCatalogConstants;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogArchivePage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
@@ -55,6 +57,8 @@ use Hilos\Tables\ChangeLog\HilosChangeLogBatchesTableRow;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogNoisyColumnsTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTable;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use Hilos\Testing\IntegrationTest;
 
 require_once __DIR__ . '/BrowserContextAdminViewModeWireIntegrationTest.php';
@@ -62,14 +66,25 @@ require_once __DIR__ . '/BrowserContextAdminViewModeWireIntegrationTest.php';
 /** Real journal schema stood before the rollback scope, with the existing standing environment. */
 abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewModeWireIntegrationEnvironment
 {
+    private ?TriggerSourceState $triggerSource = null;
+    private ?string $triggerDirectory = null;
+
+    /** Preserves the process-local trigger source before parent setup can invalidate it. */
     protected function prepareIntegrationEnvironment(): void
     {
+        $this->triggerSource = new TriggerSourceState();
         parent::prepareIntegrationEnvironment();
         $primary = Database::getConnectionConfig(0);
         Database::configure(1, $primary->host, $primary->user, $primary->password,
             ChangeLogDatabase::configuredName(), $primary->port, $primary->charset);
         $this->journalStub(true);
         $this->journalStub(false);
+
+        $directory = sys_get_temp_dir() . '/hilos-change-log-section-triggers-' . getmypid() . '-' . spl_object_id($this);
+        self::assertTrue(mkdir($directory, 0700));
+        $this->triggerDirectory = $directory;
+        JournalTriggerFiles::setPath($directory);
+
         ChangeLogSectionWireHilos::initBrowser(new ChangeLogSectionWireBrowser(false));
         Hilos::$db = new ChangeLogSectionWireDb();
         Hilos::$db->configure();
@@ -80,13 +95,19 @@ abstract class ChangeLogSectionPagesEnvironment extends BrowserContextAdminViewM
         Schema::initialize();
     }
 
+    /** Restores the saved trigger source after parent cleanup, including after partial setup. */
     protected function releaseIntegrationEnvironment(): void
     {
-        try {
-            $this->journalStub(true);
-        } finally {
-            parent::releaseIntegrationEnvironment();
-        }
+        FixtureCleanup::run(
+            fn () => $this->journalStub(true),
+            parent::releaseIntegrationEnvironment(...),
+            fn () => $this->triggerSource?->restore(),
+            function (): void {
+                if ($this->triggerDirectory !== null) {
+                    FsPath::removeDirectory($this->triggerDirectory);
+                }
+            },
+        );
     }
 
     /** @param bool $down Whether to release the unchanged journal stub */

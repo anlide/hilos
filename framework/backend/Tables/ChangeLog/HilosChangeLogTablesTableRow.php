@@ -18,6 +18,8 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
     public const string columns = 'columns';
     public const string changesLast24h = 'changesLast24h';
     public const string lastChangeAt = 'lastChangeAt';
+    public const string customTriggersOn = 'customTriggersOn';
+    public const string customTriggersInto = 'customTriggersInto';
     public const string changesSort = 'changesSort';
     public const string lastChangeSort = 'lastChangeSort';
 
@@ -26,6 +28,7 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
     public const string columnsBinary = JournalColumnMode::BINARY->value;
     public const string columnsSecret = JournalColumnMode::SECRET->value;
     public const string columnsNoise = JournalColumnMode::NOISE->value;
+    public const string columnsTrig = JournalColumnMode::TRIG->value;
 
     /** Lexical lower bound of the timestamp ordering; the display value stays nullable. */
     private const string LAST_CHANGE_SORT_MIN = '';
@@ -34,9 +37,11 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
      * @param string $name Live table name and row key
      * @param string $owner Framework or project declaration
      * @param bool $journaled Whether the table is journaled
-     * @param ?array{value: int, personal: int, binary: int, secret: int, noise: int} $columns Counts excluding the record key
+     * @param ?array{value: int, personal: int, binary: int, secret: int, noise: int, trig: int} $columns Counts excluding the record key
      * @param ?int $changesLast24h Recent writes, or null without a journal declaration
      * @param ?string $lastChangeAt Last write in UTC ISO format, or null without a write
+     * @param int $customTriggersOn Custom triggers on the table
+     * @param int $customTriggersInto Custom triggers on other tables writing into this one
      * @param int $changesSort Numeric activity ordering key
      * @param string $lastChangeSort Lexical timestamp ordering key
      */
@@ -47,6 +52,8 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
         public ?array $columns,
         public ?int $changesLast24h,
         public ?string $lastChangeAt,
+        public int $customTriggersOn,
+        public int $customTriggersInto,
         public int $changesSort,
         public string $lastChangeSort,
     ) {
@@ -66,6 +73,7 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
                 self::columnsBinary => $summary->modeCounts[self::columnsBinary] ?? 0,
                 self::columnsSecret => $summary->modeCounts[self::columnsSecret] ?? 0,
                 self::columnsNoise => $summary->modeCounts[self::columnsNoise] ?? 0,
+                self::columnsTrig => $summary->modeCounts[self::columnsTrig] ?? 0,
             ];
         }
         $changesLast24h = $summary->journaled ? $summary->changesLast24h : null;
@@ -79,6 +87,8 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
             $columns,
             $changesLast24h,
             $lastChangeAt,
+            $summary->customTriggersOn,
+            $summary->customTriggersInto,
             $changesLast24h ?? -1,
             $lastChangeAt ?? self::LAST_CHANGE_SORT_MIN,
         );
@@ -106,6 +116,8 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
             self::columns => $this->columns,
             self::changesLast24h => $this->changesLast24h,
             self::lastChangeAt => $this->lastChangeAt,
+            self::customTriggersOn => $this->customTriggersOn,
+            self::customTriggersInto => $this->customTriggersInto,
             self::changesSort => $this->changesSort,
             self::lastChangeSort => $this->lastChangeSort,
         ];
@@ -126,6 +138,7 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
                 self::columnsBinary => self::requireInt($columns, self::columnsBinary),
                 self::columnsSecret => self::requireInt($columns, self::columnsSecret),
                 self::columnsNoise => self::requireInt($columns, self::columnsNoise),
+                self::columnsTrig => self::requireInt($columns, self::columnsTrig),
             ];
         }
 
@@ -136,6 +149,8 @@ final class HilosChangeLogTablesTableRow extends AbstractTableRow
             $columns,
             self::optionalInt($data, self::changesLast24h),
             self::optionalString($data, self::lastChangeAt),
+            self::requireInt($data, self::customTriggersOn),
+            self::requireInt($data, self::customTriggersInto),
             self::requireInt($data, self::changesSort),
             self::requireString($data, self::lastChangeSort),
         );

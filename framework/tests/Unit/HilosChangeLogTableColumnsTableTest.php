@@ -91,13 +91,14 @@ final class HilosChangeLogTableColumnsTableTest extends TestCase
             new ChangeLogColumn('token', 'varchar', JournalColumnMode::SECRET, 'fact', null),
             new ChangeLogColumn('image', 'blob', JournalColumnMode::BINARY, 'fact', null),
             new ChangeLogColumn('activity', 'datetime', JournalColumnMode::NOISE, 'ignored', 'Frequent writes'),
+            new ChangeLogColumn('computed', 'int', JournalColumnMode::TRIG, 'inline', null),
             new ChangeLogColumn('untracked', 'int', null, null, null),
         ];
         $rows = new ChangeLogTableColumnsFixtureTable(['sample' => self::detail('sample', $source)])
             ->getPage(new TableQueryDTO(filter: ['table' => 'sample']))->rows;
-        self::assertSame(['record_key', 'value', 'value', 'personal', 'secret', 'binary', 'noise', null],
+        self::assertSame(['record_key', 'value', 'value', 'personal', 'secret', 'binary', 'noise', 'trig', null],
             array_map(static fn(HilosChangeLogTableColumnsTableRow $row): ?string => $row->mode, $rows));
-        self::assertSame([null, 'inline', 'long', 'fact', 'fact', 'fact', 'ignored', null],
+        self::assertSame([null, 'inline', 'long', 'fact', 'fact', 'fact', 'ignored', 'inline', null],
             array_map(static fn(HilosChangeLogTableColumnsTableRow $row): ?string => $row->storage, $rows));
         foreach ($rows as $index => $row) {
             self::assertSame($source[$index]->name, $row->name);
@@ -346,7 +347,7 @@ final class HilosChangeLogTableColumnsTableTest extends TestCase
     private static function detail(string $name, array $columns): ChangeLogTableDetail
     {
         return new ChangeLogTableDetail(
-            new ChangeLogTableSummary($name, ChangeLogTableOwner::FRAMEWORK, false, [], null, null), $columns, [],
+            new ChangeLogTableSummary($name, ChangeLogTableOwner::FRAMEWORK, false, [], null, null, 0, 0), $columns, [],
         );
     }
 }

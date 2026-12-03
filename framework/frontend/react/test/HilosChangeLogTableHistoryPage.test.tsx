@@ -42,6 +42,7 @@ function historySlot(overrides: Record<string, unknown> = {}) {
         newPresent: true,
         oldValue: 'before',
         newValue: 'after',
+        customTriggerName: null,
         bodyOmitted: false,
       },
     ],
@@ -311,6 +312,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
       newPresent: true,
       oldValue: '<b>before</b>',
       newValue: '<img src=x>',
+      customTriggerName: null,
       bodyOmitted: false,
     }
     const changes = [
@@ -406,6 +408,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
       newPresent: true,
       oldValue: null,
       newValue: '',
+      customTriggerName: null,
       bodyOmitted: false,
     }
     act(() =>

@@ -88,6 +88,10 @@ final class HilosChangeLogEntryReadReplyDTO extends ActionReplyDTO
             HilosChangeLogHistoryTableRow::changeNewPresent => self::requireBool($change, HilosChangeLogHistoryTableRow::changeNewPresent),
             HilosChangeLogHistoryTableRow::changeOldValue => self::optionalString($change, HilosChangeLogHistoryTableRow::changeOldValue),
             HilosChangeLogHistoryTableRow::changeNewValue => self::optionalString($change, HilosChangeLogHistoryTableRow::changeNewValue),
+            HilosChangeLogHistoryTableRow::changeCustomTriggerName => self::requireNullableString(
+                $change,
+                HilosChangeLogHistoryTableRow::changeCustomTriggerName,
+            ),
             HilosChangeLogHistoryTableRow::changeBodyOmitted => self::requireBool($change, HilosChangeLogHistoryTableRow::changeBodyOmitted),
         ];
     }

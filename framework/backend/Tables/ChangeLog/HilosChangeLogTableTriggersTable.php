@@ -26,7 +26,7 @@ use Hilos\Pages\ChangeLog\DTO\HilosChangeLogTablePageSubscribeParams;
 use Hilos\Utils\Logger;
 
 /**
- * Request-local windows over existing service trigger declarations.
+ * Request-local windows over existing trigger declarations.
  */
 class HilosChangeLogTableTriggersTable extends TableDefinition implements ViewportTable
 {
@@ -97,12 +97,13 @@ class HilosChangeLogTableTriggersTable extends TableDefinition implements Viewpo
         ];
     }
 
-    /** @return array<string, WireField> Service trigger metadata shared with every viewer */
+    /** @return array<string, WireField> Trigger metadata shared with every viewer */
     public function wireFields(): array
     {
         return [
             HilosChangeLogTableTriggersTableRow::name => WireField::notPersonal(),
             HilosChangeLogTableTriggersTableRow::owner => WireField::notPersonal(),
+            HilosChangeLogTableTriggersTableRow::timing => WireField::notPersonal(),
             HilosChangeLogTableTriggersTableRow::event => WireField::notPersonal(),
             HilosChangeLogTableTriggersTableRow::table => WireField::notPersonal(),
             HilosChangeLogTableTriggersTableRow::writesTo => WireField::notPersonal(),
@@ -112,7 +113,7 @@ class HilosChangeLogTableTriggersTable extends TableDefinition implements Viewpo
 
     /**
      * @param TableQueryDTO $query Window carrying a required live table name
-     * @return TableSnapshotDTO Exact window in INSERT, UPDATE, DELETE source order
+     * @return TableSnapshotDTO Exact window in the table snapshot's trigger order
      * @throws InvalidArgumentException When the table preset is missing, malformed or unknown
      * @throws HilosException When table metadata cannot be read
      * @throws TableSearchNotSupportedException When a search is requested without declared fields
@@ -134,7 +135,7 @@ class HilosChangeLogTableTriggersTable extends TableDefinition implements Viewpo
         return $this->filterInMemory($rows, $query);
     }
 
-    /** Configures the inline service trigger row representation. */
+    /** Configures the inline trigger row representation. */
     protected function init(): void
     {
         $this->setRowClass(HilosChangeLogTableTriggersTableRow::class);
