@@ -6,6 +6,7 @@ namespace Hilos\Core\Agent\Hilos;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Daemon\Cron\CronRuleOrigin;
 use Hilos\Core\Daemon\Cron\Exception\CronRuleNameException;
@@ -15,12 +16,15 @@ use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchForget;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
+use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\CollectionNotFoundException;
@@ -49,13 +53,16 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      * The `test:` prefix marks the command test-only for {@see TestOnlyCommandRegistry}, so the
      * command socket refuses it on production-like environments before it reaches this agent.
      *
-     * @var list<string>
+     * @var array<int|string, string>
      */
     public const array AGENT_COMMANDS = [
         CliCommands::CHANGE_LOG_TEST_BATCHES,
+        CliCommands::CHANGE_LOG_TEST_FORGET => ChangeLogForgetCommandData::class,
     ];
 
-    public const array OWNS_DB = [HilosDbContext::changeLogBatches => [TruthSourceOperation::Add, TruthSourceOperation::Update]];
+    public const array OWNS_DB = [
+        HilosDbContext::changeLogBatches => [TruthSourceOperation::Add, TruthSourceOperation::Update, TruthSourceOperation::Remove],
+    ];
 
     /**
      * The first pass belongs to this agent instance. No other worker reads the flag.
@@ -112,36 +119,49 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
-     * Returns every archive batch as this owner sees it, or refuses an unknown command name.
+     * Answers test requests to list batches or forget one past journal month.
      *
-     * Answers once on every path and neither writes nor announces anything. A wiring refusal
-     * propagates; any other read or formatting failure becomes an error reply.
+     * A wiring refusal propagates. Other Hilos failures become error replies.
      *
      * @param CommandRequestDTO $data Command request routed to this agent
      * @param string $source Command source, unused
      * @param string $name Signal name, unused
      * @throws InvalidArgumentException When the reply carries an empty correlation id
+     * @throws AgentException When an unexpected failure stops the command
      */
     public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
     {
-        if ($data->command !== CliCommands::CHANGE_LOG_TEST_BATCHES) {
-            $this->replyToCommand(CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"));
-
-            return;
-        }
-
         try {
-            $batches = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
-            $payload = ChangeLogBatchReport::payload($batches);
+            switch ($data->command) {
+                case CliCommands::CHANGE_LOG_TEST_BATCHES:
+                    $batches = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
+                    $payload = ChangeLogBatchReport::payload($batches, $this->liveMonths());
+                    break;
+                case CliCommands::CHANGE_LOG_TEST_FORGET:
+                    $request = $data->parsedPayload;
+                    if (!$request instanceof ChangeLogForgetCommandData) {
+                        throw new InvalidFormatException('Change log forget did not receive a month request');
+                    }
+                    $month = ChangeLogMonth::fromString($request->month);
+                    $payload = [ChangeLogForgetCommandData::month => $month->toString(), ...$this->forgetMonth($month)];
+                    break;
+                default:
+                    $payload = null;
+                    break;
+            }
         } catch (WiringRefusal $refusal) {
             throw $refusal;
         } catch (HilosException $failure) {
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $failure->getMessage()));
 
             return;
+        } catch (Throwable $failure) {
+            throw new AgentException('Cannot complete the change log archive command', previous: $failure);
         }
 
-        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, $payload));
+        $this->replyToCommand($payload === null
+            ? CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}")
+            : CommandReplyDTO::ok($data->correlationId, $payload));
     }
 
     /** @return list<CronRule> The archive owner's nightly transfer rule after startup */
@@ -177,6 +197,28 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
+     * Applies nightly month membership to every occupied past month in the live journal.
+     *
+     * @return list<string> Occupied UTC months before the current month, oldest first
+     * @throws AgentException When the watchdog declaration fails
+     * @throws InvalidFormatException When a journal moment or boundary has no YYYY-MM key
+     * @throws DatabaseException When the journal or batch facts cannot be read
+     * @throws CollectionNotFoundException When change log batches are not mounted
+     * @throws DbCollectionNotReadableException When this process cannot read change log batches
+     */
+    protected function liveMonths(): array
+    {
+        return $this->longOperation(
+            'archive change log: list live months',
+            ChangeLogBatchTransfer::PORTION_SECONDS,
+            static fn (): array => ChangeLogBatchRows::forJournal()->operationMonthsBefore(
+                ChangeLogMonth::current(TimeHelper::nowMs()),
+                array_keys(Hilos::$db->changeLogBatches->openReceiptMonths()),
+            ),
+        );
+    }
+
+    /**
      * @param string $month Past UTC month in YYYY-MM form
      * @return ?ChangeLogBatch Archived batch, or null when the month has no rows
      * @throws HilosException When the month, authorization, persistence, or file handling fails
@@ -185,6 +227,19 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     protected function transferMonth(string $month): ?ChangeLogBatch
     {
         return (new ChangeLogBatchTransfer($this->longOperation(...)))->transfer(ChangeLogMonth::fromString($month));
+    }
+
+    /**
+     * @param ChangeLogMonth $month UTC month to forget
+     * @return array{entries: int, files: int, batch: bool} Cleanup counts
+     * @throws InvalidFormatException When the current month cannot be represented
+     * @throws ValidationException When forgetting is disabled or the month is not in the past
+     * @throws HilosException When authorization, persistence or file handling fails
+     * @throws Throwable Any other failure while executing a forget portion
+     */
+    protected function forgetMonth(ChangeLogMonth $month): array
+    {
+        return (new ChangeLogBatchForget($this->longOperation(...)))->forget($month);
     }
 
     /**

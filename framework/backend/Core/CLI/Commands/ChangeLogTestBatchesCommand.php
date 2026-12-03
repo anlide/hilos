@@ -12,9 +12,8 @@ use Hilos\Environment\Exception\EnvException;
 use JsonException;
 
 /**
- * ChangeLogTestBatchesCommand - print every change-log archive batch as the archive owner sees it (test-only).
+ * Prints the archive batches and past UTC months with live operations as the archive owner sees them.
  *
- * The read happens in the archive owner and not here: the batch rows are the archive owner's to hold.
  * This half rejects any arguments, asks the owner over the command channel, and prints the reply as
  * one JSON line. Test-only ({@see AbstractCommandChannelTestCommand}).
  */
@@ -40,7 +39,7 @@ class ChangeLogTestBatchesCommand extends AbstractCommandChannelTestCommand
      */
     public function getDescription(): string
     {
-        return 'Print every change-log archive batch as the archive owner sees it (test-only)';
+        return 'Print change-log archive batches and past months with live operations (test-only)';
     }
 
     /**
@@ -54,23 +53,22 @@ class ChangeLogTestBatchesCommand extends AbstractCommandChannelTestCommand
 Command: test:change-log:batches
 
 Description:
-  Ask the running change-log archive owner for every archive batch and print the
-  result as one JSON line, ordered by month ascending. Refuses on a
-  production-like environment.
+  Ask the running change-log archive owner for every archive batch and each past
+  UTC month with live operations. Prints one JSON line with both lists in
+  ascending month order. Refuses on a production-like environment.
 
 Usage:
   php cli.php test:change-log:batches
 
 Output:
-  {"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"}]}
+  {"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"}],"liveMonths":["2026-09"]}
 HELP;
     }
 
     /**
-     * Asks the archive owner for every batch and prints the JSON reply on one line.
+     * Asks the archive owner for both month lists and prints the JSON reply on one line.
      *
-     * A reply that is ok without a batches list or that cannot be encoded as JSON is a broken
-     * channel answer.
+     * A successful reply must carry a batches list and a liveMonths list of strings and encode as JSON.
      *
      * @param array<string, mixed> $options Parsed options (none)
      * @param list<string> $args Positional arguments (none)
@@ -102,7 +100,12 @@ HELP;
         }
 
         $batches = $result->reply->payload[ChangeLogBatchReport::batches] ?? null;
-        if (!is_array($batches) || !array_is_list($batches)) {
+        $liveMonths = $result->reply->payload[ChangeLogBatchReport::liveMonths] ?? null;
+        if (
+            !is_array($batches) || !array_is_list($batches)
+            || !is_array($liveMonths) || !array_is_list($liveMonths)
+            || !array_all($liveMonths, static fn (mixed $month): bool => is_string($month))
+        ) {
             return self::missingReplyField();
         }
 

@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Database\Actions\Item;
 
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
+use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Item\ChangeLogBatch;
+use Hilos\Environment\NonProductionGate;
 use Hilos\HilosException;
 
 /**
@@ -128,5 +132,27 @@ class ChangeLogBatchActions extends DbActions
         }
         $this->object->setNightProtection(false);
         $this->object->sync();
+    }
+
+    /**
+     * Removes the batch after its journal rows and archive files have been removed.
+     *
+     * @throws ValidationException On a production-like installation
+     * @throws ObjectCollectionNullException When the action is detached from its object collection
+     * @throws ObjectGetIdStringNotImplementedException When the batch has no month key
+     * @throws HilosException On database, ownership or collection failure
+     */
+    public function forgetForTest(): void
+    {
+        if (!NonProductionGate::admitted()) {
+            throw new ValidationException('Change log forgetting is test-only');
+        }
+        $this->ensureCanWrite(TruthSourceOperation::Remove);
+
+        $objectCollection = $this->getObjectCollection()
+            ?? throw new ObjectCollectionNullException('Object collection is null');
+        $month = $this->object->getIdString();
+        $this->object->delete();
+        unset($objectCollection[$month]);
     }
 }

@@ -13,6 +13,7 @@ use Hilos\Database\View\Item\ChangeLogBatch;
 final class ChangeLogBatchReport
 {
     public const string batches = 'batches';
+    public const string liveMonths = 'liveMonths';
     public const string month = 'month';
     public const string state = 'state';
     public const string protectedFromNight = 'protectedFromNight';
@@ -22,10 +23,11 @@ final class ChangeLogBatchReport
      * Shapes archive batch rows for the command reply, ordered by month ascending.
      *
      * @param iterable<ChangeLogBatch> $batches Archive batch rows as seen by the owner
-     * @return array{batches: list<array{month: string, state: string, protectedFromNight: bool, file: ?string}>} Wire payload
+     * @param list<string> $liveMonths Past UTC months with live operations, oldest first
+     * @return array{batches: list<array{month: string, state: string, protectedFromNight: bool, file: ?string}>, liveMonths: list<string>} Reply
      * @throws InvalidFormatException When a batch month or file version cannot form an archive filename
      */
-    public static function payload(iterable $batches): array
+    public static function payload(iterable $batches, array $liveMonths): array
     {
         $rows = [];
         foreach ($batches as $batch) {
@@ -48,6 +50,7 @@ final class ChangeLogBatchReport
 
         return [
             self::batches => $rows,
+            self::liveMonths => $liveMonths,
         ];
     }
 }

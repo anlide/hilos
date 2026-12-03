@@ -13,19 +13,29 @@ use Demo\Chat\Hilos as ChatHilos;
 use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogFeedPage;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Core\TruthSource\TruthSourceOperations;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchForget;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturn;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
@@ -46,6 +56,7 @@ use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt as SectionReceipt;
 use Hilos\Database\ConnectionReadBoundary;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database as FrameworkDatabase;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseNames;
@@ -82,6 +93,8 @@ use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tests\Fixtures\FixtureCleanup;
@@ -576,6 +589,24 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         });
     }
 
+    public function testLiveMonthReportFollowsTheReceiptAcrossTransferAndReturn(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $now = TimeHelper::nowMs();
+            $receipt = $this->receipt($now);
+            $this->entry($now, $receipt);
+            $this->ageReceipt($receipt, split: true);
+            $this->receipt($now);
+
+            self::assertSame([self::MONTH], $this->reportLiveMonths());
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            self::assertSame([], $this->reportLiveMonths());
+            $this->underOwner(static fn () => (new ChangeLogBatchReturn())->returnMonth($month));
+            self::assertSame([self::MONTH], $this->reportLiveMonths());
+        });
+    }
+
     /** A returned month becomes due again when its protection is removed. */
     public function testDueMonthsRespectArchiveStateAndReturnProtection(): void
     {
@@ -663,6 +694,216 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
                 self::assertTrue($this->exists(ChangeLogReceipt::_table, $receipt));
                 self::assertTrue($this->exists(ChangeLogEntry::_table, $entry));
             });
+        });
+    }
+
+    public function testForgettingAnArchivedMonthRemovesItsFilesBatchAndLateEntry(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs(), openHandovers: 1);
+            $entry = $this->entry($month->endMs(), $receipt, withValue: true);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            self::assertContains($entry, $this->fileEntryIds());
+
+            $late = $this->entry($month->startMs(), $receipt, withValue: true);
+            $neighbor = $this->entry($month->endMs(), null);
+            $secondVersion = $this->path(self::MONTH, 2);
+            $part = $this->path(self::MONTH, 3) . '.part';
+            $neighborFile = $this->path(self::NEIGHBOR);
+            $unrelated = $secondVersion . '.notes';
+            foreach ([$secondVersion, $part, $neighborFile, $unrelated] as $path) {
+                FsPath::write($path, 'archive fixture');
+            }
+
+            self::assertSame(['entries' => 1, 'files' => 3, 'batch' => true], $this->underOwner(
+                static fn (): array => (new ChangeLogBatchForget())->forget($month),
+            ));
+
+            self::assertFalse($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $entry));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $late));
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $neighbor));
+            self::assertFileDoesNotExist($this->path(self::MONTH));
+            self::assertFileDoesNotExist($secondVersion);
+            self::assertFileDoesNotExist($part);
+            self::assertFileExists($neighborFile);
+            self::assertFileExists($unrelated);
+            self::assertArrayNotHasKey(self::MONTH, Hilos::$db->changeLogBatches);
+        });
+    }
+
+    public function testForgettingAMonthRemovesAContinuationOfAnEarlierArchivedReceipt(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $earlier = ChangeLogMonth::fromString(self::EARLIER);
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($earlier->startMs(), openHandovers: 1);
+            $batch = $this->transfer(self::EARLIER, new ChangeLogBatchTransfer());
+            self::assertSame([$receipt], $batch->openReceipts);
+
+            $this->entry($month->startMs(), null);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            $continuation = $this->entry($month->startMs(), $receipt, withValue: true);
+            $neighbor = $this->entry($month->endMs(), $receipt);
+            $forget = static fn (): array => (new ChangeLogBatchForget())->forget($month);
+
+            self::assertSame(['entries' => 1, 'files' => 1, 'batch' => true], $this->underOwner($forget));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $continuation));
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $neighbor));
+            self::assertFileExists($this->path(self::EARLIER));
+            self::assertSame(ChangeLogBatchState::Archived->value, $this->storedBatchState(self::EARLIER));
+            self::assertSame(['entries' => 0, 'files' => 0, 'batch' => false], $this->underOwner($forget));
+        });
+    }
+
+    public function testDeletingAMissingEntryReportsZeroAffectedRows(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $entry = $this->entry($month->startMs(), null);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $entry));
+
+            $rows = ChangeLogBatchRows::forJournal();
+            self::assertSame([ChangeLogEntry::_table => 0], $this->underOwner(
+                static fn () => $rows->delete([ChangeLogEntry::_table => [[$entry, $month->startMs()]]]),
+            ));
+        });
+    }
+
+    public function testForgettingAReturnedMonthRemovesItsCrossMonthEntries(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs());
+            $firstEntry = $this->entry($month->startMs(), $receipt);
+            $laterEntry = $this->entry($month->endMs(), $receipt, withValue: true);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            $this->underOwner(static fn () => (new ChangeLogBatchReturn())->returnMonth($month));
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $laterEntry));
+
+            self::assertSame(['entries' => 2, 'files' => 1, 'batch' => true], $this->underOwner(
+                static fn (): array => (new ChangeLogBatchForget())->forget($month),
+            ));
+            self::assertFalse($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $firstEntry));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $laterEntry));
+            self::assertFileDoesNotExist($this->path(self::MONTH));
+            self::assertArrayNotHasKey(self::MONTH, Hilos::$db->changeLogBatches);
+        });
+    }
+
+    public function testForgettingLiveRowsWithNoBatchCanBeRepeated(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs());
+            $heldEntry = $this->entry($month->endMs(), $receipt);
+            $bareEntry = $this->entry($month->startMs(), null);
+            $forget = static fn (): array => (new ChangeLogBatchForget())->forget($month);
+
+            self::assertSame(['entries' => 2, 'files' => 0, 'batch' => false], $this->underOwner($forget));
+            self::assertFalse($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $heldEntry));
+            self::assertFalse($this->exists(ChangeLogEntry::_table, $bareEntry));
+            self::assertSame(['entries' => 0, 'files' => 0, 'batch' => false], $this->underOwner($forget));
+        });
+    }
+
+    public function testForgettingTheCurrentUtcMonthLeavesItIntact(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::current(TimeHelper::nowMs());
+            $receipt = $this->receipt($month->startMs());
+            $entry = $this->entry($month->startMs(), $receipt);
+
+            try {
+                $this->underOwner(static fn (): array => (new ChangeLogBatchForget())->forget($month));
+                self::fail('The current month must be refused');
+            } catch (ValidationException $failure) {
+                self::assertSame('Only a past month can be forgotten: ' . $month->toString(), $failure->getMessage());
+            }
+
+            self::assertTrue($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $entry));
+        });
+    }
+
+    public function testForgettingWithoutRemovePermissionLeavesJournalAndArchiveIntact(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs());
+            $entry = $this->entry($month->startMs(), $receipt, withValue: true);
+            $this->transfer(self::MONTH, new ChangeLogBatchTransfer());
+            $this->underOwner(static fn () => (new ChangeLogBatchReturn())->returnMonth($month));
+            $part = $this->path(self::MONTH) . '.part';
+            FsPath::write($part, 'unfinished archive');
+
+            TruthSourceRegistry::register(
+                HilosDbContext::changeLogBatches,
+                TruthSourceKeys::all(),
+                self::OWNER,
+                TruthSourceOperations::of(TruthSourceOperation::Update),
+            );
+            try {
+                $this->underOwner(static fn (): array => (new ChangeLogBatchForget())->forget($month));
+                self::fail('Forgetting requires the Remove operation');
+            } catch (WriteNotAllowedException $failure) {
+                self::assertStringContainsString('may not remove rows across the whole table', $failure->getMessage());
+            } finally {
+                OwnershipDeclaration::claimDb(DemoHilosChangeLogArchiverAgent::class, self::OWNER);
+            }
+
+            self::assertTrue($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertTrue($this->exists(ChangeLogEntry::_table, $entry));
+            self::assertFileExists($this->path(self::MONTH));
+            self::assertFileExists($part);
+            self::assertSame(ChangeLogBatchState::Returned->value, $this->storedBatchState(self::MONTH));
+        });
+    }
+
+    public function testForgettingCanResumeWhenOneReceiptSpansDeletionPortions(): void
+    {
+        $this->withIsolatedArchive(function (): void {
+            $month = ChangeLogMonth::fromString(self::MONTH);
+            $receipt = $this->receipt($month->startMs());
+            $childRows = ChangeLogBatchTransfer::PORTION_ROWS + 1;
+            Database::sql(
+                'INSERT INTO ' . $this->table(ChangeLogEntry::_table)
+                . ' (created_at, receipt_id, table_id, record_key, record_key_hash, mutation_type)'
+                . ' SELECT ?, ?, ?, ?, UNHEX(?), ? FROM seq_1_to_' . $childRows,
+                [$month->endMs(), $receipt, $this->tableId, 'archive fixture', hash('sha256', 'archive fixture'), 'update'],
+            );
+            $this->batchState(self::MONTH, ChangeLogBatchState::Transferring);
+            $part = $this->path(self::MONTH) . '.part';
+            FsPath::write($part, 'unfinished archive');
+
+            $interruption = new RuntimeException('Stopped after the first deletion commit');
+            $forget = new ChangeLogBatchForget(static function (string $label, int $seconds, Closure $work) use ($interruption): mixed {
+                $result = $work();
+                if (str_ends_with($label, ': delete rows')) {
+                    throw $interruption;
+                }
+                return $result;
+            });
+            try {
+                $this->underOwner(static fn (): array => $forget->forget($month));
+                self::fail('The deletion commit must be interrupted');
+            } catch (RuntimeException $failure) {
+                self::assertSame($interruption, $failure);
+            }
+            self::assertTrue($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertFileExists($part);
+            self::assertSame(ChangeLogBatchState::Transferring->value, $this->storedBatchState(self::MONTH));
+
+            self::assertSame(['entries' => 1, 'files' => 1, 'batch' => true], $this->underOwner(
+                static fn (): array => (new ChangeLogBatchForget())->forget($month),
+            ));
+            self::assertFalse($this->exists(ChangeLogReceipt::_table, $receipt));
+            self::assertFileDoesNotExist($part);
+            self::assertArrayNotHasKey(self::MONTH, Hilos::$db->changeLogBatches);
         });
     }
 
@@ -1570,16 +1811,19 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         )->rows();
     }
 
-    /** @param int $receipt Closed receipt to age through the supported test action */
-    private function ageReceipt(int $receipt): void
+    /**
+     * @param int $receipt Closed receipt to age through the supported test action
+     * @param bool $split Place the entries in the following UTC month
+     */
+    private function ageReceipt(int $receipt, bool $split = false): void
     {
         OwnershipDeclaration::claimDb(JournalReceiptScope::class, self::AGE_OWNER);
         try {
-            ExecutionContext::run(new ExecutionFrame(self::AGE_OWNER), static function () use ($receipt): void {
+            ExecutionContext::run(new ExecutionFrame(self::AGE_OWNER), static function () use ($receipt, $split): void {
                 Hilos::$db->changeLogReceipts->actions->ageForTest(
                     [$receipt],
                     new DateTimeImmutable(self::MONTH . '-01', new DateTimeZone('UTC')),
-                    false,
+                    $split,
                 );
             });
         } finally {
@@ -1777,6 +2021,30 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
     private function underOwner(Closure $work): mixed
     {
         return ExecutionContext::run(new ExecutionFrame(self::OWNER), $work);
+    }
+
+    /** @return list<string> Past UTC months in the archive owner's command reply */
+    private function reportLiveMonths(): array
+    {
+        $previousRouter = Hilos::$sr;
+        Hilos::$sr = new SignalRouter();
+        try {
+            $agent = new DemoHilosChangeLogArchiverAgent();
+            $request = new CommandRequestDTO('live-months', CliCommands::CHANGE_LOG_TEST_BATCHES);
+            $this->underOwner(static fn () => $agent->onSignalCommand($request, 'command', $request->command));
+
+            $reply = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($reply);
+            self::assertSame(SignalTypeConstants::COMMAND_REPLY, $reply->signalType->getType());
+            self::assertInstanceOf(CommandReplyDTO::class, $reply->data);
+            self::assertSame($request->correlationId, $reply->data->correlationId);
+            self::assertTrue($reply->data->isOk());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            return $reply->data->payload[ChangeLogBatchReport::liveMonths];
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     /** @param Closure(): void $work Case run with a disposable journal and archive */

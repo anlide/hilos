@@ -19,7 +19,7 @@ use Hilos\Database\Settings\Library\SettingsLibraryAgent;
  *
  * The test-only batch ({@see SettingsTestWriteCommand}, HIL-1856) carries a list of the same
  * key and value pairs under {@see self::FIELD_WRITES}, and its reply hands each pair back with the
- * moment the library accepted it.
+ * moment the library accepted it and carries the journal receipt for the batch.
  */
 final class SettingsCommandConstants
 {
@@ -34,6 +34,9 @@ final class SettingsCommandConstants
 
     /** @var string Reply key: epoch milliseconds at which the library accepted one pair of a test settings write */
     public const string FIELD_ACCEPTED_AT = 'acceptedAt';
+
+    /** @var string Reply key: the batch's journal receipt id, or null when journaling is disabled */
+    public const string FIELD_RECEIPT_ID = 'receiptId';
 
     /** @var string Exact original settings state */
     public const string FIELD_SNAPSHOT = 'snapshot';

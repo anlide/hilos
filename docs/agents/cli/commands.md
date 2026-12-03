@@ -451,8 +451,10 @@ in the order given. The library judges the batch whole before the first write:
 `example_integer` and `example_boolean`. Then each pair is written by the path the settings
 screen's add takes, so a pair is one transaction and one table change of its own, and the
 first refused write ends the batch: the refusal names the pair's number and why, and the pairs
-before it stay written. Success prints one line per pair, so a spec can line what it sees up
-with when each write happened:
+before it stay written. The successful command-channel reply carries `receiptId` alongside
+`writes`. It is the integer journal receipt ID shared by all writes in the batch, or
+`null` when journaling is disabled. Success prints one line per pair, so a spec can line
+what it sees up with when each write happened:
 
 ```text
 Wrote <key> = <value>, accepted at epoch ms <acceptedAt>
@@ -623,29 +625,71 @@ nothing is announced: no journal screen has a live source.
 
 | Command | Site | Description |
 |---|---|---|
-| `test:change-log:batches` | `daemon` | Print every archive batch as the archive owner sees it |
+| `test:change-log:batches` | `daemon` | Print archive batches and past UTC months with live journal operations |
 
 ```text
 test:change-log:batches
 ```
 
 The archive owner answers — one per cluster, on the leader, so the command from any node routes to
-it. Success prints one JSON line ordered by month ascending:
+it. Success prints one JSON line with both lists ordered by month ascending.
 
 ```json
-{"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"},{"month":"2026-09","state":"returned","protectedFromNight":true,"file":"2026-09.v1.jsonl.gz"}]}
+{"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"},{"month":"2026-09","state":"returned","protectedFromNight":true,"file":"2026-09.v1.jsonl.gz"}],"liveMonths":["2026-07","2026-09"]}
 ```
 
 Each entry in `batches` carries `month` (`YYYY-MM` UTC receipt month), `state` (`transferring`,
 `archived`, `returning`, or `returned`), `protectedFromNight` (`true` or `false`), and `file`
 (`<YYYY-MM>.v<N>.jsonl.gz`, or `null` when file version is 0; a returned batch keeps its archive
-file name). An empty archive prints `{"batches":[]}` and exits 0. Any argument prints
+file name). `liveMonths` lists the `YYYY-MM` months before the current UTC month whose operations
+are still in the journal database. It uses the
+[nightly transfer's month membership](../architecture/change-log.md#a-batch-is-the-month-of-its-receipts),
+so entries under a live receipt follow the receipt's month. Returned months with live operations
+appear in `liveMonths`. Either list is `[]` when empty. A report with neither archive batches nor
+past live operations prints `{"batches":[],"liveMonths":[]}` and exits 0. Any argument prints
 `Usage: test:change-log:batches` and exits 2. Refusals print
 `No agent in this installation answers test:change-log:batches` when the journal is not enabled, or
-`Unknown command: <name>` for a foreign command name. A reply without `batches` or not encodable as
-JSON prints `Command failed: the reply is missing a field` and exits 1. While the archive owner is
-busy transferring or returning a batch, the command waits until that call finishes. Nothing is
-written and nothing is announced.
+`Unknown command: <name>` for a foreign command name. A reply must contain a `batches` list and a
+`liveMonths` list of strings and be encodable as JSON. Otherwise the command prints
+`Command failed: the reply is missing a field` and exits 1. While the archive owner is busy
+transferring or returning a batch, the command waits until that call finishes. Nothing is written
+and nothing is announced.
+
+### Change log month forgetting command
+
+| Command | Site | Description |
+|---|---|---|
+| `test:change-log:forget <YYYY-MM>` | `daemon` | Forget one past UTC month of the journal and archive |
+
+The cluster's archive owner answers requests from every node.
+The request carries `{"month":"2026-08"}`. An example success reply is
+`{"month":"2026-08","entries":4,"files":2,"batch":true}`. The command prints
+`Forgot 2026-08: 4 entries, 2 files, batch removed` and exits 0. The entry
+count uses the affected row counts of the call's `hilos_change_log` deletes. The file
+count covers the files removed by the call. When there is no batch row, the
+reply carries `"batch":false` and the output ends with `batch absent`.
+
+After validating the environment and month, the owner checks the `Remove` claim
+on `changeLogBatches` before reading the batch or changing rows or files.
+It deletes the month's journal rows in bounded portions using
+the [archive's month membership](../architecture/change-log.md#a-batch-is-the-month-of-its-receipts).
+The open receipt map covers every batch, including receipts archived under a different month.
+It then removes every version of that month's `.jsonl.gz` file and its
+`.part` files. Finally it removes the batch row through an ORM action that
+announces the deletion. A retry removes whatever remains. A month with no rows,
+files or batch succeeds with zero counts and `batch absent`. Unpublished return manifest
+chunks are cleaned up when returning the same month and on archive owner startup.
+
+Giving zero arguments or more than one prints
+`Usage: test:change-log:forget <YYYY-MM>` and exits 2. The archive action
+refuses on a production-like environment with `Change log forgetting is test-only`.
+The current UTC month or a future month gets
+`Only a past month can be forgotten: <month>`. An invalid month gets the
+parser's reason, `Expected a change log month in YYYY-MM form` or
+`Cannot parse the change log month`. A foreign command name gets
+`Unknown command: <name>`. With the journal disabled, the channel replies
+`No agent in this installation answers test:change-log:forget`. The shared
+command channel printers handle refusals and channel failures.
 
 ### Time-based features: no universal clock
 

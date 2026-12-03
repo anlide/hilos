@@ -18,6 +18,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionConfig;
@@ -481,6 +482,7 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
     public function testBatchesCommandRepliesWithSortedReportPayload(): void
     {
         $agent = new RecordingChangeLogArchiverAgent();
+        $agent->liveMonths = ['2026-07', '2026-09'];
         $batches = $this->mountBatches();
         $batches->expects(self::once())->method('queryPageItems')
             ->with(self::callback(static fn (TableQueryDTO $query): bool => $query->limit === TableConstants::NO_LIMIT))
@@ -514,6 +516,7 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
                     ChangeLogBatchReport::file => '2026-09.v1.jsonl.gz',
                 ],
             ],
+            ChangeLogBatchReport::liveMonths => ['2026-07', '2026-09'],
         ], $agent->replies[0]->payload);
     }
 
@@ -532,6 +535,57 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertCount(1, $agent->replies);
         self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
         self::assertSame('batches unavailable', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    public function testForgetCommandPassesTheParsedMonthToTheOwner(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $command = self::forgetCommand(self::MONTH);
+
+        $agent->onSignalCommand($command, 'command', $command->command);
+
+        self::assertSame([self::MONTH], $agent->forgottenMonths);
+        self::assertCount(1, $agent->replies);
+        self::assertTrue($agent->replies[0]->isOk());
+        self::assertSame(['month' => self::MONTH, 'entries' => 3, 'files' => 2, 'batch' => true], $agent->replies[0]->payload);
+    }
+
+    public function testForgetCommandRepliesWithTheValidationReason(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $agent->forgetFailure = new ValidationException('Change log forgetting is test-only');
+        $command = self::forgetCommand(self::MONTH);
+
+        $agent->onSignalCommand($command, 'command', $command->command);
+
+        self::assertSame([self::MONTH], $agent->forgottenMonths);
+        self::assertCount(1, $agent->replies);
+        self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        self::assertSame('Change log forgetting is test-only', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    public function testForgetCommandRefusesAMonthThatCannotBeParsed(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $command = self::forgetCommand('2001-3');
+
+        $agent->onSignalCommand($command, 'command', $command->command);
+
+        self::assertSame([], $agent->forgottenMonths);
+        self::assertCount(1, $agent->replies);
+        self::assertSame(CommandConstants::STATUS_ERROR, $agent->replies[0]->status);
+        self::assertSame('Expected a change log month in YYYY-MM form', $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    private static function forgetCommand(string $month): CommandRequestDTO
+    {
+        $payload = new ChangeLogForgetCommandData($month)->toArray();
+        return new CommandRequestDTO(
+            'cid',
+            CliCommands::CHANGE_LOG_TEST_FORGET,
+            $payload,
+            parsedPayload: ChangeLogForgetCommandData::fromArray($payload),
+        );
     }
 
     private static function batch(
@@ -613,11 +667,19 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
     /** @var list<string> Due UTC months, oldest first */
     public array $monthsDue = [];
 
+    /** @var list<string> Live past UTC months, oldest first */
+    public array $liveMonths = [];
+
     /** @var array<string, ChangeLogBatch|Throwable> Transfer results by month, with missing results representing empty snapshots */
     public array $transferResults = [];
 
     /** @var list<string> UTC months attempted by the nightly pass */
     public array $attemptedMonths = [];
+
+    /** @var list<string> UTC months passed to the forget operation */
+    public array $forgottenMonths = [];
+
+    public ?ValidationException $forgetFailure = null;
 
     /** Observe the declaration the real long operation sends before running its work. */
     public function __construct()
@@ -674,6 +736,12 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
         return null;
     }
 
+    /** @return list<string> Live past UTC months supplied by the test */
+    protected function liveMonths(): array
+    {
+        return $this->liveMonths;
+    }
+
     protected function transferMonth(string $month): ?ChangeLogBatch
     {
         $this->attemptedMonths[] = $month;
@@ -682,6 +750,21 @@ final class RecordingChangeLogArchiverAgent extends AbstractHilosChangeLogArchiv
             throw $result;
         }
         return $result;
+    }
+
+    /** @return array{entries: int, files: int, batch: bool} Canned cleanup counts */
+    protected function forgetMonth(ChangeLogMonth $month): array
+    {
+        $this->forgottenMonths[] = $month->toString();
+        if ($this->forgetFailure !== null) {
+            throw $this->forgetFailure;
+        }
+
+        return [
+            ChangeLogForgetCommandData::entries => 3,
+            ChangeLogForgetCommandData::files => 2,
+            ChangeLogForgetCommandData::batch => true,
+        ];
     }
 
     /** @param string $message Success reported under the agent */

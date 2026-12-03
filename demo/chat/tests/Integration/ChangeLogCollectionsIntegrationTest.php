@@ -2248,10 +2248,10 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             . '{"month":"2026-02","state":"transferring","protectedFromNight":false,"file":"2026-02.v1.jsonl.gz"},'
             . '{"month":"2026-03","state":"returned","protectedFromNight":true,"file":"2026-03.v2.jsonl.gz"},'
             . '{"month":"2026-04","state":"returning","protectedFromNight":false,"file":null}'
-            . ']}';
+            . '],"liveMonths":[]}';
 
         $rows = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
-        $directPayload = ChangeLogBatchReport::payload($rows);
+        $directPayload = ChangeLogBatchReport::payload($rows, []);
         $this->assertSame($expectedJson, json_encode($directPayload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
 
         $previousRouter = Hilos::$sr;
@@ -2270,8 +2270,8 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
 
             Database::sql("DELETE FROM {$journal}.`hilos_change_log_batch`", index: 0);
             $emptyRows = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS];
-            $emptyPayload = ChangeLogBatchReport::payload($emptyRows);
-            $this->assertSame('{"batches":[]}', json_encode($emptyPayload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+            $emptyPayload = ChangeLogBatchReport::payload($emptyRows, []);
+            $this->assertSame('{"batches":[],"liveMonths":[]}', json_encode($emptyPayload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
 
             $agent->onSignalCommand(
                 new CommandRequestDTO('cid-empty', CliCommands::CHANGE_LOG_TEST_BATCHES),
@@ -2281,7 +2281,7 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             $emptyReply = self::consumeSingleCommandReply('cid-empty');
             $this->assertTrue($emptyReply->isOk());
             $this->assertSame($emptyPayload, $emptyReply->payload);
-            $this->assertSame('{"batches":[]}', json_encode($emptyReply->payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+            $this->assertSame('{"batches":[],"liveMonths":[]}', json_encode($emptyReply->payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
         } finally {
             Hilos::$sr = $previousRouter;
         }

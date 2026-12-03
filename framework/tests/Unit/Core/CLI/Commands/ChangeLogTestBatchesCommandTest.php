@@ -12,6 +12,7 @@ use Hilos\Core\CLI\Commands\CommandChannelResult;
 use Hilos\Core\CLI\Commands\TestOnlyCommand;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReport;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
+use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Entity\Item\ChangeLogBatch as EntityChangeLogBatch;
 use Hilos\Database\Object\Item\ChangeLogBatch as ObjectChangeLogBatch;
 use Hilos\Database\View\Item\ChangeLogBatch as ViewChangeLogBatch;
@@ -60,7 +61,10 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
     public function testTheArchiverDeclaresTheWireName(): void
     {
         self::assertSame(
-            [CliCommands::CHANGE_LOG_TEST_BATCHES],
+            [
+                CliCommands::CHANGE_LOG_TEST_BATCHES,
+                CliCommands::CHANGE_LOG_TEST_FORGET => ChangeLogForgetCommandData::class,
+            ],
             AbstractHilosChangeLogArchiverAgent::AGENT_COMMANDS,
         );
     }
@@ -92,11 +96,13 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
                     ChangeLogBatchReport::file => '2026-09.v1.jsonl.gz',
                 ],
             ],
+            ChangeLogBatchReport::liveMonths => ['2026-07', '2026-09'],
         ]);
 
         $this->expectOutputString(
             '{"batches":[{"month":"2026-08","state":"archived","protectedFromNight":false,"file":"2026-08.v1.jsonl.gz"},'
-            . '{"month":"2026-09","state":"returned","protectedFromNight":true,"file":"2026-09.v1.jsonl.gz"}]}'
+            . '{"month":"2026-09","state":"returned","protectedFromNight":true,"file":"2026-09.v1.jsonl.gz"}],'
+            . '"liveMonths":["2026-07","2026-09"]}'
             . "\n",
         );
         self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
@@ -104,12 +110,12 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
         self::assertSame([], $command->sentPayload);
     }
 
-    public function testEmptyBatchListPrintsEmptyJsonList(): void
+    public function testEmptyReportPrintsBothJsonLists(): void
     {
         $command = new ChangeLogTestBatchesCommandSpy();
-        $command->reply = CommandReplyDTO::ok('cid', [ChangeLogBatchReport::batches => []]);
+        $command->reply = CommandReplyDTO::ok('cid', [ChangeLogBatchReport::batches => [], ChangeLogBatchReport::liveMonths => []]);
 
-        $this->expectOutputString("{\"batches\":[]}\n");
+        $this->expectOutputString("{\"batches\":[],\"liveMonths\":[]}\n");
         self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
         self::assertSame(CliCommands::CHANGE_LOG_TEST_BATCHES, $command->sentCommand);
         self::assertSame([], $command->sentPayload);
@@ -119,16 +125,20 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
     public static function invalidOkPayloads(): array
     {
         return [
-            'missing batches' => [[]],
-            'non-array batches' => [[ChangeLogBatchReport::batches => 'none']],
-            'associative batches' => [[ChangeLogBatchReport::batches => ['2026-08' => []]]],
-            'unencodable payload' => [[ChangeLogBatchReport::batches => [NAN]]],
+            'missing batches' => [[ChangeLogBatchReport::liveMonths => []]],
+            'non-array batches' => [[ChangeLogBatchReport::batches => 'none', ChangeLogBatchReport::liveMonths => []]],
+            'associative batches' => [[ChangeLogBatchReport::batches => ['2026-08' => []], ChangeLogBatchReport::liveMonths => []]],
+            'missing live months' => [[ChangeLogBatchReport::batches => []]],
+            'non-array live months' => [[ChangeLogBatchReport::batches => [], ChangeLogBatchReport::liveMonths => '2026-08']],
+            'associative live months' => [[ChangeLogBatchReport::batches => [], ChangeLogBatchReport::liveMonths => [1 => '2026-08']]],
+            'non-string live month' => [[ChangeLogBatchReport::batches => [], ChangeLogBatchReport::liveMonths => ['2026-08', 9]]],
+            'unencodable payload' => [[ChangeLogBatchReport::batches => [NAN], ChangeLogBatchReport::liveMonths => []]],
         ];
     }
 
     /** @param array<string, mixed> $payload */
     #[DataProvider('invalidOkPayloads')]
-    public function testAnOkReplyWithoutAValidBatchesListIsAFailure(array $payload): void
+    public function testAnOkReplyWithAnInvalidReportIsAFailure(array $payload): void
     {
         $command = new ChangeLogTestBatchesCommandSpy();
         $command->reply = CommandReplyDTO::ok('cid', $payload);
@@ -162,14 +172,14 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
 
     public function testReportPayloadSortsMonthsAndFormatsActiveFileNames(): void
     {
-        self::assertSame(['batches' => []], ChangeLogBatchReport::payload([]));
+        self::assertSame(['batches' => [], 'liveMonths' => []], ChangeLogBatchReport::payload([], []));
 
         $payload = ChangeLogBatchReport::payload([
             self::batch('2026-03', ChangeLogBatchState::Returned, true, 2),
             self::batch('2026-01', ChangeLogBatchState::Archived, false, 1),
             self::batch('2026-04', ChangeLogBatchState::Returning, false, 0),
             self::batch('2026-02', ChangeLogBatchState::Transferring, false, 1),
-        ]);
+        ], ['2026-02', '2026-03', '2026-05']);
 
         self::assertSame([
             'batches' => [
@@ -198,6 +208,7 @@ final class ChangeLogTestBatchesCommandTest extends TestCase
                     'file' => null,
                 ],
             ],
+            'liveMonths' => ['2026-02', '2026-03', '2026-05'],
         ], $payload);
     }
 

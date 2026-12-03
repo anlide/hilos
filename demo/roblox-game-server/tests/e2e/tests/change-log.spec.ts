@@ -9,6 +9,7 @@ import {
   CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_TABLES_PATH,
   chooseChangeLogFeedTable,
+  cleanupFixtures,
   dismissToasts,
   expectChangeLogDashboardCard,
   expectChangeLogSectionHead,
@@ -33,6 +34,8 @@ import {
   watchSocketFrames,
   expectPageReady,
   clickSubmit,
+  leaveMonthInArchive,
+  type TestCleanup,
   typeInto,
   deliveryObject,
   gotoPage,
@@ -41,6 +44,10 @@ import {
   createTestUser,
   grantAdminToSelf,
 } from '../../../../../framework/frontend/e2e/index.js'
+
+const archiveTest = test.extend<{ cleanup: TestCleanup }>({
+  cleanup: cleanupFixtures,
+})
 
 test('opens Change Log from the admin dashboard with its overview and feed', async ({
   page,
@@ -245,6 +252,42 @@ test('shows the empty archive and default retention on Overview and navigates it
     observed.stop()
   }
 })
+
+archiveTest(
+  'shows a month the nightly transfer moved on Overview and the Archive tab',
+  async ({ page, cleanup }) => {
+    const { month, entries } = await leaveMonthInArchive(cleanup, expect)
+    await grantAdminToSelf(expect, page)
+    await gotoPage(expect, page, CHANGE_LOG_PATH)
+    await expect(page.getByTestId('hilos-change-log-tile-archive')).toHaveText(
+      '1 batch',
+    )
+    await expect(
+      page.getByTestId('hilos-change-log-retention-rule'),
+    ).toHaveText(
+      'Keep in the database for 3 months; older batches go to the archive',
+    )
+
+    await page.getByTestId('hilos-change-log-link-archive').click()
+    await expectChangeLogArchive(expect, page)
+    const archiveTable = page.getByRole('table', {
+      name: 'Change Log',
+      exact: true,
+    })
+    const batch = archiveTable.getByTestId(`hilos-table-row-${month}`)
+    await expect(batch).toContainText('In the archive')
+    const records = archiveTable.getByRole('columnheader', {
+      name: 'Records',
+      exact: true,
+    })
+    const recordsColumn = await records.evaluate(
+      (header) => (header as HTMLTableCellElement).cellIndex,
+    )
+    await expect(batch.getByRole('cell').nth(recordsColumn)).toHaveText(
+      String(entries),
+    )
+  },
+)
 
 for (const section of [SECTION[1], SECTION[3], SECTION[4]]) {
   test(`opens ${section.label} directly with its first complete answer and keeps it through F5`, async ({

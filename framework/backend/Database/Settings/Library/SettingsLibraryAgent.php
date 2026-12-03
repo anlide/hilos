@@ -32,6 +32,7 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Settings\Library\DTO\SettingDeleteSignalData;
@@ -671,7 +672,10 @@ final class SettingsLibraryAgent extends AbstractAgent
             ];
         }
 
-        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [SettingsCommandConstants::FIELD_WRITES => $accepted]));
+        $this->replyToCommand(CommandReplyDTO::ok($data->correlationId, [
+            SettingsCommandConstants::FIELD_WRITES => $accepted,
+            SettingsCommandConstants::FIELD_RECEIPT_ID => JournalReceiptScope::currentId(),
+        ]));
     }
 
     /**

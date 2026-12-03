@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Backup\Anonymization\LiveSchemaReader;
+use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
@@ -16,8 +19,17 @@ use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Archive\ChangeLogSettingsCatalog;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalReceiptData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
+use Hilos\Database\ChangeLog\JournalTriggerColumnTypes;
+use Hilos\Database\ChangeLog\JournalTriggerRenderer;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\Entity\Item\Setting;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
+use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\Settings\Exception\SettingValueRefusedException;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\Settings\SettingsAccessor;
@@ -31,6 +43,8 @@ use Hilos\Socket\WebSocket\Delivery\DeliverySettingsCatalog;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Testing\IntegrationTest;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
+use ReflectionProperty;
 
 /**
  * The test-only settings batch against the real settings table (HIL-1856).
@@ -49,14 +63,31 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
 
     private const string RETENTION_REFUSAL = 'Retention must be 0 (forever), 3, 6, 12, 24 or 60 months';
 
-    public function testEveryPairIsOneWriteAndOneChangeInTheOrderGiven(): void
+    /** @param bool $journalEnabled Whether the command runs with journal receipts enabled */
+    #[TestWith([true], 'journal enabled')]
+    #[TestWith([false], 'journal disabled')]
+    public function testEveryPairIsOneWriteAndOneChangeInTheOrderGiven(bool $journalEnabled): void
     {
-        $writes = $this->write([
+        if ($journalEnabled) {
+            $this->enableJournalReceipts();
+        }
+
+        $reply = $this->write([
             [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING, 'first'],
             [SettingsCatalogConstants::STUB_KEY_EXAMPLE_INTEGER, '2'],
             [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING, 'second=with=equals'],
-        ])->payload[SettingsCommandConstants::FIELD_WRITES];
+        ]);
+        self::assertTrue($reply->isOk());
+        self::assertArrayHasKey(SettingsCommandConstants::FIELD_RECEIPT_ID, $reply->payload);
+        $receiptId = $reply->payload[SettingsCommandConstants::FIELD_RECEIPT_ID];
+        if ($journalEnabled) {
+            self::assertIsInt($receiptId);
+            self::assertGreaterThan(0, $receiptId);
+        } else {
+            self::assertNull($receiptId);
+        }
 
+        $writes = $reply->payload[SettingsCommandConstants::FIELD_WRITES];
         self::assertSame([
             [SettingsCatalogConstants::STUB_KEY_EXAMPLE_STRING, 'first'],
             [SettingsCatalogConstants::STUB_KEY_EXAMPLE_INTEGER, '2'],
@@ -82,6 +113,18 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
             [TableMutationType::Create, $rows[1]['id']],
             [TableMutationType::Update, $rows[0]['id']],
         ], SettingsChangeRecorder::$changes);
+
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $changes = Database::sql("SELECT receipt_id, record_key, mutation_type FROM {$journal}.hilos_change_log ORDER BY id")->rows();
+        self::assertSame([
+            [$receiptId, '[' . $rows[0]['id'] . ']', 'create'],
+            [$receiptId, '[' . $rows[1]['id'] . ']', 'create'],
+            [$receiptId, '[' . $rows[0]['id'] . ']', 'update'],
+        ], array_map(static fn(array $change): array => [
+            $change['receipt_id'] === null ? null : (int)$change['receipt_id'],
+            $change['record_key'],
+            $change['mutation_type'],
+        ], $changes));
     }
 
     public function testARefusedPairEndsTheBatchByItsNumberAndThePairsBeforeItStay(): void
@@ -178,14 +221,19 @@ final class SettingsTestWriteIntegrationTest extends SettingsTestWriteEnvironmen
      */
     private function write(array $pairs): CommandReplyDTO
     {
-        new SettingsLibraryAgent()->onSignalCommand(new CommandRequestDTO(
+        $library = new SettingsLibraryAgent();
+        $request = new CommandRequestDTO(
             correlationId: self::CORRELATION_ID,
             command: CliCommands::SETTINGS_TEST_WRITE,
             payload: [SettingsCommandConstants::FIELD_WRITES => array_map(static fn(array $pair): array => [
                 SettingsCommandConstants::FIELD_KEY => $pair[0],
                 SettingsCommandConstants::FIELD_VALUE => $pair[1],
             ], $pairs)],
-        ), 'cli', CliCommands::SETTINGS_TEST_WRITE);
+        );
+        JournalReceiptScope::run(
+            JournalReceiptData::cli(CliCommands::SETTINGS_TEST_WRITE, $library->getId()),
+            static fn () => $library->onSignalCommand($request, 'cli', CliCommands::SETTINGS_TEST_WRITE),
+        );
 
         $signal = Hilos::$sr->getNextQueuedSignal();
         self::assertNotNull($signal);
@@ -220,12 +268,34 @@ abstract class SettingsTestWriteEnvironment extends FrameworkRollbackIntegration
 
     private ?SignalRouter $previousRouter = null;
 
+    private ?string $previousApp = null;
+
+    private ?string $journal = null;
+
     protected function prepareIntegrationEnvironment(): void
     {
         $this->previousSetting = Hilos::$setting;
         $this->previousTable = Hilos::$table;
         $this->previousRouter = Hilos::$sr;
         parent::prepareIntegrationEnvironment();
+        $journalName = ChangeLogDatabase::configuredName();
+        $this->journal = ChangeLogDatabase::identifier($journalName);
+        Database::sqlRun(str_replace(
+            JournalTriggerRenderer::DATABASE_TOKEN,
+            $this->journal,
+            (string)file_get_contents(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql'),
+        ));
+        $primaryIndex = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $schema = LiveSchemaReader::read($primaryIndex)[Setting::_table];
+        foreach (JournalTriggerRenderer::render(
+            $schema,
+            JournalColumnPolicy::forTable(Setting::class, $schema, PiiRegistry::collect()),
+            JournalTriggerColumnTypes::read($primaryIndex),
+            1,
+        ) as $trigger) {
+            Database::sqlRun($trigger->sql($journalName));
+        }
+
         Hilos::$setting = new SettingsAccessor(SettingsCatalogStub::class);
         Hilos::$sr = new SignalRouter();
         Hilos::$table = new class extends TableContext {
@@ -244,15 +314,51 @@ abstract class SettingsTestWriteEnvironment extends FrameworkRollbackIntegration
     protected function releaseIntegrationEnvironment(): void
     {
         try {
-            parent::releaseIntegrationEnvironment();
+            if ($this->journal !== null) {
+                foreach (array_reverse(FrameworkSchemaCatalog::CHANGE_LOG_TABLES) as $table) {
+                    Database::sqlRun("DROP TABLE IF EXISTS {$this->journal}.`{$table}`");
+                }
+            }
         } finally {
-            SourceChangeBus::reset();
-            SettingsChangeRecorder::$changes = [];
-            Hilos::$setting = $this->previousSetting;
-            Hilos::$table = $this->previousTable;
-            Hilos::$sr = $this->previousRouter;
+            try {
+                parent::releaseIntegrationEnvironment();
+            } finally {
+                if ($this->previousApp !== null) {
+                    new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $this->previousApp);
+                }
+                SourceChangeBus::reset();
+                SettingsChangeRecorder::$changes = [];
+                Hilos::$setting = $this->previousSetting;
+                Hilos::$table = $this->previousTable;
+                Hilos::$sr = $this->previousRouter;
+            }
         }
     }
+
+    /** Mounts the real journal receipt collection for cases with the journal connection enabled. */
+    protected function enableJournalReceipts(): void
+    {
+        $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        Database::configure(
+            ChangeLogDatabase::CONNECTION_INDEX,
+            $primary->host,
+            $primary->user,
+            $primary->password,
+            ChangeLogDatabase::configuredName(),
+            $primary->port,
+            $primary->charset,
+        );
+        $this->previousApp = Hilos::appClass();
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, SettingsTestWriteJournalHilos::class);
+        Hilos::$db = new FrameworkRollbackDbContext();
+        Hilos::$db->configure();
+    }
+}
+
+/** Declares the journal feature so the framework mounts its production collections. */
+abstract class SettingsTestWriteJournalHilos extends Hilos
+{
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG];
 }
 
 /**

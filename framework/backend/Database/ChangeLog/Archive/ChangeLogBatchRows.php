@@ -190,10 +190,11 @@ final class ChangeLogBatchRows
 
     /**
      * @param array<string, list<array{int|string, int|string}>> $keysByTable Exact (id, created_at) pairs read from the verified file
+     * @return array<string, int> Number of rows deleted per table with supplied keys, including zero counts
      * @throws HilosException When authorization, deletion or commit fails
      * @throws Throwable Whatever the transaction callback raises, preserved through rollback
      */
-    public function delete(array $keysByTable): void
+    public function delete(array $keysByTable): array
     {
         $index = ChangeLogDatabase::CONNECTION_INDEX;
         DbWriteGuard::guardCollectionWrite(HilosDbContext::changeLogBatches, TruthSourceOperation::Update);
@@ -201,6 +202,7 @@ final class ChangeLogBatchRows
 
         Database::transactionStart($index);
         try {
+            $counts = [];
             foreach (array_reverse(ChangeLogPartitions::TABLES) as $table) {
                 $keys = $keysByTable[$table] ?? [];
                 if ($keys === []) {
@@ -213,8 +215,10 @@ final class ChangeLogBatchRows
                     array_merge(...$keys),
                     index: $index,
                 );
+                $counts[$table] = Database::affectedRows($index);
             }
             Database::transactionCommit($index);
+            return $counts;
         } catch (Throwable $failure) {
             Database::transactionRollbackSilent($index);
             throw $failure;

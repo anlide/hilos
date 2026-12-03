@@ -731,9 +731,12 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
   For a returned batch's protection, see [Returning A Month](#returning-a-month).
 - The section agent reads the batches. It serves the Archive tab. The archive
   owner is their only writer.
-  Its `OWNS_DB` claim grants `Add` and `Update` and provides its reader interest.
+  Its `OWNS_DB` claim grants `Add`, `Update`, and `Remove` and provides its reader interest.
 - Keep archived batches indefinitely, with no deletion through retention or a
-  button.
+  button. Only the test-only
+  [`test:change-log:forget`](../cli/commands.md#change-log-month-forgetting-command)
+  removes batch rows, behind the non-production gate. It cleans up one past UTC
+  receipt month, including its live entries and archive files.
 
 ### Moving A Month Out
 
@@ -917,10 +920,21 @@ history, as do copy time, restore time, and temporary space.
   [`test:cron:fire hilos_change_log_archiver/hilos_change_log_transfer`](../cli/commands.md#daemon-node-report-and-cron-firing-commands).
   Follow [Time — a command brings the moment to now](../frontend/testing-strategy.md#time--a-command-brings-the-moment-to-now).
 - For the reset that empties the archive, see [Where The Journal Lives](#where-the-journal-lives).
-- Provide a command that prints every batch's state for integration and cluster
-  checks ([commands](../cli/commands.md#change-log-batch-state-command)).
-- Use an e2e fixture that leaves one month in the archive with an operation that
-  crosses its end, and cleans up after itself (not in the code yet — HIL-2399).
+- The [batch state command](../cli/commands.md#change-log-batch-state-command)
+  lists all archive batches and the past UTC months with live journal operations.
+- The shared `leaveMonthInArchive(cleanup, expect)` fixture requires an empty
+  archive and no live journal operations in the target UTC month or earlier,
+  including the following month to allow for a UTC month boundary at the server.
+  It pauses scheduled transfers before borrowing two example settings and the
+  retention setting. It changes both example settings under one receipt, then
+  ages the receipt and its two entries into adjacent UTC months. It sets
+  retention to three months, explicitly fires the transfer rule, and waits
+  until the receipt's month is archived.
+- Cleanup waits for the last aging request. If that request returns no success
+  reply, cleanup repeats it to obtain the month from the server. If the receipt
+  is still open, there is no aged month to forget. Cleanup forgets the reported
+  month and checks that it is absent from both lists. It restores the three
+  borrowed settings in reverse order and cancels the scheduled transfer pause last.
 
 ### An Installation From Before The Archive
 
@@ -1181,6 +1195,11 @@ block receipt and checks
 from `framework/frontend/e2e/changeLog.ts`. roblox-game-server additionally
 checks the adopted Vue section head, overview tiles, navigation with Back, and
 direct Feed and Noisy columns entry with a complete first answer through F5.
+Its nightly-transfer scenario uses `leaveMonthInArchive` to age a receipt and
+its entries into adjacent UTC months and run the nightly rule. The administrator
+sees one batch on Overview and the receipt month marked `In the archive` on
+the Archive tab, with the full record count including the entries from the
+following month. The fixture removes the batch and restores its borrowed settings.
 File Gallery Manager checks the React section head through the shared
 owner-page helper.
 Concert Tickets covers the Angular section and table routes, including direct
