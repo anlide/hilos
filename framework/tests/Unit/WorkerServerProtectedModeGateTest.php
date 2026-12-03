@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Constants\CommandConstants;
+use Hilos\Constants\HttpConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
 
 use Closure;
@@ -18,9 +21,12 @@ use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\DTO\AgentMessageDTOInterface;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
+use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Database\DTO\ReHydrateVerdict;
@@ -35,11 +41,17 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\Row\RtRowDescriptor;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Server\AwaitingWorkerAgent;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionClass;
@@ -305,6 +317,74 @@ final class WorkerServerProtectedModeGateTest extends TestCase
         $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, $this->noopSignal()));
 
         $this->assertFalse($manager->hasAgent(self::OTHER_TYPE));
+    }
+
+    public function testFreezeReturnsRefusalsToAgentsAndCommandsAndLeavesPageAndHttpQuiet(): void
+    {
+        $previousRouter = Hilos::$sr;
+        try {
+            $master = new class extends DaemonManager {
+                public array $failures = [];
+
+                protected function createSignalRouter(): SignalRouter
+                {
+                    return new SignalRouter();
+                }
+
+                protected function createAgentManagerDaemon(): AgentManagerDaemon
+                {
+                    return new FreezeGateTestAgentManagerDaemon();
+                }
+
+                protected function onContainedFailure(ContainedFailure $failure): void
+                {
+                    $this->failures[] = $failure;
+                }
+            };
+            $roster = $master->getAgentManagerDaemon();
+            $server = $this->buildServer(FreezeGateTestWorkerServer::class, $roster);
+            $master->registerServer($server);
+            $sender = new LocalSignalRefusalTestSender($server, $roster);
+            $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, self::INITIATOR_TYPE, null);
+
+            $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
+                new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('frozen-push'), new SignalData([]),
+            ), senderAgentId: LocalSignalRefusalTestSender::ID));
+            self::assertCount(1, $sender->frames());
+            $frame = $sender->frames()[0];
+            self::assertInstanceOf(DaemonAgentSignalOutcomeDTO::class, $frame);
+            self::assertSame(DeliveryRefusalReason::StartRefused, $frame->refusal->reason);
+            self::assertSame('frozen-push', $frame->signalName);
+            self::assertSame(self::OTHER_TYPE, $frame->addressee);
+
+            $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST), new SignalName('inspect'),
+                new CommandRequestDTO('frozen-command', 'inspect'),
+            )));
+            $reply = Hilos::$sr->getNextQueuedSignal()?->data;
+            self::assertInstanceOf(CommandReplyDTO::class, $reply);
+            self::assertSame('frozen-command', $reply->correlationId);
+            self::assertSame(
+                'Protected mode holds this node; the agent that answers inspect is not started',
+                $reply->payload[CommandConstants::FIELD_MESSAGE],
+            );
+
+            $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE), new SignalName('room'),
+                new WebSocketPageSubscribeSignalDTO('frozen-page', 'room', deliveryId: 'attempt'),
+            )));
+            $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::HTTP_REQUEST), new SignalName('/room'),
+                new HttpRequestDTO('frozen-http', HttpConstants::METHOD_GET, '/room', [], null, null),
+            )));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertCount(1, $sender->frames());
+            self::assertFalse($roster->hasAgent(self::OTHER_TYPE));
+            self::assertSame([], $master->failures);
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     public function testResumeBringsTheStoppedRosterBackAndFiresTheLiftHook(): void

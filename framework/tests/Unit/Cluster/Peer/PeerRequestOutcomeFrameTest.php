@@ -22,6 +22,7 @@ use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 final class PeerRequestOutcomeFrameTest extends TestCase
@@ -49,6 +50,15 @@ final class PeerRequestOutcomeFrameTest extends TestCase
             DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed, ['outcome' => 'refused', 'reason' => 'handler_failed'],
         ];
         yield 'expired' => [DeliveryOutcome::Expired, null, ['outcome' => 'expired']];
+    }
+
+    /** @param DeliveryRefusalReason $reason Common refusal reason outside this frame's contract */
+    #[TestWith([DeliveryRefusalReason::Busy])]
+    #[TestWith([DeliveryRefusalReason::NoAgent])]
+    public function testSenderCannotBuildAnOutcomeWithAnUnsupportedReason(DeliveryRefusalReason $reason): void
+    {
+        $this->expectException(PeerTransportException::class);
+        new PeerRequestOutcomeDTO(17, DeliveryOutcome::Refused, $reason);
     }
 
     public function testDoneRoundTripsWithThePlacementVerdictAsItsReply(): void
@@ -112,6 +122,8 @@ final class PeerRequestOutcomeFrameTest extends TestCase
         yield 'null reason on expired' => [['outcome' => 'expired', 'reason' => null]];
         yield 'refused without reason' => [['outcome' => 'refused']];
         yield 'unknown reason' => [['outcome' => 'refused', 'reason' => 'unavailable']];
+        yield 'busy reason outside this frame' => [['outcome' => 'refused', 'reason' => 'busy']];
+        yield 'no agent reason outside this frame' => [['outcome' => 'refused', 'reason' => 'no_agent']];
         yield 'refused with reply' => [['outcome' => 'refused', 'reason' => 'handler_failed', 'reply' => $reply]];
         yield 'expired with reply' => [['outcome' => 'expired', 'reply' => $reply]];
         yield 'missing nested type' => [['outcome' => 'done', 'reply' => []]];

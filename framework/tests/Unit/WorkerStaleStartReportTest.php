@@ -103,6 +103,33 @@ final class WorkerStaleStartReportTest extends TestCase
         $this->assertFalse($client->shouldClose());
     }
 
+    public function testAnAlreadyStartedAgentSettlesOnlyTheWaitOnItsOwnWorkerLink(): void
+    {
+        $client = $this->buildClient();
+        $roster = $client->manager();
+        $formerClient = $this->buildClient($roster);
+        $formerClient->sendAgentStart(self::AGENT_TYPE, self::AGENT_INDEX);
+        $agent = new StaleStartTestAgentDaemon(self::AGENT_INDEX);
+        $agent->setWorkerClient($client);
+        $roster->addAgent(self::AGENT_ID, $agent, $client->getWorkerIndex(), false);
+        $client->sendAgentStart(self::AGENT_TYPE, self::AGENT_INDEX);
+        $client->receive($this->startReport());
+        self::assertTrue($roster->isAgentStarted(self::AGENT_ID));
+        self::assertSame([], $client->unansweredStarts());
+
+        $revision = $roster->rosterRevision();
+        $client->sendAgentStart(self::AGENT_TYPE, self::AGENT_INDEX);
+        $formerClient->receive($this->startReport());
+        self::assertSame([self::AGENT_ID], $formerClient->unansweredStarts());
+        self::assertSame([self::AGENT_ID], $client->unansweredStarts());
+
+        $client->receive($this->startReport());
+
+        self::assertSame([], $client->unansweredStarts());
+        self::assertSame($revision, $roster->rosterRevision());
+        self::assertSame($agent, $roster->getAgent(self::AGENT_ID));
+    }
+
     /**
      * @return string One agent_started frame for the agent this test names
      */
@@ -116,14 +143,19 @@ final class WorkerStaleStartReportTest extends TestCase
     }
 
     /**
+     * @param ?StaleStartTestAgentManagerDaemon $roster Roster shared with another link in the same master
      * @return StaleStartTestWorkerClient Client whose link is a memory stream nothing reads
      */
-    private function buildClient(): StaleStartTestWorkerClient
+    private function buildClient(?StaleStartTestAgentManagerDaemon $roster = null): StaleStartTestWorkerClient
     {
         $socket = fopen('php://memory', 'r+');
         self::assertIsResource($socket);
 
-        return new StaleStartTestWorkerClient($socket, new StaleStartTestAgentManagerDaemon(), $this->createStub(WorkerServer::class));
+        return new StaleStartTestWorkerClient(
+            $socket,
+            $roster ?? new StaleStartTestAgentManagerDaemon(),
+            $this->createStub(WorkerServer::class),
+        );
     }
 }
 

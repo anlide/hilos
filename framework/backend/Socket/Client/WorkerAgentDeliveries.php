@@ -72,6 +72,15 @@ final class WorkerAgentDeliveries
     }
 
     /**
+     * @param int $id Original delivery identity
+     * @return ?DaemonAgentMessageDTO Envelope still owned by this writer before its first byte
+     */
+    public function unwritten(int $id): ?DaemonAgentMessageDTO
+    {
+        return $this->unwritten[$id] ?? null;
+    }
+
+    /**
      * @param int $id Admitted delivery whose RT turn has come
      * @param int $offset Position immediately after the already buffered prefix
      * @return ?string Prepared line without its delimiter, absent after cancellation
@@ -98,7 +107,9 @@ final class WorkerAgentDeliveries
     {
         while (($id = key($this->offsets)) !== null && $this->offsets[$id] < $end) {
             $message = $this->unwritten[$id];
-            $this->started[$id] = new WorkerAgentDelivery($id, $message->signal->signalName->getName(), $message->agentId);
+            $this->started[$id] = new WorkerAgentDelivery(
+                $id, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId,
+            );
             $this->removeUnwritten($message);
             $this->server->agentLineStarted($message);
         }

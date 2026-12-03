@@ -23,6 +23,9 @@ final class AgentSignalHold
     /** Original membership retained by an overlapping direct send after physical settlement. */
     public readonly SignalHoldPresence $presence;
 
+    /** Place shared with an unwritten IPC admission during handoff. */
+    public ?AgentSignalHoldSlot $slot = null;
+
     public ?SignalDispatch $dispatch = null;
 
     public bool $released = false;
@@ -98,6 +101,8 @@ final class AgentSignalHold
         try {
             $this->dispatch?->cancel();
         } finally {
+            $this->slot?->release();
+            $this->slot = null;
             $this->dispatch = null;
             $this->parked = null;
             $this->released = false;

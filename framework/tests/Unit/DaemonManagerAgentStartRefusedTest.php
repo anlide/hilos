@@ -35,9 +35,11 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use InvalidArgumentException;
@@ -52,7 +54,8 @@ use RuntimeException;
  * master's delivery walk and ended the loop: every agent and every connection of the node went
  * with the one agent that did not fit. Now the delivery writes the refusal down, hands the
  * project a card, and the walk answers whoever is waiting in the shape their own entry already
- * knows: a page gets its subscription error, an operator gets a reply, a push gets nothing.
+ * knows: a page gets its subscription error, an operator gets a reply, and the sender of a push
+ * gets the refusal on its worker.
  *
  * The drain is driven the way {@see DaemonManagerCommandRefusalTest} drives it; Reflection
  * reaches the private members because the code-style rule grants tests that exception.
@@ -198,16 +201,28 @@ final class DaemonManagerAgentStartRefusedTest extends TestCase
     }
 
     /**
-     * Nobody waits on a push, so an error invented for it would put a failure on a screen that
-     * never asked for anything.
+     * A push refusal belongs to the agent that sent it.
      */
-    public function testAPushToTheRefusedAgentIsAnsweredWithNothing(): void
+    public function testAPushToTheRefusedAgentReturnsTheReasonToItsSender(): void
     {
         $manager = new AgentStartRefusedTestManager();
-        $this->queuePush(AgentStartRefusedTestRouter::REFUSED_PUSH);
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(AgentStartRefusedTestRouter::REFUSED_PUSH),
+            new SignalData([]),
+        );
 
         $manager->drainQueue();
 
+        self::assertCount(1, $sender->frames());
+        $frame = $sender->frames()[0];
+        self::assertInstanceOf(DaemonAgentSignalOutcomeDTO::class, $frame);
+        self::assertSame(LocalSignalRefusalTestSender::ID, $frame->agentId);
+        self::assertSame(AgentStartRefusedTestRouter::REFUSED_PUSH, $frame->signalName);
+        self::assertSame(AgentStartRefusedTestRouter::REFUSED_AGENT, $frame->addressee);
+        self::assertSame(DeliveryRefusalReason::StartRefused, $frame->refusal->reason);
         $this->assertSame([], $manager->pageErrorFrames());
         $this->assertNull($manager->refusalMessage());
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());

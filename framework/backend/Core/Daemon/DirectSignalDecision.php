@@ -11,6 +11,9 @@ final class DirectSignalDecision
 {
     public ?bool $held = null;
 
+    /** The original hold's place, passed to IPC when its conditional position is reserved. */
+    public ?AgentSignalHoldSlot $holdSlot = null;
+
     /** @param ?SignalPredecessorWindow $window Address visits still owed in call order */
     public function __construct(private ?SignalPredecessorWindow $window)
     {

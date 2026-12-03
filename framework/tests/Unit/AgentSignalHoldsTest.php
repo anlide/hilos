@@ -184,12 +184,13 @@ final class AgentSignalHoldsTest extends TestCase
     public function testOneCancellationStepDoesNotCopyTheWholeScalarCohort(): void
     {
         $holds = new AgentSignalHolds();
-        $parked = new ParkedAgentSignal(new SignalDTO(
+        $signal = new SignalDTO(
             new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
             new SignalName('cancel:request'), new CommandRequestDTO('caller', 'cancel:request'),
-        ), 'owner', 0.0, false);
+        );
         for ($index = 0; $index < 20000; $index++) {
-            $holds->add($parked);
+            $address = 'owner:' . intdiv($index, AgentSignalHolds::MAX_HELD_PER_AGENT);
+            $holds->add(new ParkedAgentSignal($signal, $address, 0.0, false));
         }
         $cleanup = $holds->cancelCorrelation('caller');
         $cleanup->current();
@@ -239,10 +240,14 @@ final class AgentSignalHoldsTest extends TestCase
         self::assertFalse($holds->isCanceled($newer));
     }
 
-    #[TestWith([1])]
-    #[TestWith([130])]
-    #[TestWith([4096])]
-    public function testDirectObservationsSpendBoundedVisitsAndKeepTheOriginalGeneration(int $size): void
+    /**
+     * @param int $size Original holds for the observed address, leaving room for the later page
+     * @param int $otherAddresses Independent addresses sharing its caller
+     */
+    #[TestWith([1, 1])]
+    #[TestWith([130, 130])]
+    #[TestWith([AgentSignalHolds::MAX_HELD_PER_AGENT - 1, 4096])]
+    public function testDirectObservationsSpendBoundedVisitsAndKeepTheOriginalGeneration(int $size, int $otherAddresses): void
     {
         $holds = new AgentSignalHolds();
         $connection = $this->pageHold($holds, 'shared', 'page');
@@ -271,7 +276,7 @@ final class AgentSignalHoldsTest extends TestCase
             $this->pageHold($holds, 'shared', $i % 2 === 0 ? 'page' : 'other');
         }
         // One caller can address other agents too. Closing it must not visit those memberships.
-        for ($i = 0; $i < $size; ++$i) {
+        for ($i = 0; $i < $otherAddresses; ++$i) {
             $holds->add(new ParkedAgentSignal($connection->getSignal(), 'other-' . $i, 0.0, false));
         }
         $retirement = [];
@@ -379,6 +384,30 @@ final class AgentSignalHoldsTest extends TestCase
         self::assertSame($replacement, $holds->get($replacement->id));
         self::assertFalse($holds->isCanceled($replacement));
         self::assertSame([$replacement->id], iterator_to_array($holds->connectionCandidates('socket'), false));
+    }
+
+    public function testPageAndConnectionInvalidationFreePlacesBeforeEitherCleanupRuns(): void
+    {
+        $holds = new AgentSignalHolds();
+        for ($index = 0; $index < AgentSignalHolds::MAX_HELD_PER_AGENT - 1; ++$index) {
+            $holds->reserveSlot('owner');
+        }
+        $this->pageHold($holds, 'socket', 'room');
+        self::assertTrue($holds->isFull('owner'));
+
+        $pageCleanup = $holds->cancelConnection('socket', 'room');
+        $this->pageHold($holds, 'socket', 'another-room');
+        self::assertTrue($holds->isFull('owner'));
+        $connectionCleanup = $holds->cancelConnection('socket');
+        $replacement = $this->pageHold($holds, 'socket', 'room');
+        self::assertTrue($holds->isFull('owner'));
+
+        iterator_to_array($connectionCleanup);
+        iterator_to_array($pageCleanup);
+        self::assertSame($replacement, $holds->get($replacement->id));
+        self::assertTrue($holds->isFull('owner'));
+        $holds->settle($replacement->id);
+        self::assertFalse($holds->isFull('owner'));
     }
 
     public function testASuspendedScalarIndexSkipsDeletedMembersWithoutCapturingFutureAdmissions(): void

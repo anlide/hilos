@@ -25,10 +25,14 @@ use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Database\Pages\PageCatalogProviderInterface;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 /**
  * Tests the master's answer when no project page owns a subscription key.
@@ -147,6 +151,40 @@ final class DaemonManagerUnservedSubscriptionTest extends TestCase
         new DaemonManagerUnservedSubscriptionTestManager()->answer($signal);
 
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testAnUnroutedPushReturnsNoAgentWithoutAnAddressee(): void
+    {
+        $manager = new DaemonManagerUnservedSubscriptionTestManager();
+        $roster = $manager->getAgentManagerDaemon();
+        $server = new class extends WorkerServer {
+            public function __construct()
+            {
+            }
+
+            protected function onStart(): void
+            {
+            }
+        };
+        $manager->registerServer($server);
+        $sender = new LocalSignalRefusalTestSender($server, $roster);
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('unrouted-push'),
+            new SignalData(),
+        );
+
+        new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($manager);
+
+        self::assertCount(1, $sender->frames());
+        $frame = $sender->frames()[0];
+        self::assertInstanceOf(DaemonAgentSignalOutcomeDTO::class, $frame);
+        self::assertSame(LocalSignalRefusalTestSender::ID, $frame->agentId);
+        self::assertSame('unrouted-push', $frame->signalName);
+        self::assertNull($frame->addressee);
+        self::assertSame(DeliveryRefusalReason::NoAgent, $frame->refusal->reason);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     /** @return iterable<string, array{string, bool}> Every early refusal entry point on both request types */

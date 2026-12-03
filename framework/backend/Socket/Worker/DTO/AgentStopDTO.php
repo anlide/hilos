@@ -23,6 +23,8 @@ class AgentStopDTO extends WorkerDTO
 
     public const string DISCARD_RESTART_MIRRORS = 'discard_restart_mirrors';
 
+    public const string stopId = 'stopId';
+
     private const string PAGE_MIRRORS = 'pageMirrors';
 
     /**
@@ -30,10 +32,12 @@ class AgentStopDTO extends WorkerDTO
      *
      * @param string $agentId Agent unique ID to stop
      * @param ?string $pageMirrors Restart disposition, or null for an ordinary stop
+     * @param ?int $stopId Order identity on this IPC, absent for a mirror discard
      */
     public function __construct(
         public readonly string $agentId,
         public readonly ?string $pageMirrors = null,
+        public readonly ?int $stopId = null,
     ) {
     }
 
@@ -66,6 +70,7 @@ class AgentStopDTO extends WorkerDTO
             self::TYPE => $this->getType(),
             AgentConstants::FIELD_AGENT_ID => $this->agentId,
             ...($this->pageMirrors === null ? [] : [self::PAGE_MIRRORS => $this->pageMirrors]),
+            ...($this->stopId === null ? [] : [self::stopId => $this->stopId]),
         ];
     }
 
@@ -74,7 +79,7 @@ class AgentStopDTO extends WorkerDTO
      *
      * @param array<string, mixed> $data Agent identity and optional restart disposition
      * @return static DTO instance
-     * @throws InvalidFormatException When the payload carries no agent id or an invalid restart disposition
+     * @throws InvalidFormatException When the agent id, stop identity, or restart disposition is invalid
      */
     public static function fromArray(array $data): static
     {
@@ -86,6 +91,7 @@ class AgentStopDTO extends WorkerDTO
         return new static(
             agentId: self::requireString($data, AgentConstants::FIELD_AGENT_ID),
             pageMirrors: $pageMirrors,
+            stopId: self::optionalInt($data, self::stopId),
         );
     }
 }

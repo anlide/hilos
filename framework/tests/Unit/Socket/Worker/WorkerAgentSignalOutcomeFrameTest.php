@@ -12,6 +12,8 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -20,21 +22,23 @@ use PHPUnit\Framework\TestCase;
 
 final class WorkerAgentSignalOutcomeFrameTest extends TestCase
 {
-    #[TestWith(['done', null])]
-    #[TestWith(['expired', null])]
-    #[TestWith(['refused', 'handler_failed'])]
-    #[TestWith(['refused', 'agent_stopped'])]
-    #[TestWith(['refused', 'page_connection_closed'])]
-    public function testOutcomeRoundTripsThroughTheChannelFactory(string $outcome, ?string $reason): void
-    {
+    /** @param array<string, string> $fields Expected outcome and optional refusal reason on the wire */
+    #[TestWith([DeliveryOutcome::Done, null, ['outcome' => 'done']])]
+    #[TestWith([DeliveryOutcome::Expired, null, ['outcome' => 'expired']])]
+    #[TestWith([DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed, ['outcome' => 'refused', 'reason' => 'handler_failed']])]
+    #[TestWith([DeliveryOutcome::Refused, DeliveryRefusalReason::AgentStopped, ['outcome' => 'refused', 'reason' => 'agent_stopped']])]
+    #[TestWith([
+        DeliveryOutcome::Refused, DeliveryRefusalReason::PageConnectionClosed, ['outcome' => 'refused', 'reason' => 'page_connection_closed'],
+    ])]
+    public function testOutcomeRoundTripsThroughTheChannelFactory(
+        DeliveryOutcome $outcome,
+        ?DeliveryRefusalReason $reason,
+        array $fields,
+    ): void {
         $report = new WorkerAgentSignalOutcomeDTO(7, $outcome, $reason);
-        $wire = ['type' => 'worker_agent_signal_outcome', 'deliveryId' => 7, 'outcome' => $outcome];
-        if ($reason !== null) {
-            $wire['reason'] = $reason;
-        }
 
         self::assertSame(DeliveryClass::Reliable, $report::delivery());
-        self::assertSame($wire, $report->toArray());
+        self::assertSame(['type' => 'worker_agent_signal_outcome', 'deliveryId' => 7] + $fields, $report->toArray());
         self::assertEquals($report, WorkerDTO::factoryWorkerDTO($report->toJson()));
     }
 
@@ -50,6 +54,19 @@ final class WorkerAgentSignalOutcomeFrameTest extends TestCase
             'deadlineAtMs' => 1_800_000_000_123,
         ], $frame->toArray());
         self::assertEquals($frame, WorkerDTO::factoryWorkerDTO($frame->toJson()));
+    }
+
+    public function testSenderAgentIdStaysOnTheMaster(): void
+    {
+        $frame = new DaemonAgentMessageDTO(
+            'posts', $this->signal(), deliveryId: 7, deadlineAtMs: 1_800_000_000_123, senderAgentId: 'publisher:24',
+        );
+        self::assertSame('publisher:24', $frame->senderAgentId);
+        $json = $frame->toJson();
+        self::assertArrayNotHasKey('senderAgentId', json_decode($json, true, flags: JSON_THROW_ON_ERROR));
+        $restored = WorkerDTO::factoryWorkerDTO($json);
+        self::assertInstanceOf(DaemonAgentMessageDTO::class, $restored);
+        self::assertNull($restored->senderAgentId);
     }
 
     #[TestWith([null])]
@@ -103,11 +120,15 @@ final class WorkerAgentSignalOutcomeFrameTest extends TestCase
     #[TestWith([['deliveryId' => '1', 'outcome' => 'done']])]
     #[TestWith([['deliveryId' => 0, 'outcome' => 'done']])]
     #[TestWith([['deliveryId' => 1]])]
+    #[TestWith([['deliveryId' => 1, 'outcome' => 1]])]
+    #[TestWith([['deliveryId' => 1, 'outcome' => 'pending']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'done', 'reason' => null]])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'done', 'reason' => 'handler_failed']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'expired', 'reason' => 'agent_stopped']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'refused']])]
+    #[TestWith([['deliveryId' => 1, 'outcome' => 'refused', 'reason' => 1]])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'refused', 'reason' => 'expired']])]
+    #[TestWith([['deliveryId' => 1, 'outcome' => 'refused', 'reason' => 'not_leader']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'unknown']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'not_delivered']])]
     #[TestWith([['deliveryId' => 1, 'outcome' => 'done', 'reason' => 'page_connection_closed']])]

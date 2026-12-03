@@ -7,6 +7,7 @@ namespace Hilos\Socket\Worker\DTO;
 use Closure;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
+use Hilos\Core\Daemon\AgentSignalHoldSlot;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -39,6 +40,8 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param ?Closure(): bool $writePermitted Master-local admission, consumed by the IPC writer and omitted from the wire
      * @param ?int $deliveryId Master-assigned identifier for a delivery that needs a worker report
      * @param ?int $deadlineAtMs Original delivery deadline in Unix epoch milliseconds
+     * @param ?string $senderAgentId Originating agent on this node, kept by the master and omitted from the wire
+     * @param ?AgentSignalHoldSlot $holdSlot Master-local place carried through unwritten IPC attempts
      * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
@@ -48,6 +51,8 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?Closure $writePermitted = null,
         public readonly ?int $deliveryId = null,
         public readonly ?int $deadlineAtMs = null,
+        public readonly ?string $senderAgentId = null,
+        public readonly ?AgentSignalHoldSlot $holdSlot = null,
     ) {
         if ($deliveryId === null && $deadlineAtMs === null) {
             return;

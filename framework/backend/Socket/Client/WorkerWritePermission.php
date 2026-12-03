@@ -13,8 +13,10 @@ final readonly class WorkerWritePermission
      * @param int $offset Logical byte at which the line starts
      * @param int $length Line's byte length including newline
      * @param Closure(): bool $permitted Current authority to start the line
+     * @param bool $batchable Whether adjacent direct signal permissions can share one transport write
      */
-    public function __construct(public int $offset, public int $length, public Closure $permitted)
-    {
+    public function __construct(
+        public int $offset, public int $length, public Closure $permitted, public bool $batchable,
+    ) {
     }
 }

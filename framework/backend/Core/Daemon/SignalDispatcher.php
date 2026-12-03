@@ -1085,7 +1085,7 @@ class SignalDispatcher
                     // A subscription waiting on the answer is told, and so is an operator
                     // waiting on a command; anything else stays dropped with the line the
                     // delivery already wrote.
-                    $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome);
+                    $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, self::agentId($destination), false);
                     break;
                 case AgentDeliveryOutcome::AddressUnknown:
                     // An agent that starts by being addressed is asked for first, so the
@@ -1098,22 +1098,25 @@ class SignalDispatcher
                     // start-under-way wait the moment the agent turns up starting here.
                     // Held BEFORE the ask: on the leader the verdict of its own ask comes
                     // back in the same call stack, and it answers only frames already held.
-                    $this->parkSignalAgent(
+                    $hold = $this->parkSignalAgent(
                         $dispatch, $signal, self::agentId($destination), $workerServer, true,
                     );
-                    $this->host->requireSignalPlacement($dispatch, $destination->agentType, $destination->agentIndex);
+                    if ($hold === AgentDeliveryOutcome::Held) {
+                        $this->host->requireSignalPlacement($dispatch, $destination->agentType, $destination->agentIndex);
+                    }
                     break;
                 case AgentDeliveryOutcome::StartRefused:
                     // The agent belongs here and did not come up; the node already wrote
                     // it down and told the project. The askers are answered as above, and
                     // the signal's other destinations go on: one agent costs only itself.
                     // No placement is asked for - the address is known, it is this node.
-                    $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome);
+                    $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, self::agentId($destination), false);
                     break;
                 case AgentDeliveryOutcome::Held:
                     // The door held the frame for an agent coming up on this node; like
                     // any other one agent, it does not stop the other destinations.
                     break;
+                case AgentDeliveryOutcome::HoldFull:
                 case AgentDeliveryOutcome::Delivered:
                     break;
             }
@@ -1474,24 +1477,25 @@ class SignalDispatcher
         }
         switch ($outcome) {
             case AgentDeliveryOutcome::RemoteUnreachable:
-                $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome);
+                $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, $parked->agentId, $parked->localOnly);
                 break;
             case AgentDeliveryOutcome::AddressUnknown:
                 // A stop that took the agent off this node leaves no address yet, and that is
                 // not a refusal: the next placement names a host, or the verdict says nobody
                 // could. Answering here was the leftover of the six-second clock (HIL-1041).
                 // Held before the ask, as in the walk: the leader's verdict answers in place.
-                $this->parkSignalAgent($dispatch, $signal, $parked->agentId, $workerServer, true, $parked->localOnly);
-                if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL
-                    || !$workerServer->signalPlacementAskWaits($parked->agentId)) {
+                $hold = $this->parkSignalAgent($dispatch, $signal, $parked->agentId, $workerServer, true, $parked->localOnly);
+                if ($hold === AgentDeliveryOutcome::Held && ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL
+                    || !$workerServer->signalPlacementAskWaits($parked->agentId))) {
                     $this->host->requireSignalPlacement($dispatch, $agent->type, $agent->index);
                 }
                 break;
             case AgentDeliveryOutcome::StartRefused:
-                $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome);
+                $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, $parked->agentId, $parked->localOnly);
                 break;
             case AgentDeliveryOutcome::ShutdownSkipped:
             case AgentDeliveryOutcome::Held:
+            case AgentDeliveryOutcome::HoldFull:
             case AgentDeliveryOutcome::Delivered:
                 break;
         }
@@ -2280,9 +2284,12 @@ class SignalDispatcher
      * @param ?PlacementRecovery $recovery Recovery proof already selected by the shared admission door
      * @param bool $ready Whether the start is reported and this admission only waits for predecessors
      * @param ?DirectSignalDecision $direct Original predecessor decision shared with a reserved IPC position
+     * @return AgentDeliveryOutcome Held, or the terminal outcome already handled at admission
      * @throws LogicException When a retained obligation changes its addressed agent
      * @throws EnvException When held-agent discovery reads invalid placement configuration
      * @throws EventLoopException When a placement retry deadline cannot be armed
+     * @throws InvalidArgumentException When a refusal reply cannot be named
+     * @throws InvalidFormatException When a refusal cannot form its envelope
      */
     public function parkSignalAgent(
         ?SignalDispatch $dispatch,
@@ -2296,12 +2303,20 @@ class SignalDispatcher
         ?PlacementRecovery $recovery = null,
         bool $ready = false,
         ?DirectSignalDecision $direct = null,
-    ): void {
+    ): AgentDeliveryOutcome {
         $payload = $signal->data;
         if ($dispatch !== null && !$dispatch->hasWork()
             && ($payload instanceof CommandRequestDTO || $payload instanceof HttpRequestDTO)
             && isset($this->signalDispatchState->abandonedCommands[$payload->correlationId])) {
-            return;
+            return AgentDeliveryOutcome::Delivered;
+        }
+        $holds = $this->agentSignalHolds();
+        $existing = $dispatch?->heldId;
+        $repark = $existing !== null && $holds->get($existing)?->agentId === $agentId;
+        $protectedClose = $awaitingResume && $signal->signalType->getType() === SignalTypeConstants::CONNECTION_CLOSE;
+        if (!$repark && !$protectedClose && $holds->isFull($agentId)) {
+            $this->host->answerSignalAgentOutcome($dispatch, $signal, AgentDeliveryOutcome::HoldFull, $agentId, $localOnly);
+            return AgentDeliveryOutcome::HoldFull;
         }
         $recovery = $dispatch?->linkBoundUpload ? null
             : ($dispatch?->release?->recovery ?? $recovery ?? Hilos::$cluster?->placement()?->placementRecovery($agentId));
@@ -2326,26 +2341,29 @@ class SignalDispatcher
         if ($signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
             $workers?->retainSignalPlacementOrder($agentId);
         }
-        $existing = $dispatch?->heldId;
-        if ($existing !== null && $this->agentSignalHolds()->get($existing)?->agentId === $agentId) {
-            $this->agentSignalHolds()->park($existing, $parked);
+        if ($repark) {
+            if ($protectedClose) {
+                $holds->get($existing)?->slot?->finish();
+            }
+            $holds->park($existing, $parked);
             $holdId = $existing;
         } else {
-            $holdId = $this->agentSignalHolds()->add($parked, $dispatch?->stopPrefixId,
-                $dispatch?->browserPrefixId, $direct)->id;
+            $holdId = $holds->add($parked, $dispatch?->stopPrefixId,
+                $dispatch?->browserPrefixId, $direct, protectedClose: $protectedClose)->id;
         }
-        $hold = $this->agentSignalHolds()->get($holdId);
+        $hold = $holds->get($holdId);
         if ($hold === null) {
-            return;
+            return AgentDeliveryOutcome::Delivered;
         }
         $hold->awaitingLocalStop = $parked->awaitingPlacement && $hold->agentSignal && $workers?->signalPlacementWaitsForStop($agentId) === true;
         $hold->waitingLocalPlacement = $parked->awaitingPlacement && $workers?->awaitsSignalPlacement($agentId, $hold->agentSignal)
             ? $this->signalHoldPlacement?->observeLocalSignalPlacement($agentId) : null;
         if ($ready) {
-            $this->agentSignalHolds()->release($holdId);
+            $holds->release($holdId);
         } elseif (!$parked->awaitingPlacement) {
             $this->queueAgentCandidate($holdId, $workers);
         }
+        return AgentDeliveryOutcome::Held;
     }
 
     /**

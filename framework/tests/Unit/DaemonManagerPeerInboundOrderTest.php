@@ -408,11 +408,15 @@ final class PeerInboundOrderTestWorkerClient extends WorkerClient
     }
 
     /**
-     * @param string $data Frame the daemon wants written to this worker
+     * @param string $bytes Frame, including its delimiter, queued by the daemon
+     * @param bool $replace Whether the worker's previous output was replaced
      */
-    public function send(string $data): void
+    protected function queueWrite(string $bytes, bool $replace = false): void
     {
-        $this->written[] = $data;
+        if ($replace) {
+            $this->written = [];
+        }
+        $this->written[] = rtrim($bytes, "\n");
     }
 
     /**

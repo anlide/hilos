@@ -62,6 +62,8 @@ use Hilos\Runtime\View\Item\HilosConnection;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
@@ -77,6 +79,7 @@ use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -163,8 +166,14 @@ final class WorkerParkedFrameTest extends TestCase
         );
     }
 
-    /** An owner must not scan before the initial snapshot of this worker can replace its index. */
-    public function testAStartAndItsFramesWaitForInitialWorkerSources(): void
+    /**
+     * An owner must not scan before the initial snapshot of this worker can replace its index.
+     *
+     * @param bool $restart Whether a stop separates the parked start from a later start
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAStartAndItsFramesWaitForInitialWorkerSources(bool $restart): void
     {
         // Registration sees every process-wide interest, including fixtures left by other suites.
         // Keep those ready for this case, then restore their state; only this snapshot is withheld.
@@ -179,10 +188,24 @@ final class WorkerParkedFrameTest extends TestCase
             SourceInterestRegistry::register(SourceChange::KIND_RT, self::BOOTSTRAP_COLLECTION, self::BOOTSTRAP_CONSUMER);
             $this->manager->handleDaemonMessage(new WorkerRegisteredDTO(1));
 
-            $this->manager->handleDaemonMessage(new AgentStartDTO(WorkerParkedFrameTestAgent::AGENT_TYPE));
-            $this->manager->handleDaemonMessage($this->systemSignal(WorkerParkedFrameTestAgent::AGENT_TYPE, 'after-start'));
+            $agentId = WorkerParkedFrameTestAgent::AGENT_TYPE;
+            $start = new AgentStartDTO($agentId);
+            $this->manager->handleDaemonMessage($start);
+            $this->manager->handleDaemonMessage(new AgentStopDTO($agentId, AgentStopDTO::DISCARD_RESTART_MIRRORS));
+            $this->manager->handleDaemonMessage($start);
+            if ($restart) {
+                $this->manager->handleDaemonMessage(new AgentStopDTO($agentId));
+                $this->manager->handleDaemonMessage($start);
+            }
+            $this->manager->handleDaemonMessage($this->systemSignal($agentId, 'after-start'));
             $this->manager->pass(microtime(true));
-            $this->assertNull($this->manager->agent(WorkerParkedFrameTestAgent::AGENT_TYPE));
+            $this->assertNull($this->manager->agent($agentId));
+            $reports = fn(): array => array_column(array_filter($this->manager->client->sent, static fn(WorkerDTO|array $frame): bool =>
+                is_array($frame) && in_array($frame[WorkerDTO::TYPE], [
+                    WorkerConstants::MESSAGE_AGENT_STARTED,
+                    WorkerConstants::MESSAGE_AGENT_STOPPED,
+                ], true)), WorkerDTO::TYPE);
+            $this->assertSame([], $reports());
 
             $this->streamSnapshotOf(self::BOOTSTRAP_COLLECTION);
             $this->assertTrue(
@@ -191,7 +214,10 @@ final class WorkerParkedFrameTest extends TestCase
             );
             $this->manager->pass(microtime(true));
 
-            $this->assertSame(['after-start'], $this->manager->agent(WorkerParkedFrameTestAgent::AGENT_TYPE)?->heard);
+            $this->assertSame(['after-start'], $this->manager->agent($agentId)?->heard);
+            $this->assertSame($restart
+                ? [WorkerConstants::MESSAGE_AGENT_STARTED, WorkerConstants::MESSAGE_AGENT_STOPPED, WorkerConstants::MESSAGE_AGENT_STARTED]
+                : [WorkerConstants::MESSAGE_AGENT_STARTED], $reports());
             $this->assertSame([], $this->manager->failures);
         } finally {
             $states->setValue(null, $previousStates);
@@ -258,6 +284,7 @@ final class WorkerParkedFrameTest extends TestCase
     public function testAStartWhoseStateNeverArrivesIsRefusedOnTheDeadlineAsItWasBefore(): void
     {
         $askedFrom = microtime(true);
+        $this->manager->handleDaemonMessage(new AgentStartDTO(WorkerParkedFrameTestReader::AGENT_TYPE));
         $this->manager->handleDaemonMessage(new AgentStartDTO(WorkerParkedFrameTestReader::AGENT_TYPE));
         $askedBy = microtime(true);
 
@@ -438,8 +465,8 @@ final class WorkerParkedFrameTest extends TestCase
         $dispatch->invoke($this->manager);
 
         self::assertEquals([
-            new WorkerAgentSignalOutcomeDTO(1, 'refused', 'page_connection_closed'),
-            new WorkerAgentSignalOutcomeDTO(2, 'expired'), new WorkerAgentSignalOutcomeDTO(3, 'expired'),
+            new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Refused, DeliveryRefusalReason::PageConnectionClosed),
+            new WorkerAgentSignalOutcomeDTO(2, DeliveryOutcome::Expired), new WorkerAgentSignalOutcomeDTO(3, DeliveryOutcome::Expired),
         ], $this->manager->client->sentOf(WorkerAgentSignalOutcomeDTO::class));
         self::assertSame([], $this->manager->agent($agentId)?->agentSignals);
         self::assertFalse(SourceInterestRegistry::isDeclared(SourceChange::KIND_RT, WorkerParkedFrameTestReader::COLLECTION));

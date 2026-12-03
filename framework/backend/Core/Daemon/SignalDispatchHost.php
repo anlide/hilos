@@ -158,13 +158,17 @@ interface SignalDispatchHost
     ): AgentDeliveryOutcome;
 
     /**
-     * @param SignalDispatch $dispatch Original attempted lifetime
+     * @param ?SignalDispatch $dispatch Original attempted lifetime, absent at a root admission
      * @param SignalDTO $signal Original envelope
      * @param AgentDeliveryOutcome $outcome Verdict to answer
+     * @param string $agentId Address whose delivery failed
+     * @param bool $localOnly Whether the envelope arrived already addressed from a peer
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws InvalidFormatException When a subscription refusal reads invalid recovery configuration
      */
-    public function answerSignalAgentOutcome(SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome): void;
+    public function answerSignalAgentOutcome(
+        ?SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome, string $agentId, bool $localOnly,
+    ): void;
 
     /**
      * @param ?SignalDispatch $origin Original asking lifetime; null is a root

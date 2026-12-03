@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\Worker;
 
 use Hilos\Socket\Worker\WorkerSilenceWatch;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 final class WorkerSilenceWatchTest extends TestCase
@@ -26,7 +27,7 @@ final class WorkerSilenceWatchTest extends TestCase
     public function testMasterPausePreservesTheAllowanceAndFreshFramesReleaseIt(): void
     {
         $watch = new WorkerSilenceWatch();
-        $watch->declared(100, 1000.25, 'agent', 'copy', 2000);
+        $watch->declared(100, 1000.25, 'agent', 'copy', 2_000_000_000);
         $busy = $watch->busy();
         self::assertSame(1100.25, $busy->untilMonotonic);
         self::assertSame(3000250, $busy->untilEpochMs);
@@ -44,7 +45,7 @@ final class WorkerSilenceWatchTest extends TestCase
     public function testTheDisplayLimitDoesNotShortenTheLogicalDeadline(): void
     {
         $watch = new WorkerSilenceWatch();
-        $watch->declared(100, 1e308, 'archive', 'copy', 2000);
+        $watch->declared(100, 1e308, 'archive', 'copy', 2_000_000_000);
         self::assertSame(1e308, $watch->busy()->untilMonotonic);
         self::assertSame(8_640_000_000_000_000, $watch->busy()->untilEpochMs);
         self::assertSame(1e308, $watch->staleAt());
@@ -56,14 +57,41 @@ final class WorkerSilenceWatchTest extends TestCase
         self::assertNull($watch->killAt());
     }
 
+    /**
+     * @param int $receivedAtUs Wall clock at declaration receipt in Unix microseconds
+     * @param float $seconds Declared allowance
+     * @param int $deadlineAtMs Original signal deadline
+     * @param bool $reachesDeadline Whether the allowance covers the remaining time
+     */
+    #[TestWith([1_800_000_000_900_600, 29.2503999, 1_800_000_030_151, false])]
+    #[TestWith([1_800_000_000_901_000, 29.25 - 2 ** -48, 1_800_000_030_151, false])]
+    #[TestWith([1_800_000_000_901_000, 29.25, 1_800_000_030_151, true])]
+    #[TestWith([1_800_000_000_901_000, 29.25 + 2 ** -48, 1_800_000_030_151, true])]
+    #[TestWith([1_800_000_000_000_000, 0.3, 1_800_000_000_300, false])]
+    #[TestWith([1_800_000_000_000_000, 0.30000000000000004, 1_800_000_000_300, true])]
+    #[TestWith([1_800_000_000_000_999, 5e-324, 1_800_000_000_001, false])]
+    #[TestWith([1_800_000_000_000_000, 5e-324, 1_800_000_000_000, true])]
+    #[TestWith([0, 9_223_372_036_854_774.0, PHP_INT_MAX, false])]
+    #[TestWith([0, 9_223_372_036_854_776.0, PHP_INT_MAX, true])]
+    #[TestWith([2_000_000_000, 1e308, PHP_INT_MAX, true])]
+    public function testTheAllowanceIsComparedWithTheExactTimeRemaining(
+        int $receivedAtUs, float $seconds, int $deadlineAtMs, bool $reachesDeadline,
+    ): void {
+        $watch = new WorkerSilenceWatch();
+        $watch->declared(100, $seconds, 'agent', 'copy', $receivedAtUs);
+        $busy = $watch->busy();
+        self::assertNotNull($busy);
+        self::assertSame($reachesDeadline, $busy->endsAtOrAfter($deadlineAtMs));
+    }
+
     public function testTheVerdictSurvivesFramesANewDeclarationAndALateMaster(): void
     {
         $watch = new WorkerSilenceWatch();
-        $watch->declared(100, 10, 'agent', 'first', 2000);
+        $watch->declared(100, 10, 'agent', 'first', 2_000_000_000);
         $busy = $watch->busy();
         $watch->beginStop(170);
         $watch->frameReceived(171);
-        $watch->declared(172, 1000, 'other', 'second', 2000);
+        $watch->declared(172, 1000, 'other', 'second', 2_000_000_000);
         $watch->restartSilence(173);
         $watch->beginStop(174);
         self::assertNull($watch->staleAt());

@@ -47,16 +47,15 @@ final class WorkerSilenceWatch
      * @param float $seconds Silence allowance
      * @param string $agentId Agent holding the worker
      * @param string $what Description shown to operators
-     * @param ?int $epochSeconds Wall clock at receipt, sampled here if omitted and used only for display
+     * @param int $receivedAtUs Wall clock at receipt in Unix microseconds
      */
-    public function declared(float $now, float $seconds, string $agentId, string $what, ?int $epochSeconds = null): void
+    public function declared(float $now, float $seconds, string $agentId, string $what, int $receivedAtUs): void
     {
         if ($this->killAt !== null) {
             return;
         }
         $this->frameReceived($now);
-        $untilEpoch = min(WorkerBusy::MAX_EPOCH_MS / TimeConstants::MS_PER_SECOND, ($epochSeconds ?? time()) + $seconds);
-        $this->busy = new WorkerBusy($agentId, $what, $now + $seconds, (int)round($untilEpoch * TimeConstants::MS_PER_SECOND));
+        $this->busy = new WorkerBusy($agentId, $what, $now + $seconds, $receivedAtUs, $seconds);
     }
 
     /** Releases the declaration at EOF. The child's escalation can outlive the socket. */

@@ -44,6 +44,9 @@ final class PeerRequestOutcomeDTO extends PeerDTO
         if (($outcome === DeliveryOutcome::Refused) !== ($reason !== null)) {
             throw new PeerTransportException('A refusal reason belongs to every refused peer request and only to a refusal');
         }
+        if ($reason !== null && !in_array($reason, [DeliveryRefusalReason::HandlerFailed, DeliveryRefusalReason::NotLeader], true)) {
+            throw new PeerTransportException('The peer request outcome does not support this refusal reason');
+        }
         if ($reply !== null && $outcome !== DeliveryOutcome::Done) {
             throw new PeerTransportException('Only a completed peer request can carry a reply');
         }

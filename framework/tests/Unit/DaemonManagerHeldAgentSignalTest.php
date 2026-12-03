@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\WorkerConstants;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Cluster\PlacementVerdictSink;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -499,6 +502,52 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $this->assertSame([], $manager->workerServer->deliveries);
     }
 
+    public function testFullStartupHoldAnswersEachNewCallerAndReleasesItsOriginalFramesInOrder(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        $delivered = [];
+        $manager->workerServer->observeDelivery = static function (DaemonAgentMessageDTO $message) use (&$delivered): void {
+            if ($message->signal->signalName->getName() === HeldAgentSignalTestRouter::COLD_PUSH) {
+                $delivered[] = $message->signal->data->toArray()['sequence'];
+            }
+        };
+        $address = HeldAgentSignalTestRouter::COLD_AGENT;
+        for ($sequence = 1; $sequence <= 1000; $sequence++) {
+            $manager->deliverSignalToAgent($address, null, new SignalDTO(
+                new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName(HeldAgentSignalTestRouter::COLD_PUSH),
+                new SignalData(['sequence' => $sequence]),
+            ));
+        }
+
+        $this->queueSenderPush();
+        $this->queueSubscribe(HeldAgentSignalTestRouter::UNPLACED_PAGE);
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $this->queuePush(HeldAgentSignalTestRouter::SHARED_PUSH);
+        for ($portion = 0; $portion < 1000 && $manager->workerServer->deliveries === []; $portion++) {
+            $manager->drainQueue();
+        }
+
+        self::assertCount(1000, $manager->heldFrames());
+        $this->assertSenderRefusal($sender, 'hold_full', $address);
+        self::assertSame(0, $manager->placementAsks);
+        self::assertSame(['agent_unavailable'], array_map(static fn ($frame) => $frame->data->errorCode, $manager->pageErrorFrames()));
+        self::assertEquals(
+            CommandReplyDTO::error(self::CORRELATION_ID, 'Too many requests are already waiting for the agent that answers cold:command'),
+            Hilos::$sr->lastCommandReply,
+        );
+        self::assertSame([HeldAgentSignalTestRouter::SHARED_PUSH . '@' . HeldAgentSignalTestRouter::UP_AGENT], $manager->workerServer->deliveries);
+
+        $manager->reportStarted($address);
+        for ($portion = 0; $portion < 1000 && $manager->agentSignalHolds()->hasAgentCandidates($address); $portion++) {
+            $manager->drainQueue();
+        }
+        self::assertSame(range(1, 1000), $delivered);
+        self::assertFalse($manager->agentSignalHolds()->isFull($address));
+    }
+
     /**
      * The report lets the frame go at the head of the next drain, so a frame queued behind it for
      * the same agent still arrives second.
@@ -669,8 +718,9 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $manager->registerServer($server);
         try {
             $reply = new FilesPublishedSignalData(self::ACCEPT_KEY, ['u1'], [1], null, 'accepted-hold');
+            $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
             Hilos::$sr->queueSignal(
-                new SignalSource(SignalSource::AGENT),
+                new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
                 new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                 new SignalName(HeldAgentSignalTestRouter::COLD_PUSH),
                 new AgentSignalData($reply),
@@ -686,6 +736,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
             self::assertSame($client, $server->clientTarget(self::ACCEPT_KEY)?->getClient());
             self::assertSame([], $manager->pageErrorFrames());
             self::assertSame([], $manager->workerServer->deliveries);
+            $this->assertSenderRefusal($sender, 'start_refused', $agent);
 
             $this->queuePush(HeldAgentSignalTestRouter::COLD_FOLLOW_UP);
             $manager->drainQueue();
@@ -1645,7 +1696,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $dispatch = SignalDispatcherFixture::direct();
         $candidates = $manager->agentSignalHolds()->agentCandidates($agent);
         $work = new ReflectionMethod(DaemonManager::class, 'refuseHeldSignalCandidates')->invoke(
-            $manager, $dispatch, $candidates, ' no fit', 'no fit', true, true, null, $guard,
+            $manager, $dispatch, $candidates, ' no fit', 'no fit', new DeliveryRefusal(DeliveryRefusalReason::NoAgent), true, null, $guard,
         );
         $work->rewind();
         $work->next();
@@ -1779,7 +1830,8 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     public function testAFrameAnsweredForALostWorkerIsNotRedelivered(): void
     {
         $manager = new HeldAgentSignalTestManager();
-        $this->queuePush(HeldAgentSignalTestRouter::COLD_PUSH);
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        $this->queueSenderPush();
         $manager->drainQueue();
 
         $manager->reportWorkerLost(HeldAgentSignalTestRouter::COLD_AGENT);
@@ -1787,6 +1839,58 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $manager->drainQueue();
 
         $this->assertSame([], $manager->workerServer->deliveries);
+        $this->assertSenderRefusal($sender, 'start_refused', HeldAgentSignalTestRouter::COLD_AGENT);
+    }
+
+    public function testAnUnplacedAgentReturnsNoAgentWithTheAddress(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        $this->queueSenderPush();
+        $manager->drainQueue();
+
+        $manager->reportNotPlaced(HeldAgentSignalTestRouter::COLD_AGENT);
+        $manager->drainQueue();
+
+        $this->assertSenderRefusal($sender, 'no_agent', HeldAgentSignalTestRouter::COLD_AGENT);
+        self::assertSame([], $manager->heldFrames());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testWorkerLossDuringReleaseAnswersOnlyTheLocalSender(bool $fromPeer): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        $agent = HeldAgentSignalTestRouter::COLD_AGENT;
+        if ($fromPeer) {
+            $manager->workerServer->seatAgentUnderWay($agent);
+            $manager->deliverSignalToAgent($agent, null, new SignalDTO(
+                new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName(self::FORWARDED_SIGNAL),
+                new SignalData([]),
+            ));
+        } else {
+            $this->queueSenderPush();
+        }
+        $manager->drainQueue();
+        self::assertSame($fromPeer, $manager->heldFrames()[0]->localOnly);
+        $manager->reportStarted($agent);
+        $cursor = $manager->beginReleasedCursor();
+        $manager->advanceReleasedCursor($cursor, 1);
+        self::assertTrue($cursor->hasWork());
+
+        $manager->reportWorkerLost($agent);
+        $manager->drainQueue();
+
+        self::assertFalse($cursor->hasWork());
+        if ($fromPeer) {
+            self::assertSame([], $sender->frames());
+        } else {
+            $this->assertSenderRefusal($sender, 'start_refused', $agent);
+        }
+        self::assertSame([], $manager->workerServer->deliveries);
     }
 
     /**
@@ -2779,6 +2883,28 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         );
     }
 
+    private function queueSenderPush(): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(HeldAgentSignalTestRouter::COLD_PUSH),
+            new SignalData([]),
+        );
+    }
+
+    private function assertSenderRefusal(LocalSignalRefusalTestSender $sender, string $reason, string $addressee): void
+    {
+        self::assertSame([[
+            'type' => WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME,
+            'agentId' => LocalSignalRefusalTestSender::ID,
+            'signalName' => HeldAgentSignalTestRouter::COLD_PUSH,
+            'addressee' => $addressee,
+            'outcome' => 'refused',
+            'reason' => $reason,
+        ]], array_map(static fn ($frame) => $frame->toArray(), $sender->frames()));
+    }
+
     /**
      * @param string $page Page the subscribe names, which the router answers with its case's agent
      */
@@ -3130,8 +3256,10 @@ final class HeldAgentSignalTestRouter extends SignalRouter
     /** @var list<WebSocketSignalData> Subscription errors queued for a browser, in order */
     public array $pageErrorFrames = [];
 
-    /** @var list<string> Actual queued command replies, without retaining their payloads */
+    /** @var list<string> Original correlations answered by the master */
     public array $returnedCorrelations = [];
+
+    public ?CommandReplyDTO $lastCommandReply = null;
 
     /**
      * @param SignalSourceInterface $signalSource Source of the signal
@@ -3151,6 +3279,7 @@ final class HeldAgentSignalTestRouter extends SignalRouter
         }
         if ($signalData instanceof CommandReplyDTO) {
             $this->returnedCorrelations[] = $signalData->correlationId;
+            $this->lastCommandReply = $signalData;
         }
 
         parent::queueSignal($signalSource, $signalType, $signalName, $signalData);
@@ -3214,6 +3343,9 @@ final class HeldAgentSignalTestWorkerServer extends WorkerServer
 
     /** @var list<string> Deliveries as `<signal name>@<agent type>`, in order */
     public array $deliveries = [];
+
+    /** @var ?Closure(DaemonAgentMessageDTO): void Captures the original payload at worker delivery */
+    public ?Closure $observeDelivery = null;
 
     /** @var list<WebSocketPageUpdateSubscriptionSignalDTO> Updates queued to the worker, awaiting its completion */
     public array $updates = [];
@@ -3303,6 +3435,7 @@ final class HeldAgentSignalTestWorkerServer extends WorkerServer
     ): void
     {
         $this->deliveries[] = $messageDto->signal->signalName->getName() . '@' . $agentType;
+        $this->observeDelivery?->__invoke($messageDto);
         if ($messageDto->signal->data instanceof WebSocketPageUpdateSubscriptionSignalDTO) {
             $this->updates[] = $messageDto->signal->data;
         }

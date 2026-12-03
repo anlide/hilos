@@ -111,6 +111,8 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use LogicException as NativeLogicException;
 use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketAcceptKeySignalDTO;
@@ -151,11 +153,13 @@ use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\SyncSignalDataInterface;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydrateMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReReadMessageDTO;
@@ -216,6 +220,7 @@ use Hilos\WiringRefusal;
 use Hilos\Utils\WorkerTickFailureLog;
 use Random\RandomException;
 use Throwable;
+use WeakMap;
 use Hilos\Database\OrmTestConstants;
 use Hilos\Environment\NonProductionGate;
 use Hilos\Core\CLI\Exception\TestOnlyCommandOnProductionException;
@@ -366,7 +371,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private array $waitingInTurn = [];
     /**
-     * @var array<string, true> Agents stopped here whose RT claim and stop report wait for a cleanup their FIFO still
+     * @var array<string, array<int, int>> Agents and stop order IDs whose RT claim and stop report wait for cleanup their FIFO still
      *      owes ({@see RtOrdinaryAdmission::owes()}), by agent id, until {@see self::reportStopsPaidUp()} lets them go.
      *      Process-local like the stream: a worker leaving lets them go with the debt unpaid ({@see self::cleanup()}).
      */
@@ -432,6 +437,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** When each worker-local agent was last needed, for the agents that declare an idle window. */
     private AgentIdleTracker $agentIdleTracker;
 
+    /**
+     * @var WeakMap<AgentInterface, true> Instances whose start completed on this worker.
+     *     The mark belongs to the instance, for its local lifetime. The master learns the fact by report.
+     */
+    private WeakMap $agentsWithCompletedStart;
+
     /** @var array<string, PageSignalRouter> Page routers by agent id */
     private array $pageSignalRouters = [];
 
@@ -496,6 +507,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         Hilos::initSignalRouter($this->createSignalRouter());
         $this->agentManager = $this->createAgentManager();
         $this->agentIdleTracker = new AgentIdleTracker();
+        $this->agentsWithCompletedStart = new WeakMap();
         $this->accountOperationProbe = new AccountOperationProbe();
     }
 
@@ -635,7 +647,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 // every unit starts with Database::handlerStart(), so a commit inside it holds a
                 // failed announcement for the unit's card. A frame behind a streamed write the RT
                 // pass has not applied yet waits for it (nextDaemonMessage()).
-                while (($message = $this->nextDaemonMessage()) !== null) {
+                while (!$this->shouldExit && ($message = $this->nextDaemonMessage()) !== null) {
                     $handledMessage = true;
                     Database::handlerStart();
                     try {
@@ -646,6 +658,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     } finally {
                         ExecutionContext::clear();
                     }
+                }
+                if ($this->shouldExit) {
+                    break;
                 }
 
                 // The queue and released frames have finished their units; reading or parking
@@ -1085,6 +1100,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->handleAgentDelivery($data);
                 break;
 
+            case WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME:
+                if (!$data instanceof DaemonAgentSignalOutcomeDTO) {
+                    Logger::error("handleAgentSignalOutcome - unexpected type: " . get_class($data));
+                    break;
+                }
+                $this->handleAgentSignalOutcome($data);
+                break;
+
             case WorkerConstants::MESSAGE_DAEMON_WORKER_SIGNAL:
                 if (!$data instanceof DaemonWorkerSignalDTO) {
                     Logger::error("onDaemonSignal - unexpected type: " . get_class($data));
@@ -1515,8 +1538,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
-        // Check if agent already exists
-        if ($this->agentManager->hasAgent($agentId)) {
+        $existingAgent = $this->agentManager->getAgent($agentId);
+        if ($existingAgent !== null) {
+            if (isset($this->agentsWithCompletedStart[$existingAgent])) {
+                $this->notifyAgentStarted($agentId, $existingAgent->getType(), $existingAgent->getIndex());
+            }
+
             return;
         }
 
@@ -1603,60 +1630,66 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
             throw $failure;
         }
-        foreach ($this->settleRestartPageMirrors($agentId, $data->liveAcceptKeys) as $acceptKey) {
-            $this->agentIdleTracker->noteSubscriber($agentId, $acceptKey, $now);
-        }
-        $this->setCurrentAgentId($agentId);
-        // Contained here and reported as a start that happened (HIL-1040). The agent is one this
-        // worker keeps - its claims stand, the idle tracker knows it, and it takes messages as it
-        // did before HIL-629 - so a master told "the start failed" would be told something untrue
-        // and would answer every frame held for it with a refusal. It would also never hear what
-        // the agent owns in RT, which only the tail below carries. Written loudly instead: a
-        // project whose hook throws has a defect, and this is the whole of what says so. Whether
-        // a throwing onStart() ought to take the agent down is a question about the framework at
-        // large, and it has no answer here.
         try {
-            $agent->onStart();
-        } catch (Throwable $hookFailure) {
-            Logger::logAgentError($agentId, "Start hook failed: {$hookFailure->getMessage()}");
-            Logger::error(sprintf(
-                "Agent '%s' start hook failed: %s in %s:%d - %s",
-                $agentId,
-                get_class($hookFailure),
-                $hookFailure->getFile(),
-                $hookFailure->getLine(),
-                $hookFailure->getMessage(),
-            ));
+            foreach ($this->settleRestartPageMirrors($agentId, $data->liveAcceptKeys) as $acceptKey) {
+                $this->agentIdleTracker->noteSubscriber($agentId, $acceptKey, $now);
+            }
+            $this->setCurrentAgentId($agentId);
+            // Contained here and reported as a start that happened (HIL-1040). The agent is one this
+            // worker keeps - its claims stand, the idle tracker knows it, and it takes messages as it
+            // did before HIL-629 - so a master told "the start failed" would be told something untrue
+            // and would answer every frame held for it with a refusal. It would also never hear what
+            // the agent owns in RT, which only the tail below carries. Written loudly instead: a
+            // project whose hook throws has a defect, and this is the whole of what says so. Whether
+            // a throwing onStart() ought to take the agent down is a question about the framework at
+            // large, and it has no answer here.
+            try {
+                $agent->onStart();
+            } catch (Throwable $hookFailure) {
+                Logger::logAgentError($agentId, "Start hook failed: {$hookFailure->getMessage()}");
+                Logger::error(sprintf(
+                    "Agent '%s' start hook failed: %s in %s:%d - %s",
+                    $agentId,
+                    get_class($hookFailure),
+                    $hookFailure->getFile(),
+                    $hookFailure->getLine(),
+                    $hookFailure->getMessage(),
+                ));
+            }
+            // The duties this owner is owed are taken up here, in the frame onStart() ran in: its
+            // claims stand, and the master holds every frame addressed to it until the started report
+            // below, so a live assignment frame arrives after the resume and not inside it. A start
+            // hook that threw does not cancel the resume - the agent is one this worker keeps. The
+            // address is the one the master routes the assignment frame by (HIL-1951).
+            if ($agent instanceof AbstractAgent) {
+                AccountOperationAsks::resume($agent, $agentType, $agentIndex);
+            }
+            Hilos::$ac?->openAgentSession($agentType, $agentIndex);
+
+            // Now that the agent has claimed its collections, and before it can be addressed: the rows
+            // of sockets that died while it was down are struck against the roster the frame carried
+            // (HIL-664). Earlier than onStart() is impossible - the write-guard has no owner to accept
+            // yet - and later would mean serving presence that names people who are gone.
+            $struck = ConnectionRosterReconciler::reconcile($data->liveAcceptKeys);
+            if ($struck > 0) {
+                Logger::info("Connection roster: dropped {$struck} connection(s) with no live socket on {$agentId} start");
+            }
+
+            // Tell the daemon what this agent took ownership of before reporting that it started:
+            // the master replicates RT by that map, and the agent is addressable from the moment
+            // the started notification lands.
+            $this->notifyRtSourcesRegistered($agentId);
+            $this->notifyAgentStarted($agentId, $agentType, $agentIndex);
+        } catch (Throwable $failure) {
+            // The instance still holds its claims and may have made writes. The ordinary worker
+            // exit retires it, then loss of this link settles the master's unanswered start.
+            $this->shouldExit = true;
+            throw $failure;
         }
-        // The duties this owner is owed are taken up here, in the frame onStart() ran in: its
-        // claims stand, and the master holds every frame addressed to it until the started report
-        // below, so a live assignment frame arrives after the resume and not inside it. A start
-        // hook that threw does not cancel the resume - the agent is one this worker keeps. The
-        // address is the one the master routes the assignment frame by (HIL-1951).
-        if ($agent instanceof AbstractAgent) {
-            AccountOperationAsks::resume($agent, $agentType, $agentIndex);
-        }
-        Hilos::$ac?->openAgentSession($agentType, $agentIndex);
+
+        $this->agentsWithCompletedStart[$agent] = true;
         Logger::info("Agent '{$agentId}' started");
-        // Additional agent log from worker side
         Logger::logAgentInfo($agentId, "Agent started on worker [workerIndex={$this->workerIndex}]");
-
-        // Now that the agent has claimed its collections, and before it can be addressed: the rows
-        // of sockets that died while it was down are struck against the roster the frame carried
-        // (HIL-664). Earlier than onStart() is impossible - the write-guard has no owner to accept
-        // yet - and later would mean serving presence that names people who are gone.
-        $struck = ConnectionRosterReconciler::reconcile($data->liveAcceptKeys);
-        if ($struck > 0) {
-            Logger::info("Connection roster: dropped {$struck} connection(s) with no live socket on {$agentId} start");
-        }
-
-        // Tell the daemon what this agent took ownership of before reporting that it started:
-        // the master replicates RT by that map, and the agent is addressable from the moment
-        // the started notification lands.
-        $this->notifyRtSourcesRegistered($agentId);
-
-        // Notify daemon that agent started
-        $this->notifyAgentStarted($agentId, $agentType, $agentIndex);
     }
 
     /**
@@ -1679,6 +1712,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         $agent = $this->agentManager->getAgent($agentId);
         if ($agent === null) {
+            if (isset($this->stopsBehindDebt[$agentId])) {
+                if ($data->stopId !== null) {
+                    $this->stopsBehindDebt[$agentId][$data->stopId] = $data->stopId;
+                }
+            } elseif ($this->daemonClient?->isConnected() === true) {
+                $this->sendStop($agentId, releaseRtSources: false, stopIds: $data->stopId === null ? [] : [$data->stopId]);
+            }
+
             return;
         }
 
@@ -1699,7 +1740,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         Logger::logAgentInfo($agentId, "Agent stopped on worker [workerIndex={$this->workerIndex}]");
 
         // Notify daemon that agent stopped
-        $this->notifyAgentStopped($agentId);
+        $this->notifyAgentStopped($agentId, $data->stopId);
+    }
+
+    /** @param DaemonAgentSignalOutcomeDTO $data Refusal for an agent that sent a signal from this worker */
+    private function handleAgentSignalOutcome(DaemonAgentSignalOutcomeDTO $data): void
+    {
+        $message = $data->refusal->describe($data->signalName, $data->addressee);
+        if ($this->agentManager->getAgent($data->agentId) === null) {
+            Logger::warning($message);
+            return;
+        }
+
+        Logger::logAgentWarning($data->agentId, $message);
     }
 
     /**
@@ -2449,8 +2502,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * The next daemon frame to handle. A signal to an agent, an access re-decision of pages, an agent's start or a
-     * row's thaw, taken while the stream
+     * The next daemon frame to handle. An agent signal or refusal, an access re-decision of pages,
+     * an agent's start or a row's thaw, taken while the stream
      * still reads or applies a part it took, waits here unhandled ({@see self::waitsForRtSyncStream()}): the pass
      * applies the part's operation in portions ({@see self::runRtPass()}), and a signal to an agent the master wrote
      * after a streamed write must not reach the agent before that write is applied. The master writes such a frame
@@ -2495,7 +2548,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($message instanceof WorkerRtSyncStreamDTO) {
             return $this->heldForRtSyncStream !== [] && !$message->frame->isAnswer();
         }
-        if ($message instanceof DaemonAgentMessageDTO || $message instanceof WorkerPageAccessReassessMessageDTO
+        if ($message instanceof DaemonAgentMessageDTO || $message instanceof DaemonAgentSignalOutcomeDTO
+            || $message instanceof WorkerPageAccessReassessMessageDTO
             || ($message instanceof DaemonWorkerSignalDTO && $message->signalName === HilosSignalConstants::INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT)
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof AgentStartDTO
             || ($message instanceof WorkerRtStalenessMessageDTO && $message->since === null)) {
@@ -3116,7 +3170,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function handleAgentDelivery(DaemonAgentMessageDTO $data): void
     {
-        $outcome = WorkerAgentSignalOutcomeDTO::OUTCOME_DONE;
+        $outcome = DeliveryOutcome::Done;
         $reason = null;
         try {
             $this->setCurrentAgentId($data->agentId);
@@ -3124,18 +3178,18 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 ExecutionContext::setCurrentAcceptKey($data->signal->data->getAcceptKey());
             }
             if ($data->deadlineAtMs !== null && $this->agentSignalTimeMs() >= $data->deadlineAtMs) {
-                $outcome = WorkerAgentSignalOutcomeDTO::OUTCOME_EXPIRED;
+                $outcome = DeliveryOutcome::Expired;
                 return;
             }
             $reason = $this->handleAgentMessage($data);
         } catch (Throwable $failure) {
-            $reason = WorkerAgentSignalOutcomeDTO::REASON_HANDLER_FAILED;
+            $reason = DeliveryRefusalReason::HandlerFailed;
             throw $failure;
         } finally {
             $this->collectUploadReceipt($data);
             if ($data->deliveryId !== null) {
                 $this->agentSignalOutcomes[$data->deliveryId] = new WorkerAgentSignalOutcomeDTO(
-                    $data->deliveryId, $reason === null ? $outcome : WorkerAgentSignalOutcomeDTO::OUTCOME_REFUSED, $reason,
+                    $data->deliveryId, $reason === null ? $outcome : DeliveryOutcome::Refused, $reason,
                 );
             }
         }
@@ -3151,7 +3205,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Routes one daemon-delivered agent signal to agent and page handlers.
      *
      * @param DaemonAgentMessageDTO $data Daemon-to-worker agent signal
-     * @return ?string Transport refusal reason, or null when the route returned normally
+     * @return ?DeliveryRefusalReason Transport refusal reason, or null when the route returned normally
      * @throws PageSignalRouterNotFoundException When page routing is requested for an unsupported agent
      * @throws TableRowKeyMissingException When a windowed table row is a placeholder and carries no key
      * @throws InvalidArgumentException When a command handler cannot name its reply
@@ -3160,7 +3214,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @throws HilosException Whatever the applied write emptying a dropped collection raises
      * @throws RandomException When the worker cannot mint a handoff challenge
      */
-    private function handleAgentMessage(DaemonAgentMessageDTO $data): ?string
+    private function handleAgentMessage(DaemonAgentMessageDTO $data): ?DeliveryRefusalReason
     {
         $agentId = $data->agentId;
         $signalType = $data->signal->signalType->getType();
@@ -3192,13 +3246,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         if (!$this->agentManager->hasAgent($agentId)) {
             Logger::error("handleAgentMessage - agent not found: {$agentId}");
-            return WorkerAgentSignalOutcomeDTO::REASON_AGENT_STOPPED;
+            return DeliveryRefusalReason::AgentStopped;
         }
 
         $agent = $this->agentManager->getAgent($agentId);
         if ($agent === null) {
             Logger::error("handleAgentMessage - agent is null: {$agentId}");
-            return WorkerAgentSignalOutcomeDTO::REASON_AGENT_STOPPED;
+            return DeliveryRefusalReason::AgentStopped;
         }
 
         // The one door every addressed frame comes through - action, page subscribe, handshake,
@@ -3720,11 +3774,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $failure = $signalData->receiptId !== null
                         ? JournalReceiptScope::join($signalData->receiptId, $agent->getId(), $dispatch)
                         : $dispatch();
-                    return $failure === null ? null : WorkerAgentSignalOutcomeDTO::REASON_HANDLER_FAILED;
-                } else {
-                    Logger::error("onSignalAgent - invalid signal data type: " . get_class($signalData));
+                    return $failure === null ? null : DeliveryRefusalReason::HandlerFailed;
                 }
-                break;
+                Logger::error("onSignalAgent - invalid signal data type: " . get_class($signalData));
+                return DeliveryRefusalReason::HandlerFailed;
 
             case SignalTypeConstants::DB_SYNC_CREATED:
                 if ($signalData instanceof DbSyncCreatedSignalData) {
@@ -4547,6 +4600,18 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function parkBehind(WorkerDTO $message, string $consumerId): void
     {
+        if ($message instanceof AgentStartDTO) {
+            // A parked start owes its own report. A stop for this agent ends that start's turn.
+            foreach (array_reverse($this->parkedFrames[$consumerId] ?? []) as $earlier) {
+                if ($earlier instanceof AgentStopDTO && $earlier->agentId === $message->agentId
+                    && $earlier->pageMirrors !== AgentStopDTO::DISCARD_RESTART_MIRRORS) {
+                    break;
+                }
+                if ($earlier instanceof AgentStartDTO && $earlier->agentId === $message->agentId) {
+                    return;
+                }
+            }
+        }
         $this->parkedFrames[$consumerId][] = $message;
     }
 
@@ -4613,6 +4678,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private static function agentIdOf(WorkerDTO $data): ?string
     {
         if ($data instanceof AgentStartDTO || $data instanceof AgentStopDTO || $data instanceof DaemonAgentMessageDTO
+            || $data instanceof DaemonAgentSignalOutcomeDTO
             || $data instanceof ProtectedModeReadyDTO || $data instanceof ProtectedModeRefusedDTO
             || $data instanceof DbReHydrateCompleteDTO) {
             return $data->agentId;
@@ -4797,6 +4863,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function handleReleasedFrame(WorkerDTO $message): void
     {
+        if ($this->shouldExit) {
+            return;
+        }
         Database::handlerStart();
         try {
             $this->handleDaemonMessage($message);
@@ -4875,8 +4944,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $expired = $this->agentSignalTimeMs() >= $message->deadlineAtMs;
                     $this->agentSignalOutcomes[$message->deliveryId] = new WorkerAgentSignalOutcomeDTO(
                         $message->deliveryId,
-                        $expired ? WorkerAgentSignalOutcomeDTO::OUTCOME_EXPIRED : WorkerAgentSignalOutcomeDTO::OUTCOME_REFUSED,
-                        $expired ? null : WorkerAgentSignalOutcomeDTO::REASON_PAGE_CONNECTION_CLOSED,
+                        $expired ? DeliveryOutcome::Expired : DeliveryOutcome::Refused,
+                        $expired ? null : DeliveryRefusalReason::PageConnectionClosed,
                     );
                 }
             }
@@ -5279,14 +5348,18 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * and report wait until the debt is paid or no longer owed ({@see self::reportStopsPaidUp()}).
      *
      * @param string $agentId Agent id
+     * @param ?int $stopId Identity of the master order that stopped it, if any
      */
-    private function notifyAgentStopped(string $agentId): void
+    private function notifyAgentStopped(string $agentId, ?int $stopId = null): void
     {
         if ($this->daemonClient === null || !$this->daemonClient->isConnected()) {
             return;
         }
 
         $behindDebt = isset($this->stopsBehindDebt[$agentId]);
+        if ($behindDebt && $stopId !== null) {
+            $this->stopsBehindDebt[$agentId][$stopId] = $stopId;
+        }
         $this->setCurrentAgentId(null);
         try {
             $this->dispatchQueuedSignalsToDaemon();
@@ -5297,7 +5370,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
-        $this->sendStop($agentId);
+        $this->sendStop($agentId, stopIds: $stopId === null ? [] : [$stopId]);
     }
 
     /**
@@ -5315,36 +5388,35 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             if (RtOrdinaryAdmission::owes($agentId)) {
                 continue;
             }
+            $stopIds = $this->stopsBehindDebt[$agentId];
             unset($this->stopsBehindDebt[$agentId]);
             RtTruthSourceRegistry::unregisterAgent($agentId);
-            $this->sendStop($agentId);
+            $this->sendStop($agentId, stopIds: $stopIds);
         }
     }
 
     /**
-     * Writes the release of what a stopped agent owned in RT and the report of its stop, in this
-     * order, as before the RT stream: both in their turn behind the writes the agent streamed
-     * ({@see self::sendToDaemon()}), so the master announces those writes to the peers while the
-     * agent still owns their collections, and starts the agent anew only behind them.
+     * Writes a stop report in its turn behind the RT stream ({@see self::sendToDaemon()}).
+     * A completed stop first releases its RT sources in the same turn, after any final writes.
+     * An already absent instance owes only the report. An RT release would refer to the agent
+     * id alone, which may now identify an owner on another worker.
      *
      * @param string $agentId Agent that stopped
+     * @param bool $releaseRtSources Whether this stop also hands back the instance's RT sources
+     * @param array<int, int> $stopIds Orders paid by this report, empty for an unrequested stop
      */
-    private function sendStop(string $agentId): void
+    private function sendStop(string $agentId, bool $releaseRtSources = true, array $stopIds = []): void
     {
-        $this->notifyRtSourcesReleased($agentId);
-        $this->sendToDaemon(self::agentStoppedReport($agentId));
-    }
-
-    /**
-     * @param string $agentId Agent that stopped
-     * @return array<string, string> The worker's report of that agent's stop
-     */
-    private static function agentStoppedReport(string $agentId): array
-    {
-        return [
-            WorkerDTO::TYPE => WorkerConstants::MESSAGE_AGENT_STOPPED,
-            AgentConstants::FIELD_AGENT_ID => $agentId,
-        ];
+        if ($releaseRtSources) {
+            $this->notifyRtSourcesReleased($agentId);
+        }
+        if ($stopIds === []) {
+            $this->sendToDaemon(new WorkerAgentStoppedDTO($agentId)->toArray());
+            return;
+        }
+        foreach ($stopIds as $stopId) {
+            $this->sendToDaemon(WorkerAgentStoppedDTO::forOrder($agentId, $stopId)->toArray());
+        }
     }
 
     /**
@@ -5415,10 +5487,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // Nor does a FIFO free from here, so a cleanup an agent still owes stays unpaid, as the
             // unwritten parts below stay unwritten: the RT claims kept for such debts go, and their
             // releases and stop reports with them.
-            foreach (array_keys($this->stopsBehindDebt) as $agentId) {
+            foreach ($this->stopsBehindDebt as $agentId => $stopIds) {
                 RtTruthSourceRegistry::unregisterAgent((string)$agentId);
                 if ($this->leavingOnStopSignal) {
-                    $this->sendStop((string)$agentId);
+                    $this->sendStop((string)$agentId, stopIds: $stopIds);
                 } else {
                     $this->notifyRtSourcesReleased((string)$agentId);
                 }
@@ -5732,7 +5804,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         } finally {
             TruthSourceRegistry::unregisterAgent($agent->getId());
             if (RtOrdinaryAdmission::owes($agent->getId())) {
-                $this->stopsBehindDebt[$agent->getId()] = true;
+                $this->stopsBehindDebt[$agent->getId()] = [];
                 ExecutionContext::clearCurrentAgentIdIf($agent->getId());
             } else {
                 RtTruthSourceRegistry::unregisterAgent($agent->getId());

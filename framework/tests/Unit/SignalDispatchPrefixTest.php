@@ -158,7 +158,8 @@ final class SignalDispatchPrefixTest extends TestCase
         $holds->release($child->id);
         $prefix->noteHoldChanged($child);
         for ($index = 0; $index < 1000; $index++) {
-            $later = $holds->add(new ParkedAgentSignal($this->signal('later'), 'journal', 0.0, false));
+            $address = $index % 2 === 0 ? 'journal' : 'another-journal';
+            $later = $holds->add(new ParkedAgentSignal($this->signal('later'), $address, 0.0, false));
             $holds->release($later->id);
         }
         for ($step = 0; $step < 8; $step++) {

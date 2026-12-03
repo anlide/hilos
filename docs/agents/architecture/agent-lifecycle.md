@@ -162,10 +162,13 @@ wakes the held demand. With no leader or term, it sends no peer request and
 uses the same five-second pause. The open demand is tied to its captured `PlacementAsk`;
 an outcome for an ask that has been replaced is ignored. The wait becomes a
 start-under-way wait the moment the agent does turn up starting here. The hold
-lives in the master's memory and dies with it. The hold is bounded, and a frame
-that finds it full is refused with its reason, as
-[The Master-Worker Channel](transport.md#the-master-worker-channel) specifies
-(not in the code yet — HIL-2362).
+lives in the master's memory and dies with it. An address has room for 1,000
+frames across start and placement holds, the recovery FIFO, and confirmed IPC
+admissions before their first byte. The capacity adds no waiting timer. A
+new frame that finds the address full is refused with `hold_full`, as
+[The Master-Worker Channel](transport.md#the-master-worker-channel) specifies.
+A connection close held for protected-mode resume (HIL-1208) stays outside
+that capacity through release and IPC delivery to its first byte.
 What the sender is told when the node holding its frame goes away is one outcome
 of [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
 (not in the code yet — HIL-2363).

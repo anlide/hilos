@@ -24,11 +24,14 @@ use Hilos\Core\Router\ActionErrorSignalDataInterface;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
@@ -134,7 +137,10 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
         self::assertSame([], $this->sent);
         $this->dispatch();
 
-        self::assertEquals([new WorkerAgentSignalOutcomeDTO(11, 'done'), new WorkerAgentSignalOutcomeDTO(12, 'done')], $this->sent);
+        self::assertEquals([
+            new WorkerAgentSignalOutcomeDTO(11, DeliveryOutcome::Done),
+            new WorkerAgentSignalOutcomeDTO(12, DeliveryOutcome::Done),
+        ], $this->sent);
         self::assertSame(1, $this->manager->agent->signalCalls);
         self::assertSame(2, $this->manager->pageFactory->getPage(PageOwnedSignalTestPage::PAGE)->signalCalls);
     }
@@ -149,8 +155,8 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
 
         self::assertSame(2, $this->manager->agent->signalCalls);
         self::assertEquals([
-            new WorkerAgentSignalOutcomeDTO(15, 'done'),
-            new WorkerAgentSignalOutcomeDTO(16, 'refused', 'handler_failed'),
+            new WorkerAgentSignalOutcomeDTO(15, DeliveryOutcome::Done),
+            new WorkerAgentSignalOutcomeDTO(16, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed),
         ], $this->sent);
         $log = file_get_contents($this->logDirectory . '/agent-' . PageOwnedSignalTestAgent::AGENT_TYPE . '.error.log');
         self::assertStringContainsString('Unknown agent signal: unknown_signal', $log);
@@ -160,7 +166,16 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
     {
         $this->deliver('unknown_signal', new AgentSignalData(new SignalData()), 21, 1100);
         $this->dispatch();
-        self::assertEquals([new WorkerAgentSignalOutcomeDTO(21, 'refused', 'handler_failed')], $this->sent);
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(21, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $this->sent);
+    }
+
+    public function testAnUnwrappedAgentSignalRefusesTheDelivery(): void
+    {
+        $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new SignalData(), 22, 1100);
+        $this->dispatch();
+
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(22, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $this->sent);
+        self::assertSame(0, $this->manager->agent->signalCalls);
     }
 
     public function testAnAnsweredPageExceptionRefusesTheDeliveryAndKeepsTheActionReply(): void
@@ -178,7 +193,7 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
         self::assertSame('page-tab', $reply->data->targetAcceptKey);
         self::assertSame('edit', $reply->data->data->action);
         self::assertSame('The edit was declined', $reply->data->data->reason);
-        self::assertEquals(new WorkerAgentSignalOutcomeDTO(31, 'refused', 'handler_failed'), $this->sent[1]);
+        self::assertEquals(new WorkerAgentSignalOutcomeDTO(31, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed), $this->sent[1]);
         self::assertSame(0, $this->manager->agent->signalCalls);
     }
 
@@ -186,14 +201,14 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
     {
         $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()), 41, 1100, 'former-agent');
         $this->dispatch();
-        self::assertEquals([new WorkerAgentSignalOutcomeDTO(41, 'refused', 'agent_stopped')], $this->sent);
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(41, DeliveryOutcome::Refused, DeliveryRefusalReason::AgentStopped)], $this->sent);
     }
 
     public function testAnExpiredFrameSkipsItsHandler(): void
     {
         $this->deliver(PageOwnedSignalTestAgent::SIGNAL, new AgentSignalData(new SignalData()), 51, 999);
         $this->dispatch();
-        self::assertEquals([new WorkerAgentSignalOutcomeDTO(51, 'expired')], $this->sent);
+        self::assertEquals([new WorkerAgentSignalOutcomeDTO(51, DeliveryOutcome::Expired)], $this->sent);
         self::assertSame(0, $this->manager->agent->signalCalls);
     }
 
@@ -207,14 +222,14 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
 
     /**
      * @param string $name Agent-signal name
-     * @param AgentSignalData $data Wrapped payload as delivered by the daemon
+     * @param SignalDataInterface $data Payload passed to the worker in the daemon envelope
      * @param ?int $deliveryId Identifier when the daemon expects an outcome
      * @param ?int $deadlineAtMs Deadline on the fixture clock
      * @param string $agentId Addressed agent
      */
     private function deliver(
         string $name,
-        AgentSignalData $data,
+        SignalDataInterface $data,
         ?int $deliveryId = null,
         ?int $deadlineAtMs = null,
         string $agentId = PageOwnedSignalTestAgent::AGENT_TYPE,

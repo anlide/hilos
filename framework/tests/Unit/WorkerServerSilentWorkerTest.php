@@ -37,6 +37,7 @@ use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
 use Hilos\Core\Daemon\AgentDeliveryOutcome;
+use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\DirectSignalDecision;
 use Hilos\Core\Daemon\ParkedAgentSignal;
@@ -48,6 +49,7 @@ use Hilos\Core\Exception\Process\FailedToReadStdOutException;
 use Hilos\Core\Process;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
+use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
@@ -70,11 +72,15 @@ use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Client\WorkerAgentDelivery;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
+use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
+use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
@@ -90,6 +96,7 @@ use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\DTO\WorkerUploadSettingsDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydratedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
+use Hilos\Socket\Worker\WorkerBusy;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -496,12 +503,12 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $stream->send(new RtSyncCreatedSignalData('notes', 'one', ['text' => 'hello']));
         self::assertTrue($this->client->rtSyncStream()->isReading());
 
-        $done = new WorkerAgentSignalOutcomeDTO(11, WorkerAgentSignalOutcomeDTO::OUTCOME_DONE);
-        $expired = new WorkerAgentSignalOutcomeDTO(12, WorkerAgentSignalOutcomeDTO::OUTCOME_EXPIRED);
+        $done = new WorkerAgentSignalOutcomeDTO(11, DeliveryOutcome::Done);
+        $expired = new WorkerAgentSignalOutcomeDTO(12, DeliveryOutcome::Expired);
         $refused = new WorkerAgentSignalOutcomeDTO(
-            13, WorkerAgentSignalOutcomeDTO::OUTCOME_REFUSED, WorkerAgentSignalOutcomeDTO::REASON_HANDLER_FAILED,
+            13, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed,
         );
-        $closed = new WorkerAgentSignalOutcomeDTO(14, 'refused', 'page_connection_closed');
+        $closed = new WorkerAgentSignalOutcomeDTO(14, DeliveryOutcome::Refused, DeliveryRefusalReason::PageConnectionClosed);
         socket_write($this->peer, str_repeat((new WorkerPongDTO())->toJson() . "\n", 64)
             . $done->toJson() . "\n" . $done->toJson() . "\n" . $expired->toJson() . "\n"
             . $refused->toJson() . "\n" . $closed->toJson() . "\n");
@@ -518,6 +525,27 @@ final class WorkerServerSilentWorkerTest extends TestCase
             [14, 'note', 'hosted', 'refused', 'page_connection_closed'],
         ], $this->server->outcomes);
         self::assertSame([], $this->server->unwritten);
+    }
+
+    public function testAnAcceptedRefusalReturnsToTheLocalSenderOnce(): void
+    {
+        $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->client->sendAgentDelivery($this->agentDelivery(17, senderAgentId: LocalSignalRefusalTestSender::ID));
+        $this->client->write();
+        $report = new WorkerAgentSignalOutcomeDTO(17, DeliveryOutcome::Refused, DeliveryRefusalReason::PageConnectionClosed);
+
+        $this->arrive($report, $report);
+
+        self::assertSame([[
+            'type' => WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME,
+            'agentId' => LocalSignalRefusalTestSender::ID,
+            'signalName' => 'note',
+            'addressee' => 'hosted',
+            'outcome' => 'refused',
+            'reason' => 'page_connection_closed',
+        ]], array_map(static fn ($frame) => $frame->toArray(), $sender->frames()));
+        self::assertSame([[17, 'note', 'hosted', 'refused', 'page_connection_closed']], $this->server->outcomes);
     }
 
     public function testOnePartialWriteStartsEveryCrossedDeliveryAfterARevokedLine(): void
@@ -596,8 +624,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame($this->client->getWorkerIndex(), $replacement->getWorkerIndex());
             $replacement->sendAgentDelivery($this->agentDelivery(43));
             $replacement->write();
-            $stale = new WorkerAgentSignalOutcomeDTO(41, WorkerAgentSignalOutcomeDTO::OUTCOME_DONE);
-            $current = new WorkerAgentSignalOutcomeDTO(43, WorkerAgentSignalOutcomeDTO::OUTCOME_DONE);
+            $stale = new WorkerAgentSignalOutcomeDTO(41, DeliveryOutcome::Done);
+            $current = new WorkerAgentSignalOutcomeDTO(43, DeliveryOutcome::Done);
             socket_write($peer, $stale->toJson() . "\n" . $current->toJson() . "\n");
             $replacement->read();
             self::assertSame([[41, 'note', 'hosted', 'unknown', null], [43, 'note', 'hosted', 'done', null]], $this->server->outcomes);
@@ -625,7 +653,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $this->client->setRtSyncStreamWake(static function (): void {});
         $this->client->rtSyncStream()->send(new RtSyncCreatedSignalData('notes', 'one', ['text' => 'hello']));
         $this->client->sendAgentDelivery($behindRt);
-        $this->arrive(new WorkerAgentSignalOutcomeDTO(31, WorkerAgentSignalOutcomeDTO::OUTCOME_DONE));
+        $this->arrive(new WorkerAgentSignalOutcomeDTO(31, DeliveryOutcome::Done));
         socket_shutdown($this->peer, 1);
         $this->client->read();
         $this->server->dropClient($this->client);
@@ -702,7 +730,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame($renew ? [130000, 130001] : [130001], array_column($lines, 'deadlineAtMs'));
             self::assertSame($renew ? [$name, 'next'] : ['next'], array_map(static fn ($line) => $line->signal->signalName->getName(), $lines));
             foreach ($lines as $line) {
-                socket_write($peer, (new WorkerAgentSignalOutcomeDTO($line->deliveryId, 'done'))->toJson() . "\n");
+                socket_write($peer, (new WorkerAgentSignalOutcomeDTO($line->deliveryId, DeliveryOutcome::Done))->toJson() . "\n");
             }
             $replacement->read();
             $this->server->dropClient($replacement);
@@ -873,7 +901,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $replacement->write();
             $frame = WorkerDTO::factoryWorkerDTO('{' . trim(socket_read($peer, 8192)));
             self::assertSame(1, $frame->deliveryId);
-            socket_write($peer, (new WorkerAgentSignalOutcomeDTO(1, 'done'))->toJson() . "\n");
+            socket_write($peer, (new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Done))->toJson() . "\n");
             $replacement->read();
             $this->server->dropClient($replacement);
             self::assertSame([[1, 'retry', 'hosted', 'done', null]], $this->server->outcomes);
@@ -1006,7 +1034,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 self::assertSame([1, 2], array_column($frames, 'deliveryId'));
                 self::assertSame([130000, 130001], array_column($frames, 'deadlineAtMs'));
                 foreach ($frames as $frame) {
-                    socket_write($thirdPeer, (new WorkerAgentSignalOutcomeDTO($frame->deliveryId, 'done'))->toJson() . "\n");
+                    socket_write($thirdPeer, (new WorkerAgentSignalOutcomeDTO($frame->deliveryId, DeliveryOutcome::Done))->toJson() . "\n");
                 }
                 $third->read();
                 $this->server->dropClient($third);
@@ -1389,7 +1417,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($ending === 'one byte') {
                 $frame = WorkerDTO::factoryWorkerDTO(trim(socket_read($peer, 8192)));
                 self::assertSame(1, $frame->deliveryId);
-                socket_write($peer, (new WorkerAgentSignalOutcomeDTO(1, 'done'))->toJson() . "\n");
+                socket_write($peer, (new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Done))->toJson() . "\n");
                 $replacement->read();
             } else {
                 self::assertFalse(socket_read($peer, 8192));
@@ -1779,7 +1807,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame([1, 2, 3], array_column($frames, 'deliveryId'));
             self::assertSame([130000, 130001, 130001], array_column($frames, 'deadlineAtMs'));
             foreach ($frames as $frame) {
-                socket_write($thirdPeer, (new WorkerAgentSignalOutcomeDTO($frame->deliveryId, 'done'))->toJson() . "\n");
+                socket_write($thirdPeer, (new WorkerAgentSignalOutcomeDTO($frame->deliveryId, DeliveryOutcome::Done))->toJson() . "\n");
             }
             $third->read();
             self::assertSame(['done', 'done', 'done'], array_column($this->server->outcomes, 3));
@@ -2287,7 +2315,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $this->client->write();
         $healthy = WorkerDTO::factoryWorkerDTO(trim(socket_read($this->peer, 8192)));
         self::assertSame('independent', $healthy->signal->signalName->getName());
-        $this->arrive(new WorkerAgentSignalOutcomeDTO($healthy->deliveryId, 'done'));
+        $this->arrive(new WorkerAgentSignalOutcomeDTO($healthy->deliveryId, DeliveryOutcome::Done));
         [$replacement, $peer] = $this->replaceHostedWorker();
         try {
             foreach ($cleanups as $cleanup) {
@@ -3202,16 +3230,177 @@ final class WorkerServerSilentWorkerTest extends TestCase
         self::assertSame([null, 130000], array_column($messages, 'deadlineAtMs'));
     }
 
+    /** @return iterable<string, array{bool}> Whether the head goes through the guarded recovery FIFO */
+    public static function unwrittenAdmissionPaths(): iterable
+    {
+        yield 'direct IPC' => [false];
+        yield 'recovery FIFO' => [true];
+    }
+
+    /** @param bool $recovery Whether the first signal needs the recovery write guard */
+    #[DataProvider('unwrittenAdmissionPaths')]
+    public function testFullIpcAddressAdmitsAnotherSignalAsSoonAsItsHeadWritesOneByte(bool $recovery): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->server->requestStart('hosted');
+        $this->arrive(new WorkerAgentStartedDTO('hosted', 'hosted'));
+        $this->client->write();
+        socket_read($this->peer, 8192);
+        $this->client->writeLimit = 0;
+        $this->sendNote('note-1', writePermitted: $recovery ? static fn (): bool => true : null);
+        for ($i = 2; $i <= 1000; $i++) {
+            $this->sendNote('note-' . $i);
+        }
+        $this->client->write();
+        $this->sendNote('excess', senderAgentId: LocalSignalRefusalTestSender::ID);
+
+        self::assertSame(['excess'], array_column($sender->frames(), 'signalName'));
+        self::assertSame(['hold_full'], array_map(static fn ($frame) => $frame->toArray()['reason'], $sender->frames()));
+        self::assertSame([], $this->server->outcomes);
+
+        $this->client->writeLimit = 1;
+        $this->client->write();
+        self::assertSame(1, $this->client->lastWrite);
+        $this->sendNote('after-first-byte', senderAgentId: LocalSignalRefusalTestSender::ID);
+        self::assertCount(1, $sender->frames());
+
+        $this->client->writeLimit = null;
+        $messages = $this->readAgentMessages($master, 1001);
+        self::assertSame(range(1, 1001), array_column($messages, 'deliveryId'));
+        self::assertSame(
+            [...array_map(static fn (int $id): string => 'note-' . $id, range(1, 1000)), 'after-first-byte'],
+            array_map(static fn (DaemonAgentMessageDTO $message): string => $message->signal->signalName->getName(), $messages),
+        );
+    }
+
+    public function testStartupHoldsMoveToAFullRecoveryAddressWithoutTakingAnotherPlace(): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->server->requestStart('hosted');
+        $this->arrive(new WorkerAgentStartedDTO('hosted', 'hosted'));
+        $this->client->write();
+        socket_read($this->peer, 8192);
+        $this->client->writeLimit = 0;
+        $this->sendNote('note-1', writePermitted: static fn (): bool => true);
+        for ($i = 2; $i <= 600; $i++) {
+            $this->sendNote('note-' . $i);
+        }
+        for ($i = 601; $i <= 1000; $i++) {
+            $name = 'note-' . $i;
+            $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName($name), new AgentSignalData(new SystemSignalDTO($name)));
+            self::assertSame(AgentDeliveryOutcome::Held, $master->parkSignalAgent(null, $signal, 'hosted'));
+        }
+        $excess = new SignalDTO(
+            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('excess-before-transfer'),
+            new AgentSignalData(new SystemSignalDTO('excess')),
+        );
+        self::assertSame(AgentDeliveryOutcome::HoldFull, $master->parkSignalAgent(null, $excess, 'hosted'));
+        self::assertSame(['excess-before-transfer'], array_column($sender->frames(), 'signalName'));
+
+        $master->onAgentStarted('hosted');
+        for ($portion = 0; $portion < 1000 && $master->agentSignalHolds()->hasAgentCandidates('hosted'); $portion++) {
+            $master->dispatch();
+        }
+        self::assertFalse($master->agentSignalHolds()->hasAgentCandidates('hosted'));
+        $this->sendNote('excess-after-transfer', senderAgentId: LocalSignalRefusalTestSender::ID);
+        self::assertSame(['excess-before-transfer', 'excess-after-transfer'], array_column($sender->frames(), 'signalName'));
+        self::assertSame(['hold_full', 'hold_full'], array_map(static fn ($frame) => $frame->toArray()['reason'], $sender->frames()));
+
+        $this->client->writeLimit = null;
+        $messages = $this->readAgentMessages($master, 1000);
+        self::assertSame(range(1, 1000), array_column($messages, 'deliveryId'));
+        self::assertSame(
+            array_map(static fn (int $id): string => 'note-' . $id, range(1, 1000)),
+            array_map(static fn (DaemonAgentMessageDTO $message): string => $message->signal->signalName->getName(), $messages),
+        );
+    }
+
+    public function testTheProtectedResumeCloseReachesTheWorkerAtAFullAddress(): void
+    {
+        $master = $this->deliveryMaster();
+        $this->startNoteHost();
+        $this->server->stopAgentsForProtectedMode('restorer', null);
+        $this->pump();
+        self::assertTrue($this->server->awaitsProtectedModeResume('hosted', null));
+        $this->client->write();
+        $stop = WorkerDTO::factoryWorkerDTO(trim(socket_read($this->peer, 8192)));
+        self::assertInstanceOf(AgentStopDTO::class, $stop);
+        self::assertNotNull($stop->stopId);
+        $this->arrive(WorkerAgentStoppedDTO::forOrder('hosted', $stop->stopId));
+
+        $holds = $master->agentSignalHolds();
+        $slots = [];
+        for ($count = 0; $count < AgentSignalHolds::MAX_HELD_PER_AGENT; ++$count) {
+            $slots[] = $holds->reserveSlot('hosted');
+        }
+        $close = new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::CONNECTION_CLOSE),
+            new SignalName(SignalTypeConstants::CONNECTION_CLOSE),
+            new WebSocketCloseSignalDTO('browser'),
+        );
+        $dispatch = new SignalDispatch($close, static function (): Generator { yield; });
+        self::assertSame(AgentDeliveryOutcome::Held, $master->deliverSignalAgent($dispatch, $this->server, null,
+            new AgentDestination('hosted'), $close));
+        self::assertSame(1, $holds->getParkedCount());
+
+        $this->server->resumeAgentsForProtectedMode();
+        $this->pump();
+        $this->arrive(new WorkerAgentStartedDTO('hosted', 'hosted'));
+        $messages = $this->readAgentMessages($master, 1);
+        self::assertCount(1, $messages);
+        self::assertSame('hosted', $messages[0]->agentId);
+        self::assertSame(SignalTypeConstants::CONNECTION_CLOSE, $messages[0]->signal->signalType->getType());
+        self::assertInstanceOf(WebSocketCloseSignalDTO::class, $messages[0]->signal->data);
+        self::assertSame('browser', $messages[0]->signal->data->acceptKey);
+        self::assertTrue($holds->isFull('hosted'));
+        $slots[0]->release();
+        self::assertFalse($holds->isFull('hosted'));
+    }
+
+    /**
+     * @param SilentWorkerDeliveryMaster $master Advances the next recovery head after a write
+     * @param int $count Number of agent messages expected from the worker transport
+     * @return list<DaemonAgentMessageDTO> Agent messages in first-byte order
+     */
+    private function readAgentMessages(SilentWorkerDeliveryMaster $master, int $count): array
+    {
+        $bytes = '';
+        $lines = 0;
+        for ($turn = 0; $turn <= $count && $lines < $count; $turn++) {
+            $master->dispatch();
+            $this->client->write();
+            while (($chunk = socket_read($this->peer, 8192)) !== false && $chunk !== '') {
+                $bytes .= $chunk;
+                $lines += substr_count($chunk, "\n");
+            }
+        }
+        return array_values(array_filter(
+            array_map(WorkerDTO::factoryWorkerDTO(...), explode("\n", rtrim($bytes, "\n"))),
+            static fn ($frame): bool => $frame instanceof DaemonAgentMessageDTO,
+        ));
+    }
+
     /**
      * @param string $name Signal admitted through the ordinary local worker selection
      * @param string $agentId Local singleton address
      * @param ?SignalDataInterface $payload Optional fixture payload
+     * @param ?string $senderAgentId Local agent owed any refusal
+     * @param ?Closure(): bool $writePermitted Optional admission through the recovery FIFO
      */
-    private function sendNote(string $name, string $agentId = 'hosted', ?SignalDataInterface $payload = null): void
-    {
+    private function sendNote(
+        string $name, string $agentId = 'hosted', ?SignalDataInterface $payload = null,
+        ?string $senderAgentId = null, ?Closure $writePermitted = null,
+    ): void {
         $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName($name), new AgentSignalData($payload ?? new SystemSignalDTO($name)));
-        $this->server->sendSignalToAgent($agentId, null, new DaemonAgentMessageDTO($agentId, $signal));
+        $this->server->sendSignalToAgent($agentId, null,
+            new DaemonAgentMessageDTO($agentId, $signal, writePermitted: $writePermitted, senderAgentId: $senderAgentId));
     }
 
     /** @return SilentWorkerDeliveryMaster Master dispatching the real router and registered worker transport */
@@ -3247,12 +3436,12 @@ final class WorkerServerSilentWorkerTest extends TestCase
      * @param string $payload Body written to the worker
      * @return DaemonAgentMessageDTO Addressed signal with a fixed deadline
      */
-    private function agentDelivery(int $id, string $payload = 'body'): DaemonAgentMessageDTO
+    private function agentDelivery(int $id, string $payload = 'body', ?string $senderAgentId = null): DaemonAgentMessageDTO
     {
         return new DaemonAgentMessageDTO('hosted', new SignalDTO(
             new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName('note'), new AgentSignalData(new SystemSignalDTO($payload)),
-        ), deliveryId: $id, deadlineAtMs: 200000);
+        ), deliveryId: $id, deadlineAtMs: 200000, senderAgentId: $senderAgentId);
     }
 
     public function testObservedExitWithAnOpenProcessHandleLeavesAStartForTheReplacement(): void
@@ -3427,6 +3616,380 @@ final class WorkerServerSilentWorkerTest extends TestCase
         self::assertGreaterThan($revision, $this->server->rosterRevision());
         self::assertSame(1, $this->server->placedWorkerId('waiting', null));
         self::assertCount(1, $this->server->children);
+    }
+
+    public function testBusySiblingKeepsSignalsInOrderUntilTheNextCompleteFrame(): void
+    {
+        $master = $this->deliveryMaster();
+        $this->startNoteHost();
+        $this->server->requestStart('other');
+        $this->arrive(new WorkerAgentStartedDTO('other', 'other'));
+        self::assertSame($this->client, $this->roster->getAgent('other')?->getWorkerClient());
+        $this->client->write();
+        socket_read($this->peer, 8192);
+        $busy = $this->declareNoteWorkerBusy(10, 'other');
+        $this->server->signalTimeMs = $busy->untilEpochMs - 5_000;
+        $deadline = $this->server->signalTimeMs + 30_000;
+        $this->sendNote('first');
+        ++$this->server->signalTimeMs;
+        $this->sendNote('second');
+        $master->dispatch();
+        self::assertFalse($this->client->hasPendingWrite());
+        $heldByAgent = new ReflectionProperty($master->agentSignalHolds(), 'heldByAgent');
+        self::assertSame(['hosted' => 2], $heldByAgent->getValue($master->agentSignalHolds()));
+
+        $this->server->signalTimeMs = $busy->untilEpochMs;
+        socket_write($this->peer, (new WorkerPongDTO())->toJson());
+        $this->client->read();
+        $master->dispatch();
+        self::assertSame($busy, $this->client->busy());
+        self::assertFalse($this->client->hasPendingWrite());
+
+        socket_write($this->peer, "\n");
+        $this->client->read();
+        $messages = $this->readAgentMessages($master, 2);
+        self::assertSame([1, 2], array_column($messages, 'deliveryId'));
+        self::assertSame([$deadline, $deadline + 1], array_column($messages, 'deadlineAtMs'));
+        self::assertSame(['first', 'second'], array_map(static fn ($message) => $message->signal->signalName->getName(), $messages));
+        self::assertSame([], $heldByAgent->getValue($master->agentSignalHolds()));
+    }
+
+    /**
+     * @param int $receivedAtUs Receipt time on the master in Unix microseconds
+     * @param float $allowanceSeconds Duration declared by the worker
+     * @param int $untilMs Expected end in epoch milliseconds
+     */
+    #[TestWith([150_900_000, 30.25, 181_150])]
+    #[TestWith([150_900_000, 30.25 + 2 ** -48, 181_150])]
+    #[TestWith([1_767_225_600_149_500, 30.0015, 1_767_225_630_151])]
+    public function testTheDeclaredUntilAtOrAfterTheDeadlineRefusesTheOriginalSender(int $receivedAtUs, float $allowanceSeconds, int $untilMs): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->startNoteHost();
+        $this->client->epochUs = $receivedAtUs;
+        $busy = $this->declareNoteWorkerBusy($allowanceSeconds);
+        self::assertSame($untilMs, $busy->untilEpochMs);
+        $this->server->signalTimeMs = $untilMs - 30_001;
+        $this->sendNote('after-deadline', senderAgentId: LocalSignalRefusalTestSender::ID);
+        ++$this->server->signalTimeMs;
+        $this->sendNote('at-deadline', senderAgentId: LocalSignalRefusalTestSender::ID);
+        $master->dispatch();
+
+        self::assertFalse($this->client->hasPendingWrite());
+        self::assertFalse($this->server->hasPendingAgentOutcomes());
+        self::assertSame([], $this->server->outcomes);
+        $frames = array_map(static fn ($frame) => $frame->toArray(), $sender->frames());
+        self::assertSame(['after-deadline', 'at-deadline'], array_column($frames, 'signalName'));
+        foreach ($frames as $frame) {
+            self::assertSame([
+                'type' => WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME,
+                'agentId' => LocalSignalRefusalTestSender::ID,
+                'signalName' => $frame['signalName'],
+                'addressee' => 'hosted',
+                'outcome' => 'refused',
+                'reason' => 'busy',
+                'until' => $untilMs,
+            ], $frame);
+        }
+        self::assertFalse(socket_read($this->peer, 8192));
+    }
+
+    /** @param bool $behindRt Whether RT, instead of an unwritable socket, is holding the first byte */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testTheDirectDeadlineSettlesWithoutTheNextRtOrSocketEvent(bool $behindRt): void
+    {
+        $master = $this->deliveryMaster();
+        $this->startNoteHost();
+        if ($behindRt) {
+            $this->client->setRtSyncStreamWake(static function (): void {});
+            $this->client->rtSyncStream()->send(new RtSyncCreatedSignalData('notes', 'one', ['text' => 'hello']));
+        } else {
+            self::assertTrue(socket_set_option($this->client->getSocket(), SOL_SOCKET, SO_SNDBUF, 4096));
+            $filler = new PlainSocketTransport($this->client->getSocket());
+            while ($filler->write(str_repeat('f', 65536)) > 0) {
+            }
+        }
+        $this->sendNote('waiting');
+        if (!$behindRt) {
+            $this->client->write();
+            self::assertSame(0, $this->client->lastWrite);
+        }
+        $heldByAgent = new ReflectionProperty($master->agentSignalHolds(), 'heldByAgent');
+        self::assertSame(['hosted' => 1], $heldByAgent->getValue($master->agentSignalHolds()));
+        $timers = new ReflectionProperty(WorkerServer::class, 'directSignalTimers')->getValue($this->server);
+        self::assertCount(1, $timers);
+        foreach ($timers as $message => $timer) {
+            self::assertSame(130_000, $message->deadlineAtMs);
+            $this->server->signalTimeMs = 130_000;
+            $timer->armAt(0.0);
+        }
+        $this->pump();
+        self::assertSame([[1, 'waiting', 'hosted', 'not_delivered', null]], $this->server->outcomes);
+        self::assertSame([], $heldByAgent->getValue($master->agentSignalHolds()));
+        self::assertCount(0, $timers);
+
+        if ($behindRt) {
+            $this->client->rtSyncStream()->pump(new RtWorkBudget());
+        } else {
+            while (($chunk = socket_read($this->peer, 8192)) !== false && $chunk !== '') {
+            }
+        }
+        $this->client->write();
+        $this->pump();
+        self::assertCount(1, $this->server->outcomes);
+        while (($bytes = socket_read($this->peer, 8192)) !== false && $bytes !== '') {
+            self::assertStringNotContainsString('waiting', $bytes);
+        }
+    }
+
+    public function testANewDeclarationRefusesAnAlreadyWaitingHead(): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->startNoteHost();
+        $busy = $this->declareNoteWorkerBusy(10);
+        $this->server->signalTimeMs = $busy->untilEpochMs - 5_000;
+        $this->sendNote('wait', senderAgentId: LocalSignalRefusalTestSender::ID);
+        $master->dispatch();
+        self::assertSame([], $sender->frames());
+        self::assertFalse($this->client->hasPendingWrite());
+
+        $replacement = $this->declareNoteWorkerBusy(120.125);
+        $master->dispatch();
+        $frame = $sender->frames()[0]->toArray();
+        self::assertSame('wait', $frame['signalName']);
+        self::assertSame('busy', $frame['reason']);
+        self::assertSame($replacement->untilEpochMs, $frame['until']);
+        $this->arrive(new WorkerPongDTO());
+        $master->dispatch();
+        self::assertCount(1, $sender->frames());
+        self::assertFalse($this->client->hasPendingWrite());
+        self::assertFalse($this->server->hasPendingAgentOutcomes());
+    }
+
+    #[TestWith([true, false, false])]
+    #[TestWith([false, false, false])]
+    #[TestWith([true, true, false])]
+    #[TestWith([false, true, false])]
+    #[TestWith([false, false, true])]
+    #[TestWith([true, true, true])]
+    public function testBusyIsRecheckedBeforeTheFirstByte(bool $behindRt, bool $guarded, bool $refused): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->startNoteHost();
+        $this->server->signalTimeMs = 1_800_000_000_151;
+        $deadline = $this->server->signalTimeMs + 30_000;
+        if ($behindRt) {
+            $this->client->setRtSyncStreamWake(static function (): void {});
+            $this->client->rtSyncStream()->send(new RtSyncCreatedSignalData('notes', 'one', ['text' => 'hello']));
+        }
+        $this->sendNote('first', senderAgentId: LocalSignalRefusalTestSender::ID, writePermitted: $guarded ? static fn (): bool => true : null);
+        $this->sendNote('second', senderAgentId: LocalSignalRefusalTestSender::ID);
+        if (!$behindRt) {
+            self::assertTrue(socket_set_option($this->client->getSocket(), SOL_SOCKET, SO_SNDBUF, 4096));
+            $filler = new PlainSocketTransport($this->client->getSocket());
+            while ($filler->write(str_repeat('f', 65536)) > 0) {
+            }
+            $this->client->write();
+            self::assertSame(0, $this->client->lastWrite);
+            while (($chunk = socket_read($this->peer, 8192)) !== false && $chunk !== '') {
+                self::assertSame(str_repeat('f', strlen($chunk)), $chunk);
+            }
+        }
+
+        $this->server->signalTimeMs = 1_800_000_000_900;
+        $this->client->epochUs = 1_800_000_000_900_600;
+        // The shorter declaration ends about a tenth of a microsecond before the deadline.
+        $declared = $this->declareNoteWorkerBusy($refused ? 120.125 : 29.2503999);
+        if ($behindRt) {
+            $this->client->rtSyncStream()->pump(new RtWorkBudget());
+        }
+        while ($this->client->hasPendingWrite()) {
+            $this->client->write();
+        }
+        $master->dispatch();
+        self::assertFalse($this->client->hasPendingWrite());
+        if (!$refused) {
+            self::assertSame([], $sender->frames());
+            self::assertSame($deadline, $declared->untilEpochMs);
+        }
+        $heldByAgent = new ReflectionProperty($master->agentSignalHolds(), 'heldByAgent');
+        self::assertSame($refused ? [] : ['hosted' => 2], $heldByAgent->getValue($master->agentSignalHolds()));
+        if ($behindRt) {
+            $frames = array_map(WorkerDTO::factoryWorkerDTO(...), explode("\n", trim(socket_read($this->peer, 8192))));
+            self::assertNotEmpty($frames);
+            foreach ($frames as $frame) {
+                self::assertInstanceOf(WorkerRtSyncStreamDTO::class, $frame);
+            }
+        } else {
+            self::assertFalse(socket_read($this->peer, 8192));
+        }
+        self::assertSame([], $this->server->outcomes);
+
+        ++$this->server->signalTimeMs;
+        $this->arrive(new WorkerPongDTO());
+        if ($refused) {
+            $master->dispatch();
+            $frames = array_map(static fn ($frame) => $frame->toArray(), $sender->frames());
+            self::assertSame(['first', 'second'], array_column($frames, 'signalName'));
+            self::assertSame(['busy', 'busy'], array_column($frames, 'reason'));
+            self::assertSame([$declared->untilEpochMs, $declared->untilEpochMs], array_column($frames, 'until'));
+            self::assertFalse($this->client->hasPendingWrite());
+            return;
+        }
+        self::assertSame([], $sender->frames());
+        $messages = $this->readAgentMessages($master, 2);
+        self::assertSame([1, 2], array_column($messages, 'deliveryId'));
+        self::assertSame([$deadline, $deadline], array_column($messages, 'deadlineAtMs'));
+        self::assertSame(['first', 'second'], array_map(static fn ($message) => $message->signal->signalName->getName(), $messages));
+        self::assertSame([], $sender->frames());
+        self::assertSame([], $heldByAgent->getValue($master->agentSignalHolds()));
+    }
+
+    public function testTheFirstByteKeepsItsDeliveryWhenBusyRefusesTheNextLine(): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->startNoteHost();
+        $busy = $this->declareNoteWorkerBusy(5);
+        $this->server->signalTimeMs = $busy->untilEpochMs;
+        $this->arrive(new WorkerPongDTO());
+        $this->sendNote('started', senderAgentId: LocalSignalRefusalTestSender::ID);
+        $this->sendNote('unwritten', senderAgentId: LocalSignalRefusalTestSender::ID);
+        $this->client->writeLimit = 1;
+        $this->client->write();
+        $firstByte = socket_read($this->peer, 8192);
+        self::assertSame('{', $firstByte);
+        self::assertCount(1, new ReflectionProperty(WorkerServer::class, 'directSignalTimers')->getValue($this->server));
+
+        $declared = $this->declareNoteWorkerBusy(120.125);
+        $this->client->writeLimit = null;
+        while ($this->client->hasPendingWrite()) {
+            $this->client->write();
+        }
+        $message = WorkerDTO::factoryWorkerDTO($firstByte . trim(socket_read($this->peer, 8192)));
+        self::assertInstanceOf(DaemonAgentMessageDTO::class, $message);
+        self::assertSame('started', $message->signal->signalName->getName());
+        self::assertSame(1, $message->deliveryId);
+        $this->arrive(new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Done));
+        $master->dispatch();
+        self::assertSame([[1, 'started', 'hosted', 'done', null]], $this->server->outcomes);
+        $frames = array_map(static fn ($frame) => $frame->toArray(), $sender->frames());
+        self::assertSame(['unwritten'], array_column($frames, 'signalName'));
+        self::assertSame(['busy'], array_column($frames, 'reason'));
+        self::assertSame([$declared->untilEpochMs], array_column($frames, 'until'));
+    }
+
+    public function testAnUnwrittenBusySignalEndsAtItsOriginalDeadline(): void
+    {
+        $master = $this->deliveryMaster();
+        $sender = new LocalSignalRefusalTestSender($this->server, $this->roster);
+        $this->startNoteHost();
+        $busy = $this->declareNoteWorkerBusy(10);
+        $this->server->signalTimeMs = $busy->untilEpochMs - 5_000;
+        $this->sendNote('waiting', senderAgentId: LocalSignalRefusalTestSender::ID);
+        $master->dispatch();
+        self::assertTrue($this->server->hasPendingAgentOutcomes());
+        self::assertFalse($this->client->hasPendingWrite());
+        $this->server->signalTimeMs += 30_000;
+        $recoveries = new ReflectionProperty(WorkerServer::class, 'agentRecoveries')->getValue($this->server);
+        $recoveries['hosted']->timer->armAt(0.0);
+        $this->pump();
+        $master->dispatch();
+        self::assertSame([[1, 'waiting', 'hosted', 'not_delivered', null]], $this->server->outcomes);
+        $this->arrive(new WorkerPongDTO());
+        $master->dispatch();
+        self::assertFalse($this->client->hasPendingWrite());
+        self::assertFalse($this->server->hasPendingAgentOutcomes());
+        self::assertSame([], $sender->frames());
+        self::assertCount(1, $this->server->outcomes);
+    }
+
+    public function testUnwrittenSignalsWaitingForBusyFollowTheReplacementInOrder(): void
+    {
+        $master = $this->deliveryMaster();
+        $this->startNoteHost();
+        $busy = $this->declareNoteWorkerBusy(10);
+        $this->server->signalTimeMs = $busy->untilEpochMs - 5_000;
+        $deadline = $this->server->signalTimeMs + 30_000;
+        $this->sendNote('waiting');
+        $master->dispatch();
+        self::assertFalse($this->client->hasPendingWrite());
+        [$replacement, $peer] = $this->replaceHostedWorker();
+        try {
+            $master->dispatch();
+            $this->pump();
+            self::assertSame($replacement, $this->roster->getAgent('hosted')?->getWorkerClient());
+            socket_write($peer, (new WorkerAgentStartedDTO('hosted', 'hosted'))->toJson() . "\n");
+            $replacement->read();
+            ++$this->server->signalTimeMs;
+            $this->sendNote('new');
+            for ($turn = 0; $turn < 4; ++$turn) {
+                $master->dispatch();
+                $replacement->write();
+            }
+            $messages = array_filter(
+                array_map(WorkerDTO::factoryWorkerDTO(...), explode("\n", trim(socket_read($peer, 8192)))),
+                static fn ($frame): bool => $frame instanceof DaemonAgentMessageDTO,
+            );
+            self::assertSame([1, 2], array_column($messages, 'deliveryId'));
+            self::assertSame([$deadline, $deadline + 1], array_column($messages, 'deadlineAtMs'));
+            self::assertSame([], $this->server->outcomes);
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    public function testAConditionalDirectPositionWaitsWithItsOriginalDeadline(): void
+    {
+        [$master] = $this->startManagedPolicy(follower: true);
+        $page = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName('replica'), new WebSocketPageSubscribeSignalDTO('tab', 'replica'));
+        $master->deliverSignalToAgent('node_replica', null, $page);
+        $master->dispatch();
+        $this->arrive(new WorkerAgentStartedDTO('node_replica', 'node_replica'));
+        $this->client->write();
+        socket_read($this->peer, 8192);
+        $busy = $this->declareNoteWorkerBusy(10);
+        $this->server->signalTimeMs = $busy->untilEpochMs - 5_000;
+        $deadline = $this->server->signalTimeMs + 30_000;
+        $cleanup = $master->agentSignalHolds()->cancelConnection('tab');
+        $master->sendToAgent('node_replica', null, 'direct', new SystemSignalDTO('direct'));
+        iterator_to_array($cleanup);
+        ++$this->server->signalTimeMs;
+        $master->dispatch();
+        self::assertFalse($this->client->hasPendingWrite());
+        $this->arrive(new WorkerPongDTO());
+        $messages = $this->readAgentMessages($master, 1);
+        self::assertCount(1, $messages);
+        self::assertSame('direct', $messages[0]->signal->signalName->getName());
+        self::assertSame(1, $messages[0]->deliveryId);
+        self::assertSame($deadline, $messages[0]->deadlineAtMs);
+    }
+
+    private function startNoteHost(): void
+    {
+        $this->server->requestStart('hosted');
+        $this->arrive(new WorkerAgentStartedDTO('hosted', 'hosted'));
+        $this->client->write();
+        socket_read($this->peer, 8192);
+    }
+
+    /**
+     * @param float $seconds Allowance declared through the worker IPC
+     * @param string $agentId Agent that declared the operation
+     * @return WorkerBusy Declaration used to align the controlled delivery clock
+     */
+    private function declareNoteWorkerBusy(float $seconds, string $agentId = 'hosted'): WorkerBusy
+    {
+        $this->arrive(new WorkerLongOperationDTO($agentId, 'copy', $seconds));
+        $busy = $this->client->busy();
+        self::assertNotNull($busy);
+        return $busy;
     }
 
     public function testHeldFrameCountsOnceAndReplayingItLeavesTheNewestDeclarationInPlace(): void
@@ -3626,6 +4189,7 @@ final class SilentWorkerDeliveryMaster extends DaemonManager
 final class SilentWorkerClient extends WorkerClient
 {
     public float $now = 100.0;
+    public ?int $epochUs = null;
     public ?int $writeLimit = null;
     public ?int $lastWrite = null;
 
@@ -3643,6 +4207,12 @@ final class SilentWorkerClient extends WorkerClient
     public function pulseNow(): float
     {
         return $this->now;
+    }
+
+    /** @return int Controlled wall-clock reading in Unix microseconds, or the system reading if unset */
+    protected function pulseEpochUs(): int
+    {
+        return $this->epochUs ?? parent::pulseEpochUs();
     }
 }
 
@@ -3700,10 +4270,15 @@ final class SilentWorkerServer extends WorkerServer
         return $this->signalTimeMs;
     }
 
-    public function finishAgentDelivery(WorkerAgentDelivery $delivery, string $outcome, ?string $reason = null): void
+    /**
+     * @param WorkerAgentDelivery $delivery Settled obligation recorded by the test server
+     * @param DeliveryOutcome $outcome Final verdict recorded as its string value
+     * @param ?DeliveryRefusal $refusal Refusal reason recorded as its string value when present
+     */
+    public function finishAgentDelivery(WorkerAgentDelivery $delivery, DeliveryOutcome $outcome, ?DeliveryRefusal $refusal = null): void
     {
-        parent::finishAgentDelivery($delivery, $outcome, $reason);
-        $this->outcomes[] = [$delivery->deliveryId, $delivery->signalName, $delivery->agentId, $outcome, $reason];
+        parent::finishAgentDelivery($delivery, $outcome, $refusal);
+        $this->outcomes[] = [$delivery->deliveryId, $delivery->signalName, $delivery->agentId, $outcome->value, $refusal?->reason->value];
     }
 
     protected function recoverUnwrittenAgentDelivery(DaemonAgentMessageDTO $message): void

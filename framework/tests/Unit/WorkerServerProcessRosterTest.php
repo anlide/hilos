@@ -46,7 +46,7 @@ final class WorkerServerProcessRosterTest extends TestCase
         $client = $this->createStub(WorkerClient::class);
         $client->method('getWorkerIndex')->willReturn(2);
         $client->method('isMonopolistic')->willReturn(false);
-        $client->method('busy')->willReturn(new WorkerBusy('agent:b', 'copy', 120.5, 1_800_000_000_123));
+        $client->method('busy')->willReturn(new WorkerBusy('agent:b', 'copy', 120.5, 1_800_000_000_000_000, 0.1226));
         $server->noteWorkerRegistered($client);
 
         [$one, $two] = $server->liveWorkerPictures();

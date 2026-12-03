@@ -255,6 +255,8 @@ use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\CommandReplyOrigins;
@@ -284,6 +286,7 @@ use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbReHydrateMessageDTO;
@@ -400,6 +403,12 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var string Refusal an operator is answered with when the worker hosting the agent died mid-start: command */
     private const string COMMAND_WORKER_LOST_MESSAGE = 'The worker running the agent that answers %s went down';
+
+    /** @var string Refusal an operator is answered with when the freeze holds the addressed agent stopped */
+    private const string COMMAND_FROZEN_OUT_MESSAGE = 'Protected mode holds this node; the agent that answers %s is not started';
+
+    /** @var string Refusal an operator is answered with when the addressed agent has no space for another waiting request */
+    private const string COMMAND_HOLD_FULL_MESSAGE = 'Too many requests are already waiting for the agent that answers %s';
 
     /** @var string How the master facade's log line names "every worker of this node" as an addressee */
     private const string MASTER_SIGNAL_WORKERS_LABEL = 'workers';
@@ -1254,20 +1263,27 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * @param SignalDispatch $dispatch Original attempted lifetime
+     * @param ?SignalDispatch $dispatch Original attempted lifetime, absent at a root admission
      * @param SignalDTO $signal Original envelope
      * @param AgentDeliveryOutcome $outcome Verdict to answer
+     * @param string $agentId Address whose delivery failed
+     * @param bool $localOnly Whether the envelope arrived already addressed from a peer
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws InvalidFormatException When a subscription refusal reads invalid recovery configuration
      */
-    public function answerSignalAgentOutcome(SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome): void
+    public function answerSignalAgentOutcome(
+        ?SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome, string $agentId, bool $localOnly,
+    ): void
     {
         if ($outcome === AgentDeliveryOutcome::RemoteUnreachable) {
             $this->answerUnreachableSubscription($signal);
             $this->refuseUndeliveredCommand($signal, self::COMMAND_NODE_UNREACHABLE_MESSAGE);
         } elseif ($outcome === AgentDeliveryOutcome::StartRefused) {
-            $this->answerStartRefusedSubscription($signal);
-            $this->refuseUndeliveredCommand($signal, self::COMMAND_START_REFUSED_MESSAGE);
+            $this->refuseSignalSender(
+                $signal, $agentId, $localOnly, new DeliveryRefusal(DeliveryRefusalReason::StartRefused), self::COMMAND_START_REFUSED_MESSAGE,
+            );
+        } elseif ($outcome === AgentDeliveryOutcome::HoldFull) {
+            $this->refuseSignalSender($signal, $agentId, $localOnly, new DeliveryRefusal(DeliveryRefusalReason::HoldFull));
         }
     }
 
@@ -3705,12 +3721,21 @@ abstract class DaemonManager extends BaseManager implements
         // to be told which sockets are still on the wire (HIL-664), and only the master knows.
         if ($server instanceof WorkerServer) {
             $server->setDeliveryCleanup($this->signalDispatcher()->workerDeliveryCleanup());
+            $server->setAgentSignalHolds($this->agentSignalHolds());
             $server->setLiveConnectionRoster($this);
             $server->setTestOrmForgetDoor($this);
             $server->setCronFireTestDoor($this);
             $server->setAccountOperationProbeTestDoor($this);
             $server->setDaemonNodeReportTestDoor($this);
             $server->setPageAgentRestartDoor($this);
+            $server->setAgentSignalRefusalSink(function (
+                DeliveryRefusal $refusal, string $addressee, string $signalName, ?string $senderAgentId, ?SignalDTO $originalSignal,
+            ): void {
+                $this->refuseSender(
+                    $refusal, $addressee, $signalName, $senderAgentId, $originalSignal,
+                    frozen: $originalSignal !== null && $refusal->reason === DeliveryRefusalReason::StartRefused,
+                );
+            });
         }
     }
 
@@ -3787,7 +3812,8 @@ abstract class DaemonManager extends BaseManager implements
             yield from $this->walkPendingPageRecovery($dispatch, $recovery);
             foreach ($agentIds as $agentId) {
                 yield from $this->refuseHeldSignalCandidates($dispatch, $this->agentSignalHolds()->agentCandidates($agentId, $watermark),
-                    " the worker running agent {$agentId} went down before its start was reported", self::COMMAND_WORKER_LOST_MESSAGE);
+                    " the worker running agent {$agentId} went down before its start was reported", self::COMMAND_WORKER_LOST_MESSAGE,
+                    new DeliveryRefusal(DeliveryRefusalReason::StartRefused));
             }
             yield from $this->agentsGoneAnnouncement($agentIds, AgentsGoneSignalData::REASON_WORKER_DIED);
             try {
@@ -3938,6 +3964,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use ($agentId, $reason, $candidates, $recovery): Generator {
             yield from $this->refuseHeldSignalCandidates($dispatch, $candidates,
                 " the start of agent {$agentId} failed - {$reason}", self::COMMAND_START_REFUSED_MESSAGE,
+                new DeliveryRefusal(DeliveryRefusalReason::StartRefused),
                 preservePlacementRecovery: true, recovery: $recovery);
             yield from $this->agentsGoneAnnouncement([$agentId], AgentsGoneSignalData::REASON_START_FAILED);
         }, $origin, workerLifecycle: true);
@@ -3949,8 +3976,8 @@ abstract class DaemonManager extends BaseManager implements
      * The negative half of a placement verdict: the placement owner's local cue releases a
      * positive address through bounded discovery. A not-placed verdict has
      * nowhere to send the frame, and whoever is waiting is answered in the same words a dropped
-     * frame used to get when its clock ran out - a page with its subscription error, an operator
-     * with the refusal naming the command, a push with this line and nothing else. The line
+     * frame used to get when its clock ran out - a page with its subscription error and an operator
+     * with the refusal naming the command. An agent's worker gets the reason for a local push. The line
      * names the verdict's state and reason, because those are what the leader actually said
      * (HIL-1041).
      *
@@ -4013,7 +4040,8 @@ abstract class DaemonManager extends BaseManager implements
         ): Generator {
             yield from $this->refuseHeldSignalCandidates($dispatch, $candidates,
                 " agent {$agentId} was not placed - {$reason}", self::COMMAND_UNPLACED_MESSAGE,
-                unreachable: true, preservePlacementRecovery: true, recovery: $recovery, current: $current, signalCurrent: $signalCurrent);
+                new DeliveryRefusal(DeliveryRefusalReason::NoAgent),
+                preservePlacementRecovery: true, recovery: $recovery, current: $current, signalCurrent: $signalCurrent);
             yield from $this->agentsGoneAnnouncement([$agentId], AgentsGoneSignalData::REASON_NOT_PLACED, $current);
         }, $origin, workerLifecycle: true);
     }
@@ -4351,7 +4379,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param Generator<int, int> $candidates Original finite held cohort
      * @param string $diagnostic Existing diagnostic suffix after the signal name
      * @param string $commandReason Existing command/HTTP refusal text
-     * @param bool $unreachable Whether the negative verdict is a missing placement
+     * @param DeliveryRefusal $refusal Terminal reason for the original sender
      * @param bool $preservePlacementRecovery Whether existing replay obligations can outlast this refusal
      * @param ?PlacementRecovery $recovery Live replay obligation that outlasts this refusal
      * @param ?Closure(): bool $current Whether the admitted verdict still applies
@@ -4366,7 +4394,7 @@ abstract class DaemonManager extends BaseManager implements
         Generator $candidates,
         string $diagnostic,
         string $commandReason,
-        bool $unreachable = false,
+        DeliveryRefusal $refusal,
         bool $preservePlacementRecovery = false,
         ?PlacementRecovery $recovery = null,
         ?Closure $current = null,
@@ -4429,16 +4457,16 @@ abstract class DaemonManager extends BaseManager implements
                 $preserved = $hold !== null && $preservePlacementRecovery && $this->retainHeldPlacementRecovery($hold, $recovery) !== null;
                 $signal = $preserved ? null : $hold?->getSignal();
             }
+            $parked = $hold?->parked ?? $hold?->dispatch?->release;
+            $localOnly = $parked?->localOnly ?? true;
+            $addressee = $hold?->agentId;
+            unset($parked);
             unset($hold);
             if ($signal !== null) {
                 try {
-                    Logger::warning("Signal {$signal->signalType->getType()}/{$signal->signalName->getName()} dropped:" . $diagnostic);
-                    if ($unreachable) {
-                        $this->answerUnreachableSubscription($signal);
-                    } else {
-                        $this->answerStartRefusedSubscription($signal);
-                    }
-                    $this->refuseUndeliveredCommand($signal, $commandReason);
+                    Logger::warning("Signal {$signal->signalType->getType()}/{$signal->signalName->getName()} dropped:"
+                        . " {$refusal->reason->value}" . $diagnostic);
+                    $this->refuseSignalSender($signal, $addressee, $localOnly, $refusal, $commandReason);
                 } finally {
                     $this->agentSignalHolds()->settle($holdId);
                     unset($signal);
@@ -4682,17 +4710,22 @@ abstract class DaemonManager extends BaseManager implements
             $predecessor = false;
             if ($this->agentManagerDaemon->isAgentStarted($agentId) && !$workerServer->waitsForSignalWorker($agentId)
                 && $workerServer->confirmedSignalDestination($destination, $signal) instanceof AgentDestination) {
+                if ($this->agentSignalHolds()->isFull($agentId)) {
+                    $this->answerSignalAgentOutcome($dispatch, $signal, AgentDeliveryOutcome::HoldFull, $agentId, false);
+                    return;
+                }
                 $predecessor = $this->agentSignalHolds()->directPredecessor($agentId, $this->signalDispatcher()->workerDeliveryCleanup());
             }
             if ($predecessor !== false) {
                 // A worker report queues the older holds for release. Join their address order
                 // before assigning an IPC identity, even when a release is already executing.
                 $decision = $predecessor instanceof DirectSignalDecision ? $predecessor : null;
-                $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workerServer, ready: true, direct: $decision);
-                if ($decision !== null) {
+                $outcome = $this->signalDispatcher()->parkSignalAgent(
+                    $dispatch, $signal, $agentId, $workerServer, ready: true, direct: $decision,
+                );
+                if ($outcome === AgentDeliveryOutcome::Held && $decision !== null) {
                     $workerServer->reserveDirectSignal($agentId, $signal, $decision);
                 }
-                $outcome = AgentDeliveryOutcome::Held;
             } else {
                 $outcome = $this->deliverToAgentDestination($dispatch, $workerServer, $this->findPeerServer(), $destination, $signal);
             }
@@ -4717,6 +4750,7 @@ abstract class DaemonManager extends BaseManager implements
                     $this->reportMasterSignalDropped($signalName, $agentLabel, 'the node is on its way out');
                     break;
                 case AgentDeliveryOutcome::Held:
+                case AgentDeliveryOutcome::HoldFull:
                 case AgentDeliveryOutcome::Delivered:
                     if (in_array($signalName, [
                         HilosSignalConstants::DAEMON_MASTER_PROCESS_ROSTER,
@@ -4902,7 +4936,7 @@ abstract class DaemonManager extends BaseManager implements
             $signal,
             true,
         );
-        if ($outcome === AgentDeliveryOutcome::Delivered || $outcome === AgentDeliveryOutcome::Held) {
+        if ($outcome === AgentDeliveryOutcome::Delivered || $outcome === AgentDeliveryOutcome::Held || $outcome === AgentDeliveryOutcome::HoldFull) {
             return;
         }
 
@@ -6568,19 +6602,17 @@ abstract class DaemonManager extends BaseManager implements
         if (!$hasDestination
             && in_array($signalType, [SignalTypeConstants::PAGE_SUBSCRIBE, SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION], true)
         ) {
-            $this->answerUnservedSubscription($signal);
+            $this->refuseSignalSender($signal, null, $dispatch->peerOrigin !== null, new DeliveryRefusal(DeliveryRefusalReason::NoAgent));
         }
 
         if (!$hasDestination && Hilos::$sr->expectsDestination($signal)) {
-            // A signal whose route is declared, not subscribed to, was supposed to reach
-            // somebody: an empty list means it is being dropped, and the only way anyone
-            // ever notices is this line. The router decides which types those are.
+            // The router decides which signals require a declared route.
             $source = SignalSource::describe($signal->signalSource);
             Logger::error(
                 "Signal {$signalName} (type {$signalType}) from {$source} has no destination"
                 . " - no route is declared for this signal name",
             );
-            $this->refuseUnownedCommand($signal);
+            $this->refuseSignalSender($signal, null, $dispatch->peerOrigin !== null, new DeliveryRefusal(DeliveryRefusalReason::NoAgent));
         }
     }
 
@@ -11014,6 +11046,111 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDTO $signal Original envelope whose source names its sender
+     * @param bool $localOnly Whether the signal came already addressed from a peer
+     * @return ?string Sender ID when the envelope identifies an agent on this node
+     */
+    private function localSignalSender(SignalDTO $signal, bool $localOnly): ?string
+    {
+        $source = $signal->signalSource;
+        // A peer can name the same agent ID as a local sender.
+        return !$localOnly && $source->getSource() === SignalSource::AGENT
+            ? $this->agentManagerDaemon->buildAgentId($source->getType(), $source->getIndex())
+            : null;
+    }
+
+    /**
+     * @param SignalDTO $signal Original envelope of a signal refused by the master
+     * @param ?string $addressee Addressed agent, absent when there was no route
+     * @param bool $localOnly Whether the signal came already addressed from a peer or its origin is unknown
+     * @param DeliveryRefusal $refusal Terminal reason for this delivery
+     * @param ?string $commandReason Place-specific command reply, absent when there was no route
+     * @throws InvalidArgumentException When a reply signal cannot be named
+     * @throws InvalidFormatException When a refusal or a tracked completion address is inconsistent
+     */
+    private function refuseSignalSender(
+        SignalDTO $signal, ?string $addressee, bool $localOnly, DeliveryRefusal $refusal, ?string $commandReason = null,
+    ): void {
+        $this->refuseSender(
+            $refusal, $addressee, $signal->signalName->getName(), $this->localSignalSender($signal, $localOnly), $signal, $commandReason,
+        );
+    }
+
+    /**
+     * Answers a local terminal refusal. A worker report carries the original names from its
+     * delivery record, while a refusal before delivery can also answer the original request.
+     *
+     * @param DeliveryRefusal $refusal Terminal reason for this delivery
+     * @param ?string $addressee Addressed agent, absent when there was no route
+     * @param string $signalName Original signal name
+     * @param ?string $senderAgentId Originating agent on this master, if identified
+     * @param ?SignalDTO $signal Original envelope, absent for a worker's numbered report
+     * @param ?string $commandReason Place-specific command reply, absent when there was no route or request
+     * @param bool $frozen Whether protected mode refused the start, leaving page and HTTP requests quiet
+     * @throws InvalidArgumentException When a reply signal cannot be named
+     * @throws InvalidFormatException When a refusal or a tracked completion address is inconsistent
+     */
+    private function refuseSender(
+        DeliveryRefusal $refusal, ?string $addressee, string $signalName, ?string $senderAgentId,
+        ?SignalDTO $signal = null, ?string $commandReason = null, bool $frozen = false,
+    ): void {
+        if ($signal !== null) {
+            $data = $signal->data;
+            $page = PageDeliveryRefusal::forSignal($signal);
+            if ($frozen) {
+                if ($page !== null || $data instanceof HttpRequestDTO) {
+                    Logger::debug($refusal->describe($signalName, $addressee));
+                    return;
+                }
+                $commandReason = self::COMMAND_FROZEN_OUT_MESSAGE;
+            } else {
+                if ($addressee !== null) {
+                    if ($refusal->reason === DeliveryRefusalReason::NoAgent) {
+                        $this->answerUnreachableSubscription($signal);
+                    } elseif ($refusal->reason === DeliveryRefusalReason::HoldFull) {
+                        $this->answerRefusedSubscription(
+                            $page,
+                            HttpConstants::HTTP_SERVICE_UNAVAILABLE,
+                            self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
+                            'too many requests are already waiting for the agent serving it',
+                        );
+                    } else {
+                        $this->answerStartRefusedSubscription($signal);
+                    }
+                } elseif ($page !== null) {
+                    $this->answerUnservedSubscription($signal);
+                }
+                if ($page !== null) {
+                    return;
+                }
+            }
+            if (($data instanceof CommandRequestDTO || $data instanceof HttpRequestDTO) && $data->correlationId !== '') {
+                if ($refusal->reason === DeliveryRefusalReason::HoldFull) {
+                    $commandReason = self::COMMAND_HOLD_FULL_MESSAGE;
+                }
+                if ($commandReason === null) {
+                    $this->refuseUnownedCommand($signal);
+                } else {
+                    $this->refuseUndeliveredCommand($signal, $commandReason);
+                }
+                return;
+            }
+        }
+
+        if ($senderAgentId !== null) {
+            $workerId = $this->agentManagerDaemon->getAgentWorkerId($senderAgentId);
+            $worker = $workerId === null ? null : $this->findWorkerServer()?->findWorkerClientById($workerId);
+            if ($worker !== null && !$worker->isDeparting()) {
+                $frame = new DaemonAgentSignalOutcomeDTO($senderAgentId, $signalName, $addressee, $refusal);
+                $worker->sendInTurn($frame->toJson(), $senderAgentId);
+                return;
+            }
+        }
+
+        Logger::warning($refusal->describe($signalName, $addressee));
+    }
+
+    /**
      * Answers a command whose owning agent could not be reached.
      *
      * The delivery walk knows two ways an addressed agent goes missing, and both used to end the
@@ -13794,9 +13931,12 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $localOnly Whether the frame arrived already addressed over the peer mesh
      * @param bool $awaitingResume Whether the frame is a connection's close waiting for the lift to bring its agent back
      * @param bool $awaitingPlacementOrder Whether the leader's order to start the agent here has not arrived
+     * @return AgentDeliveryOutcome Held, or the terminal outcome already handled at admission
      * @throws LogicException When a retained obligation changes its addressed agent
      * @throws EnvException When held-agent discovery reads invalid placement configuration
      * @throws EventLoopException When a placement retry deadline cannot be armed
+     * @throws InvalidArgumentException When a refusal reply cannot be named
+     * @throws InvalidFormatException When a refusal cannot form its envelope
      */
     private function parkUntilAgentUp(
         SignalDispatch $dispatch,
@@ -13806,8 +13946,8 @@ abstract class DaemonManager extends BaseManager implements
         bool $localOnly = false,
         bool $awaitingResume = false,
         bool $awaitingPlacementOrder = false,
-    ): void {
-        $this->parkSignalAgent($dispatch, $signal, $agentId,
+    ): AgentDeliveryOutcome {
+        return $this->parkSignalAgent($dispatch, $signal, $agentId,
             $awaitingPlacement, $localOnly, $awaitingResume, $awaitingPlacementOrder);
     }
 
@@ -13830,9 +13970,12 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $localOnly Whether the frame arrived already addressed over the peer mesh
      * @param bool $awaitingResume Whether the frame is a connection's close waiting for the lift to bring its agent back
      * @param bool $awaitingPlacementOrder Whether the leader's order to start the agent here has not arrived
+     * @return AgentDeliveryOutcome Held, or the terminal outcome already handled at admission
      * @throws LogicException When a retained obligation changes its addressed agent
      * @throws EnvException When held-agent discovery reads invalid placement configuration
      * @throws EventLoopException When a placement retry deadline cannot be armed
+     * @throws InvalidArgumentException When a refusal reply cannot be named
+     * @throws InvalidFormatException When a refusal cannot form its envelope
      */
     public function parkSignalAgent(
         ?SignalDispatch $dispatch,
@@ -13842,8 +13985,8 @@ abstract class DaemonManager extends BaseManager implements
         bool $localOnly = false,
         bool $awaitingResume = false,
         bool $awaitingPlacementOrder = false,
-    ): void {
-        $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $this->findWorkerServer(),
+    ): AgentDeliveryOutcome {
+        return $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $this->findWorkerServer(),
             $awaitingPlacement, $localOnly, $awaitingResume, $awaitingPlacementOrder);
     }
 
@@ -14233,7 +14376,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalDTO $signal Signal to deliver
      * @param bool $localOnly Whether the frame arrived already addressed over the peer mesh
      * @return AgentDeliveryOutcome Delivered, Held while the agent's start is under way or while a connection's
-     *     close waits for the protected-mode lift or placement awaits the leader, ShutdownSkipped on exit, or StartRefused
+     *     close waits for the protected-mode lift or placement awaits the leader, or a terminal failure
      * @throws InvalidArgumentException When a local report-now refusal cannot be named
      */
     private function sendSignalToAgentDestination(
@@ -14265,8 +14408,7 @@ abstract class DaemonManager extends BaseManager implements
                     instanceof RemoteAgentDestination) {
                     return AgentDeliveryOutcome::StartRefused;
                 }
-                $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
-                return AgentDeliveryOutcome::Held;
+                return $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
             }
             $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
             if (!$localOnly) {
@@ -14278,7 +14420,7 @@ abstract class DaemonManager extends BaseManager implements
             // written after it (HIL-629). A frame waits for as long as the start runs: the wait
             // ends on a fact, never on a clock (HIL-1040). A policy agent
             // whose view names this node also waits for the leader's start order (HIL-2121).
-            // A start the freeze refuses quietly goes on to the delivery below as before.
+            // A start the freeze refuses uses the protected-mode answer in WorkerServer.
             if (!$this->agentManagerDaemon->isAgentStarted($agentId)) {
                 $wait = $workerServer->localSignalWait($destination, $signalType);
                 // The one frame a stopped agent is still owed: its worker keeps the subscription mirror,
@@ -14291,23 +14433,20 @@ abstract class DaemonManager extends BaseManager implements
                         "Signal {$signalType}/{$signalName} held for agent {$agentLabel}"
                         . ' until protected mode brings it back',
                     );
-                    $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly, true);
-
-                    return AgentDeliveryOutcome::Held;
+                    return $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly, true);
                 }
 
                 if ($wait === LocalSignalWait::Placement && !$this->isAgentStartUnderWay($workerServer, $agentId)) {
-                    $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
-                    if ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId)) {
+                    $outcome = $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
+                    if ($outcome === AgentDeliveryOutcome::Held
+                        && ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId))) {
                         $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
                     }
-                    return AgentDeliveryOutcome::Held;
+                    return $outcome;
                 }
                 $workerServer->ensureAgentUp($agentType, $agentIndex, $this->signalLifecycleSink($dispatch));
                 if ($this->isAgentStartUnderWay($workerServer, $agentId)) {
-                    $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly);
-
-                    return AgentDeliveryOutcome::Held;
+                    return $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly);
                 }
 
                 if ($workerServer->needsPlacementOrder($agentType)) {
@@ -14315,18 +14454,17 @@ abstract class DaemonManager extends BaseManager implements
                     if ($placed instanceof AgentDestination) {
                         Logger::info("Signal {$signalType}/{$signalName} held for agent {$agentLabel}"
                             . " until the leader's order to start it here arrives");
-                        $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly, false, true);
-
-                        return AgentDeliveryOutcome::Held;
+                        return $this->parkUntilAgentUp($dispatch, $signal, $agentId, false, $localOnly, false, true);
                     }
 
                     if ($placed instanceof UnknownAgentDestination && $localOnly) {
                         Logger::info("Signal {$signalType}/{$signalName} held for agent {$agentLabel}"
                             . ' until the leader names its node');
-                        $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, true);
-                        $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
-
-                        return AgentDeliveryOutcome::Held;
+                        $outcome = $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, true);
+                        if ($outcome === AgentDeliveryOutcome::Held) {
+                            $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
+                        }
+                        return $outcome;
                     }
 
                     if ($placed instanceof RemoteAgentDestination && $localOnly) {
@@ -14352,8 +14490,13 @@ abstract class DaemonManager extends BaseManager implements
             if ($prepared === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
+            $hold = $dispatch->heldId === null ? null : $this->agentSignalHolds()->get($dispatch->heldId);
             $message = new DaemonAgentMessageDTO(
-                $agentId, $prepared, writePermitted: $this->integrationsWritePermission($agentId, $signal, $pending),
+                $agentId,
+                $prepared,
+                writePermitted: $this->integrationsWritePermission($agentId, $signal, $pending),
+                senderAgentId: $this->localSignalSender($signal, $localOnly),
+                holdSlot: $hold?->agentId === $agentId ? $hold->slot : null,
             );
             $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
         } catch (HilosException $failure) {
@@ -14396,10 +14539,12 @@ abstract class DaemonManager extends BaseManager implements
      * @param AgentAddressedDestination $destination Address selected by the ordinary route
      * @param SignalDTO $signal Original envelope
      * @param bool $localOnly Whether the frame has already crossed the mesh
-     * @return ?AgentDeliveryOutcome Held when this destination belongs to a live replay
+     * @return ?AgentDeliveryOutcome Admission outcome when this destination belongs to a live replay
      * @throws LogicException When an existing obligation cannot change its addressee
      * @throws EnvException When held-agent discovery reads invalid placement configuration
      * @throws EventLoopException When a placement retry deadline cannot be armed
+     * @throws InvalidArgumentException When a refusal reply cannot be named
+     * @throws InvalidFormatException When a refusal cannot form its envelope
      */
     private function parkForPlacementRecovery(
         SignalDispatch $dispatch,
@@ -14434,8 +14579,7 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $this->trackPageDelivery($dispatch, $signal, $destination);
-        $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workers, localOnly: $localOnly, recovery: $recovery);
-        return AgentDeliveryOutcome::Held;
+        return $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workers, localOnly: $localOnly, recovery: $recovery);
     }
 
     /**

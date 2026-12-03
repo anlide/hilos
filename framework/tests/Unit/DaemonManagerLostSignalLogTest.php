@@ -97,6 +97,7 @@ final class DaemonManagerLostSignalLogTest extends TestCase
 
         $this->assertStringContainsString('hilos_mail', $this->written());
         $this->assertStringContainsString('#3', $this->written());
+        $this->assertStringContainsString('Signal ' . self::UNROUTED_SIGNAL . ' refused: no_agent', $this->written());
     }
 
     /**

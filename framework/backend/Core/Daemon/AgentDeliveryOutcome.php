@@ -43,6 +43,9 @@ enum AgentDeliveryOutcome
     /** The agent belongs on this node and could not be started or reached here: no worker, or the start failed */
     case StartRefused;
 
+    /** The master has already answered that this address has no room for another held frame. */
+    case HoldFull;
+
     /** The agent is not up yet and the frame is being held until it is; nobody is answered now */
     case Held;
 }

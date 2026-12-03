@@ -18,6 +18,9 @@ use Hilos\Auth\AccountOperation\Testing\AccountOperationProbeAction;
 use Hilos\Auth\AccountOperation\Testing\AccountOperationProbeFrameKind;
 use Hilos\Auth\AccountOperation\Testing\AccountOperationProbeRequest;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbeDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbedDTO;
 use Hilos\Constants\HilosAgentType;
@@ -71,8 +74,11 @@ use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\Worker\DaemonConnectionState;
+use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
@@ -82,6 +88,7 @@ use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\DTO\WorkerPingDTO;
 use Hilos\Socket\Worker\DTO\WorkerPongDTO;
+use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestCronFiredDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -196,7 +203,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         self::assertSame([self::COLLECTION], $agent->heard);
         self::assertSame([RtSyncStreamStatus::Applied], $manager->client->answers());
         self::assertSame([WorkerAgentSignalOutcomeDTO::class], $manager->client->written());
-        self::assertEquals(new WorkerAgentSignalOutcomeDTO(7, 'expired'), $manager->client->sentFrames()[1]);
+        self::assertEquals(new WorkerAgentSignalOutcomeDTO(7, DeliveryOutcome::Expired), $manager->client->sentFrames()[1]);
         self::assertSame([], $manager->failures);
     }
 
@@ -258,7 +265,10 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
         $worker->handleDaemonMessage($worker->client->getNextMessage());
         self::assertSame(['part 0', 'final part 1', WorkerAgentSignalOutcomeDTO::class], $worker->client->written());
-        self::assertEquals(new WorkerAgentSignalOutcomeDTO(7, 'refused', 'handler_failed'), $worker->client->sentFrames()[2]);
+        self::assertEquals(
+            new WorkerAgentSignalOutcomeDTO(7, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed),
+            $worker->client->sentFrames()[2],
+        );
     }
 
     /**
@@ -294,6 +304,28 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
             $agent->heard, 'The other agent stops ahead of the write; the signal\'s own agent gets the write and the signal, then stops');
         $this->assertGreaterThan(1, $manager->iterations, 'The write was not applied on the pass that took it');
         $this->assertSame([], $manager->failures);
+    }
+
+    public function testTheRefusalStaysBetweenThePrecedingRtWriteAndTheSendersStop(): void
+    {
+        $agent = new WorkerRtSyncStreamHoldTestAgent();
+        $manager = new WorkerRtSyncStreamHoldTestManager($agent, [
+            new WorkerRtSyncStreamDTO($this->createPart()),
+            new DaemonAgentSignalOutcomeDTO(
+                $agent->getId(), 'refused-push', 'recipient', new DeliveryRefusal(DeliveryRefusalReason::AgentStopped),
+            ),
+            new AgentStopDTO($agent->getId()),
+        ]);
+        new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(1, 0));
+
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        self::assertSame([self::COLLECTION, WorkerRtSyncStreamHoldTestAgent::STOPPED], $agent->heard);
+        self::assertSame([], $manager->failures);
     }
 
     /**
@@ -659,12 +691,13 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 $context->rowActions()->put('w1', 1);
                 $context->rowActions()->put('w2', 2);
             },
-            2 => static function () use ($agent, &$room): void {
+            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agent, &$room): void {
                 $room = false;
                 RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool {
                     return $room;
                 });
                 $agent->leave();
+                $writer->client->deliver(new AgentStopDTO($agent->getId(), stopId: 7));
             },
             3 => static function () use (&$room): void {
                 $room = true;
@@ -683,9 +716,38 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         $this->assertSame(['final part 0', 'final part 0', 'final part 0', WorkerRtSourceReleasedDTO::class,
             'agent_stopped ' . WorkerRtSyncStreamHoldTestIndebtedAgent::AGENT_TYPE], $manager->client->written(),
             'The release of the RT sources and the stop report leave behind the write of the terminal value its agent owed');
+        $this->assertContains(WorkerAgentStoppedDTO::forOrder($agent->getId(), 7)->toArray(), $manager->client->sentFrames());
         $this->assertSame(20, $context->jobsDoneOf('w2'), 'The owed terminal value is written, not dropped');
         $this->assertFalse(RtTruthSourceRegistry::hasTruthSource(HilosProbeFleetStatus::RT_COLLECTION), 'The claim goes with the report');
         $this->assertSame([], $manager->failures);
+    }
+
+    public function testDuplicateStartLeavesBehindAStopOrderForTheSameAgentWhileRtIsPending(): void
+    {
+        $agentId = WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE;
+        $manager = new WorkerRtSyncStreamHoldTestWriter(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 6, [
+            1 => static function (WorkerRtSyncStreamHoldTestWriter $writer): void {
+                $writer->client->answering = false;
+            },
+            2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agentId): void {
+                $writer->handleDaemonMessage(new AgentStopDTO($agentId));
+                $writer->handleDaemonMessage(new AgentStartDTO($agentId));
+                $writer->handleDaemonMessage(new AgentStartDTO($agentId));
+                self::assertSame(['part 0', WorkerSourceInterestDTO::class], $writer->client->written());
+                $writer->client->answer();
+            },
+        ]);
+
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        self::assertSame(['part 0', WorkerSourceInterestDTO::class, 'final part 1',
+            'agent_stopped ' . $agentId, 'agent_started ' . $agentId, 'agent_started ' . $agentId], $manager->client->written());
+        self::assertSame([], $manager->failures);
     }
 
     /**

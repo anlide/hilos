@@ -22,12 +22,15 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
@@ -98,6 +101,57 @@ final class WorkerClientAgentStoppedReportTest extends TestCase
         $this->receiveReport($client);
 
         $this->assertSame($firstReport, $this->logContent());
+    }
+
+    /**
+     * @param bool $failedStart Whether a failed start established the old agent's absence
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testALateStopReportLeavesAReplacementWaitingForItsStartReport(bool $failedStart): void
+    {
+        $manager = new AgentStoppedReportTestAgentManagerDaemon();
+        $client = $this->worker($manager, false);
+        if ($failedStart) {
+            $client->sendAgentStart(self::AGENT_ID);
+        }
+        $client->sendAgentStop(self::AGENT_ID);
+        if ($failedStart) {
+            $this->receiveReport($client, new WorkerAgentStartFailedDTO(self::AGENT_ID, self::AGENT_ID, reason: 'start refused'));
+        } else {
+            $this->receiveReport($client, WorkerAgentStoppedDTO::forOrder(self::AGENT_ID, 1));
+            $this->assertOneStopLine();
+        }
+        $this->assertFalse($client->awaitsStopReport(self::AGENT_ID));
+        $stopLog = $this->logContent();
+
+        $replacement = $this->createStub(AgentDaemonInterface::class);
+        $replacement->method('hasWorkerClient')->willReturn(true);
+        $replacement->method('getWorkerClient')->willReturn($client);
+        $manager->addAgent(self::AGENT_ID, $replacement, self::WORKER_INDEX, false);
+        $client->sendAgentStart(self::AGENT_ID);
+
+        try {
+            $this->receiveReport($client, WorkerAgentStoppedDTO::forOrder(self::AGENT_ID, 1));
+            $this->assertSame([self::AGENT_ID], $client->unansweredStarts());
+            $this->assertSame($replacement, $manager->getAgent(self::AGENT_ID));
+            $this->assertSame($stopLog, $this->logContent());
+        } finally {
+            $manager->removeAgent(self::AGENT_ID);
+        }
+    }
+
+    public function testCompletedStopsAtDifferentAddressesLeaveNoPendingReports(): void
+    {
+        $client = $this->worker(new AgentStoppedReportTestAgentManagerDaemon(), false);
+        foreach (['one', 'two', 'three'] as $index => $agentIndex) {
+            $client->sendAgentStop(self::AGENT_ID, $agentIndex);
+            $agentId = self::AGENT_ID . ':' . $agentIndex;
+            $this->receiveReport($client, WorkerAgentStoppedDTO::forOrder($agentId, $index + 1));
+            self::assertFalse($client->awaitsStopReport($agentId));
+        }
+        self::assertSame([], new ReflectionProperty(WorkerClient::class, 'stopsAwaitingReport')->getValue($client));
+        self::assertSame([], new ReflectionProperty(WorkerClient::class, 'stopsSettledByFailedStart')->getValue($client));
     }
 
     /**
@@ -311,12 +365,13 @@ final class WorkerClientAgentStoppedReportTest extends TestCase
 
     /**
      * @param WorkerClient $client Connection that receives and decodes the worker frame
+     * @param ?WorkerDTO $report Frame to receive, an ordinary stop report by default
      */
-    private function receiveReport(WorkerClient $client): void
+    private function receiveReport(WorkerClient $client, ?WorkerDTO $report = null): void
     {
         new ReflectionMethod(WorkerClient::class, 'processMessage')->invoke(
             $client,
-            new WorkerAgentStoppedDTO(self::AGENT_ID)->toJson(),
+            ($report ?? new WorkerAgentStoppedDTO(self::AGENT_ID))->toJson(),
         );
     }
 

@@ -386,17 +386,17 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         try {
             $this->server->stopAgentsForProtectedMode('initiator', null);
             $this->pump();
-            self::assertSame([new AgentStopDTO('regular')->toArray()], $this->peerFrames($peer));
+            self::assertSame([new AgentStopDTO('regular', stopId: 1)->toArray()], $this->peerFrames($peer));
             self::assertSame([], $this->frames($neighbor));
             self::assertTrue($client->awaitsStopReport('regular'));
             self::assertFalse($this->agents->hasAgent('regular'));
             self::assertStringNotContainsString("Agent 'regular' stopped", file_get_contents($logFile));
-            $this->send($peer, new WorkerAgentStoppedDTO('regular'));
+            $this->send($peer, WorkerAgentStoppedDTO::forOrder('regular', 1));
             $this->pump();
             self::assertFalse($client->awaitsStopReport('regular'));
             $stopLog = file_get_contents($logFile);
             self::assertSame(1, preg_match_all("/\\[INFO\\] Agent 'regular' stopped on worker #8\\n/", $stopLog));
-            $this->send($peer, new WorkerAgentStoppedDTO('regular'));
+            $this->send($peer, WorkerAgentStoppedDTO::forOrder('regular', 1));
             $this->pump();
             self::assertSame($stopLog, file_get_contents($logFile));
             self::assertSame($before, $process->ticks);

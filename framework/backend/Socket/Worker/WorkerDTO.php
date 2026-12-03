@@ -17,6 +17,7 @@ use Hilos\Socket\Worker\Exception\UnknownWorkerMessageTypeException;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeReadyDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeRefusedDTO;
@@ -76,7 +77,7 @@ use Hilos\Socket\Worker\DTO\WorkerTestOrmForgottenDTO;
  * WorkerDTO - Abstract base class for worker DTOs.
  *
  * Each message type declares its delivery class for the master-worker channel.
- * HIL-2360 through HIL-2362 add the worker pulse, handler reports and refusals that determine a sender's outcome.
+ * The channel carries worker liveness, handler reports and local signal refusals.
  */
 abstract class WorkerDTO extends BaseDTO
 {
@@ -148,6 +149,7 @@ abstract class WorkerDTO extends BaseDTO
             WorkerAgentMessageDTO::MESSAGE_TYPE => WorkerAgentMessageDTO::fromArray($data),
             WorkerAgentSignalOutcomeDTO::MESSAGE_TYPE => WorkerAgentSignalOutcomeDTO::fromArray($data),
             WorkerConstants::MESSAGE_DAEMON_AGENT_MESSAGE => DaemonAgentMessageDTO::fromArray($data),
+            WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME => DaemonAgentSignalOutcomeDTO::fromArray($data),
             DaemonWorkerSignalDTO::MESSAGE_TYPE => DaemonWorkerSignalDTO::fromArray($data),
             WorkerRegisteredDTO::MESSAGE_TYPE => WorkerRegisteredDTO::fromArray($data),
             AgentStartDTO::MESSAGE_TYPE => AgentStartDTO::fromArray($data),

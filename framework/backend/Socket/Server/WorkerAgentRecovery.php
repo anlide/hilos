@@ -8,6 +8,7 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Daemon\DirectSignalDecision;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 
 /** Unwritten IPC obligations for one address, ordered across loss walks and later local sends. */
@@ -31,6 +32,9 @@ final class WorkerAgentRecovery
 
     /** Head whose RT or socket slot observed a terminal refusal. */
     public ?int $rejectedWrite = null;
+
+    /** Live IPC whose declaration keeps the head unwritten. */
+    public ?WorkerClient $busyWorker = null;
 
     /** Last common wake seen by this exact placement wait, absent until its FIFO enrolls. */
     public ?int $placementWakeSeen = null;

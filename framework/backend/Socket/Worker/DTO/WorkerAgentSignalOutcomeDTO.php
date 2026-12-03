@@ -7,40 +7,38 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Worker\WorkerDTO;
 
 /** Worker report for a signal addressed to a local agent. */
 final class WorkerAgentSignalOutcomeDTO extends WorkerDTO
 {
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_WORKER_AGENT_SIGNAL_OUTCOME;
-    public const string OUTCOME_DONE = 'done';
-    public const string OUTCOME_EXPIRED = 'expired';
-    public const string OUTCOME_REFUSED = 'refused';
-    public const string REASON_HANDLER_FAILED = 'handler_failed';
-    public const string REASON_AGENT_STOPPED = 'agent_stopped';
-    public const string REASON_PAGE_CONNECTION_CLOSED = 'page_connection_closed';
 
     private const string FIELD_OUTCOME = 'outcome';
     private const string FIELD_REASON = 'reason';
 
     /**
      * @param int $deliveryId Identifier assigned by the master to the original delivery
-     * @param string $outcome Outcome observed by the worker
-     * @param ?string $reason Cause of a refusal
+     * @param DeliveryOutcome $outcome Outcome observed by the worker
+     * @param ?DeliveryRefusalReason $reason Cause of a refusal
      * @throws InvalidFormatException When the identifier or the outcome and reason combination is invalid
      */
     public function __construct(
         public readonly int $deliveryId,
-        public readonly string $outcome,
-        public readonly ?string $reason = null,
+        public readonly DeliveryOutcome $outcome,
+        public readonly ?DeliveryRefusalReason $reason = null,
     ) {
         if ($deliveryId <= 0) {
             throw new InvalidFormatException('Agent signal outcome requires a positive deliveryId');
         }
         $valid = match ($outcome) {
-            self::OUTCOME_DONE, self::OUTCOME_EXPIRED => $reason === null,
-            self::OUTCOME_REFUSED => in_array($reason, [
-                self::REASON_HANDLER_FAILED, self::REASON_AGENT_STOPPED, self::REASON_PAGE_CONNECTION_CLOSED,
+            DeliveryOutcome::Done, DeliveryOutcome::Expired => $reason === null,
+            DeliveryOutcome::Refused => in_array($reason, [
+                DeliveryRefusalReason::HandlerFailed,
+                DeliveryRefusalReason::AgentStopped,
+                DeliveryRefusalReason::PageConnectionClosed,
             ], true),
             default => false,
         };
@@ -67,10 +65,10 @@ final class WorkerAgentSignalOutcomeDTO extends WorkerDTO
         $data = [
             self::TYPE => self::MESSAGE_TYPE,
             WorkerConstants::FIELD_DELIVERY_ID => $this->deliveryId,
-            self::FIELD_OUTCOME => $this->outcome,
+            self::FIELD_OUTCOME => $this->outcome->value,
         ];
         if ($this->reason !== null) {
-            $data[self::FIELD_REASON] = $this->reason;
+            $data[self::FIELD_REASON] = $this->reason->value;
         }
         return $data;
     }
@@ -82,10 +80,14 @@ final class WorkerAgentSignalOutcomeDTO extends WorkerDTO
      */
     public static function fromArray(array $data): static
     {
-        return new static(
-            deliveryId: self::requireInt($data, WorkerConstants::FIELD_DELIVERY_ID),
-            outcome: self::requireString($data, self::FIELD_OUTCOME),
-            reason: array_key_exists(self::FIELD_REASON, $data) ? self::requireString($data, self::FIELD_REASON) : null,
-        );
+        $deliveryId = self::requireInt($data, WorkerConstants::FIELD_DELIVERY_ID);
+        $outcome = DeliveryOutcome::tryFrom(self::requireString($data, self::FIELD_OUTCOME))
+            ?? throw new InvalidFormatException('Unknown worker agent signal outcome');
+        $reason = null;
+        if (array_key_exists(self::FIELD_REASON, $data)) {
+            $reason = DeliveryRefusalReason::tryFrom(self::requireString($data, self::FIELD_REASON))
+                ?? throw new InvalidFormatException('Unknown worker agent signal refusal reason');
+        }
+        return new static($deliveryId, $outcome, $reason);
     }
 }

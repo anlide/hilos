@@ -19,9 +19,22 @@ use WeakMap;
  */
 final class AgentSignalHolds
 {
+    public const int MAX_HELD_PER_AGENT = 1000;
+
     private int $sequence = 0;
 
     private int $parkedCount = 0;
+
+    /** @var array<string, int> Places tracked at each address, including cohorts awaiting capacity reconciliation */
+    private array $heldByAgent = [];
+
+    /** @var array<string, WeakMap<SignalHoldCancellation, int>> Cancelable places aggregated by generation for each address */
+    private array $capacityCohorts = [];
+
+    private int $capacityGeneration = 0;
+
+    /** @var array<string, int> Last cancellation generation checked at a full address */
+    private array $capacityChecked = [];
 
     private int $directObservation = 0;
 
@@ -102,16 +115,93 @@ final class AgentSignalHolds
     }
 
     /**
+     * @param string $agentId Address of a new hold or unwritten IPC admission
+     * @return bool Whether the address has reached its shared capacity
+     */
+    public function isFull(string $agentId): bool
+    {
+        if (($this->heldByAgent[$agentId] ?? 0) < self::MAX_HELD_PER_AGENT) {
+            return false;
+        }
+        $cohorts = $this->capacityCohorts[$agentId] ?? null;
+        if ($cohorts !== null && ($this->capacityChecked[$agentId] ?? null) !== $this->capacityGeneration) {
+            // Only a saturated address needs reconciliation. The map contains at most one entry per occupied place.
+            foreach ($cohorts as $generation => $count) {
+                if ($generation->isClosed()) {
+                    unset($cohorts[$generation]);
+                    $this->freePlaces($agentId, $count);
+                }
+            }
+            if (count($cohorts) === 0) {
+                unset($this->capacityCohorts[$agentId], $this->capacityChecked[$agentId]);
+            } else {
+                $this->capacityChecked[$agentId] = $this->capacityGeneration;
+            }
+        }
+        return ($this->heldByAgent[$agentId] ?? 0) >= self::MAX_HELD_PER_AGENT;
+    }
+
+    /**
+     * @param string $agentId Address admitting the frame
+     * @param ?SignalHoldCancellation $generation Cancellation cohort that owns the place, if any
+     * @return AgentSignalHoldSlot One place in the shared capacity
+     * @throws LogicException When the caller has not established that a place is available
+     */
+    public function reserveSlot(string $agentId, ?SignalHoldCancellation $generation = null): AgentSignalHoldSlot
+    {
+        if ($this->isFull($agentId)) {
+            throw new LogicException("Agent signal hold is full for {$agentId}");
+        }
+        $this->heldByAgent[$agentId] = ($this->heldByAgent[$agentId] ?? 0) + 1;
+        if ($generation !== null) {
+            $cohorts = $this->capacityCohorts[$agentId] ??= new WeakMap();
+            $cohorts[$generation] = ($cohorts[$generation] ?? 0) + 1;
+        }
+        return new AgentSignalHoldSlot(function () use ($agentId, $generation): void {
+            if ($generation !== null) {
+                $cohorts = $this->capacityCohorts[$agentId] ?? null;
+                if (!isset($cohorts[$generation])) {
+                    return;
+                }
+                if (--$cohorts[$generation] === 0) {
+                    unset($cohorts[$generation]);
+                    if (count($cohorts) === 0) {
+                        unset($this->capacityCohorts[$agentId], $this->capacityChecked[$agentId]);
+                    }
+                }
+            }
+            $this->freePlaces($agentId, 1);
+        });
+    }
+
+    /**
+     * @param string $agentId Address whose places have settled
+     * @param int $count Number of places freed
+     */
+    private function freePlaces(string $agentId, int $count): void
+    {
+        if (($this->heldByAgent[$agentId] -= $count) === 0) {
+            unset($this->heldByAgent[$agentId]);
+        }
+    }
+
+    /**
      * @param ParkedAgentSignal $parked Newly blocked destination
      * @param ?int $stopPrefixId Captured originating stop prefix
      * @param ?int $browserPrefixId Captured originating browser prefix
      * @param ?DirectSignalDecision $direct Predecessor decision for a conditionally held direct send
+     * @param bool $protectedClose Whether this close entered through the protected-resume branch
      * @return AgentSignalHold Exact pending obligation
+     * @throws LogicException When the caller tries to add an obligation at a full address
      */
     public function add(
         ParkedAgentSignal $parked, ?int $stopPrefixId = null, ?int $browserPrefixId = null, ?DirectSignalDecision $direct = null,
+        bool $protectedClose = false,
     ): AgentSignalHold {
         $hold = new AgentSignalHold(++$this->sequence, $parked, $direct);
+        if (!$protectedClose && $this->isFull($hold->agentId)) {
+            throw new LogicException("Agent signal hold is full for {$hold->agentId}");
+        }
         $hold->stopPrefixId = $stopPrefixId;
         $hold->browserPrefixId = $browserPrefixId;
         $this->entries[$hold->id] = $hold;
@@ -136,7 +226,17 @@ final class AgentSignalHolds
             ($this->byAcceptKey[$hold->acceptKey] ??= new SignalHoldIndex())->add($hold->id);
             ($this->byPage[$hold->acceptKey][$hold->page] ??= new SignalHoldIndex())->add($hold->id);
             $hold->presence->caller = $this->cancellations[$this->byAcceptKey[$hold->acceptKey]] ??= new SignalHoldCancellation();
-            $hold->presence->page = $this->cancellations[$this->byPage[$hold->acceptKey][$hold->page]] ??= new SignalHoldCancellation();
+            $pageIndex = $this->byPage[$hold->acceptKey][$hold->page];
+            $pageGeneration = $this->cancellations[$pageIndex] ?? null;
+            if ($pageGeneration?->connection !== $hold->presence->caller) {
+                $pageGeneration = $this->cancellations[$pageIndex] = new SignalHoldCancellation($hold->presence->caller);
+            }
+            $hold->presence->page = $pageGeneration;
+        }
+        $hold->slot = $protectedClose ? new AgentSignalHoldSlot(null)
+            : $this->reserveSlot($hold->agentId, $hold->presence->page ?? $hold->presence->caller);
+        if ($direct !== null) {
+            $direct->holdSlot = $hold->slot;
         }
         if ($hold->presence->caller === null && $direct === null) {
             ($this->uncancelable[$hold->agentId] ??= new SignalHoldIndex())->add($hold->id);
@@ -228,6 +328,7 @@ final class AgentSignalHolds
         if ($generation !== null) {
             $generation->close($this->directObservation + 1);
             unset($this->cancellations[$index]);
+            ++$this->capacityGeneration;
         }
     }
 

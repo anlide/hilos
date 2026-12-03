@@ -192,6 +192,40 @@ final class WorkerServerStartAfterStopTest extends TestCase
         yield 'failed start discharged the stop' => [true];
     }
 
+    public function testAStopSettledByFailedStartCannotCompleteTheReplacementStop(): void
+    {
+        [$server, $manager, $worker] = $this->runningAgent();
+        $orders = new ReflectionProperty(WorkerClient::class, 'stopsAwaitingReport');
+        $oldReports = new ReflectionProperty(WorkerClient::class, 'stopsSettledByFailedStart');
+        $server->revokePlacement(self::AGENT_TYPE, null, $server->startPublic(...));
+        $old = $orders->getValue($worker)[self::AGENT_TYPE];
+        $worker->reportFailure('source wait failed');
+        self::assertSame([$old => self::AGENT_TYPE], $oldReports->getValue($worker));
+        self::assertSame($worker, $manager->getAgent(self::AGENT_TYPE)?->getWorkerClient());
+
+        $completed = false;
+        $server->revokePlacement(self::AGENT_TYPE, null, static function () use (&$completed): void {
+            $completed = true;
+        });
+        $current = $orders->getValue($worker)[self::AGENT_TYPE];
+        self::assertNotSame($old, $current);
+        $worker->reportStop(stopId: $old);
+        $worker->reportStop(stopId: $old);
+        self::assertSame([], $oldReports->getValue($worker));
+        self::assertTrue($worker->awaitsStopReport(self::AGENT_TYPE));
+        self::assertFalse($completed);
+
+        Hilos::$rt = new StartAfterStopTestRtContext();
+        $this->queueOldWrite($manager, static function (bool $applied): void {
+            self::assertTrue($applied);
+        });
+        $worker->reportStop(stopId: $current);
+        self::assertFalse($worker->awaitsStopReport(self::AGENT_TYPE));
+        self::assertFalse($completed);
+        $this->settleOldWrite();
+        self::assertTrue($completed);
+    }
+
     public function testPlacementAcceptedDuringStopWaitKeepsItsSanction(): void
     {
         [$server] = $this->runningAgent();
@@ -1387,13 +1421,15 @@ final class StartAfterStopTestWorkerClient extends WorkerClient
      * Deliver the worker's stop report through the production decoder and handler.
      *
      * @param ?string $agentIndex Instance reported stopped, or null for the singleton
+     * @param ?int $stopId Identity of the reported order
      */
-    public function reportStop(?string $agentIndex = null): void
+    public function reportStop(?string $agentIndex = null, ?int $stopId = null): void
     {
+        $agentId = StartAfterStopTestAgentDaemon::AGENT_TYPE . ($agentIndex === null ? '' : AgentConstants::ID_SEPARATOR . $agentIndex);
+        $report = $stopId === null ? new WorkerAgentStoppedDTO($agentId) : WorkerAgentStoppedDTO::forOrder($agentId, $stopId);
         new ReflectionClass(WorkerClient::class)->getMethod('processMessage')->invoke(
             $this,
-            new WorkerAgentStoppedDTO(StartAfterStopTestAgentDaemon::AGENT_TYPE
-                . ($agentIndex === null ? '' : AgentConstants::ID_SEPARATOR . $agentIndex))->toJson(),
+            $report->toJson(),
         );
     }
 }
