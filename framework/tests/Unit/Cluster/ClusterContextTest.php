@@ -25,6 +25,8 @@ use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementCandidate;
@@ -36,6 +38,7 @@ use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\StandaloneLeadership;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\MissingEnvironmentVariableException;
@@ -56,17 +59,29 @@ final class ClusterContextTest extends TestCase
 {
     private ?EnvAccessor $previousEnv = null;
 
+    /** @var array<string, string|false> Cluster variables before the test */
+    private array $previousClusterEnv = [];
+
     protected function setUp(): void
     {
         $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
         Hilos::$env = new EnvAccessor();
+        foreach ([
+            EnvConstants::CLUSTER_ENABLED,
+            EnvConstants::CLUSTER_NODE_ID,
+            EnvConstants::CLUSTER_NODE_NAME,
+            EnvConstants::CLUSTER_NODE_ROLE,
+            EnvConstants::CLUSTER_NODE_CAPABILITIES,
+        ] as $key) {
+            $this->previousClusterEnv[$key->name] = getenv($key->name);
+        }
     }
 
     protected function tearDown(): void
     {
         Hilos::$env = $this->previousEnv;
-        foreach (['CLUSTER_ENABLED', 'CLUSTER_NODE_ID', 'CLUSTER_NODE_NAME', 'CLUSTER_NODE_ROLE', 'CLUSTER_NODE_CAPABILITIES'] as $key) {
-            putenv($key);
+        foreach ($this->previousClusterEnv as $key => $value) {
+            putenv($value === false ? $key : $key . '=' . $value);
         }
     }
 
@@ -292,6 +307,44 @@ final class ClusterContextTest extends TestCase
         );
     }
 
+    public function testInvalidRoleReloadPreparesTheClusterModeFallback(): void
+    {
+        foreach ([EnvConstants::CLUSTER_ENABLED, EnvConstants::CLUSTER_NODE_ID, EnvConstants::CLUSTER_NODE_ROLE] as $key) {
+            putenv($key->name);
+        }
+
+        $root = sys_get_temp_dir() . '/hilos-cluster-env-' . uniqid();
+        mkdir($root);
+        $envPath = $root . '/.env';
+        $examplePath = $root . '/.env.example';
+
+        try {
+            file_put_contents($envPath, "CLUSTER_ENABLED=true\nCLUSTER_NODE_ID=node-a\nCLUSTER_NODE_ROLE=master\n");
+            file_put_contents($examplePath, "CLUSTER_ENABLED=false\n");
+            Hilos::$env->init($root);
+            $context = new ClusterContext();
+            $this->assertTrue($context->isEnabled());
+
+            file_put_contents($envPath, "CLUSTER_NODE_ID=node-a\nCLUSTER_NODE_ROLE=mastre\n");
+            try {
+                $context->reload();
+                $this->fail('Invalid role must refuse reload');
+            } catch (ClusterConfigurationException $exception) {
+                $this->assertStringContainsString("Invalid cluster node role 'mastre'", $exception->getMessage());
+            }
+
+            file_put_contents($examplePath, "CLUSTER_ENABLED=true\n");
+            $this->assertFalse($context->isEnabled());
+        } finally {
+            foreach ([$envPath, $examplePath] as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+            rmdir($root);
+        }
+    }
+
     public function testReloadReturnsFalseWhenConfigUnchanged(): void
     {
         putenv('CLUSTER_ENABLED=true');
@@ -463,6 +516,8 @@ final class ClusterContextTest extends TestCase
         $this->assertNull($inspection[ClusterCommandConstants::FIELD_PLACEMENT_SNAPSHOT]);
         $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS_SNAPSHOT]);
         $this->assertFalse($inspection[ClusterCommandConstants::FIELD_ADMIN_VIEW_MODE]);
+        $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_PEER_SESSIONS]);
+        $this->assertSame([], $inspection[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS]);
 
         $nodes = $inspection[ClusterCommandConstants::FIELD_NODES];
         $this->assertCount(1, $nodes);
@@ -471,6 +526,45 @@ final class ClusterContextTest extends TestCase
         $this->assertSame(['gpu-local'], $nodes[0][ClusterCommandConstants::FIELD_NODE_CAPABILITIES]);
         $this->assertTrue($nodes[0][ClusterCommandConstants::FIELD_NODE_ONLINE]);
         $this->assertArrayHasKey(ClusterCommandConstants::FIELD_NODE_LAST_SEEN, $nodes[0]);
+    }
+
+    public function testInspectPassesThroughPeerSessionRows(): void
+    {
+        putenv('CLUSTER_ENABLED=true');
+        putenv('CLUSTER_NODE_ID=node-a');
+        putenv('CLUSTER_NODE_NAME=Local node');
+        putenv('CLUSTER_NODE_ROLE=master');
+        $context = new ClusterContext();
+        $this->assertNull($context->peerSessionInspector());
+
+        $live = [
+            ClusterCommandConstants::FIELD_NODE_ID => 'node-b',
+            ClusterCommandConstants::FIELD_SESSION_ID => '0123456789abcdef',
+            ClusterCommandConstants::FIELD_SESSION_LINKED => true,
+            ClusterCommandConstants::FIELD_SESSION_LINK_LOSSES => 1,
+            ClusterCommandConstants::FIELD_SESSION_SENT => 120,
+            ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED => 118,
+            ClusterCommandConstants::FIELD_SESSION_RESENT => 3,
+            ClusterCommandConstants::FIELD_SESSION_DUPLICATES_DROPPED => 2,
+            ClusterCommandConstants::FIELD_SESSION_END_REASON => null,
+        ];
+        $ended = [
+            ...$live,
+            ClusterCommandConstants::FIELD_SESSION_ID => 'fedcba9876543210',
+            ClusterCommandConstants::FIELD_SESSION_LINKED => false,
+            ClusterCommandConstants::FIELD_SESSION_END_REASON => PeerSessionEndReason::NewStart->value,
+        ];
+        $inspector = $this->createStub(PeerSessionInspector::class);
+        $inspector->method('inspectPeerSessions')->willReturn([
+            ClusterCommandConstants::FIELD_PEER_SESSIONS => [$live],
+            ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS => [$ended],
+        ]);
+        $context->registerPeerSessionInspector($inspector);
+
+        $this->assertSame($inspector, $context->peerSessionInspector());
+        $inspection = $context->inspect();
+        $this->assertSame([$live], $inspection[ClusterCommandConstants::FIELD_PEER_SESSIONS]);
+        $this->assertSame([$ended], $inspection[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS]);
     }
 
     public function testInspectSeparatesReceiptTrafficFromSettingsFactsWithoutLosingTheTotal(): void

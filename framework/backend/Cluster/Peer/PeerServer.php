@@ -33,6 +33,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClientMesh;
+use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
 use Hilos\Cluster\Clock\ClusterClock;
@@ -121,6 +122,7 @@ use Hilos\Cluster\DbSyncMesh;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtSyncMesh;
 use Hilos\Cluster\RtSyncSink;
+use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\SourceInterestMesh;
 use Hilos\Cluster\Tls\ClusterTlsConfig;
 use Hilos\Constants\EnvConstants;
@@ -231,7 +233,8 @@ final class PeerServer extends AbstractTlsServer implements
     DbSyncMesh,
     SourceInterestMesh,
     ClientMesh,
-    AgentSignalMesh
+    AgentSignalMesh,
+    PeerSessionInspector
 {
     /** @var float Seconds to wait before retrying a failed or dropped seed dial */
     private const float DIAL_RETRY_INTERVAL_SEC = 5.0;
@@ -329,6 +332,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var array<string, PeerNodeSession> Sessions held by this master, indexed by certified node id */
     private array $sessions = [];
+
+    /** @var array<string, array<string, scalar|null>> Last ended session's inspection row per peer */
+    private array $endedPeerSessions = [];
 
     /** @var array<int, PeerNodeSession> Live generations in admission order, including disconnected peers */
     private array $sessionsBySlot = [];
@@ -571,7 +577,39 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Registers as the local-node announcer and, on a master, starts consensus.
+     * @return array{peerSessions: list<array<string, scalar|null>>, endedPeerSessions: list<array<string, scalar|null>>} Command reply fields
+     */
+    public function inspectPeerSessions(): array
+    {
+        $liveSessions = [];
+        foreach ($this->sessions as $held) {
+            $liveSessions[] = self::peerSessionRow($held, null);
+        }
+
+        return [
+            ClusterCommandConstants::FIELD_PEER_SESSIONS => $liveSessions,
+            ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS => array_values($this->endedPeerSessions),
+        ];
+    }
+
+    /**
+     * @param string $nodeId Peer whose working link to mark for normal transport closure
+     * @return ?string Session id, or null when there is no working link
+     */
+    public function cutPeerLink(string $nodeId): ?string
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        $link = $held?->writer();
+        if ($link === null) {
+            return null;
+        }
+
+        $link->markShouldClose();
+        return $held->id;
+    }
+
+    /**
+     * Registers the local-node announcer and peer-session command port, and starts consensus on a master.
      *
      * A clustered master builds its {@see ClusterCoordinator} here and installs it as
      * the leadership seam, so election and quorum results begin flowing the moment
@@ -584,6 +622,7 @@ final class PeerServer extends AbstractTlsServer implements
     protected function onStart(): void
     {
         Hilos::$cluster?->registerLocalAnnouncer($this);
+        Hilos::$cluster?->registerPeerSessionInspector($this);
 
         if ($this->localIdentity->role === NodeRole::Master && Hilos::$cluster !== null) {
             $this->coordinator = new ClusterCoordinator(
@@ -2177,6 +2216,28 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $held Session whose counters to capture
+     * @param ?PeerSessionEndReason $reason End reason, or null for a live session
+     * @return array<string, scalar|null> Session row for the command reply
+     */
+    private static function peerSessionRow(PeerNodeSession $held, ?PeerSessionEndReason $reason): array
+    {
+        $counters = $held->session->counters();
+
+        return [
+            ClusterCommandConstants::FIELD_NODE_ID => $held->nodeId,
+            ClusterCommandConstants::FIELD_SESSION_ID => $held->id,
+            ClusterCommandConstants::FIELD_SESSION_LINKED => $reason === null && $held->link() !== null,
+            ClusterCommandConstants::FIELD_SESSION_LINK_LOSSES => $held->writerLosses,
+            ClusterCommandConstants::FIELD_SESSION_SENT => $counters->sent,
+            ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED => $counters->acknowledged,
+            ClusterCommandConstants::FIELD_SESSION_RESENT => $counters->resent,
+            ClusterCommandConstants::FIELD_SESSION_DUPLICATES_DROPPED => $counters->duplicatesDropped,
+            ClusterCommandConstants::FIELD_SESSION_END_REASON => $reason?->value,
+        ];
+    }
+
+    /**
      * The one place a session's RT stream ends outside the master's own exit. The frames still waiting
      * for their turn behind the stream's writes are surrendered in portions, beside the outcomes of the
      * numbered frames the session kept: no writer of this session will carry them. The waits for the
@@ -2207,6 +2268,7 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
+        $this->endedPeerSessions[$ended->nodeId] = self::peerSessionRow($ended, $reason);
         $ended->releaseDisconnectTimer();
         $this->requests->end($ended, $leftover->writtenThrough);
         $ended->releaseDeferredReplies();

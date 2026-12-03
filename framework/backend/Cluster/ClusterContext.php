@@ -151,6 +151,9 @@ final class ClusterContext
     /** Port the inspect command reads this node's RT replication state through */
     private ?RtReplicaInspector $rtReplicaInspector = null;
 
+    /** Local command port for the peer sessions held by this node's master */
+    private ?PeerSessionInspector $peerSessionInspector = null;
+
     /** @var ?DbSyncSink Local apply port for cross-node DB replicas, registered by the daemon at start. */
     private ?DbSyncSink $dbSyncSink = null;
 
@@ -891,6 +894,20 @@ final class ClusterContext
     }
 
     /**
+     * @param PeerSessionInspector $inspector Command port registered by the peer server at start
+     */
+    public function registerPeerSessionInspector(PeerSessionInspector $inspector): void
+    {
+        $this->peerSessionInspector = $inspector;
+    }
+
+    /** @return ?PeerSessionInspector This node's peer-session command port, or null before registration */
+    public function peerSessionInspector(): ?PeerSessionInspector
+    {
+        return $this->peerSessionInspector;
+    }
+
+    /**
      * Registers the local apply port for DB replicas broadcast from other nodes.
      *
      * The daemon registers itself here at start, on the same terms as
@@ -1068,6 +1085,8 @@ final class ClusterContext
         }
 
         Hilos::$env->reload();
+        // Load the mode fallback during reload even if rebuilding the identity fails.
+        Hilos::$env->resolutionFor(EnvConstants::CLUSTER_ENABLED);
         $this->identity = NodeIdentity::fromEnv();
 
         $changed = $this->registry()->merge($this->identity, true, microtime(true));
@@ -1164,6 +1183,7 @@ final class ClusterContext
         $leadership = $this->leadership();
         $consensus = $leadership instanceof ConsensusInspection ? $leadership : null;
         $replicas = $this->rtReplicaInspector?->inspectRtReplicas() ?? [];
+        $peerSessions = $this->peerSessionInspector?->inspectPeerSessions() ?? [];
 
         $nodes = [];
         foreach ($this->registry()->snapshot() as $node) {
@@ -1210,6 +1230,8 @@ final class ClusterContext
             ClusterCommandConstants::FIELD_DB_REPLICAS_BY_COLLECTION => $this->dbReplicasByCollection,
             ClusterCommandConstants::FIELD_LAST_DB_REPLICA_COLLECTION => $this->lastDbReplicaCollection,
             ClusterCommandConstants::FIELD_ADMIN_VIEW_MODE => Hilos::$rt?->hilosAdminViewModeRuntime?->enabled === true,
+            ClusterCommandConstants::FIELD_PEER_SESSIONS => $peerSessions[ClusterCommandConstants::FIELD_PEER_SESSIONS] ?? [],
+            ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS => $peerSessions[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS] ?? [],
         ];
     }
 

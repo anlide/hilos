@@ -164,6 +164,36 @@ final class ClusterCommandConstants
     /** @var string Inspect reply key: whether this node's admin view mode is on (HIL-1274) */
     public const string FIELD_ADMIN_VIEW_MODE = 'adminViewMode';
 
+    /** @var string Inspect reply key: live peer sessions on this node */
+    public const string FIELD_PEER_SESSIONS = 'peerSessions';
+
+    /** @var string Inspect reply key: latest ended session per peer on this node */
+    public const string FIELD_ENDED_PEER_SESSIONS = 'endedPeerSessions';
+
+    /** @var string Peer-session-row key: id shared by the two ends of the session */
+    public const string FIELD_SESSION_ID = 'sessionId';
+
+    /** @var string Peer-session-row key: whether a working link is attached */
+    public const string FIELD_SESSION_LINKED = 'linked';
+
+    /** @var string Peer-session-row key: number of working links lost */
+    public const string FIELD_SESSION_LINK_LOSSES = 'linkLosses';
+
+    /** @var string Peer-session-row key: payloads accepted for sending */
+    public const string FIELD_SESSION_SENT = 'sent';
+
+    /** @var string Peer-session-row key: payloads acknowledged by the peer */
+    public const string FIELD_SESSION_ACKNOWLEDGED = 'acknowledged';
+
+    /** @var string Peer-session-row key: numbered writes beyond the first write of each payload */
+    public const string FIELD_SESSION_RESENT = 'resent';
+
+    /** @var string Peer-session-row key: incoming payloads discarded as duplicates */
+    public const string FIELD_SESSION_DUPLICATES_DROPPED = 'duplicatesDropped';
+
+    /** @var string Peer-session-row key: cause of the session ending, or null while it lives */
+    public const string FIELD_SESSION_END_REASON = 'endReason';
+
     /**
      * @var string Column a test DB announcement puts its row id in, so the payload is not empty.
      *

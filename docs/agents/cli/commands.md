@@ -557,6 +557,28 @@ existing picture chain. This is a controlled probe answer, not a clock override:
 system clocks do not change. The command refuses on production, outside a cluster, for a
 non-integer `--ms`, or when its absolute value exceeds 86,400,000 milliseconds.
 
+For a test-only single-link failure, run `test:cluster:link:cut <nodeId>` on the node whose
+peer link should be cut. The command schedules closure of that node's working link to the
+named peer as a transport failure would; an `ok` reply means the cut was ordered, not that it
+has completed. Its JSON payload contains the peer and session id, for example
+`{"nodeId":"m2","sessionId":"<16 hex>"}`. The command refuses on a production-like
+environment. The master also returns `Missing nodeId` when the request value is absent, empty
+or not a string, `This node is not in a cluster: there is no peer link to cut` when cluster mode
+is disabled or the peer-session port is absent, and `No working link to <nodeId>` when that peer
+has no session with a working connection.
+
+Check completion with `test:cluster:inspect`. Its `peerSessions` array has the live session
+for each peer, and `endedPeerSessions` has the latest ended session for each peer. Each row
+reports `nodeId`, `sessionId`, `linked`, `linkLosses`, `sent`, `acknowledged`, `resent`,
+`duplicatesDropped` and `endReason`. A live row has `endReason: null`. Its `linked` field
+reports whether a connection is attached and can be `false` while the session waits to
+reconnect. An ended row has `linked: false` and an `endReason` of `resend_buffer_full`, `silence`,
+`new_start`, `peer_ended` or `left`. The send counters describe this node's sends, while
+`duplicatesDropped` counts duplicates it received. After the link returns, confirm the same
+`sessionId` is linked again and `linkLosses` has increased.
+When the cluster is disabled, inspect still returns only `{"enabled":false}`; when the
+cluster is enabled but its session port is not registered, both session arrays are empty.
+
 #### Pausing a cron schedule while its test checks the rule
 
 The pause and cancellation commands are test-only and refuse on a production-like node.
@@ -785,7 +807,8 @@ database `DB_DATABASE` names),
 `test:cluster:inspect` (talks only to the local command socket, so the multi-node harness
 can inspect a network-partitioned node that cannot reach MySQL either), the cluster client
 family `test:cluster:client:attach` / `:detach` / `:send` / `:fanout` and the two drills
-beside it, `test:cluster:db:announce` and `test:cluster:agent:place` (same reason: the
+beside it, `test:cluster:link:cut`, `test:cluster:db:announce` and
+`test:cluster:agent:place` (same reason: the
 master answers them out of memory, and a partitioned node is exactly where they are worth
 running), `test:cluster:db:session` and `test:cluster:db:query` (the CLI talks only to the
 local command socket; the node's probe agent uses its application connection, and both

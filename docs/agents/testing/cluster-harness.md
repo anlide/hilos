@@ -106,6 +106,12 @@ They do not clear logs or open a freeze. The demo aliases include
 `test:cluster:restart`, `test:cluster:inspect -- m1`,
 `test:cluster:logs -- m1` (follow; Ctrl-C stops it) and
 `test:cluster:client -- m1 test:cluster:inspect`.
+The client can cut one live peer connection with
+`test:cluster:client -- <node> test:cluster:link:cut <peer>`. The harness command
+`partition` detaches a node's entire cluster network interface. The harness
+command `cut` isolates an island from the other nodes and preserves links
+within the island and access to the database and CLI. An interrupted peer
+session ends when the transport window expires without a successful resume.
 
 Every new `scenarios` or `e2e` invocation, pointed or unpointed, checks its
 prerequisites before one `down --volumes` and a fresh `up`. There is no further

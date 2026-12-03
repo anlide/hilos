@@ -103,6 +103,9 @@ final class CliCommands
     /** @var string Command: Ask the leader to place an agent, as addressing one does (test-only) */
     public const string CLUSTER_TEST_AGENT_PLACE = 'test:cluster:agent:place';
 
+    /** @var string Command: Cut this node's working link to one peer node as a transport failure would (test-only) */
+    public const string CLUSTER_TEST_LINK_CUT = 'test:cluster:link:cut';
+
     /** @var string Command: Show help information */
     public const string HELP = 'help';
 

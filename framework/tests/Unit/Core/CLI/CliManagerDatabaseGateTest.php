@@ -57,6 +57,8 @@ final class CliManagerDatabaseGateTest extends TestCase
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::FILES_TEST_RESET));
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::STAND_TEST_RESET));
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::CLUSTER_TEST_INSPECT));
+        $this->assertTrue($this->manager->hasCommand(CliCommands::CLUSTER_TEST_LINK_CUT));
+        $this->assertFalse($this->manager->requiresDatabase(CliCommands::CLUSTER_TEST_LINK_CUT));
         $this->assertFalse($this->manager->requiresDatabase(CliCommands::HELP));
     }
 

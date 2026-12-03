@@ -374,6 +374,12 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 continue;
             }
 
+            if ($request->command === CliCommands::CLUSTER_TEST_LINK_CUT) {
+                $reply = $this->answerLinkCut($request);
+                $this->queueWrite($reply->toJson() . "\n");
+                continue;
+            }
+
             if ($request->command === CliCommands::PROTECTED_MODE_INSPECT) {
                 // Production read of the master's own view and the answer a lost-reply re-ask
                 // consumes. Answered here and not parked, because parking routes to an agent and
@@ -965,6 +971,44 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         return CommandReplyDTO::ok($request->correlationId, [
             CommandConstants::FIELD_AGENT_TYPE => $agentType,
             CommandConstants::FIELD_AGENT_INDEX => $agentIndex,
+        ]);
+    }
+
+    /**
+     * Schedules the ordinary transport close of a peer's working link on the master's loop.
+     *
+     * @param CommandRequestDTO $request Request naming the peer node
+     * @return CommandReplyDTO Reply naming the peer and session, or the refusal
+     */
+    private function answerLinkCut(CommandRequestDTO $request): CommandReplyDTO
+    {
+        $nodeId = $request->payload[CommandConstants::FIELD_NODE_ID] ?? null;
+        if (!is_string($nodeId) || $nodeId === '') {
+            return CommandReplyDTO::error($request->correlationId, 'Missing nodeId');
+        }
+
+        try {
+            $cluster = Hilos::$cluster;
+            $inspector = $cluster?->isEnabled() ? $cluster->peerSessionInspector() : null;
+            if ($inspector === null) {
+                return CommandReplyDTO::error(
+                    $request->correlationId,
+                    'This node is not in a cluster: there is no peer link to cut',
+                );
+            }
+
+            $sessionId = $inspector->cutPeerLink($nodeId);
+        } catch (HilosException $e) {
+            return CommandReplyDTO::error($request->correlationId, $e->getMessage());
+        }
+
+        if ($sessionId === null) {
+            return CommandReplyDTO::error($request->correlationId, "No working link to {$nodeId}");
+        }
+
+        return CommandReplyDTO::ok($request->correlationId, [
+            CommandConstants::FIELD_NODE_ID => $nodeId,
+            ClusterCommandConstants::FIELD_SESSION_ID => $sessionId,
         ]);
     }
 
