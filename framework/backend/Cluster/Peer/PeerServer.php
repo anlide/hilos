@@ -1745,11 +1745,6 @@ final class PeerServer extends AbstractTlsServer implements
         // them the peer resolves every one of this node's clients as unknown and answers them
         // locally, into nothing.
         Hilos::$cluster?->clientSignalSink()?->handOverConnections($remote->nodeId);
-
-        // Nothing is handed over for the database - the peer reads the same one - but this is
-        // where the window in which DB facts could not reach this node closes, so it is where
-        // the rows it kept through that window stop being believed (HIL-670).
-        Hilos::$cluster?->dbSyncSink()?->reReadAfterLink($remote->nodeId);
     }
 
     /**
@@ -1986,8 +1981,9 @@ final class PeerServer extends AbstractTlsServer implements
                 $link->dropForEndedSession();
                 return;
             }
+            $held = $this->sessions[$remote->nodeId];
             // A writer that takes the session after the node announced its leave brings the node back on it.
-            $this->sessions[$remote->nodeId]->announcedLeave = false;
+            $held->announcedLeave = false;
             if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
                 unset($this->candidateLinks[$remote->nodeId]);
             }
@@ -2010,6 +2006,7 @@ final class PeerServer extends AbstractTlsServer implements
             unset($this->protectedModeNodeReports[$remote->nodeId]);
             if ($old === null) {
                 $this->onHandshakeComplete($link, $remote);
+                $this->reReadIfOwed($held, $link);
                 return;
             }
 
@@ -2019,6 +2016,7 @@ final class PeerServer extends AbstractTlsServer implements
             $registry = $this->registry();
             if ($registry !== null && $this->onlineNodeById($registry, $remote->nodeId) === null) {
                 $this->onHandshakeComplete($link, $remote, adoptKnownTerm: false);
+                $this->reReadIfOwed($held, $link);
                 return;
             }
             // Confirm the current socket set on the winning link, including an empty set.
@@ -2043,10 +2041,25 @@ final class PeerServer extends AbstractTlsServer implements
             if ($remote->role === NodeRole::Slave) {
                 $this->protectedMode?->onSlaveConnected($remote->nodeId);
             }
+            $this->reReadIfOwed($held, $link);
         } finally {
             if ($failure !== null) {
                 throw $failure;
             }
+        }
+    }
+
+    /**
+     * The session owes one database re-read. An interrupted hand-over leaves it for the next writer within
+     * the session window. Once it is taken, a resumed session replays its outstanding numbered peer_db_sync frames.
+     *
+     * @param PeerNodeSession $held Session that acquired the writer before the hand-overs
+     * @param PeerLink $link Writer whose handshake hand-overs just completed
+     */
+    private function reReadIfOwed(PeerNodeSession $held, PeerLink $link): void
+    {
+        if (($this->sessions[$held->nodeId] ?? null) === $held && $held->writer() === $link && $held->takeOwedDbReRead()) {
+            Hilos::$cluster?->dbSyncSink()?->reReadOnNewSession($held->nodeId);
         }
     }
 

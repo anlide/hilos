@@ -2058,7 +2058,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * Stops trusting the database rows this worker holds, after its node linked to a peer.
+     * Stops trusting the database rows this worker holds when its node starts a session with a peer.
      *
      * Shares the collection re-read with {@see handleDbReHydrateMessage()} (HIL-670).
      * Nothing is answered, because nothing is waiting: the database was

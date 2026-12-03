@@ -239,7 +239,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     public static function databaseOrders(): iterable
     {
         yield 'database swap' => [WorkerConstants::MESSAGE_DB_REHYDRATE, false];
-        yield 'peer link opened' => [WorkerConstants::MESSAGE_DB_RE_READ, false];
+        yield 'peer session started' => [WorkerConstants::MESSAGE_DB_RE_READ, false];
         yield 'worker answered' => [WorkerConstants::MESSAGE_DB_RE_READ, true];
     }
 

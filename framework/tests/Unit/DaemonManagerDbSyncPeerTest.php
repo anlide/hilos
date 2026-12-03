@@ -371,16 +371,14 @@ final class DaemonManagerDbSyncPeerTest extends TestCase
     }
 
     /**
-     * A link coming up ends a window in which facts from other nodes could not arrive, and no
-     * process of this node can tell what it missed in it. So every one of them is told to stop
-     * trusting what it holds - the workers through a frame, because their copies are their own
-     * and nothing else would reach them.
+     * A new node session closes a window in which facts from the peer could not arrive.
+     * Each worker holds its own copies, so the daemon sends it a frame to trigger the re-read.
      */
-    public function testALinkComingUpTellsThisNodesWorkersToReRead(): void
+    public function testANewSessionTellsThisNodesWorkersToReRead(): void
     {
         $daemon = new DbSyncPeerTestManager();
 
-        $daemon->linkedTo(self::REMOTE_NODE);
+        $daemon->sessionStartedWith(self::REMOTE_NODE);
 
         $this->assertSame(
             [WorkerConstants::MESSAGE_DB_RE_READ],
@@ -612,13 +610,13 @@ final class DbSyncPeerTestManager extends DaemonManager
     }
 
     /**
-     * Reports a link to another node, the way the transport does once it handshakes.
+     * Reports the start of a new node session as the transport would.
      *
-     * @param string $nodeId Node this one can now reach
+     * @param string $nodeId Node whose new session just started
      */
-    public function linkedTo(string $nodeId): void
+    public function sessionStartedWith(string $nodeId): void
     {
-        $this->reReadAfterLink($nodeId);
+        $this->reReadOnNewSession($nodeId);
     }
 
     /**

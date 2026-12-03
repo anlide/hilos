@@ -365,7 +365,8 @@ the node's journal agent, stopped under the freeze, throws the node's journal
 away and places one ready file with the number of discarded events and its other
 closed loss episodes. The writer starts again with empty caches and loads that
 file after the lift ([analytics.md](analytics.md)).
-The re-read after a peer link does not forget: the database there is the same one.
+The re-read on a new peer session does not forget: the database there is the
+same one.
 The durable half of the mail pool is the second example, and the forgetting in its
 strongest form: it keeps nothing across the freeze at all.
 `AbstractDeliveryChannelAgent` drops every delivery it holds on its first tick
@@ -1779,7 +1780,7 @@ Refuse loudly and before any trace of entry, as above.
   frame validation and current connection guards (`ProtectedModePeerFrameTest`),
   the projection of the selected slave roster (`ProtectedModeNodesCollectorTest`) and
   the freeze left on disk (`ProtectedModeFreezeStoreTest`), the analytics collector told to
-  forget by the round answer and not by the peer-link re-read
+  forget by the round answer and not by the re-read on a new peer session
   (`WorkerManagerDbReHydrateAckTest`, `DaemonManagerDbReHydrateBarrierTest`),
   silent under the freeze with its stops handed over after it
   (`AnalyticsJournalOutboxTest`), the journal agent throwing the node's journal

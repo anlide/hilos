@@ -13,11 +13,10 @@ use Hilos\Socket\Worker\WorkerDTO;
 /**
  * WorkerDbReReadMessageDTO - stop trusting the database rows you hold (HIL-670).
  *
- * Sent by the daemon to every worker of its node when a peer link is established, because that
- * is the moment a window closes in which DB facts from other nodes could not arrive. A worker
- * cannot tell what it missed while the link was down, so it is told to distrust everything
- * rather than to repair anything: {@see DbSyncApplicator::applyReHydrate()} drops what a lazy
- * collection holds and re-reads what an eager one does. The database is the source either way.
+ * The daemon sends this to every local worker when a new session starts with a peer. A worker
+ * cannot tell which DB facts it missed before the session started.
+ * {@see DbSyncApplicator::applyReHydrate()} drops what a lazy collection holds and re-reads
+ * what an eager one does. The database is the source either way.
  *
  * Carries no fields at all, and answers nothing — the two ways it differs from its neighbour
  * {@see WorkerDbReHydrateMessageDTO}, and both for the same reason. That frame means "the
@@ -25,9 +24,8 @@ use Hilos\Socket\Worker\WorkerDTO;
  * waiting on the verdict and its answers are counted into a barrier that holds a freeze open.
  * Here nobody is waiting. A barrier would exist only to be closed.
  *
- * One direction only, unlike that neighbour: the daemon reports the link, and no worker has a
- * reason to announce one. The cue this frame carries out to the workers reaches the daemon's own
- * collections through {@see DbSyncSink::reReadAfterLink()}, which is where it starts.
+ * Only the daemon observes the start of the peer session. It receives the cue through
+ * {@see DbSyncSink::reReadOnNewSession()} and sends this frame to its workers.
  */
 class WorkerDbReReadMessageDTO extends WorkerDTO
 {

@@ -77,6 +77,11 @@ final class PeerNodeSession
      * and a silence that runs out ends it as a leave. A writer that takes the session again brings the node back.
      */
     public bool $announcedLeave = false;
+    /**
+     * This node owes a re-read of its database copies from the start of the session. The first writer to complete
+     * the handshake hand-overs takes it ({@see PeerServer::finishActivation()}). The debt expires if the session ends first.
+     */
+    private bool $dbReReadOwed = true;
     private ?PeerLink $link = null;
     private ?PeerSessionBinding $firstBinding = null;
     private ?PeerSessionBinding $lastBinding = null;
@@ -166,6 +171,14 @@ final class PeerNodeSession
     public function link(): ?PeerLink
     {
         return $this->link;
+    }
+
+    /** @return bool Whether this activation took the session's one database re-read */
+    public function takeOwedDbReRead(): bool
+    {
+        $owed = $this->dbReReadOwed;
+        $this->dbReReadOwed = false;
+        return $owed;
     }
 
     /** @return PeerSessionEndReason Why the session ends when its node is heard no more: a leave if the node announced one */

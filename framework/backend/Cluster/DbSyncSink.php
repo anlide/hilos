@@ -20,8 +20,8 @@ use Hilos\HilosException;
  * for the same reason {@see RtSyncSink} does — the transport must not reach into the daemon,
  * and a test supplies a fake so the transport runs without one.
  *
- * It carries two cues the other way. {@see reReadAfterLink()}, because only the transport knows
- * when a link was established and only the daemon knows what to re-read. And
+ * It carries two cues the other way. {@see reReadOnNewSession()}, because only the transport knows
+ * when a node session starts and only the daemon knows what to re-read. And
  * {@see catchUpProtectedModeDatabase()}, whose caller is not the transport but the protected-mode
  * executor of a slave: once synchronized with the leader, it waits for the numbered barrier that
  * re-reads the database in the daemon and every worker. It enters through this port because that
@@ -52,18 +52,15 @@ interface DbSyncSink
     public function applyRemoteDbSync(string $originNodeId, string $signalType, SignalDTO $signal, ?SignalDispatch $origin = null): void;
 
     /**
-     * Stops believing this node's own copies of database rows, on a link being established.
+     * Stops trusting this node's copies of database rows after a peer session's first completed handshake.
      *
-     * The session replays facts handed to its old writer. A fact broadcast while the node
-     * has no active link can still be missed. A lazy collection forgets its rows and
-     * fetches them on next access, and an eager collection reads the database again at once.
+     * Each side calls this once per session, after the first handshake that completes its hand-overs.
+     * If the session ends before any handshake does, the next session owes the re-read. Subsequent
+     * handshakes on the same session replay its outstanding peer_db_sync facts.
      *
-     * Called once per completed handshake, from the side that completed it, for the reason
-     * {@see RtSyncSink::handOverRtSnapshots()} is: membership says a node exists, a handshake
-     * says frames can flow, and only the second one marks the end of the deaf window.
-     *
-     * The price is named and accepted: a burst of queries after every reconnect, including a
-     * pointless one when the peer is a brand new node that missed nothing. Telling a newcomer
+     * A lazy collection forgets its rows and fetches them on next access. An eager collection
+     * reads the database again at once. Each such re-read costs a burst of queries, including a
+     * needless one for a brand new node that missed nothing. Telling a newcomer
      * from a returner would mean trusting membership, which is itself restored asynchronously.
      *
      * Raises nothing, and that is part of the contract rather than an implementation detail: the
@@ -71,7 +68,7 @@ interface DbSyncSink
      * exception would end the daemon's run loop. An implementation that cannot re-read reports
      * it and returns.
      *
-     * @param string $nodeId Node this one has just linked to
+     * @param string $nodeId Peer whose session completed its hand-overs
      */
-    public function reReadAfterLink(string $nodeId): void;
+    public function reReadOnNewSession(string $nodeId): void;
 }

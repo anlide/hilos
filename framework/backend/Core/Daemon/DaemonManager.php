@@ -7831,7 +7831,7 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Stops believing this node's own copies of database rows, on a link being established.
+     * Stops believing this node's own copies of database rows when a node session starts.
      *
      * Implements {@see DbSyncSink}. Nothing is asked of the peer and nothing is asked about the
      * gap: the node re-reads from the database, which is where a row comes from in the first
@@ -7851,11 +7851,11 @@ abstract class DaemonManager extends BaseManager implements
      * a peer links. A node that could not re-read keeps rows it should not trust, which is bad;
      * a node that is dead is worse.
      *
-     * @param string $nodeId Node this one has just linked to
+     * @param string $nodeId Node whose new session just started
      */
-    public function reReadAfterLink(string $nodeId): void
+    public function reReadOnNewSession(string $nodeId): void
     {
-        Logger::info("Re-reading database-backed collections after linking to node '{$nodeId}'");
+        Logger::info("Re-reading database-backed collections on a new session with node '{$nodeId}'");
 
         $workerServer = $this->findWorkerServer();
         if ($workerServer !== null) {
@@ -7866,7 +7866,7 @@ abstract class DaemonManager extends BaseManager implements
             Hilos::$db?->reHydrateDbBackedCollections();
         } catch (HilosException $e) {
             Logger::error(
-                "Could not re-read database-backed collections after linking to node '{$nodeId}':"
+                "Could not re-read database-backed collections on a new session with node '{$nodeId}':"
                 . " {$e->getMessage()}",
             );
         }

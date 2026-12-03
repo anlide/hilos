@@ -164,9 +164,9 @@ final class WorkerManagerDbReHydrateAckTest extends TestCase
         $this->assertSame([], Hilos::$ac->captureSignalMeta());
     }
 
-    public function testTheReReadAfterAPeerLinkLeavesTheCollectorAlone(): void
+    public function testTheReReadOnANewPeerSessionLeavesTheCollectorAlone(): void
     {
-        // A peer-link re-read keeps the same database, so its captured cause key stays valid.
+        // A re-read on a new peer session keeps the same database, so its captured cause key stays valid.
         Hilos::$db = new WorkerManagerDbReHydrateAckTestDbContext();
         Hilos::$ac = $this->collectorHoldingAKey();
         $manager = new WorkerManagerDbReHydrateAckTestManager();

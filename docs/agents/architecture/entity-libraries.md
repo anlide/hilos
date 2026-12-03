@@ -142,7 +142,7 @@ any node leaves the others holding caches of a database that no longer exists).
 and a full collection's column lookup reads its held rows too. DB sync crosses
 nodes over `peer_db_sync` and reaches each node's workers through the
 `WorkerDbSync*MessageDTO` frames; `DbSyncApplicator` applies those facts to their
-local copies. A peer link coming back calls `reReadAfterLink()` to reread the
+local copies. A new node session calls `reReadOnNewSession()` to reread the
 database-backed collections: full copies are reread, lazy ones forget and fetch
 on the next read. An isolated process can therefore keep an older copy until
 delivery or recovery; a local lookup does not promise an immediate cross-node
@@ -365,7 +365,7 @@ sender is owed one outcome across nodes, by the table in
 answering a different question: the four DB sync facts a worker raises after a write
 travel the mesh (`peer_db_sync`). Only sessions passing the source-interest
 filter receive a keyed fact. Those sessions can carry it across a cut.
-Re-reading copies on a fresh session is pending HIL-2378. Sync carries no library semantics and replaces nothing above — a holder learns
+Each node re-reads its copies when a new session starts. Sync carries no library semantics and replaces nothing above — a holder learns
 that its SET changed from the signal, and learns that a ROW it holds changed from the
 sync. The mechanism is precondition 3 below. It stands on what the project declares its
 database keeps — one logical database that reads back what was written
@@ -672,19 +672,17 @@ invisible until a second node exists. Three are now closed; the third is not.
 
    **A missed frame.** A live session retains a broadcast DB fact that passes
    the filter. An unscoped fact can wait across a cut. A collection-specific fact
-   skips a peer whose departure cleared its interest. On every completed peer
-   handshake the node stops believing its database rows altogether and re-reads them —
+   skips a peer whose departure cleared its interest. When a node session starts,
+   each node re-reads its own copies of database rows —
    the master its own, the workers through `db_re_read`. A lazy collection forgets
    and fetches on next access; an eager one, and one declared full, reloads at
-   once. The price is named and accepted: a burst of queries after every
-   reconnect, including a pointless one for a brand new node that missed nothing.
+   once. Each new session costs a burst of queries, including a needless one for
+   a brand new node that missed nothing.
 
    - Inside one [node session](transport.md#the-node-session), a link dialed
      after a cut carries the unacknowledged facts, including those admitted
      while the session had no writer.
-   - The re-read happens when a session starts, not on every completed handshake,
-     so a link dialed again inside a live session costs no queries
-     (not in the code yet — HIL-2378).
+   - Reconnecting or replacing a link in the same live session costs no re-read queries.
 4. **An agent could not answer a client attached to another node — closed by
    HIL-668.** The one peer frame that carried a signal was addressed to an agent
    (`PeerServer::sendSignalToNode()`), while the reply to a browser was local, and

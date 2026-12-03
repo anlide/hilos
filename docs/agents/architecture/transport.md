@@ -323,8 +323,9 @@ ceiling. Received worker debt stays charged until settlement.
 - A resume goes through the handshake, but the node was online all along: the
   registry does not change, so there is no `Peer joined`, no join observer and
   no announcement to the neighbors. The hand-overs of a new link still run:
-  roster, placement, interest, RT snapshots, browser connections and the
-  re-read of database copies.
+  roster, placement, interest, RT snapshots and browser connections. Each node
+  re-reads its database copies once per session, after the first handshake that
+  completes its hand-overs. A session that ends before then re-reads nothing.
 - An addressed send uses the active link. If the route was cut or replaced,
   numbered control can still enter the original live node session. A replacement
   writer puts the frame through its usual RT ordering. Between connections,
@@ -1203,7 +1204,7 @@ placement reply. A stop also follows the queries and releases that still wait.
 | `peer_source_interest` | peers send this node no changes of the new collections, and its copy waits, until the link closes or is replaced | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_source_interest_answered` | the copy stays awaited, and its workers get no first snapshot while the link lives | `state` — what a node reads | `control` | yes | — | (not in the code yet — HIL-2377) |
 | **DB** | | | | | | |
-| `peer_db_sync` | a matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | session delivery today. Re-reading copies at the start of a new session (not in the code yet — HIL-2378) |
+| `peer_db_sync` | session delivery; copies are re-read when a new session starts. A matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | today |
 | `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
 | `peer_db_rehydrated` | as `peer_db_rehydrate` | `request`, with a deadline of its own | `control` | no | — | today |
 | **Freeze** | | | | | | |
