@@ -202,24 +202,26 @@ over; do not send it as a `reliable` frame and hope the session holds.
 Two masters keep one node session across ordinary link cuts. The link discards
 its pending bytes on close. The session retains the guaranteed control payloads
 accepted for the node until the peer acknowledges them. Losing the working
-link still marks the node offline and triggers the existing election and failover paths.
+link is no departure of the node: the node goes offline, and failover of its
+agents follows, only with the end of its session.
 
 **The start number.**
 
 - Both `peer_hello` and `peer_welcome` carry the required `start` field. The
   master generates one value per process start and sends the same value on
   all its links. Peers compare these values for equality.
-- When a candidate becomes active with a different start from the working link,
-  the peer reports one departure under the working link's identity and closes
-  every authenticated link of that node and start, including links still
-  draining. If the working link closed first, that close already reported the
-  departure. The candidate closes the node's remaining donors whose start
-  differs from its own. Their pending frames and answer waits end there.
-  The project receives the first contained cleanup failure on the peer server's
-  connection card even if scheduling the log summary fails. The new process
-  joins through a full handshake and can send and receive immediately.
+- When a candidate becomes active with a different start from the node's
+  session, that session ends with `NewStart` and the node departs with the end,
+  whether or not its working link had already closed. The peer closes every
+  authenticated link of that node and start, including links still draining.
+  The candidate closes the node's remaining donors whose start differs from its
+  own. Their pending frames and answer waits end there. The project receives
+  the first contained cleanup failure on the peer server's connection card even
+  if scheduling the log summary fails. The new process joins through a full
+  handshake and can send and receive immediately.
 
-Today a restart uses the same departure path as the loss of a working link.
+A restart takes the departure path of every other end of a session: the journal
+reads `Peer restarted`, `Peer left: <node> (new_start)`, then `Peer joined`.
 A second link continuing the same session follows the duplicate-link exchange below.
 
 **Numbers and acknowledgments.**
@@ -305,7 +307,15 @@ the remaining numbered positions on the replacement.
 - When both peers agree to resume, the new link carries the unacknowledged
   suffix. The receiver skips positions it already accepted and dispatches the
   remaining frames once, in order. An unknown seed dial with a null claim
-  starts a fresh session. Ordinary link departure still runs on a cut.
+  starts a fresh session.
+- A cut takes the link off the node's route, and the side that dialed it dials
+  again at once. The node is judged by its session, below: it stays online, and
+  its RT copies and collection interest stay as they were.
+- A resume goes through the handshake, but the node was online all along: the
+  registry does not change, so there is no `Peer joined`, no join observer and
+  no announcement to the neighbors. The hand-overs of a new link still run:
+  roster, placement, interest, RT snapshots, browser connections and the
+  re-read of database copies.
 - An addressed send uses the active link. If the route was cut or replaced,
   numbered control can still enter the original live node session. A replacement
   writer puts the frame through its usual RT ordering. Between connections,
@@ -344,24 +354,48 @@ A fresh session offered by the other peer records an end that happened there.
 
 | Cause | Status |
 |---|---|
-| silence on the current writer or after its connection is cut | both deadlines run from the last input on that writer. Measuring silence across all links is pending (HIL-2358) |
+| silence on the current writer or after its connection is cut | both deadlines run from the latest input on any link of the node with the session's start number |
 | the node came back with a new start number | ends the old session immediately |
 | a control payload exceeds the resend limit, or the waiting queue exceeds its own limit | `PeerSession` ends with `ResendBufferFull` |
 | the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
-| the node left by itself | (not in the code yet — HIL-2358) |
+| the node left by itself | `Left`: the close of its writer ends the session at once, and a silence that runs out first ends it too |
 
 - When the session's current writer closes on its own silence timeout
   (`CLUSTER_LINK_TIMEOUT_MS`, 5 s by default), the session ends with
-  `Silence` before close observers can start another handshake. Redial starts
-  a fresh session. A timeout on a candidate or
-  a draining predecessor leaves the current session running.
+  `Silence` before close observers can start another handshake, but only
+  if no other link of the node with the session's start number has heard
+  it within that timeout either: neither a link still bound to the session
+  nor the candidate. Otherwise the close is a cut, below, and the deadline
+  runs from the latest input on those links. Redial after a `Silence` end
+  starts a fresh session. A timeout on a candidate or a draining predecessor
+  leaves the current session running.
 - When the writer closes on an ordinary cut, the disconnected session has
-  until its last input on that writer plus `CLUSTER_LINK_TIMEOUT_MS` to
-  resume. At the deadline the session ends with `Silence` even if neither
-  node redials. A successful resume cancels the timer. Rebinding the event
-  loop preserves its absolute deadline, and a later cut takes its deadline
-  from the replacement writer. Once the old bindings are cleared, a fresh
-  generation can start while the old frame outcomes are still being reported.
+  until the latest input on any link of the node with the session's start
+  number — the closed writer, the links still bound to the session, the
+  candidate — plus `CLUSTER_LINK_TIMEOUT_MS` to resume. A link of another
+  start number belongs to another run of the node and extends nothing. The
+  side that dialed the fallen writer dials again at once, within that
+  window; a failed attempt and a close before welcome wait 5 s before the
+  next. The master logs
+  `Peer link to <node> cut; session waits until it resumes or <s>s pass`.
+  When the deadline comes it is taken again over the links of that start
+  still open: a link whose last input came no later than the deadline
+  moves it further, and a link heard after the deadline keeps nothing
+  alive. Otherwise the session ends with `Silence`, even if neither node
+  redials. A successful resume cancels the timer. Rebinding the event loop
+  preserves its absolute deadline, and a later cut measures its deadline
+  afresh. Once the old bindings are cleared, a fresh generation can start
+  while the old frame outcomes are still being reported.
+- A node that announces its own leave goes offline on the leave frame, and the
+  membership observers hear of it then. Its session lives on, marked, and the
+  frames that follow the leave are still read. The close of its writer ends the
+  session at once with `Left`, with no window to resume, and a silence that
+  runs out first ends it with `Left` too. A writer that takes the session
+  again brings the node back and clears the mark.
+- A master preparing to stop waits for no session: its own closes arm no
+  deadline and end no session, `Left` included, and the sessions its terminal
+  cleanup disposes of depart nobody. A session ended for another cause while
+  the master prepares to stop departs its node as usual.
 - Both byte limits are inclusive. The first end freezes the receipt, highest
   writer handoff and last position. The owner receives one remainder with
   an immediate count. Bounded reads return the original payloads in position
@@ -383,14 +417,20 @@ A fresh session offered by the other peer records an end that happened there.
   continuation. Outgoing upload receipts settle after the original link has
   physically removed their bytes and the last raw reference has gone.
 - A fresh agreement with the same start ends the prior session with
-  `PeerEnded`. This records the other side's end of the shared session. If
-  its old working link is still up, the node departs once before joining again.
-- A cut link by itself starts nothing: a node is marked offline, an election
-  starts and agents are moved only when the session ends
-  (not in the code yet — HIL-2358).
+  `PeerEnded`. This records the other side's end of the shared session. The
+  node departs with that end, then joins again.
+- The end of a session is the departure of its node, once whatever the cause.
+  The master logs `Peer left: <node> (<cause>)`, marks the node's RT copies
+  stale, marks it offline, tells the membership observers and takes the fast
+  path of the election. The observers of a node that announced its own leave
+  are not told twice; the rest still follows.
+- A cut link by itself is none of that: the node stays online and its agents
+  stay where they are until the session ends. A follower that lost its link to
+  the leader still starts an election on its ordinary election timer; only the
+  fast path waits for the end of the leader's session.
 
-Do not hang a new consequence on a link closing: every one added today is one
-more for HIL-2358 to move to the end of the session.
+Do not hang a consequence of losing a node on a link closing; hang it on the
+end of the node's session.
 
 **A duplicate link.** Two nodes that dial each other at once end up with two
 links. Today a separate exchange settles which one works — `peer_ready`,
@@ -824,8 +864,8 @@ rule — and no allowance for silence exists for it: its pulse is strict. What
 follows is what a leader may conclude about a node.
 
 - The only verdict on a node is the end of its session: no missing report and
-  no late answer makes a node gone
-  (not in the code yet — HIL-2358).
+  no late answer makes a node gone. A node's own leave frame is its word, not a
+  verdict on it, and takes it offline at once.
 - An order to place, stop or restart an agent is a request with an outcome, and
   the single question the leader asks after sixteen seconds goes away
   (not in the code yet — HIL-2372).
@@ -851,11 +891,10 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 |---|---|---|---|
 | link keepalive | 1 s | `CLUSTER_LINK_KEEPALIVE_INTERVAL_MS` | today |
 | silence that closes a link | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
-| disconnected session expiry from the last input on its writer | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
-| end of a session: nothing heard on any link | 5 s | — | (not in the code yet — HIL-2358) |
-| slave self-fence | 6 s | `CLUSTER_SLAVE_WORK_GRACE_MS` | today |
+| end of a session: nothing heard on any link | 5 s | `CLUSTER_LINK_TIMEOUT_MS` | today |
+| slave self-fence: end of the leader's session plus the grace | 11 s | `CLUSTER_SLAVE_WORK_GRACE_MS` | today |
 | failover grace | 8 s | `CLUSTER_FAILOVER_GRACE_MS` | today |
-| agents moved: end of the session plus the failover grace | 13 s | — | (not in the code yet — HIL-2358) |
+| agents moved: end of the session plus the failover grace | 13 s | — | today |
 | election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
 | leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
 | deadline of a request, by default | 30 s | — | (not in the code yet — HIL-2359) |
@@ -865,9 +904,9 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 The values are the defaults of `framework/backend/Environment/EnvCatalogStub.php`;
 the names are documented in `framework/backend/Constants/EnvConstants.php`.
 
-- The order the ladder keeps: a session ends at 5 s, before a slave fences
-  itself at 6 s, before the leader moves the node's agents at 13 s
-  (not in the code yet — HIL-2358).
+- The order the ladder keeps, counted from the last input between the two
+  nodes: a session ends at 5 s, a slave fences itself at 11 s, the leader moves
+  the node's agents at 13 s.
 - The placement acknowledgment leaves the ladder when a placement order
   becomes a request
   (not in the code yet — HIL-2372).
@@ -954,7 +993,7 @@ queries and releases that still wait.
 | `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_ready` | as `peer_hello`, and the old link stays the working one | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
-| `peer_ready_ack` | the acceptor may have switched links already; if the new link then dies, the node is marked offline and dialed again | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
+| `peer_ready_ack` | the acceptor may have switched links already; if the new link then dies, that is a cut: the session waits and the node is dialed again | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
 | `peer_drain` | old-link close releases the held successor within 5 s; the session replays outstanding numbered payloads | `unguaranteed`, below the session, until it leaves | `control` | no | — | leaves the protocol (not in the code yet — HIL-2357) |
 | **Election** | | | | | | |
 | `peer_request_vote` | the candidate campaigns again after its timeout of 1.5–3 s | `unguaranteed` | `control` | no | — | today |
@@ -966,7 +1005,7 @@ queries and releases that still wait.
 | **Membership** | | | | | | |
 | `peer_roster` | sent again by the next handshake of the pair | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
 | `peer_announce` | never sent again; the roster of the next handshake carries the same facts | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
-| `peer_node_leaving` | the close of the link marks the node offline anyway; only the quick hand-over to the named successor is lost | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
+| `peer_node_leaving` | the end of the node's session marks it offline anyway; only the quick hand-over to the named successor is lost | `state` — membership and leader | `control` | no | — | (not in the code yet — HIL-2374) |
 | `peer_placement_release` | lost with a replaced link, the node keeps answering to a leader that leads no more until a new leader queries it | `state` — membership and leader | `control` | no | `placement` | (not in the code yet — HIL-2374) |
 | **Placement** | | | | | | |
 | `peer_place_agent` | the leader asks the node once after 16 s what it hosts, and places the agent again | `request` | `control` | yes | `agent`, `placement` | (not in the code yet — HIL-2372) |
@@ -995,7 +1034,7 @@ queries and releases that still wait.
 | `peer_upload_accepted` | the transfer is settled anyway when the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | `peer_upload_release` | the receiver holds the capacity until the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | **RT** | | | | | | |
-| `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. Until HIL-2358 a cut still takes the node offline, and the handshake that resumes the session hands snapshots over too | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
+| `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. A cut does not take the node offline, and the handshake that resumes the session still hands snapshots over | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
 | `peer_rt_snapshot_query` | rows of unowned collections stay missing until the next handshake | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_snapshot_request` | the collection is not asked again on this link; its hold and its stale mark stay | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_replica_offer` | the rows stay missing until the next query | `state` — what a node reads | `control`, or `data` | yes in `control` | — | (not in the code yet — HIL-2377); the choice of mark or data lane (not in the code yet — HIL-2383) |

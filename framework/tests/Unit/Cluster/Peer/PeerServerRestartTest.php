@@ -135,8 +135,8 @@ final class PeerServerRestartTest extends TestCase
             ['answerSourceInterest', 'b', ['orders'], 7],
         ], $this->calls);
         self::assertIsString($messages);
-        preg_match_all('/Peer (?:restarted: b|left: b|joined: b role=master)\b/', $messages, $matches);
-        self::assertSame(['Peer restarted: b', 'Peer left: b', 'Peer joined: b role=master'], $matches[0]);
+        preg_match_all('/Peer (?:restarted: b|left: b \(\w+\)|joined: b role=master)/', $messages, $matches);
+        self::assertSame(['Peer restarted: b', 'Peer left: b (new_start)', 'Peer joined: b role=master'], $matches[0]);
     }
 
     /** A losing dial and a winning replacement both keep a's existing membership and placement. */
@@ -487,7 +487,7 @@ final class PeerServerRestartTest extends TestCase
     /**
      * Bytes already readable on a draining donor belong to the process that sent them.
      *
-     * @param bool $workingClosed Whether the working route already reported its departure
+     * @param bool $workingClosed Whether the working route already closed, leaving the session to wait for the node
      */
     #[TestWith([false])]
     #[TestWith([true])]
@@ -512,7 +512,7 @@ final class PeerServerRestartTest extends TestCase
         $membership = $this->network->membership('a');
         if ($workingClosed) {
             $this->network->within('a', fn () => $this->network->server('a')->dropClient($this->endpoint($second, 'a')));
-            self::assertSame(['b'], $membership->left);
+            self::assertSame([], $membership->left, 'The session waits for the node: its new start is what ends it');
             self::assertTrue($second->isCut());
             self::assertFalse($first->isCut());
             self::assertNull($this->network->server('a')->uploadLinkToNode('b'));

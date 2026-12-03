@@ -7654,9 +7654,10 @@ abstract class DaemonManager extends BaseManager implements
 
         // Write down where the row came from, while the frame still says it (HIL-711). After the
         // apply below the replica sits in the collection indistinguishable from a row this node
-        // wrote itself, and the origin is the only thing that will let a dropped link tell which
-        // of them stopped being kept up to date. A payload naming no row says nothing to write:
-        // it is judged by the collection here for the same reason, having no row to be about.
+        // wrote itself, and the origin is the only thing that will let the end of the origin
+        // node's session tell which of them stopped being kept up to date. A payload naming no
+        // row says nothing to write: it is judged by the collection here for the same reason,
+        // having no row to be about.
         //
         // The frame confirms freshness at receipt. A loss received before its retained apply
         // still freezes that data, including a row first created by this frame. A later owner's
@@ -9266,8 +9267,8 @@ abstract class DaemonManager extends BaseManager implements
 
     /**
      * The sweep of a drop of this node's copy of a collection: the rows another node wrote while that
-     * node is linked here. The rows of a node this one cannot reach stay, frozen as their link's
-     * closure left them, until the node comes back ({@see self::noteNodeReachable()}) or another node
+     * node is linked here. The rows of a node this one cannot reach stay as they are - frozen once
+     * its session ended - until the node comes back ({@see self::noteNodeReachable()}) or another node
      * claims them ({@see self::applyRemoteRtClaims()}); rows of no known origin are this node's own.
      *
      * @param string $collectionKey RT collection whose copy is dropped
@@ -9374,7 +9375,7 @@ abstract class DaemonManager extends BaseManager implements
      * ({@see RtCopyConfirmation::takeFirstConfirmed()}), whether this node holds rows of them by now or
      * not: the move of the interest did not ask while the copy waited
      * ({@see self::askRtSnapshotsForMissingCollections()}), the owners' snapshots carry nothing of a
-     * node whose link closed - a node that never held that node's rows has no other way to them - and
+     * node whose session ended - a node that never held that node's rows has no other way to them - and
      * an owner short of an operation hands nothing over (HIL-696). What the holders offer of rows a
      * linked node wrote is passed over once a snapshot was published, as that node brings its own
      * ({@see self::applyRemoteRtReplicaOffer()}).
@@ -9720,7 +9721,7 @@ abstract class DaemonManager extends BaseManager implements
      * goes to the workers that took it up meanwhile, behind the marks written here.
      *
      * @param string $nodeId Node that can no longer be reached
-     * @param float $at Microtime of this node's clock when the link closed
+     * @param float $at Microtime of this node's clock when the node's session ended
      * @throws InvalidFormatException When the recovery page or params are malformed
      */
     public function noteNodeUnreachable(string $nodeId, float $at): void
@@ -14933,10 +14934,10 @@ abstract class DaemonManager extends BaseManager implements
      *
      * Handing that node this one's RT state is NOT done here, though a node that has just come
      * up needs it. A join is born of this node's own handshake (HIL-1059), but not of every one
-     * and not only of one: the handshake of a node that is already online - a duplicate link -
-     * gives no join, and a join on a node announcing a new capability opens no new link. The
-     * hand-over belongs to the link, so see {@see handOverRtSnapshots()}, which the transport
-     * calls off the handshake instead.
+     * and not only of one: the handshake of a node that is already online - a duplicate link, or a
+     * session resumed after a cut - gives no join, and a join on a node announcing a new capability
+     * opens no new link. The hand-over belongs to the link, so see {@see handOverRtSnapshots()},
+     * which the transport calls off the handshake instead.
      *
      * @param ClusterNode $node Node that joined
      * @throws EventLoopException When a native placement deadline cannot be armed

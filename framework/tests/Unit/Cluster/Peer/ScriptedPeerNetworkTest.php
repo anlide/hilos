@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\MembershipObserver;
@@ -12,20 +13,26 @@ use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use Throwable;
 
 /** Exercise real peer servers through the same network controls that a fault scenario uses. */
 final class ScriptedPeerNetworkTest extends TestCase
 {
     private ScriptedPeerNetwork $network;
+    /** @var array<string, list<Throwable>> Failures each node contained and reported, in order */
+    private array $reported = [];
 
     protected function setUp(): void
     {
@@ -93,6 +100,8 @@ final class ScriptedPeerNetworkTest extends TestCase
         $this->network->within('b', $this->network->server('b')->onTick(...));
         $pipe->cut();
         $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
 
         self::assertContains('c', $this->network->within('b', static fn () => array_column(Hilos::$cluster->registry()->snapshot(), 'nodeId')));
         self::assertSame(['b'], $this->network->membership('a')->left);
@@ -114,6 +123,8 @@ final class ScriptedPeerNetworkTest extends TestCase
         $missingNode = PeerSessionWire::line(PeerSessionEnvelope::numbered($next + 1, 0, '{"type":"peer_announce"}'));
         $pipe->dialerEnd()->write($line . "\n" . $missingNode . "\n");
         $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
 
         self::assertContains('c', $this->network->within('b', static fn () => array_column(Hilos::$cluster->registry()->snapshot(), 'nodeId')));
         self::assertSame(['b'], $this->network->membership('a')->left);
@@ -145,7 +156,7 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['a'], $this->neighbors('b'));
     }
 
-    /** The written prefix reaches b after the cut and both active routes report departure. */
+    /** The written prefix reaches b after the cut, both routes go, and both sessions report departure once they run out. */
     public function testCutAfterAnEstablishedNodesNthFrame(): void
     {
         $pipe = $this->network->link('a', 'b');
@@ -165,6 +176,9 @@ final class ScriptedPeerNetworkTest extends TestCase
         $frames = $pipe->deliveredFrames('a');
         self::assertCount($limit, $frames);
         self::assertSame(new PeerPingDTO('last')->toJson(), $frames[$limit - 1]);
+        self::assertSame([], $this->network->membership('a')->left);
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame(['a'], $this->network->membership('b')->left);
         self::assertSame([], $this->neighbors('a'));
@@ -217,7 +231,7 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertContains("b closed {$closed}", $this->network->journal());
     }
 
-    /** Peers observe the lost incarnation first and join the replacement through an explicit link. */
+    /** Peers observe the lost incarnation once its session runs out, and join the replacement through an explicit link. */
     public function testRestartRequiresANewConnection(): void
     {
         $this->network->link('a', 'b');
@@ -228,6 +242,8 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertNotSame($old, $this->network->server('b'));
         self::assertSame([], $this->network->membership('b')->joined);
         $this->network->run();
+        self::assertSame([], $this->network->membership('a')->left);
+        $this->network->outlast('a', 'b');
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame([], $this->neighbors('a'));
         self::assertSame(['p1 cut', 'b closed p1', 'b restarted', 'a closed p1'], array_slice($this->network->journal(), $before));
@@ -266,21 +282,25 @@ final class ScriptedPeerNetworkTest extends TestCase
         }
     }
 
-    /** Both old links leave even if their observers fail, and the replacement serves a new handshake. */
+    /**
+     * A stopping node departs nobody by its own closes, but links that already fell silent end their sessions as it
+     * stops, and those departures can fail: the failure is the session owner's and is reported, not raised to the
+     * restart; both old links still close, and the replacement serves a new handshake.
+     */
     public function testRestartReplacesTheNodeAfterADepartureObserverThrows(): void
     {
         $first = $this->connectWithFailingObserver($this->network);
+        $this->silenceLinks($this->network, 'a');
         $old = $this->network->server('a');
-        try {
-            $this->network->restart('a');
-            self::fail('Restart swallowed the first departure failure');
-        } catch (RuntimeException $failure) {
-            self::assertSame($first, $failure);
-        }
+        $this->collectReports($this->network, 'a');
+        $this->network->restart('a');
 
+        self::assertSame($first, $this->reported['a'][0] ?? null, 'The first departure failure is reported');
         self::assertCount(0, $old->getClients());
         self::assertNotSame($old, $this->network->server('a'));
         $this->network->run();
+        $this->network->outlast('b', 'a');
+        $this->network->outlast('c', 'a');
         self::assertSame(['a'], $this->network->membership('b')->left);
         self::assertSame(['a'], $this->network->membership('c')->left);
         $this->network->link('a', 'b');
@@ -289,7 +309,10 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['a', 'a'], $this->network->membership('b')->joined);
     }
 
-    /** Later links and nodes are cleaned up and the calling environment is restored before the first failure escapes. */
+    /**
+     * Departure observers that throw as the nodes close are reported by their nodes and raise nothing: later links and
+     * nodes are cleaned up and the calling environment is restored.
+     */
     public function testCloseFinishesAllNodesAfterDepartureObserversThrow(): void
     {
         $outer = [Hilos::$env, Hilos::$cluster, Hilos::$sr, Hilos::$rt];
@@ -303,14 +326,15 @@ final class ScriptedPeerNetworkTest extends TestCase
             $other = $this->createStub(MembershipObserver::class);
             $other->method('onNodeLeft')->willThrowException(new RuntimeException('later node'));
             $network->within('b', static fn () => Hilos::$cluster->registerMembershipObserver($other));
+            $this->silenceLinks($network, 'a');
+            $this->silenceLinks($network, 'b');
             $servers = [$network->server('a'), $network->server('b'), $network->server('c')];
-            try {
-                $network->close();
-                self::fail('Close swallowed the first departure failure');
-            } catch (RuntimeException $failure) {
-                self::assertSame($first, $failure);
-            }
+            $this->collectReports($network, 'a');
+            $this->collectReports($network, 'b');
+            $network->close();
 
+            self::assertSame($first, $this->reported['a'][0] ?? null, 'The first departure failure is reported');
+            self::assertSame('later node', ($this->reported['b'][0] ?? null)?->getMessage());
             self::assertSame($outer, [Hilos::$env, Hilos::$cluster, Hilos::$sr, Hilos::$rt]);
             self::assertSame('4096', getenv($buffer));
             foreach ($servers as $server) {
@@ -439,6 +463,38 @@ final class ScriptedPeerNetworkTest extends TestCase
         });
         $network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
         return $first;
+    }
+
+    /**
+     * @param ScriptedPeerNetwork $network Network holding the node
+     * @param string $id Node whose contained failures to collect instead of a master that would hear them
+     */
+    private function collectReports(ScriptedPeerNetwork $network, string $id): void
+    {
+        $sink = $this->createStub(ContainedFailureSink::class);
+        $sink->method('reportContainedFailure')->willReturnCallback(function (ContainedFailure $report) use ($id): void {
+            $this->reported[$id][] = $report->failure;
+        });
+        $network->server($id)->setContainedFailureSink($sink);
+    }
+
+    /**
+     * Every link of the node has heard nothing for the link timeout: each closes on its own silence, and with no other
+     * link of that start heard, its close ends the session.
+     *
+     * @param ScriptedPeerNetwork $network Network holding the node
+     * @param string $id Node whose links fall silent
+     */
+    private function silenceLinks(ScriptedPeerNetwork $network, string $id): void
+    {
+        $network->within($id, static function () use ($network, $id): void {
+            foreach ($network->server($id)->getClients() as $link) {
+                Closure::bind(function (): void {
+                    $this->lastHeardAt -= $this->linkTimeoutSec;
+                    $this->onTick();
+                }, $link, PeerLink::class)();
+            }
+        });
     }
 
     /**

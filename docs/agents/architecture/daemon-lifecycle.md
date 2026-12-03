@@ -505,16 +505,18 @@ non-blocking. The registry stays a pure data structure — there is no per-tick
 membership polling; transitions are pushed to the observer.
 
 Liveness is born of this node's own link and of nothing else (HIL-1059): its own
-handshake with a node puts it online (`onNodeJoined`), and the close of its last link
-to a node or the leave frame the node sends about itself puts it offline
-(`onNodeLeft`). `peer_roster` and `peer_announce` carry membership only — id, role,
-capabilities, address — so a node heard of only from a neighbour lies in the registry
-offline, known and not yet seen, until its own handshake. `onNodeJoined` also fires on
-a membership change of a node that is online here: the node announced its own new
-capability, and a leader retries what it could not place.
+handshake with a node puts it online (`onNodeJoined`), and the end of its session with
+the node or the leave frame the node sends about itself puts it offline
+(`onNodeLeft`). A cut link alone puts nothing offline: the session waits for the node
+to resume ([transport.md](transport.md#the-node-session)). `peer_roster` and
+`peer_announce` carry membership only — id, role, capabilities, address — so a node
+heard of only from a neighbour lies in the registry offline, known and not yet seen,
+until its own handshake. `onNodeJoined` also fires on a membership change of a node
+that is online here: the node announced its own new capability, and a leader retries
+what it could not place.
 
-If a node left while its old link was still open, the handshake on the replacement
-link is a first handshake and brings it back online.
+If a node announced its leave while its old link was still open, the handshake on the
+replacement link is a first handshake and brings it back online.
 
 ### Leadership hooks
 
@@ -924,17 +926,18 @@ replicated log or state machine.
 - **Quorum.** A static expected-master-set (`CLUSTER_MASTER_SET`) defines the
   quorum as a fixed majority (`floor(n/2)+1`). `hasQuorum()` counts master-set
   members currently online in the registry, including self, so a partition shrinks
-  one side below majority for free. Online means reachable over this node's own link;
-  a neighbour's word about a master does not count (HIL-1059). A master that cannot
-  see a quorum stops leading.
+  one side below majority for free. Online means this node's own session with the node
+  has not ended; a neighbour's word about a master does not count (HIL-1059). A master
+  that cannot see a quorum stops leading.
 - **Election.** Followers hold a randomized election timeout
   (`CLUSTER_ELECTION_TIMEOUT_MIN_MS`..`MAX_MS`); the first to expire becomes a
   candidate, requests votes, and leads on a majority. Candidacy is gated on a live
   quorum, so an isolated minority never inflates the term. A leader asserts its
   term with a one-way heartbeat every `CLUSTER_HEARTBEAT_INTERVAL_MS`; liveness for
   quorum comes from the registry, so heartbeats need no ack. A follower with quorum
-  normally starts its next election after the randomized timeout; a dropped leader
-  link marks it offline instantly (fast path) and expires that timeout. Term is
+  normally starts its next election after the randomized timeout; the end of the
+  leader's session marks it offline and expires that timeout at once (fast path),
+  while a cut link alone leaves the timeout running. Term is
   in-memory only; on restart it is re-learned from the first heartbeat or request-vote
   seen, or from the highest term a newly linked node names in its handshake
   (`knownTerm`): a master takes a higher one and, leading below it, steps down.
@@ -1399,7 +1402,7 @@ survivors keep working under the new leader.
   leader '<L>' stopped leading, stopping N placed agent(s)`); a leader that takes the
   placements over, or the node winning a term, calls it off, and that leader's return does
   not. A release from a node it does not answer to changes nothing. The frame is lost only
-  with its link, and a lost link to the leader arms the isolation fence anyway. Scenario 36
+  with its session, and the end of the leader's session arms the isolation fence anyway. Scenario 36
   on the binance-btc-tracker stand cuts the leader off together with a slave carrying fleet
   members (the harness levers `cut`/`mend`) and proves on the logs that the slave stops them
   before the majority starts any. Peer protocol 18.
@@ -1441,10 +1444,12 @@ equal agents does not pile onto one node.
 - **Health detection — per-link keepalive.** Each `PeerLink` runs a keepalive in its
   `onTick`: any inbound frame refreshes "last heard"; after
   `CLUSTER_LINK_KEEPALIVE_INTERVAL_MS` of silence it sends a `peer_ping` (answered by a
-  `peer_pong`), and after `CLUSTER_LINK_TIMEOUT_MS` of silence it closes the link. Closing
-  reuses the existing `onLinkClosed → markOffline → onNodeLeft → noteNodeOffline` path — no
-  new registry scan. It is symmetric (slave, master↔master, master↔slave), a busy link
-  never pings, and the same timeout bounds a stalled half-open handshake.
+  `peer_pong`), and after `CLUSTER_LINK_TIMEOUT_MS` of silence it closes the link. That
+  close ends the node's session when no other link of the node's start number was heard
+  within the timeout either, and the departure comes from that end
+  (`onSessionEnded → markOffline → onNodeLeft → noteNodeOffline`) — no new registry scan.
+  Otherwise the close is a cut. It is symmetric (slave, master↔master, master↔slave), a
+  busy link never pings, and the same timeout bounds a stalled half-open handshake.
 - **Clock check (leader).** The clustered master registers `hilos_cluster_clock_check`
   for 04:00 in the project time zone. When due, the leader starts measurements in the
   master itself; it does not send a `DAEMON/CRON` signal to its node agent. Becoming
@@ -1489,8 +1494,8 @@ equal agents does not pile onto one node.
   QUESTION, not an action: one `peer_placement_query` per record, sent to the node the record
   names. Three outcomes, all on paths that already existed: the node names the agent in its
   snapshot and the record becomes `Started`; it does not name it and the record is forgotten and
-  re-placed best-fit; it answers nothing at all, which means the link is dead, and
-  `CLUSTER_LINK_TIMEOUT_MS` turns that into the failover above. Re-placing on the timeout itself
+  re-placed best-fit; it answers nothing at all, which means the node is not heard, and the
+  end of its session turns that into the failover above. Re-placing on the timeout itself
   was rejected: `onAgentStatus()` writes the record by SENDER, so a late `started` from the old
   node would point the record back at it while the new copy runs unnamed. Guarding that is the
   other half — a status from a node the record no longer names never moves the record; a late
@@ -1500,7 +1505,7 @@ equal agents does not pile onto one node.
   the current record and arms their exact monotonic timers. An unchanged host/state keeps its
   original deadline; the native path does not sweep the whole registry on every master pass.
 - **Self-fence (no double-run).** A node that does not lead — a slave, or a master carrying
-  placed work — that loses the link to the leader it answers to — the one that placed its
+  placed work — whose session ends with the leader it answers to — the one that placed its
   work, or the one that took it over with a `peer_placement_query` after a re-election
   (HIL-440) — or is told by that leader that it leads no more (*Released by its leader*
   above), stops those agents after `CLUSTER_SLAVE_WORK_GRACE_MS`, then reconnects via the

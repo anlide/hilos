@@ -67,6 +67,12 @@ final class PeerNodeSession
      * ({@see PeerServer::nodeSessionGuard()}): the session may have a writer again by the time it looks.
      */
     public private(set) int $writerLosses = 0;
+    /**
+     * The node announced its own departure on this session ({@see PeerServer::onNodeLeaving()}). The session lives on
+     * and its frames are still read, but no wait for the node's return follows: the close of its writer ends it at once,
+     * and a silence that runs out ends it as a leave. A writer that takes the session again brings the node back.
+     */
+    public bool $announcedLeave = false;
     private ?PeerLink $link = null;
     private ?PeerSessionBinding $firstBinding = null;
     private ?PeerSessionBinding $lastBinding = null;
@@ -141,6 +147,12 @@ final class PeerNodeSession
     public function link(): ?PeerLink
     {
         return $this->link;
+    }
+
+    /** @return PeerSessionEndReason Why the session ends when its node is heard no more: a leave if the node announced one */
+    public function silenceEndReason(): PeerSessionEndReason
+    {
+        return $this->announcedLeave ? PeerSessionEndReason::Left : PeerSessionEndReason::Silence;
     }
 
     /** @return ?PeerLink Current writer while it still takes frames, or null between connections and once it is closing */
@@ -328,8 +340,9 @@ final class PeerNodeSession
      * the area - and asking again would only be canceled again: that one is not asked again, and the
      * next event asks (a hold, a hand-over), as after a refusal. A publication of the collection's
      * snapshot ends the run ({@see self::recoverRtSyncStream()}), and so does a cancellation for another
-     * cause. The run is the session's and outlives a change of link. Between connections nothing is asked,
-     * and nothing is to come: the node is struck out of what the copies wait for once its link closed.
+     * cause. The run is the session's and outlives a change of link. Between connections nothing is asked
+     * and nothing is to come of this call: the link that continues the session hands the collection over on
+     * its handshake.
      *
      * @param string $collectionKey Collection whose snapshot was canceled
      * @param bool $byLiveChange Whether a live change of the snapshot's area here canceled it
@@ -481,6 +494,16 @@ final class PeerNodeSession
     public function boundLink(): ?PeerLink
     {
         return $this->firstBinding?->link;
+    }
+
+    /** @return list<PeerLink> Every transport still bound to this generation, the earliest bound first */
+    public function boundLinks(): array
+    {
+        $links = [];
+        for ($binding = $this->firstBinding; $binding !== null; $binding = $binding->next) {
+            $links[] = $binding->link;
+        }
+        return $links;
     }
 
     /**

@@ -27,7 +27,7 @@ use Hilos\Socket\DeliveryClass;
  * which the asker's own freshly started workers may have written rows of their own.
  *
  * The node named as the origin is the node that WROTE the rows, not the one that forwarded
- * them. Replica staleness on a lost link is marked by that name, so naming the holder would
+ * them. Replica staleness of a departed node is marked by that name, so naming the holder would
  * freeze live rows while their owner is up, and leave a dead owner's rows hot. A holder
  * therefore splits its answer by origin and sends one frame per group; a row whose origin it
  * does not know travels in no frame at all.

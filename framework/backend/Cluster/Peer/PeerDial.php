@@ -44,6 +44,15 @@ final class PeerDial
     public ?PeerLink $link = null;
 
     /**
+     * @var bool Whether the current link became the working route to its node.
+     *
+     * Its close is then the fall of a working link, and the first redial goes out at once: the node's
+     * session waits for a resume only the link timeout from its last input, the same span as the retry
+     * interval. A close before welcome, a lost duplicate and a failed connect wait the interval.
+     */
+    public bool $linkActivated = false;
+
+    /**
      * @var ?string Remote node id this dial targets, or null until it is known.
      *
      * A dial-on-learn target sets it at creation (the peer's node id is already

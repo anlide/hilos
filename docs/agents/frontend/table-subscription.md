@@ -2059,7 +2059,7 @@ built row is asked per source by the framework; a typed table names its own,
 because its fragment can be a summary over many runtime rows and only it knows
 which of them went into it. And freshness stays **out of the delivered row's
 digest**: it is not content, and counted in it would raise a content delta for
-every row of the window the moment a link dropped.
+every row of the window the moment a node departed.
 
 **This is not a lost connection.** The transport is up, the server answered, and
 the other columns are live and true; refusing the whole page here would be a lie

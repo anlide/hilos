@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\PeerLane;
@@ -73,5 +74,20 @@ final class PeerTestSession
     public static function fresh(): PeerHandshakeSession
     {
         return new PeerHandshakeSession('00000000000000a1', 0);
+    }
+
+    /**
+     * The node's session waited out its whole window without a writer: the check its timer runs, at the deadline itself.
+     * A closed link is no departure; this is the end of the session that departs the node. Run it in the server's turn.
+     *
+     * @param PeerServer $server Server holding the session
+     * @param string $nodeId Node whose session waits for its writer
+     */
+    public static function outlast(PeerServer $server, string $nodeId): void
+    {
+        Closure::bind(function () use ($nodeId): void {
+            $held = $this->sessions[$nodeId];
+            $this->expireSession($held, $held->disconnectGeneration, $held->disconnectDeadline);
+        }, $server, PeerServer::class)();
     }
 }

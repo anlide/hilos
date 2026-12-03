@@ -202,6 +202,16 @@ final class ScriptedPeerNetwork
     }
 
     /**
+     * @param string $nodeId Node holding the session
+     * @param string $peerId Node whose session waits without a writer there
+     */
+    public function outlast(string $nodeId, string $peerId): void
+    {
+        $server = $this->node($nodeId)->server;
+        $this->within($nodeId, static fn () => PeerTestSession::outlast($server, $peerId));
+    }
+
+    /**
      * @param string $nodeId Node whose transitions to inspect
      * @return RecordingMembershipObserver Observer for the current incarnation
      */

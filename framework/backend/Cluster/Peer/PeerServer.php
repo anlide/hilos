@@ -195,14 +195,14 @@ use WeakMap;
  * peers into the master registry and fans out roster/announce gossip so every
  * node's registry converges. Gossip carries membership only - which nodes exist,
  * their role, capabilities and address; whether a node is online is taken from
- * this node's own link to it and from nothing else (HIL-1059). Knowing a peer
+ * this node's own handshake and session with it and from nothing else (HIL-1059). Knowing a peer
  * (registry + gossip) stays separate from dialing one (the policy): a later
  * partial-mesh is a policy swap alone.
  *
  * On a clustered master the server also hosts the {@see ClusterCoordinator}: it
  * builds it at start, drives its tick each onTick, routes the consensus frames
  * (request-vote, vote-reply, heartbeat) into it, and serves as its
- * {@see ConsensusMesh} — the registry's liveness, which is this node's own links,
+ * {@see ConsensusMesh} — the registry's liveness, which is this node's own sessions,
  * as the view of who is up, and the live links as an outbound channel. A slave
  * keeps no coordinator.
  *
@@ -1379,8 +1379,11 @@ final class PeerServer extends AbstractTlsServer implements
                 );
                 $dial->unwelcomedReported = true;
             }
+            // A working link that fell is dialed again in this pass: the node's session waits for a resume
+            // only the link timeout from its last input, and a retry after the interval would come too late.
+            $dial->nextAttemptAt = $dial->linkActivated ? $now : $now + self::DIAL_RETRY_INTERVAL_SEC;
+            $dial->linkActivated = false;
             $dial->link = null;
-            $dial->nextAttemptAt = $now + self::DIAL_RETRY_INTERVAL_SEC;
         }
 
         // The peer at this seed already reaches us over another link (an inbound dial, or the
@@ -1920,10 +1923,16 @@ final class PeerServer extends AbstractTlsServer implements
                 $link->dropForEndedSession();
                 return;
             }
+            // A writer that takes the session after the node announced its leave brings the node back on it.
+            $this->sessions[$remote->nodeId]->announcedLeave = false;
             if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
                 unset($this->candidateLinks[$remote->nodeId]);
             }
             $this->activeLinks[$remote->nodeId] = $link;
+            $dial = $this->dialForLink($link);
+            if ($dial !== null) {
+                $dial->linkActivated = true;
+            }
             if ($predecessor !== null) {
                 try {
                     $link->holdIncomingBehind($predecessor);
@@ -2074,8 +2083,12 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * A ready candidate or sender can run ahead of the disconnect timer in the master's FIFO. Whoever finds the
      * window run out first - one of them, or the timer - ends the session here, and none of them ended it by
-     * intent. As at any end of a session, the waits for its stream's answers are not told on that caller's
-     * stack, and their failure is not the caller's ({@see self::onSessionEnded()}).
+     * intent. The deadline is taken again first: a link of the node's start number whose last input came no later
+     * than the deadline armed moves it further, and the window stays open; a link heard after that deadline keeps
+     * nothing alive ({@see self::sessionSilenceDeadline()}). A session whose node announced its own leave ends as a
+     * leave, any other as silence. As at any end of a session, the waits for its stream's answers are not told on
+     * that caller's stack, and neither their failure nor a failure of the node's departure is the caller's
+     * ({@see self::onSessionEnded()}): only an entropy refusal and a failed close of the session's stream reach it.
      *
      * @param string $nodeId Certified peer
      * @param ?float $now Monotonic time already sampled by the timer
@@ -2084,8 +2097,15 @@ final class PeerServer extends AbstractTlsServer implements
     private function sessionForAdmission(string $nodeId, ?float $now = null): ?PeerNodeSession
     {
         $held = $this->sessions[$nodeId] ?? null;
-        if ($held?->disconnectDeadline !== null && ($now ?? self::monotonicNow()) >= $held->disconnectDeadline) {
-            $held->session->end(PeerSessionEndReason::Silence);
+        if ($held?->disconnectDeadline === null) {
+            return $held;
+        }
+        $now ??= self::monotonicNow();
+        if ($now >= $held->disconnectDeadline) {
+            $held->disconnectDeadline = $this->sessionSilenceDeadline($held, $held->disconnectDeadline, $held->disconnectDeadline);
+        }
+        if ($now >= $held->disconnectDeadline) {
+            $held->session->end($held->silenceEndReason());
             return null;
         }
         return $held;
@@ -2144,16 +2164,26 @@ final class PeerServer extends AbstractTlsServer implements
      * why: none of them is told on that caller's stack, and what one raises is reported there and is
      * never that caller's ({@see self::endAnswerWaitsOnCleanup()}). Then the stream is closed - a
      * snapshot it was still reading is lost, and the staging of it cancels what it staged
-     * ({@see PeerNodeSession::closeRtSyncStream()}). What the stream had not delivered is repaired as
-     * after any lost link: the node's copies are marked stale, and the next session hands the snapshots
-     * over. A close of the stream that raises does not keep the rest of the end from running; that
+     * ({@see PeerNodeSession::closeRtSyncStream()}). What the stream had not delivered is repaired by
+     * what follows the end: the node's copies are marked stale as it departs, and the next session hands
+     * the snapshots over. A close of the stream that raises does not keep the rest of the end from running; that
      * failure, which is the stream's own and no wait's, reaches whoever ended the session once the end
      * is through. So does an entropy refusal met by a wait that a master past its last pass told at once.
+     *
+     * Last, with the session itself put away, the node departs ({@see self::departNode()}): whatever the
+     * reason, the end of the session is the one verdict on the node. The departure runs here, before the
+     * caller goes on, but it is the owner's and never the caller's: a failure of a departure observer is
+     * contained and reported as the end of the session ({@see self::reportSessionEndFailure()}), so a timer,
+     * a sender or a reader that ended the session carries on; an entropy refusal goes on at once. A master
+     * past its last pass departs nobody: what it still ends there is its own disposal, not the node's
+     * leave.
      *
      * @param int $slot Local generation slot assigned once at the fresh handshake
      * @param PeerNodeSession $ended Session that relinquished its resend buffer
      * @param PeerSessionEndReason $reason First reason for its end
      * @param PeerSessionRemainder $leftover Unacknowledged payloads in sequence order
+     * @throws RandomException When a departure observer encounters an entropy refusal
+     * @throws HilosException When the stream's close fails
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
@@ -2199,6 +2229,15 @@ final class PeerServer extends AbstractTlsServer implements
             $ended->detachFrom($link);
             if (!$link->shouldClose()) {
                 $link->dropForEndedSession();
+            }
+        }
+        if (!$this->peerCleanup->terminal) {
+            try {
+                $this->departNode($ended, $reason);
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                $this->reportSessionEndFailure($ended, $raised);
             }
         }
         if ($failure !== null) {
@@ -2248,7 +2287,10 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Unpublish the old session before any departure observer. Physical close can continue between master turns.
+     * Ends the old session before the candidate's own begins, and the node departs with that end
+     * ({@see self::onSessionEnded()}): a new start number ends it as a new start, a fresh agreement on the same start as
+     * the peer's end. The journal reads the restart, the leave with its reason, then the join. Physical close of the
+     * old links can continue between master turns.
      *
      * @param PeerLink $candidate Candidate waiting for the old observers
      * @param NodeIdentity $remote Certified peer
@@ -2276,16 +2318,12 @@ final class PeerServer extends AbstractTlsServer implements
             }
         };
         $restarted = $previous !== null && $previous->remoteStart !== $candidate->remoteStart();
-        if ($previous !== null) {
-            $source = $old ?? $previous->boundLink() ?? $candidate;
-            $finish($source, fn () => $previous->session->end($restarted ? PeerSessionEndReason::NewStart : PeerSessionEndReason::PeerEnded));
-        }
         if ($restarted) {
             Logger::info("Peer restarted: {$remote->nodeId}");
         }
-        $departing = $old?->remoteIdentity();
-        if ($departing !== null) {
-            $finish($old, fn () => $this->departNode($departing));
+        if ($previous !== null) {
+            $source = $old ?? $previous->boundLink() ?? $candidate;
+            $finish($source, fn () => $previous->session->end($restarted ? PeerSessionEndReason::NewStart : PeerSessionEndReason::PeerEnded));
         }
         $complete = function () use ($candidate, $remote, &$report, &$inline): void {
             try {
@@ -2354,12 +2392,13 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Reports what a wait for the answers of an ended session's RT stream raised when it was told on the cleanup
-     * pass, the way a failed restart cleanup is reported. The session has no writer by then, so the failure
-     * is named by the session's node and addressed as any peer connection of this server is.
+     * Reports what the end of a session raised that is not the ender's - a wait for the answers of its RT stream
+     * told on the cleanup pass, or an observer of the node's departure - the way a failed restart cleanup is
+     * reported. The session has no writer by then, so the failure is named by the session's node and addressed
+     * as any peer connection of this server is.
      *
-     * @param PeerNodeSession $ended Session whose wait raised
-     * @param Throwable $failure First failure among its waits
+     * @param PeerNodeSession $ended Session whose wait or departure raised
+     * @param Throwable $failure First failure among its waits, or of the departure's observers
      */
     private function reportSessionEndFailure(PeerNodeSession $ended, Throwable $failure): void
     {
@@ -2390,7 +2429,7 @@ final class PeerServer extends AbstractTlsServer implements
      * Merges a received roster and re-announces every entry that changed the membership.
      *
      * A roster carries membership - which nodes exist, their role, capabilities and address -
-     * and no liveness: a node is online here only by this node's own link to it (HIL-1059). Each
+     * and no liveness: a node is online here only by this node's own session with it (HIL-1059). Each
      * entry takes the one path {@see mergeEntry()} lays down, so an entry about a node this one
      * is linked to is dropped: that node told its membership itself. An entry that changed the
      * membership is announced to the other links, which is how a newcomer that came in through
@@ -2478,13 +2517,17 @@ final class PeerServer extends AbstractTlsServer implements
      * Reacts to a peer's announced graceful-leave.
      *
      * Marks the leaving node offline ahead of its link closing — a planned departure,
-     * so membership converges at once rather than waiting for the socket to drop. Nothing
+     * so membership converges at once rather than waiting for the node's session to end. Nothing
      * is fanned out: the leaving node sends this frame to every peer itself, so each peer
      * hears the leave from the node and not from a neighbour (HIL-1059). When this node is
      * the designated successor, triggers an immediate election so leadership transfers
      * without the election-timeout wait; the other followers keep waiting theirs, avoiding
-     * a split vote. The ordinary HIL-339 election (driven by the link close's fast path)
-     * remains the fallback.
+     * a split vote. The ordinary HIL-339 election (driven by the fast path at the end of
+     * the node's session) remains the fallback.
+     *
+     * The node's session lives on, marked as left by the node itself: the frames that follow
+     * this one - closed tabs, connection deltas (HIL-1207) - are still read. Its writer's close
+     * then ends it at once, with no wait for a return ({@see PeerSessionEndReason::Left}).
      *
      * @param PeerNodeLeavingDTO $frame Received graceful-leave frame
      * @throws InvalidFormatException When a pending page recovery address is malformed
@@ -2505,6 +2548,10 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->wakeNodeDials($frame->nodeId);
                 $this->notifyLeft($identity, $now);
             }
+        }
+        $held = $this->sessions[$frame->nodeId] ?? null;
+        if ($held !== null) {
+            $held->announcedLeave = true;
         }
 
         if ($frame->designatedSuccessor === $this->localIdentity->nodeId) {
@@ -3581,12 +3628,17 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Marks a closed working route's peer offline when no replacement became active.
-     * Candidate and draining-link closes leave membership and reader interest intact.
+     * Takes a closed working link off its node's route. The close is no departure of the node: the node is judged by its
+     * session. A session that lost its writer waits for the node to return, until no link of the node's start number has
+     * heard it within the link timeout ({@see self::sessionSilenceDeadline()}); membership, reader interest, the RT copies
+     * of its rows and the quorum stay as they were meanwhile, and only the end of the session departs the node
+     * ({@see self::onSessionEnded()}). A node that announced its own leave is not waited for: the close of its writer ends
+     * its session at once ({@see PeerSessionEndReason::Left}). A master preparing to stop waits for no session: it arms no
+     * deadline, and its own closes end none. Candidate and draining-link closes leave the session as it is.
      *
      * @param PeerLink $link Link that closed
-     * @throws RandomException When a departure observer encounters an entropy refusal
-     * @throws HilosException When the disconnect deadline, upload accounting or a membership/quorum observer fails
+     * @throws RandomException When the end of a leaving node's session meets an entropy refusal in a departure observer
+     * @throws HilosException When the disconnect deadline, upload accounting, or the end of a leaving node's session fails
      */
     public function onLinkClosed(PeerLink $link): void
     {
@@ -3629,9 +3681,14 @@ final class PeerServer extends AbstractTlsServer implements
                 $held->detachFrom($link);
                 if (!$this->preparingShutdown && !$this->peerOwnersRetired && $held->session->endReason() === null) {
                     try {
-                        $held->disconnectDeadline = $link->lastHeardAt()
-                            + Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
-                        $this->armDisconnectTimer($held);
+                        if ($held->announcedLeave) {
+                            $held->session->end(PeerSessionEndReason::Left);
+                        } else {
+                            $held->disconnectDeadline = $this->sessionSilenceDeadline($held, $link->silenceDeadline());
+                            $this->armDisconnectTimer($held);
+                            Logger::info("Peer link to {$remote->nodeId} cut; session waits until it resumes or "
+                                . sprintf('%.1f', $held->disconnectDeadline - self::monotonicNow()) . 's pass');
+                        }
                     } catch (Throwable $raised) {
                         $failure ??= $raised;
                     }
@@ -3642,11 +3699,7 @@ final class PeerServer extends AbstractTlsServer implements
                 unset($this->readerSessions[$remote->nodeId]);
             }
             if (($this->activeLinks[$remote->nodeId] ?? null) === $link) {
-                try {
-                    $this->departNode($remote);
-                } catch (Throwable $raised) {
-                    $failure ??= $raised;
-                }
+                $this->dropRoute($remote->nodeId);
             }
         }
         if ($failure !== null) {
@@ -3655,27 +3708,75 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Clears the working route and publishes the loss of node reachability.
+     * The moment a session left without its writer runs out: the latest input from its node on any link of the session's
+     * start number - the writer that closed, the links still bound to the session, the candidate - plus the link timeout,
+     * which is the latest moment one of them falls silent ({@see PeerLink::silenceDeadline()}). A link of another start
+     * number is another run of the node and keeps nothing of this session alive. The closing writer counts too, as the
+     * floor: one that closed on its own silence has its own deadline behind it, so the moment is still ahead only while
+     * another link of that start has heard the node within the timeout ({@see PeerLink::onClose()}). When the moment comes
+     * it is taken again over the links still open, with the deadline armed as the floor: a link whose last input came no
+     * later than that deadline moves the end further ({@see self::sessionForAdmission()}). A link heard after it keeps
+     * nothing alive: the window had run out by then, whatever that link had heard before.
      *
-     * @param NodeIdentity $remote Peer whose active link closed
-     * @throws RandomException When a departure observer encounters an entropy refusal
-     * @throws HilosException When RT recovery or a membership or quorum observer fails
+     * @internal Public for the one writer that closes ({@see PeerLink::onClose()}).
+     *
+     * @param PeerNodeSession $held Session without a writer
+     * @param float $floor Moment the session cannot end before: the closing writer's own, or the deadline already armed
+     * @param ?float $heardBy Latest input that still counts - the deadline armed - or null for any input so far
+     * @return float Monotonic seconds the session ends at unless a writer attaches first
      */
-    private function departNode(NodeIdentity $remote): void
+    public function sessionSilenceDeadline(PeerNodeSession $held, float $floor, ?float $heardBy = null): float
     {
-        unset($this->activeLinks[$remote->nodeId]);
-        unset($this->protectedModeNodeReports[$remote->nodeId]);
+        $deadline = $floor;
+        foreach ([$this->candidateLinks[$held->nodeId] ?? null, ...$held->boundLinks()] as $link) {
+            if ($link?->remoteStart() === $held->remoteStart && ($heardBy === null || $link->lastHeardAt() <= $heardBy)) {
+                $deadline = max($deadline, $link->silenceDeadline());
+            }
+        }
+
+        return $deadline;
+    }
+
+    /**
+     * Takes the node's working link off the route: frames to the node no longer go out on it. This alone is no
+     * departure of the node ({@see self::departNode()}).
+     *
+     * @param string $nodeId Node whose working link closed or whose session ended
+     */
+    private function dropRoute(string $nodeId): void
+    {
+        unset($this->activeLinks[$nodeId]);
+        unset($this->protectedModeNodeReports[$nodeId]);
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
             $this->protectedMode->noteSlaveSyncChanged();
         }
+    }
 
+    /**
+     * The node's session ended, and the node departs with it: once per session, whatever the reason. A working link of
+     * that session still on the route - a resend buffer that overflowed, a session ended under a live link - leaves the
+     * route here. The node is the one its writers last certified ({@see PeerNodeSession::$identity}); a session no writer
+     * ever took has no node to depart. A node that already announced its own leave is offline, and the membership
+     * observers are not told twice; its RT copies going stale and the fast path of the election still follow.
+     *
+     * @param PeerNodeSession $ended Session that ended, already taken off the books
+     * @param PeerSessionEndReason $reason Why it ended
+     * @throws RandomException When a departure observer encounters an entropy refusal
+     * @throws HilosException When RT recovery or a membership or quorum observer fails
+     */
+    private function departNode(PeerNodeSession $ended, PeerSessionEndReason $reason): void
+    {
+        if (($this->activeLinks[$ended->nodeId] ?? null)?->nodeSession() === $ended) {
+            $this->dropRoute($ended->nodeId);
+        }
+        $remote = $ended->identity;
         $registry = $this->registry();
-        if ($registry === null) {
+        if ($remote === null || $registry === null) {
             return;
         }
 
         $now = microtime(true);
-        Logger::info("Peer left: {$remote->nodeId}");
+        Logger::info("Peer left: {$remote->nodeId} ({$reason->value})");
 
         // Each observer is owed the departure even if an earlier observer could not finish its own work.
         $failure = null;
@@ -3688,11 +3789,11 @@ final class PeerServer extends AbstractTlsServer implements
                 $failure ??= $raised;
             }
         };
-        // The last link to that node is gone, so its RT deltas stop arriving here and the copies
-        // this node holds of its rows stop being current (HIL-711). Told outside the branch
-        // below on purpose: that one is silent when the node was already marked offline by its
-        // own graceful leave, and a link dropping under a node believed offline is precisely the
-        // case where replication has just stopped and nothing else would say so.
+        // The node's session is over, so its RT deltas stop arriving here and the copies this node
+        // holds of its rows stop being current (HIL-711). Told outside the branch below on purpose:
+        // that one is silent when the node was already marked offline by its own graceful leave, and
+        // the end of a session under a node believed offline is precisely the case where replication
+        // has just stopped and nothing else would say so.
         $notify(static fn () => Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($remote->nodeId, $now));
 
         if ($registry->markOffline($remote->nodeId, $now)) {
@@ -3701,8 +3802,8 @@ final class PeerServer extends AbstractTlsServer implements
             $notify(fn () => $this->notifyLeft($remote, $now));
         }
 
-        // Fast-path leader-loss: a dropped link marks the peer offline instantly, so
-        // a follower can react at once instead of waiting out the election timeout.
+        // Fast-path leader-loss: the end of the node's session marks it offline at once, so
+        // a follower can react then instead of waiting out the election timeout.
         $notify(fn () => $this->coordinator?->noteNodeOffline($remote->nodeId));
         if ($failure !== null) {
             throw $failure;
@@ -3835,8 +3936,8 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Returns the online master-role node ids from the registry, including self.
      *
-     * Backs the coordinator's quorum check. Online means reachable over this node's
-     * own link; a neighbour's word about a master does not count (HIL-1059). A registry
+     * Backs the coordinator's quorum check. Online means this node's own session with the
+     * node has not ended; a neighbour's word about a master does not count (HIL-1059). A registry
      * hiccup yields an empty set, which the coordinator reads as no quorum — the safe,
      * leadership-dropping side.
      *
@@ -4128,7 +4229,7 @@ final class PeerServer extends AbstractTlsServer implements
      * there is nobody to address:
      * the fact goes to the RT stream of every live node session whose node reads the collection, and
      * each receiver applies it to its read-only copy. The stream is the session's, so a fact taken
-     * while a link is being replaced goes on the link that replaced it. A node that lost its link
+     * while a link is being replaced goes on the link that replaced it. A node that departed
      * reads nothing until it announces its interest again, and is re-offered the whole collection
      * when it does; durability is out of scope (HIL-183).
      *
@@ -5755,7 +5856,8 @@ final class PeerServer extends AbstractTlsServer implements
      * Returns the ids of every currently-online node, including the local node.
      *
      * Reads the master registry so failover can scan the online set for a capable host. Online
-     * means reachable over this node's own link (HIL-1059). A registry hiccup yields an empty
+     * means this node's own session with the node has not ended (HIL-1059), so a node whose link
+     * is cut stays in the set while the session waits for it. A registry hiccup yields an empty
      * set — the safe side, which simply degrades a re-placement to unplaced rather than risking a
      * bad target.
      *
@@ -5811,10 +5913,10 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Returns the ids of the nodes this one currently holds a handshaked link to.
      *
-     * The question an addressed frame asks: where will it arrive right now. Online in the registry
-     * implies such a link (HIL-1059), but the converse can fail in one window - a node whose leave
-     * frame has arrived is offline while its link is still up - so an addressed frame asks the
-     * links, not membership. The local node is never among them: a node holds no link to itself.
+     * The question an addressed frame asks: where will it arrive right now. Membership does not
+     * answer it either way: a node whose link was cut stays online while its session waits, and a
+     * node whose leave frame has arrived is offline while its link is still up - so an addressed
+     * frame asks the links. The local node is never among them: a node holds no link to itself.
      *
      * @return list<string> Node ids behind a handshaked link, each named once
      */

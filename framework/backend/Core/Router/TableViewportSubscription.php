@@ -604,7 +604,7 @@ final class TableViewportSubscription
      *
      * The freshness list is dropped before the row is hashed. The digest answers one question -
      * is this the same CONTENT this connection was given - and a source falling behind changes
-     * no content: counted in, a link dropping would raise a content delta for every row of the
+     * no content: counted in, a node departing would raise a content delta for every row of the
      * window, which is the very lie about a change HIL-790 closed (HIL-800).
      *
      * @param array{rowKey: int|string, slots: array<string, mixed>, staleSources?: list<string>} $wireRow Wire row as delivered

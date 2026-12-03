@@ -405,17 +405,19 @@ final class PeerBroadcastEncodingTest extends TestCase
         $held = $this->session('a', 'b');
         self::assertNull($held->link());
         $before = $held->session->counters()->sent;
+        // The cut is no leave: what the node reads stays while its session waits, so its filter still matches.
         $network->within('a', static function () use ($walk, $broadcast): void {
             iterator_to_array($walk);
-            $broadcast('withdrawn', 'settings');
+            $broadcast('waiting', 'settings');
+            $broadcast('unread', 'users');
             $broadcast('general', null);
         });
-        self::assertSame($before + 1, $held->session->counters()->sent);
+        self::assertSame($before + 3, $held->session->counters()->sent);
         $redial = $network->link('a', 'b');
         $network->run();
         $network->within('a', static fn () => $broadcast('renewed', 'settings'));
         $network->run();
-        self::assertSame(['general', 'renewed'], $this->dbFactIds($redial));
+        self::assertSame(['captured', 'waiting', 'general', 'renewed'], $this->dbFactIds($redial));
     }
 
     public function testAddressedLookupUsesTheResumedSessionAndRestoresTheOrdinarySendDoor(): void

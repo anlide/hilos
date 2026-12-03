@@ -12,11 +12,12 @@ use Hilos\Cluster\Peer\PeerAddress;
  * Held by the master-owned {@see ClusterRegistry} as a value object, replaced
  * wholesale on every membership change rather than mutated. `address` is the
  * endpoint peers dial to reach the node; `online` and `lastSeen` describe
- * liveness as this master observed it over its own link. Only three events set
- * `online`: this node's own handshake with the node, the close of its last link to
- * it, and the leave frame the node sends about itself; a neighbour's gossip never
- * does (HIL-1059). Per-link keepalive detects a hung node and marks it offline
- * through the same close path (HIL-183); this snapshot's shape is unchanged.
+ * liveness as this master observed it over its own links. Only three events set
+ * `online`: this node's own handshake with the node, the end of its session with
+ * the node, and the leave frame the node sends about itself; a neighbour's gossip
+ * never does (HIL-1059), and neither does a cut link. Per-link keepalive closes the
+ * link to a hung node, and the session that then hears nothing ends and marks it
+ * offline (HIL-183).
  */
 final class ClusterNode
 {

@@ -462,7 +462,7 @@ here; the rows this node owns stay, as they are its own.
 of what a node reads is numbered, and every node it is written to answers that
 number behind the snapshots of its areas of the collections the announcement
 added, an answer with nothing behind it included. The copy waits for every such
-answer; a node whose link closes is struck out instead. A replacement of the link
+answer; a node whose session ends is struck out instead. A replacement of the link
 drops no answer: the RT stream is the node session's (`PeerNodeSession`), and it
 goes on on the new link from the same place - a part written to the old link and
 not answered is written again there, a write or a snapshot already begun is neither
@@ -511,11 +511,11 @@ them over as usual. While the copy waits, the holders are not asked about it and
 a holder's offer of it is passed over, so a row an owner deleted is not brought
 back under a holder's name. A copy confirmed for the first time is asked about
 then, whatever rows it holds by now: the owners' snapshots carry nothing of a node
-whose link closed, and an owner short of an operation hands nothing over. Of what
+whose session ended, and an owner short of an operation hands nothing over. Of what
 the holders offer, once a snapshot was published, a row a node linked now wrote is
 passed over - that node brings its own - and the rows of a node out of reach land;
 of a copy no snapshot came for, every origin lands. The wait has
-no timer: it ends with an answer or with the link, whose own heartbeat bounds it.
+no timer: it ends with an answer or with the node's session, which silence bounds.
 
 **What travels is what an agent owns.** The node announces a write only for the
 collections its own agents registered, so a project's collection is replicated
@@ -594,7 +594,7 @@ The mark is uniform across every RT collection and enumerates none of them. It i
 kept BESIDE the rows (`RtStaleness`) rather than in them, because a row is the
 owner's copy byte for byte and a housekeeping field inside it would travel into
 the browser's projection and into every snapshot diff. A row is marked when the
-last link to its origin closes, and where a link's RT stream refused one of its
+session with its origin ends, and where a link's RT stream refused one of its
 writes and holds it until a snapshot gives it a base again; a master marks such
 a row for the workers that read it too, as it marks every other row of its copy.
 Reopening a link does not by itself clear its mark:

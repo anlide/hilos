@@ -699,9 +699,10 @@ enum EnvConstants
      * leader change while it awaits the new leader's work-decision; bounds an isolated
      * slave so it does not run forever. Default 6000. Consumed by the self-fence
      * (HIL-183, HIL-1217, HIL-1287): any node that does not lead — a slave, or a master
-     * carrying placed work — cut off from its leader, released by it or left without a quorum
-     * stops its placed agents after this grace, and it is held at or below the failover grace
-     * so the old copy stops before the leader starts a new one.
+     * carrying placed work — whose session with its leader ended, that the leader released or
+     * that is left without a quorum stops its placed agents after this grace, counted from that
+     * moment. A cut link alone starts nothing. It is held at or below the failover grace so the
+     * old copy stops before the leader starts a new one.
      */
     case CLUSTER_SLAVE_WORK_GRACE_MS;
 
@@ -713,9 +714,12 @@ enum EnvConstants
 
     /**
      * @var string Duration in ms of link silence after which a peer link is closed as
-     * dead (a hung-but-connected node the keepalive ping never answered), reusing the
-     * ordinary link-close failover path. Also bounds a stalled half-open handshake.
-     * Must exceed the keepalive interval. Default 5000.
+     * dead (a hung-but-connected node the keepalive ping never answered). That close ends
+     * the node's session when no other link of the node's start number was heard within the
+     * same duration; it is also how long a session waits to resume after a cut. The node's
+     * departure, the election fast path and failover follow from the end of the session.
+     * Also bounds a stalled half-open handshake. Must exceed the keepalive interval.
+     * Default 5000.
      */
     case CLUSTER_LINK_TIMEOUT_MS;
 
@@ -727,7 +731,8 @@ enum EnvConstants
 
     /**
      * @var string Grace period in ms the leader waits after a node hosting placed agents
-     * goes offline before it re-places those agents elsewhere, absorbing a brief flap.
+     * goes offline - its session ended, or it announced its leave - before it re-places
+     * those agents elsewhere, absorbing a brief flap.
      * Held at or above the slave work grace so an isolated node stops its copy first.
      * Default 8000.
      */

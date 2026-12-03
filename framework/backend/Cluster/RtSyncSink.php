@@ -197,9 +197,10 @@ interface RtSyncSink
      *
      * The replicas this node holds of that node's rows stop being kept up to date at this
      * moment, and go on being served — so the one thing that must not happen is that they stay
-     * indistinguishable from rows that are current (HIL-711). The cue is the link closing,
-     * because the mark is about this node's last link to that one; the roster's liveness comes
-     * from the same links (HIL-1059), and a third node has no word left to trust about it.
+     * indistinguishable from rows that are current (HIL-711). The cue is the end of the node's
+     * session, not the close of a link, because the session keeps what a cut link did not deliver;
+     * the roster's liveness comes from the same session (HIL-1059), and a third node has no word
+     * left to trust about it.
      *
      * The replicas are not all of it. Every row whose SOURCE is that node stops being current,
      * and the node's own row in the node-local cluster router is one of those — this node wrote
@@ -207,7 +208,7 @@ interface RtSyncSink
      * no longer be heard from (HIL-876).
      *
      * @param string $nodeId Node that can no longer be reached
-     * @param float $at Microtime of this node's clock when the link closed
+     * @param float $at Microtime of this node's clock when the node's session ended
      * @throws InvalidFormatException When a pending page recovery address is malformed
      */
     public function noteNodeUnreachable(string $nodeId, float $at): void;

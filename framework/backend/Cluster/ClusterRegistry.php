@@ -11,7 +11,8 @@ namespace Hilos\Cluster;
  * daemon master — never in Hilos::$rt and never behind a worker agent: the peer
  * transport and the coordinator both run on the master, so membership lives with
  * them. The local node self-seeds; peers are recorded as their handshakes
- * complete and marked offline when their links close. A node heard of only from a
+ * complete and marked offline when their sessions end or they announce their leave;
+ * a cut link alone changes nothing here. A node heard of only from a
  * neighbour's gossip lies here offline, with its membership current, until this
  * node's own handshake with it (HIL-1059). `version()` bumps on every
  * change so a future master->browser projection (HIL-337) can detect updates and

@@ -467,11 +467,11 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
     }
 
     /**
-     * Fast-path leader-loss signal from the transport when a peer link drops.
+     * Fast-path leader-loss signal from the transport at the end of a peer node's session.
      *
-     * The membership registry marks a dropped peer offline instantly, well before
-     * the election timeout would fire. When the peer that dropped is the current
-     * leader, a follower expires its election timer at once so the next tick starts
+     * A cut link sends no such signal: a follower that stops hearing the leader's heartbeat
+     * starts an election on its ordinary timer. When the node whose session ended is the
+     * current leader, a follower expires its election timer at once so the next tick starts
      * an election (still gated on a quorum), rather than waiting out the timeout.
      *
      * @param string $nodeId Node id the transport just marked offline

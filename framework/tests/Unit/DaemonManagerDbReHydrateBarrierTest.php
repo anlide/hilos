@@ -1495,7 +1495,8 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             $network->run();
             $initial->cut();
             $network->run();
-            self::assertSame(['b'], $network->membership('a')->left);
+            self::assertSame([], $network->membership('a')->left, 'The cut is no leave: the session waits for the node');
+            // A node can still be told gone while its session lives: its own leave frame does that.
             $network->within('a', static fn () => $daemon->nodeLeaves('b'));
             $daemon->tickBarrier();
             self::assertSame([], $daemon->workerServer->verdicts);

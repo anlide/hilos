@@ -477,6 +477,7 @@ final class PeerLinkCertificateNameTest extends TestCase
         $this->assertSame('Renamed node', $peerContext->registry()->snapshot()[1]->name);
         $this->assertTrue($peerContext->registry()->isOnline(self::LOCAL_NODE));
         $peerServer->onLinkClosed($link);
+        PeerTestSession::outlast($peerServer, self::LOCAL_NODE);
         $this->assertFalse($peerContext->registry()->isOnline(self::LOCAL_NODE));
         $this->assertSame('Renamed node', $peerContext->registry()->snapshot()[1]->name);
     }

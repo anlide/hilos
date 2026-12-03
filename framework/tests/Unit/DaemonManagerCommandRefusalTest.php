@@ -223,8 +223,9 @@ final class DaemonManagerCommandRefusalTest extends TestCase
             $returnLink->cut();
             $peer->network->run();
             $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($relay);
-            self::assertNull($origins->take(self::CORRELATION_ID, microtime(true)));
-            self::assertNull($origins->take('restart', microtime(true)));
+            // The cut is no leave: the console's session waits, and so do its reply routes. The refusals do not need them.
+            self::assertSame('console', $origins->take(self::CORRELATION_ID, microtime(true)));
+            self::assertSame('console', $origins->take('restart', microtime(true)));
             $relay->drainQueue();
             self::assertSame([], $relay->deliveredCorrelationIds());
             self::assertSame([], $console->deliveredCorrelationIds());

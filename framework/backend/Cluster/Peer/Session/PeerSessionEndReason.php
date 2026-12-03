@@ -11,4 +11,6 @@ enum PeerSessionEndReason: string
     case Silence = 'silence';
     case NewStart = 'new_start';
     case PeerEnded = 'peer_ended';
+    /** The node announced its own departure, and its link closed or its session timed out. */
+    case Left = 'left';
 }

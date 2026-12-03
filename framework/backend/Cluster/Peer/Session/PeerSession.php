@@ -312,7 +312,8 @@ final class PeerSession
      * whoever ended the session - a sender's own, when {@see self::sendSpan()} ends it on overflow - and what it
      * raises reaches that caller: the owner keeps out of the report whatever is not the ender's to run or to
      * answer for.
-     * HIL-2358 detects five seconds without hearing from the node on any connection, or the node's voluntary departure.
+     * The owner ends it with {@see PeerSessionEndReason::Silence} when no connection of the node has been heard for the
+     * link timeout, and with {@see PeerSessionEndReason::Left} when the node announced its own departure.
      * HIL-2383 handles overflow of frames held while waiting for their mark.
      *
      * @param PeerSessionEndReason $reason Cause to report with the outstanding payloads

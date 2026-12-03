@@ -183,7 +183,7 @@ abstract class BrowserContext
     /**
      * Rows whose source freshness moved this tick, by RT collection and state id.
      *
-     * A set and not a list: the same row can be named by a link dropping and by the snapshot
+     * A set and not a list: the same row can be named by a node departing and by the snapshot
      * that follows it inside one tick, and a reader is owed one answer either way.
      *
      * @var array<string, array<string, true>>

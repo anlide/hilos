@@ -22,8 +22,8 @@ use Hilos\TruthSource\RtReplicaOriginMap;
  *
  * The states of a collection: not read - it is not in the last announcement; awaited - the
  * announcement that added it has not been addressed yet, or some node it reached has not
- * answered; confirmed - read and awaited by nobody. A node whose link closed is struck out: what
- * this node holds of it is frozen by the closure, and nothing more will come. A snapshot of a node
+ * answered; confirmed - read and awaited by nobody. A node whose session ended is struck out: what
+ * this node holds of it is frozen by that end, and nothing more will come. A snapshot of a node
  * canceled here and asked for again awaits that node once more, until it answers the announcement
  * made after the request ({@see self::reopen()}): the node writes that answer behind the snapshot
  * the request asked for, or behind its refusal, so no snapshot here, published or given up, says
@@ -193,8 +193,8 @@ final class RtCopyConfirmation
     }
 
     /**
-     * Strikes a node out of what every collection awaits, once its link closed: nothing more will
-     * come from it, and what this node holds of it is frozen by the closure.
+     * Strikes a node out of what every collection awaits, once its session ended: nothing more will
+     * come from it, and what this node holds of it is frozen by that end.
      *
      * @param string $nodeId Node that can no longer be reached
      * @return list<string> Collections confirmed by it
@@ -269,7 +269,7 @@ final class RtCopyConfirmation
     /**
      * Names, of the collections just confirmed, those confirmed for the first time since the
      * announcement that added them reached somebody. Their holders are asked for what they keep: the
-     * owners' snapshots carry what the linked owners write, and nothing of a node whose link closed
+     * owners' snapshots carry what the linked owners write, and nothing of a node whose session ended
      * meanwhile - a node that never held that node's rows has no other way to get them - and an owner
      * short of an operation hands nothing over at all (HIL-696). A wait reopened later is not a first
      * confirmation, and asks nobody.

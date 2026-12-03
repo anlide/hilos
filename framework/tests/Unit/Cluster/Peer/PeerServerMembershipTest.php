@@ -139,7 +139,7 @@ final class PeerServerMembershipTest extends TestCase
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair under test refuses a frame
      */
-    public function testAHandshakeIsAJoinAndTheLastLinkClosingIsALeave(): void
+    public function testAHandshakeIsAJoinAndTheEndOfTheSessionAfterTheLastLinkClosedIsALeave(): void
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
@@ -149,6 +149,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame([], $observer->left);
 
         $this->closeLink($server, $linkB);
+        $this->assertSame([], $observer->left, 'The session waits for the node to return');
+        PeerTestSession::outlast($server, 'node-b');
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame(['node-b'], $observer->left);
     }
@@ -259,6 +261,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertCount(1, $this->framesOf($this->drain($candidate, $candidateFar)));
 
         $this->closeLink($server, $candidate);
+        $this->assertSame([], $observer->left);
+        PeerTestSession::outlast($server, 'node-0');
         $this->assertSame(['node-0'], $observer->left);
     }
 
@@ -355,6 +359,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->closeLink($server, $old);
         $this->assertSame([], $observer->left);
         $this->closeLink($server, $candidate);
+        $this->assertSame([], $observer->left);
+        PeerTestSession::outlast($server, 'node-b');
         $this->assertSame(['node-b'], $observer->left);
     }
 
@@ -569,7 +575,9 @@ final class PeerServerMembershipTest extends TestCase
         [$linkC, $farC] = $this->linkTo($server, 'node-c');
         $observer->joined = [];
 
-        $this->closeLink($server, $linkB);
+        // Its own close unbinds the link, so the end of the session has no socket of it left to close.
+        $this->closeOwn($server, $linkB);
+        PeerTestSession::outlast($server, 'node-b');
         $this->assertSame(['node-b'], $observer->left);
 
         // C still links to B and says so in the roster its next handshake hands over.
@@ -703,8 +711,8 @@ final class PeerServerMembershipTest extends TestCase
     }
 
     /**
-     * Each neighbour hears a leave from the node that leaves, or sees its own link drop - nobody
-     * passes a leave on.
+     * Each neighbour hears a leave from the node that leaves, or sees its own session with it end -
+     * nobody passes a leave on.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
      * @throws HilosException When a frame refuses to become wire input
@@ -723,6 +731,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->feed($linkB, $farB, new PeerNodeLeavingDTO('node-b', false, null));
         $this->closeLink($server, $linkB);
         $this->closeLink($server, $linkD);
+        PeerTestSession::outlast($server, 'node-d');
 
         $this->assertSame(['node-b', 'node-d'], $observer->left);
         $this->assertSame('', $this->drain($linkC, $farC));
@@ -823,7 +832,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertFalse($coordinator->hasReadyWork());
     }
 
-    public function testNativeHeartbeatThenLastActiveCloseUsesTheFastElectionPath(): void
+    public function testNativeHeartbeatThenTheEndOfTheLeadersSessionUsesTheFastElectionPath(): void
     {
         $server = $this->makeServer();
         [$leader, $far] = $this->linkTo($server, 'node-b');
@@ -835,6 +844,9 @@ final class PeerServerMembershipTest extends TestCase
         $leader->read();
         $this->assertTrue($leader->shouldClose());
         $this->closeLink($server, $leader);
+        $server->onTick();
+        $this->assertSame(1, $coordinator->term(), 'A closed link alone starts no election');
+        PeerTestSession::outlast($server, 'node-b');
         $server->onTick();
         $this->assertSame(2, $coordinator->term());
         $this->assertNull($coordinator->leaderId());

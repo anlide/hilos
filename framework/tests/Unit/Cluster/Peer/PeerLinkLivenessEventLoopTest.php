@@ -404,6 +404,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertFalse($current->hasPendingWrite());
         $this->assertSame([], $this->server->getClients());
         $this->assertFalse($this->loop->hasReadyWork());
+        // The node leaves once, with the end of its session.
+        PeerTestSession::outlast($this->server, 'node-b');
     }
 
     /** The RT stream is the session's: a write taken through the draining link leaves by the replacement, and the next one follows it there. */

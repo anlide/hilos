@@ -767,24 +767,34 @@ final class PeerSessionResumeTest extends TestCase
             }
             throw $failure;
         });
+        $departure = new PeerTransportException('Departure observer refused');
         $sink = $this->createStub(RtSyncSink::class);
-        $sink->method('noteNodeUnreachable')->willThrowException(new PeerTransportException('Departure observer refused'));
+        $sink->method('noteNodeUnreachable')->willThrowException($departure);
+        $reported = [];
+        $reports = $this->createStub(ContainedFailureSink::class);
+        $reports->method('reportContainedFailure')->willReturnCallback(static function (ContainedFailure $report) use (&$reported): void {
+            $reported[] = $report->failure;
+        });
+        $server->setContainedFailureSink($reports);
+        $ended = $silence && (!$replace || $nested);
         try {
             $this->network->within('a', static function () use ($closing, $router, $sink): void {
                 Hilos::$cluster->registerRtSyncSink($sink);
                 Hilos::$sr = $router;
                 $closing->close();
             });
-            self::fail('The close owner must receive the upload failure');
+            self::fail('The close owner must receive the first failure');
         } catch (PeerTransportException $raised) {
+            // A writer's silence ends the session, and the node departs, before the link settles its uploads. The
+            // departure is the session owner's: its failure is reported, and the close owner receives its own.
             self::assertSame($failure, $raised);
+            self::assertSame($ended ? [$departure] : [], $reported);
         } finally {
             $healthy = $this->createStub(RtSyncSink::class);
             $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($healthy));
         }
         $closing->close();
-        $ended = $silence && (!$replace || $nested);
-        self::assertSame(!$replace || $ended ? ['b'] : [], $this->network->membership('a')->left);
+        self::assertSame($ended ? ['b'] : [], $this->network->membership('a')->left);
         self::assertSame($replace, $server->hasActiveLinkToNode('b'));
         self::assertSame($ended ? PeerSessionEndReason::Silence : null, $held->session->endReason());
         if ($ended && $replace) {

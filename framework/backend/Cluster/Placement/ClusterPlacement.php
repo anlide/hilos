@@ -3017,8 +3017,8 @@ final class ClusterPlacement implements WorkerPlacement
      * That leader leads no more, so it is forgotten - its return says nothing, as after a lost
      * quorum - and placed work is fenced unless a leader takes it over ({@see answerTo()}) or this
      * node leads ({@see onBecameLeader()}); from any other node it changes nothing. The frame is
-     * lost only with its link, and a lost link to the leader arms the isolation fence anyway
-     * (HIL-1287).
+     * lost only with its session, and the end of the leader's session arms the isolation fence
+     * anyway (HIL-1287).
      *
      * A node hosting nothing only forgets the leader, and a deadline already armed is not moved,
      * nor is what armed it.
@@ -4782,10 +4782,12 @@ final class ClusterPlacement implements WorkerPlacement
      * handler. An idle slave missed the election query and receives no place frame, so the view
      * alone leaves it unable to address leader-hosted agents (HIL-1367).
      *
-     * What the peer's loss armed here - the self-fence, the failover - is called off by
-     * {@see noteNodeOnline()}, not here: a handshake after a lost link is always a return the
-     * registry reports, because nothing but this node's own handshake puts a node back online
-     * (HIL-1059).
+     * What the peer's departure armed here - the self-fence, the failover - is called off by
+     * {@see noteNodeOnline()}, not here. A cut link is no departure, so the handshake that resumes
+     * the session of a node still online is no return: the registry does not change and nothing was
+     * armed to call off. A node the registry holds offline - its session ended, or it announced its
+     * leave - returns through the registry, because nothing but this node's own handshake puts a node
+     * back online (HIL-1059).
      *
      * @param string $nodeId Node id of the peer that just handshaked
      * @throws PeerTransportException When the leader's snapshot metadata is invalid

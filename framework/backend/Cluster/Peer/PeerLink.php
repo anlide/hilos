@@ -89,7 +89,6 @@ use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionBinding;
-use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -1142,6 +1141,12 @@ final class PeerLink extends AbstractClient
         return $this->lastHeardAt;
     }
 
+    /** @return float Monotonic seconds this transport falls silent at unless its peer is heard before then */
+    public function silenceDeadline(): float
+    {
+        return $this->lastHeardAt + $this->linkTimeoutSec;
+    }
+
     /**
      * Silently closes this link after it lost the duplicate-link tie-break.
      *
@@ -1319,8 +1324,9 @@ final class PeerLink extends AbstractClient
      * Runs the per-link keepalive: closes a silent link, otherwise pings a quiet one.
      *
      * A link that has heard nothing for the timeout is closed as dead — a hung-but-connected
-     * node whose event loop froze with the socket open, which the ordinary link close then
-     * routes through the offline/failover path; the same timeout also bounds a stalled
+     * node whose event loop froze with the socket open; its close ends the node's session when
+     * no other link of the node's start was heard either ({@see self::onClose()}), and that end
+     * departs the node into the offline/failover path; the same timeout also bounds a stalled
      * half-open handshake. Before that, a link quiet for the keepalive interval sends a
      * {@see PeerPingDTO} (spaced by the interval) to draw a pong and prove the peer alive; a
      * busy link resets its clock on new inbound application bytes and never pings. Pinging waits for the
@@ -1359,15 +1365,20 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Notifies the server so it can mark the peer offline. The RT stream is the session's and is left as
-     * it is: its frames waiting behind a write, its waits for answers and a snapshot it is reading all
+     * Notifies the server, which takes this link off the node's route ({@see PeerServer::onLinkClosed()}). The close
+     * alone is no departure of the node: that comes with the end of the node's session. The RT stream is the session's
+     * and is left as it is: its frames waiting behind a write, its waits for answers and a snapshot it is reading all
      * go on on the session's next writer, and only the end of the session gives them up
      * ({@see PeerServer::onSessionEnded()}). The server notification finishes even when an earlier step
      * raises; the first failure reaches the closer.
+     * A writer closed on its own silence ends the session at once only when no other link of the node's start number
+     * has heard it within the timeout either ({@see PeerServer::sessionSilenceDeadline()}); otherwise its close is a
+     * cut, and the session waits from the latest input on those links. The end is a leave when the node announced one.
      * On an ordinary cut the node session keeps numbered payloads after this link discards its outbound FIFO.
      * First the successor inherits any earlier reader still holding this link. Otherwise it can parse on its next pass.
      *
-     * @throws HilosException When upload capacity cannot be canceled or the disconnected session deadline cannot be armed
+     * @throws HilosException When upload capacity cannot be canceled, the disconnected session deadline cannot be armed,
+     *     or the RT stream of a session this close ends fails to close
      */
     protected function onClose(): void
     {
@@ -1387,8 +1398,10 @@ final class PeerLink extends AbstractClient
         $this->releaseSessionBinding();
         $failure = null;
         try {
-            if ($this->closedBySilence && $this->nodeSession?->link() === $this) {
-                $this->nodeSession->session->end(PeerSessionEndReason::Silence);
+            if ($this->closedBySilence && $this->nodeSession?->link() === $this
+                && $this->server->sessionSilenceDeadline($this->nodeSession, $this->silenceDeadline())
+                    <= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND) {
+                $this->nodeSession->session->end($this->nodeSession->silenceEndReason());
             }
         } catch (Throwable $raised) {
             $failure = $raised;
@@ -1432,7 +1445,7 @@ final class PeerLink extends AbstractClient
             return;
         }
 
-        $at = $this->lastHeardAt + $this->linkTimeoutSec;
+        $at = $this->silenceDeadline();
         if (($activating || $this->remoteIdentity !== null) && !$this->draining) {
             $at = min($at, max(
                 $this->lastHeardAt + $this->keepaliveIntervalSec,

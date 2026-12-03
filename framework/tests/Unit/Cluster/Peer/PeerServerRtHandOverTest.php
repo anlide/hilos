@@ -486,14 +486,15 @@ final class PeerServerRtHandOverTest extends TestCase
     }
 
     /**
-     * The freezing half of the same cue (HIL-711): the link is what carries deltas, so the link
-     * closing is the moment this node's copies of that peer's rows stop being kept up to date.
+     * The freezing half of the same cue (HIL-711): the session is what carries deltas - across a
+     * cut it keeps them waiting - so the end of the session is the moment this node's copies of
+     * that peer's rows stop being kept up to date. The link closing alone freezes nothing.
      *
      * @throws EnvException When the link cannot read its socket and keepalive settings
      * @throws HilosException When the hello refuses to become a frame
      * @throws SocketException When the pair refuses the hello
      */
-    public function testTheLastLinkToAPeerClosingFreezesTheReplicasItSent(): void
+    public function testTheEndOfAPeersSessionFreezesTheReplicasItSent(): void
     {
         $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
@@ -502,6 +503,8 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->handshake($link, $far);
 
         $server->onLinkClosed($link);
+        $this->assertSame([], $sink->frozen, 'The session waits for the node, and its copies with it');
+        PeerTestSession::outlast($server, 'node-b');
 
         $this->assertSame(['node-b'], array_keys($sink->frozen));
         $this->assertGreaterThan(0.0, $sink->frozen['node-b'], 'The moment is this node\'s own clock');

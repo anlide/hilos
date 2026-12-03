@@ -129,7 +129,7 @@ final class SourceReaderMap
      * behind it is the same wrong answer {@see RtNodeSourceMap::release()} exists to prevent -
      * frames addressed to a reader that is not there.
      *
-     * @param string $holderId Worker or node whose link closed
+     * @param string $holderId Worker whose link closed, or node that departed
      */
     public function release(string $holderId): void
     {
