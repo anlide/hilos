@@ -10,6 +10,7 @@ import {
   expectChangeLogFeedRow,
   expectChangeLogReceiptOpen,
   expectChangeLogValues,
+  expectFreshChangeLogReceiptWriter,
   expectTrackedTableRecord,
   shownByTestId,
   clickSubmit,
@@ -138,9 +139,21 @@ test("a bot's new message raises its message count under the message's receipt, 
     `${record} · updated`,
     action,
   )
-  await shownByTestId(page, `hilos-change-log-open-${rowKey}`).click()
-  await expectChangeLogReceiptOpen(expect, page, receiptId)
+  await expectFreshChangeLogReceiptWriter(
+    expect,
+    page,
+    rowKey,
+    receiptId,
+    'chat',
+  )
   const detail = page.getByTestId('hilos-change-log-detail')
+  const header = detail.locator(':scope > dl').first()
+  await expect(
+    header
+      .locator('dt')
+      .filter({ hasText: /^Source$/ })
+      .locator('+ dd'),
+  ).toHaveText(`bot:${botKey}`)
   await expect(detail.getByText(action, { exact: true })).toBeVisible()
   const entry = detail
     .getByTestId(/^hilos-change-log-entry-\d+$/)

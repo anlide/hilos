@@ -209,13 +209,15 @@ final class HilosChangeLogAgentTest extends TestCase
 
     public function testCommittedSourceWriteForwardsAllMutationKindsToTheWholeOwner(): void
     {
-        $agent = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
+        [$agent, $objects] = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
             [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'create'],
             [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'update'],
             [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'delete'],
             [ChangeLogEntry::record_key => [8, '002'], ChangeLogEntry::mutation_type => 'update'],
         ]);
 
+        self::assertSame([[41, 'business-writer']], $objects->writers);
+        self::assertSame([], $agent->errors);
         self::assertCount(1, $agent->outgoing);
         [[$name, $rows]] = $agent->outgoing;
         self::assertSame(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, $name);
@@ -227,9 +229,12 @@ final class HilosChangeLogAgentTest extends TestCase
         self::assertSame([[7, 'floor:2']], $rows->deleted);
     }
 
-    public function testAnEmptyReceiptSendsNoRows(): void
+    public function testAnEmptyReceiptSkipsAttributionAndSendsNoRows(): void
     {
-        self::assertSame([], $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [])->outgoing);
+        [$agent, $objects] = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, []);
+
+        self::assertSame([], $objects->writers);
+        self::assertSame([], $agent->outgoing);
     }
 
     public function testAChangedTableWithoutAWholeOwnerIsLoggedWithoutSendingRows(): void
@@ -237,10 +242,11 @@ final class HilosChangeLogAgentTest extends TestCase
         $log = tempnam(sys_get_temp_dir(), 'custom-trigger-delivery-');
         Logger::setLogFile($log);
         try {
-            $agent = $this->forwardCustomTriggerRows(Hilos::class, [
+            [$agent, $objects] = $this->forwardCustomTriggerRows(Hilos::class, [
                 [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
             ]);
 
+            self::assertSame([[41, 'business-writer']], $objects->writers);
             self::assertSame([], $agent->outgoing);
             self::assertStringContainsString(
                 'Custom trigger inventory_recount changed unit_project_journaled: no single whole owner, nothing delivered',
@@ -250,6 +256,34 @@ final class HilosChangeLogAgentTest extends TestCase
             Logger::resetLogFile();
             unlink($log);
         }
+    }
+
+    public function testMissingTriggerWriterStillDeliversTheTouchedKeys(): void
+    {
+        [$agent, $objects] = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
+            [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+        ], writerAgentId: null);
+
+        self::assertSame([], $objects->writers);
+        self::assertSame([], $agent->errors);
+        self::assertEquals([[
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+            new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [[7, '001']], []),
+        ]], $agent->outgoing);
+    }
+
+    public function testTriggerAttributionFailureIsLoggedOnceAndStillDeliversTheTouchedKeys(): void
+    {
+        [$agent, $objects] = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
+            [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+        ], failure: new DatabaseException('writer update failed'));
+
+        self::assertSame([[41, 'business-writer']], $objects->writers);
+        self::assertSame(['Cannot attribute journal receipt 41: writer update failed'], $agent->errors);
+        self::assertEquals([[
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+            new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [[7, '001']], []),
+        ]], $agent->outgoing);
     }
 
     public function testTheRequestReachesAgeForTestAndTheReplyCarriesTheReceipts(): void
@@ -348,10 +382,16 @@ final class HilosChangeLogAgentTest extends TestCase
     /**
      * @param class-string<Hilos> $app Topology declaring the affected collection's owner, if any
      * @param list<array{record_key: list<int|string>, mutation_type: string}> $touches Receipt rows for the affected table
-     * @return ChangeLogReceiverAgent Journal agent with recorded outgoing signals
+     * @param ?string $writerAgentId Original writer carried by the trigger frame
+     * @param ?DatabaseException $failure Failure returned by the writer update
+     * @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Agent and recording ORM door
      */
-    private function forwardCustomTriggerRows(string $app, array $touches): ChangeLogReceiverAgent
-    {
+    private function forwardCustomTriggerRows(
+        string $app,
+        array $touches,
+        ?string $writerAgentId = 'business-writer',
+        ?DatabaseException $failure = null,
+    ): array {
         $triggerSource = new TriggerSourceState();
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');
         $previousApp = Hilos::appClass();
@@ -364,12 +404,20 @@ final class HilosChangeLogAgentTest extends TestCase
             $databaseProperties[] = [$reflection, $reflection->getValue()];
         }
 
+        [$agent, $objects] = $this->receiver();
+        $objects->failure = $failure;
         $entries = $this->createMock(DbChangeLogEntries::class);
         $entries->expects(self::once())->method('receiptTouches')
             ->with(41, [ChangeLogReadProjectEntity::_table])
-            ->willReturn($touches === [] ? [] : [ChangeLogReadProjectEntity::_table => $touches]);
+            ->willReturn([
+                DbChangeLogEntries::HAS_TARGET_ENTRIES => $touches !== [],
+                DbChangeLogEntries::ROWS_BY_TABLE => $touches === [] ? [] : [ChangeLogReadProjectEntity::_table => $touches],
+            ]);
         $db = $this->createStub(HilosDbContext::class);
-        $db->method('__get')->willReturnMap([[HilosDbContext::changeLogEntries, $entries]]);
+        $db->method('__get')->willReturnMap([
+            [HilosDbContext::changeLogEntries, $entries],
+            [HilosDbContext::changeLogReceipts, Hilos::$db->changeLogReceipts],
+        ]);
         $db->method('getMountedEntities')->willReturn([
             'project_source' => ChangeLogReadSourceEntity::class,
             'project_journaled' => ChangeLogReadProjectEntity::class,
@@ -390,17 +438,18 @@ final class HilosChangeLogAgentTest extends TestCase
                 CustomTriggerFiredSignalData::INSERT,
                 new CustomTriggerHeader([ChangeLogReadProjectEntity::_table => ['count']], [], []),
             )]);
-            $agent = new ChangeLogReceiverAgent();
             $source = new AgentSignalData(new CustomTriggerFiredSignalData(
                 'project_source',
                 '11',
                 CustomTriggerFiredSignalData::INSERT,
                 41,
-                'business-writer',
+                $writerAgentId,
             ));
-            $agent->onSignalAgent($source, 'source', HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED);
+            ExecutionContext::run(new ExecutionFrame($agent->getId()), static fn () => $agent->onSignalAgent(
+                $source, 'transport-source', HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
+            ));
 
-            return $agent;
+            return [$agent, $objects];
         } finally {
             foreach ($databaseProperties as [$property, $value]) {
                 $property->setValue(null, $value);

@@ -38,6 +38,8 @@ class ChangeLogEntries extends DbCollection
     public const int MAX_WINDOW_ROWS = 50;
     public const string DB_ITEM_CLASS = ChangeLogEntry::class;
     public const string OBJECT_COLLECTION_CLASS = ObjectChangeLogEntries::class;
+    public const string HAS_TARGET_ENTRIES = 'hasTargetEntries';
+    public const string ROWS_BY_TABLE = 'rowsByTable';
 
     /**
      * @return ?int UTC epoch-ms source time of the lowest journal id, or null for an empty journal
@@ -128,10 +130,12 @@ class ChangeLogEntries extends DbCollection
     }
 
     /**
+     * Shares one journal read between presence detection and row delivery.
+     *
      * @param int $receiptId Receipt whose journal rows are read
      * @param list<string> $tables Exact physical names of the selected journaled target tables
      * @param CustomTriggerWriteColumns $catalog Verified primary catalog selecting the targets
-     * @return array<string, list<array{record_key: list<int|string>, mutation_type: string}>> Rows by table, in journal order
+     * @return array{hasTargetEntries: bool, rowsByTable: array<string, list<array{record_key: list<int|string>, mutation_type: string}>>} Projection
      * @throws DatabaseException When the collection has no database binding
      * @throws NamedDatabaseException When the physical journal schema is invalid
      * @throws DatabaseConnectionException When the row connection is unavailable
@@ -141,7 +145,10 @@ class ChangeLogEntries extends DbCollection
      */
     public function receiptTouches(int $receiptId, array $tables, CustomTriggerWriteColumns $catalog): array
     {
-        return $this->getObjectCollection()?->receiptTouches($receiptId, $tables, $catalog) ?? [];
+        return $this->getObjectCollection()?->receiptTouches($receiptId, $tables, $catalog) ?? [
+            self::HAS_TARGET_ENTRIES => false,
+            self::ROWS_BY_TABLE => [],
+        ];
     }
 
     /**

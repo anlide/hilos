@@ -199,18 +199,19 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
 {
     private const int RECEIPT = 41;
     private const int OTHER_RECEIPT = 42;
+    private const int EMPTY_RECEIPT = 43;
     private const int TARGET_ID = 1;
     private const int OTHER_TABLE_ID = 2;
 
-    /** Put journal rows for two tables and two receipts into the same live journal. */
+    /** Put journal rows for two tables and leave a receipt with no entries. */
     protected function setUpInTransaction(): void
     {
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_table` (`id`, `name`) VALUES (?, ?), (?, ?)",
             [self::TARGET_ID, ChangeLogReceiptTouchesEntity::_table, self::OTHER_TABLE_ID, User::_table]);
         Database::sqlRun("INSERT INTO {$journal}.`hilos_change_log_receipt` (`id`, `created_at`, `channel`, `action`)"
-            . " VALUES (?, ?, 'web', 'journal.fixture'), (?, ?, 'web', 'journal.fixture')",
-            [self::RECEIPT, self::NOVEMBER_START - 1, self::OTHER_RECEIPT, self::NOVEMBER_START]);
+            . " VALUES (?, ?, 'web', 'journal.fixture'), (?, ?, 'web', 'journal.fixture'), (?, ?, 'web', 'journal.fixture')",
+            [self::RECEIPT, self::NOVEMBER_START - 1, self::OTHER_RECEIPT, self::NOVEMBER_START, self::EMPTY_RECEIPT, self::NOVEMBER_START]);
         foreach ([
             [self::NOVEMBER_START - 1, self::RECEIPT, self::TARGET_ID, '[7,"0042"]', 'create'],
             [self::NOVEMBER_START, self::RECEIPT, self::TARGET_ID, '[7,"0042"]', 'update'],
@@ -231,16 +232,23 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
     {
         $target = ChangeLogReceiptTouchesEntity::_table;
         self::assertSame([
-            $target => [
-                ['record_key' => [7, '0042'], 'mutation_type' => 'create'],
-                ['record_key' => [7, '0042'], 'mutation_type' => 'update'],
-                ['record_key' => [7, '0042'], 'mutation_type' => 'delete'],
+            'hasTargetEntries' => true,
+            'rowsByTable' => [
+                $target => [
+                    ['record_key' => [7, '0042'], 'mutation_type' => 'create'],
+                    ['record_key' => [7, '0042'], 'mutation_type' => 'update'],
+                    ['record_key' => [7, '0042'], 'mutation_type' => 'delete'],
+                ],
             ],
         ], Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [$target], $this->catalog));
         self::assertSame([
-            User::_table => [['record_key' => [0], 'mutation_type' => 'update']],
+            'hasTargetEntries' => true,
+            'rowsByTable' => [User::_table => [['record_key' => [0], 'mutation_type' => 'update']]],
         ], Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [User::_table], $this->catalog));
-        self::assertSame([], Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [], $this->catalog));
+        $empty = ['hasTargetEntries' => false, 'rowsByTable' => []];
+        self::assertSame($empty, Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [], $this->catalog));
+        self::assertSame($empty, Hilos::$db->changeLogEntries->receiptTouches(self::EMPTY_RECEIPT, [$target], $this->catalog));
+        self::assertSame($empty, Hilos::$db->changeLogEntries->receiptTouches(self::OTHER_RECEIPT, [User::_table], $this->catalog));
     }
 
     /** MariaDB serializes the physical values as it does in the service trigger. */
@@ -263,10 +271,15 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
                 [...array_keys(self::VARIANTS), User::_table],
                 $this->catalog,
             );
+            $unsupported = Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [ReceiptDecimalKey::_table], $this->catalog);
         } finally {
             $log = ob_get_clean();
         }
-        self::assertSame([User::_table => [['record_key' => [0], 'mutation_type' => 'update']]], $touches);
+        self::assertSame([
+            'hasTargetEntries' => true,
+            'rowsByTable' => [User::_table => [['record_key' => [0], 'mutation_type' => 'update']]],
+        ], $touches);
+        self::assertSame(['hasTargetEntries' => true, 'rowsByTable' => []], $unsupported);
         foreach (array_keys(self::VARIANTS) as $table) {
             self::assertStringContainsString($table, $log);
         }
@@ -323,11 +336,13 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
         $tables = array_map(static fn(string $entity): string => $entity::_table, array_keys(self::TEXT_VARIANTS));
         ob_start();
         try {
-            $touches = Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [...$tables, User::_table], $this->catalog);
+            $projection = Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [...$tables, User::_table], $this->catalog);
         } finally {
             $log = ob_get_clean();
         }
 
+        self::assertTrue($projection['hasTargetEntries']);
+        $touches = $projection['rowsByTable'];
         foreach ([
             ReceiptCharKey::_table => 'plain-length',
             ReceiptComparedJsonKey::_table => '"stored"',
@@ -367,6 +382,7 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
         }
 
         $touches = Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [$table], $this->catalog);
+        self::assertTrue($touches['hasTargetEntries']);
         $prefix = str_repeat('é', self::LONG_LABEL_WIDTH);
         self::assertSame([
             ['record_key' => [$prefix . 'a'], 'mutation_type' => 'create'],
@@ -375,7 +391,7 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
             ['record_key' => [$prefix . 'b'], 'mutation_type' => 'update'],
             ['record_key' => [$prefix . 'a'], 'mutation_type' => 'delete'],
             ['record_key' => [$prefix . 'b'], 'mutation_type' => 'delete'],
-        ], $touches[$table] ?? []);
+        ], $touches['rowsByTable'][$table] ?? []);
     }
 
     public function testCharNeedsAllServicesEvenWhenTheirPaddingModesDiffer(): void

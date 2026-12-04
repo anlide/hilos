@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Closure;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -19,6 +20,7 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Exception\View\CollectionNotFoundException;
 use Hilos\Database\Schema\JournaledTables;
+use Hilos\Database\View\Collection\ChangeLogEntries;
 use Hilos\Hilos;
 use Hilos\Utils\Logger;
 
@@ -28,6 +30,7 @@ final class CustomTriggerDelivery
     /**
      * @param CustomTriggerFiredSignalData $fired Committed ORM write and original receipt
      * @param AbstractAgent $from Journal agent sending one notification per affected table
+     * @param Closure(int, ?string): void $recordWriter Journal agent's best-effort attribution for a logged result
      * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity
      * @throws NamedDatabaseException When a database binding or its physical identity is invalid
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
@@ -39,7 +42,7 @@ final class CustomTriggerDelivery
      * @throws DbCollectionNotReadableException When the journal collection is unreadable in this worker
      * @throws InvalidArgumentException When the outgoing signal cannot be named
      */
-    public static function forward(CustomTriggerFiredSignalData $fired, AbstractAgent $from): void
+    public static function forward(CustomTriggerFiredSignalData $fired, AbstractAgent $from, Closure $recordWriter): void
     {
         $source = Hilos::$db->getMountedEntities()[$fired->collectionKey] ?? null;
         if ($source === null) {
@@ -58,13 +61,18 @@ final class CustomTriggerDelivery
         }
 
         $touches = Hilos::$db->changeLogEntries->receiptTouches($fired->receiptId, array_keys($targets), $catalog);
-        if ($touches === []) {
+        if ($touches[ChangeLogEntries::HAS_TARGET_ENTRIES]) {
+            $recordWriter($fired->receiptId, $fired->writerAgentId);
+        }
+
+        $rowsByTable = $touches[ChangeLogEntries::ROWS_BY_TABLE];
+        if ($rowsByTable === []) {
             return;
         }
 
         foreach (JournaledTables::mounted() as $collectionKey => $entity) {
             $table = $entity::_table;
-            if (!isset($touches[$table]) || !$catalog->matchesDatabase($entity::getDatabase())) {
+            if (!isset($rowsByTable[$table]) || !$catalog->matchesDatabase($entity::getDatabase())) {
                 continue;
             }
 
@@ -75,7 +83,7 @@ final class CustomTriggerDelivery
             }
 
             $keys = [];
-            foreach ($touches[$table] as $touch) {
+            foreach ($rowsByTable[$table] as $touch) {
                 // The journal stores key values in the declared primary-key order.
                 $keys[$touch[ChangeLogEntry::mutation_type]][] = $touch[ChangeLogEntry::record_key];
             }

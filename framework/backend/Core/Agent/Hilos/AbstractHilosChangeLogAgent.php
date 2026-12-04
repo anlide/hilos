@@ -73,7 +73,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     }
 
     /**
-     * Forwards the journaled effects of a committed ORM write to the affected owners.
+     * Attributes the receipt of a committed trigger write and forwards its journaled effects.
      *
      * @param AgentSignalData $data Wrapped source write
      * @param string $sender Sender as named by the transport
@@ -90,7 +90,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
                 if (!$fired instanceof CustomTriggerFiredSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, CustomTriggerFiredSignalData::class, $fired);
                 }
-                CustomTriggerDelivery::forward($fired, $this);
+                CustomTriggerDelivery::forward($fired, $this, $this->recordWriter(...));
                 return;
 
             default:
@@ -192,25 +192,35 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     }
 
     /**
-     * Best-effort attribution cannot change the outcome of the completed business write.
-     *
      * @param DbSyncSignalDataInterface $data Committed row fact carrying its original writer
      */
     private function recordWriterFromDbSync(DbSyncSignalDataInterface $data): void
     {
-        if ($data->receiptId === null || $data->receiptId <= 0 || $data->writerAgentId === null || $data->writerAgentId === '') {
+        $this->recordWriter($data->receiptId, $data->writerAgentId, $data->collectionKey);
+    }
+
+    /**
+     * Best-effort attribution leaves the business result and trigger delivery independent of the update.
+     *
+     * @param ?int $receiptId Receipt carried by the committed write
+     * @param ?string $writerAgentId Agent active at the original write
+     * @param ?string $collectionKey For DB sync only, the source collection that must be journaled
+     */
+    private function recordWriter(?int $receiptId, ?string $writerAgentId, ?string $collectionKey = null): void
+    {
+        if ($receiptId === null || $receiptId <= 0 || $writerAgentId === null || $writerAgentId === '') {
             return;
         }
 
         try {
-            if (!isset(JournaledTables::mounted()[$data->collectionKey])) {
+            if ($collectionKey !== null && !isset(JournaledTables::mounted()[$collectionKey])) {
                 return;
             }
 
-            Hilos::$db->changeLogReceipts->actions->recordWriter($data->receiptId, $data->writerAgentId);
+            Hilos::$db->changeLogReceipts->actions->recordWriter($receiptId, $writerAgentId);
         // read-refusal-swallowed: attribution is best-effort after the business write; every failure is logged
         } catch (HilosException $failure) {
-            $this->logAgentError("Cannot attribute journal receipt {$data->receiptId}: {$failure->getMessage()}");
+            $this->logAgentError("Cannot attribute journal receipt {$receiptId}: {$failure->getMessage()}");
         }
     }
 

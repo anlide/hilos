@@ -282,7 +282,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertEditsKeepPublishedCount($bot);
         $closedReceipt = $this->receipt($receiptId);
         $this->assertNotNull($closedReceipt);
-        $this->assertSame($bot->getId(), $closedReceipt['agent']);
+        $this->assertSame($this->recipient->getId(), $closedReceipt['agent']);
         $this->assertSame(0, (int) $closedReceipt['open_handovers']);
         $this->assertSame(1, $this->logCount($receiptId));
         $this->assertSame(2, $this->newReceiptCount());
@@ -337,12 +337,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertReceiptContextCleared();
     }
 
-    /**
-     * Delivering the chat's row facts and the trigger notifications leaves the bot as the receipt's agent.
-     *
-     * HIL-2426 turns this assertion.
-     */
-    public function testDeliveredBotReplyFactsLeaveTheBotAsReceiptAgent(): void
+    /** The bot opens the receipt and the committed chat write supplies its writer. */
+    public function testDeliveredBotReplyFactsAttributeTheReceiptToChat(): void
     {
         $router = new JournalReceiptSyncRouter();
         Hilos::$sr = $router;
@@ -383,7 +379,9 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $closedReceipt = $this->receipt($receiptId);
         $this->assertNotNull($closedReceipt);
         $this->assertSame(0, (int) $closedReceipt['open_handovers']);
-        $this->assertSame($bot->getId(), $closedReceipt['agent']);
+        $this->assertSame($this->recipient->getId(), $closedReceipt['agent']);
+        $this->assertSame($bot->getId(), $closedReceipt['source']);
+        $this->assertSame(1, $this->newReceiptCount());
         $this->assertReceiptContextCleared();
     }
 

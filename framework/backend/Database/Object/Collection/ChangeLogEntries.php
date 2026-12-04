@@ -136,12 +136,13 @@ class ChangeLogEntries extends Objects
     }
 
     /**
-     * Projects the live journal rows needed for read-back. A receipt can span time partitions.
+     * Projects target presence before filtering keys and keeps deliverable rows in journal order.
+     * A receipt can span time partitions.
      *
      * @param int $receiptId Receipt whose journal rows are read
      * @param list<string> $tables Exact physical names of the selected journaled target tables
      * @param CustomTriggerWriteColumns $catalog Verified primary catalog selecting the targets
-     * @return array<string, list<array{record_key: list<int|string>, mutation_type: string}>> Rows by table, in journal order
+     * @return array{hasTargetEntries: bool, rowsByTable: array<string, list<array{record_key: list<int|string>, mutation_type: string}>>} Projection
      * @throws DatabaseException When the collection has no database binding
      * @throws NamedDatabaseException When the physical journal schema is invalid
      * @throws DatabaseConnectionException When the row connection is unavailable
@@ -152,7 +153,7 @@ class ChangeLogEntries extends Objects
     public function receiptTouches(int $receiptId, array $tables, CustomTriggerWriteColumns $catalog): array
     {
         if ($tables === []) {
-            return [];
+            return [ViewChangeLogEntries::HAS_TARGET_ENTRIES => false, ViewChangeLogEntries::ROWS_BY_TABLE => []];
         }
 
         $keys = array_fill_keys($tables, 'target table has no mounted Entity in the verified database');
@@ -175,7 +176,7 @@ class ChangeLogEntries extends Objects
             }
         }
 
-        $touches = [];
+        $rowsByTable = [];
         foreach ($rows as $row) {
             $table = $row[EntityChangeLogTable::name];
             $mapping = $keys[$table] ?? 'physical table is unconfirmed';
@@ -184,12 +185,15 @@ class ChangeLogEntries extends Objects
                 Logger::warning('Custom trigger journal row skipped.', ['table' => $table, 'receiptId' => $receiptId, 'reason' => $key]);
                 continue;
             }
-            $touches[$table][] = [
+            $rowsByTable[$table][] = [
                 EntityChangeLogEntry::record_key => $key,
                 EntityChangeLogEntry::mutation_type => $row[EntityChangeLogEntry::mutation_type],
             ];
         }
-        return $touches;
+        return [
+            ViewChangeLogEntries::HAS_TARGET_ENTRIES => $rows !== [],
+            ViewChangeLogEntries::ROWS_BY_TABLE => $rowsByTable,
+        ];
     }
 
     /**

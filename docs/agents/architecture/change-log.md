@@ -314,15 +314,14 @@ current receipt the outgoing receipt and writer metadata are null. The receipt
 update cannot feed back into attribution because its Entity is not journaled.
 
 Attribution follows delivered facts, with no retry, deduplication or global write
-order guarantee. A notification does not prove that a trigger wrote a journal
-row. A lost frame can leave the initiating agent on the receipt; raw SQL and
-migrations produce no new ORM notification, and a vanished receipt is never
-recreated. The attribution agent calculates no journal row numbers or times;
+order guarantee. A lost frame can leave the initiating agent on the receipt.
+Raw SQL and migrations produce no new ORM notification. A vanished receipt stays
+absent. The attribution agent calculates no journal row numbers or times;
 the feed reads those rows from the database. Both former journal `COUNT` queries
 and the `countEntries`, `concludePart` and `concludeSql` attribution methods are
 gone (HIL-1618).
-Attribute each row a custom trigger changed as described in
-[The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches) (not in the code yet — HIL-2426).
+For a committed ORM write that fires a custom trigger, see receipt attribution in
+[The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
 
 An agent that writes later on its own uses its own receipt with the `agent`
 channel for a concrete autonomous operation, such as sending a completed bot
@@ -1808,11 +1807,10 @@ and announcement timing.
 
 - The framework brings custom trigger changes to the owner of the touched table.
   The owner rereads and announces the new values so open screens can update.
-- Attribute the receipt to the agent whose write fired the trigger, such as the
-  agent that wrote the message in chat, regardless of which agent opened the
-  receipt. Take that agent from the writer on the same announcement the
-  delivery below starts from, even when the table the trigger hangs on is not
-  journaled (not in the code yet — HIL-2426).
+- The journal agent attributes the receipt to the writer on the committed
+  source frame when the receipt has a journal entry in a declared direct target
+  table. A bot reply in chat keeps the bot as its source and records the chat
+  agent as its writer.
 - On a cluster, deliver the row to its owner on whichever node holds it (not in the code yet — HIL-2433).
 - For a successful ORM write under a receipt, `CustomTriggerWriteColumns::touchedBy`
   checks the source table and SQL event against the trigger's `writes`,
@@ -1829,11 +1827,20 @@ and announcement timing.
   the source collection, key, event, receipt number and writer. The source
   table can be unjournaled, as with a bot's message in chat.
 - `CustomTriggerDelivery::forward` reads the receipt's rows in the selected
-  tables once through `ChangeLogEntries::receiptTouches`. It groups the keys
-  by table and recorded mutation and keeps a key under each kind it appears
-  under. The receipt reader accepts exact integers in the PHP integer range
-  and exact UTF-8 strings from confirmed physical types. Fractional numeric
-  types, binary types, BIT, YEAR, ZEROFILL and unknown forms are excluded.
+  tables once through `ChangeLogEntries::receiptTouches`. The projection
+  reports whether any target entries exist before key filtering and returns
+  the deliverable keys by table. Matching uses the receipt ID and table, so
+  entries from other writes under a mixed receipt can match the same query.
+  Attribution runs once per matching frame before delivery, with a positive
+  receipt ID and a nonempty payload writer ID. It uses the same `recordWriter`
+  action as DB sync. The journal agent logs an attribution failure and
+  continues delivery. Attribution works even if every key is skipped or no
+  owner can reread the target rows.
+  Delivery groups the keys by table and recorded mutation and keeps a key
+  under each kind it appears under. The receipt reader accepts exact integers
+  in the PHP integer range and exact UTF-8 strings from confirmed physical
+  types. Fractional numeric types, binary types, BIT, YEAR, ZEROFILL and
+  unknown forms are excluded.
   Text, ENUM, SET, dates and times must arrive as strings. The catalog
   counts column checks for the exact table and reads their owning columns
   and complete expressions from `SHOW CREATE TABLE`. This still finds a
