@@ -65,6 +65,22 @@ final class ChangeLogBatchReturn
     }
 
     /**
+     * @param string $key Requested UTC archive month
+     * @param ?ChangeLogBatch $batch Current batch for the requested month
+     * @return ?string Public refusal, or null when the request can be accepted
+     */
+    public static function sendBackRefusal(string $key, ?ChangeLogBatch $batch): ?string
+    {
+        return match ($batch?->state) {
+            null => "Month {$key} is not in the archive",
+            ChangeLogBatchState::Transferring->value => "Month {$key} is moving to the archive",
+            ChangeLogBatchState::Archived->value => "Month {$key} is already in the archive",
+            ChangeLogBatchState::Returning->value => "Month {$key} is returning to the database: send it back when it is returned",
+            ChangeLogBatchState::Returned->value => $batch->protected_from_night ? null : "Month {$key} has already been sent back",
+        };
+    }
+
+    /**
      * Record the request inside the archive boundary before any file verification.
      *
      * @param ChangeLogMonth $month Archive month to return to the database

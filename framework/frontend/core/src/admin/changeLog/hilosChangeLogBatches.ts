@@ -153,6 +153,17 @@ export const CHANGE_LOG_ARCHIVE_NOTE =
   'A returned batch stays in the database until you send it back: the nightly transfer leaves it alone.'
 /** Action cell copy while the batch is moving. */
 export const CHANGE_LOG_BATCH_WAIT = 'Wait until the transfer finishes'
+/** Status detail for a returned batch released to the nightly transfer. */
+export const CHANGE_LOG_BATCH_SENT_BACK =
+  'Sent back — the nightly transfer moves it by the retention rule'
+
+/** Whether the returned batch has been released to the nightly transfer. */
+export function isChangeLogBatchSentBack(
+  row: HilosChangeLogBatchesRow,
+): boolean {
+  return row.state === 'returned' && !row.protectedFromNight
+}
+
 /** Copy shown when the archive has no batches. */
 export const CHANGE_LOG_ARCHIVE_EMPTY: HilosTableEmpty = {
   title: 'Archive is empty',
@@ -207,7 +218,10 @@ export function createHilosChangeLogBatchesTable(
       key: CHANGE_LOG_BATCH_STATE_FIELD,
       label: 'Where',
       card: 'badge',
-      reads: [CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD],
+      reads: [
+        CHANGE_LOG_BATCH_RETURN_REFUSAL_FIELD,
+        CHANGE_LOG_BATCH_PROTECTED_FROM_NIGHT_FIELD,
+      ],
     },
     {
       key: 'actions',
@@ -216,6 +230,7 @@ export function createHilosChangeLogBatchesTable(
         CHANGE_LOG_BATCH_MONTH_FIELD,
         CHANGE_LOG_BATCH_STATE_FIELD,
         CHANGE_LOG_BATCH_CAN_RETURN_FIELD,
+        CHANGE_LOG_BATCH_CAN_SEND_BACK_FIELD,
       ],
     },
   ]

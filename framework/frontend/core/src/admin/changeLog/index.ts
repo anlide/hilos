@@ -198,6 +198,8 @@ export {
   formatChangeLogBatchFileSize,
   CHANGE_LOG_ARCHIVE_NOTE,
   CHANGE_LOG_BATCH_WAIT,
+  CHANGE_LOG_BATCH_SENT_BACK,
+  isChangeLogBatchSentBack,
   CHANGE_LOG_ARCHIVE_EMPTY,
   CHANGE_LOG_ARCHIVE_RETURNED_FILTER,
   createHilosChangeLogBatchesTable,
@@ -212,6 +214,13 @@ export {
   type HilosChangeLogBatchReturnTarget,
   type HilosChangeLogBatchReturn,
 } from './hilosChangeLogBatchReturn.js'
+export {
+  HILOS_CHANGE_LOG_BATCH_SEND_BACK_ACTION,
+  HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY,
+  createHilosChangeLogBatchSendBack,
+  type HilosChangeLogBatchSendBackTarget,
+  type HilosChangeLogBatchSendBack,
+} from './hilosChangeLogBatchSendBack.js'
 export {
   CHANGE_LOG_TABLE_COLUMNS_NAME_FIELD,
   CHANGE_LOG_TABLE_COLUMNS_STORAGE_FIELD,

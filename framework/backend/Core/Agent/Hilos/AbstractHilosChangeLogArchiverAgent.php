@@ -37,6 +37,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
+use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverSendBackMonthSignalData;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
@@ -78,12 +79,14 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     ];
 
     /**
-     * Requests to settle the archive for a full backup or to accept an archived month for return.
+     * Requests to settle the archive for a full backup, accept an archived month for return,
+     * or to send a returned month back.
      * The owner is one per cluster, so each name maps straight to its payload.
      */
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
         HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => ChangeLogArchiverReturnMonthSignalData::class,
+        HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH => ChangeLogArchiverSendBackMonthSignalData::class,
     ];
 
     /** Watchdog label of the fresh batch read that decides the answer to a backup. */
@@ -173,7 +176,7 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
     }
 
     /**
-     * Answers a full backup's preparation request or accepts a month for return between ticks.
+     * Answers requests to prepare a full backup, return a month, or send a returned month back.
      *
      * @param AgentSignalData $data Wrapped agent-signal payload
      * @param string $sender Sender in full, unused
@@ -182,7 +185,7 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
      * @throws InvalidAgentSignalPayloadException When the payload is not the one its name promises
      * @throws InvalidArgumentException When the answer cannot be named
      * @throws InvalidFormatException When the answer cannot be built from the month the read found
-     * @throws HilosException When the fresh batch read is refused for missing wiring
+     * @throws HilosException When a batch read or write is refused for missing wiring
      */
     public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
     {
@@ -204,6 +207,16 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
                 }
 
                 $this->answerReturnRequest($ask);
+
+                return;
+
+            case HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH:
+                $ask = $data->data;
+                if (!$ask instanceof ChangeLogArchiverSendBackMonthSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, ChangeLogArchiverSendBackMonthSignalData::class, $ask);
+                }
+
+                $this->answerSendBackRequest($ask);
 
                 return;
 
@@ -406,6 +419,33 @@ abstract class AbstractHilosChangeLogArchiverAgent extends AbstractHilosAgent
                 $this->returnRetryAt ??= $this->returnCheckTime() + self::RETURN_RETRY_SECONDS;
             }
             $refusal = ActionRefusal::said("Month {$month} could not start returning to the database: try again");
+        }
+
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+    }
+
+    /**
+     * Lifts night protection in one write and answers the request.
+     *
+     * @param ChangeLogArchiverSendBackMonthSignalData $ask Requested month and page answer address
+     * @throws InvalidArgumentException When the answer cannot be queued
+     * @throws HilosException When a required batch read or write is refused for missing wiring
+     */
+    private function answerSendBackRequest(ChangeLogArchiverSendBackMonthSignalData $ask): void
+    {
+        $month = $ask->month->toString();
+        $refusal = null;
+        try {
+            if ($this->sendMonthBack($month) === ChangeLogArchiveBusy::BoundaryHeld) {
+                $refusal = ActionRefusal::said("The archive is being backed up: send month {$month} back when the backup is done");
+            }
+        } catch (WiringRefusal $failure) {
+            throw $failure;
+        } catch (ValidationException $failure) {
+            $refusal = ActionRefusal::fromThrowable($failure);
+        } catch (Throwable $failure) {
+            $this->logAgentError("Cannot send change log month {$month} back: {$failure->getMessage()}");
+            $refusal = ActionRefusal::said("Month {$month} could not be sent back: try again");
         }
 
         $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));

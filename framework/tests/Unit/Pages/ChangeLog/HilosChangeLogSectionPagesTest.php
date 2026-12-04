@@ -30,6 +30,7 @@ use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableColumnsPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableTriggersPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogTableHistoryPage;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogBatchReturnActionDTO;
+use Hilos\Pages\ChangeLog\DTO\HilosChangeLogBatchSendBackActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogRetentionSetActionDTO;
@@ -68,6 +69,7 @@ final class HilosChangeLogSectionPagesTest extends TestCase
         self::assertSame([], AbstractHilosChangeLogDashboardPage::READING_ACTIONS);
         self::assertSame([
             HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_RETURN => HilosChangeLogBatchReturnActionDTO::class,
+            HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_SEND_BACK => HilosChangeLogBatchSendBackActionDTO::class,
         ], AbstractHilosChangeLogArchivePage::ACTIONS);
         self::assertSame([], AbstractHilosChangeLogArchivePage::READING_ACTIONS);
         self::assertSame([

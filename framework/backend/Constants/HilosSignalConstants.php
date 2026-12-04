@@ -678,6 +678,12 @@ final class HilosSignalConstants
     /** Archive owner → Archive page: report whether the request to return a journal month was accepted. */
     public const string HILOS_CHANGE_LOG_BATCH_RETURN_DONE = 'hilos_change_log_batch_return_done';
 
+    /** Client → Archive page: send a returned journal month back to the archive. */
+    public const string HILOS_CHANGE_LOG_BATCH_SEND_BACK = 'hilos_change_log_batch_send_back';
+
+    /** Archive owner → Archive page: report whether night protection was lifted for a returned journal month. */
+    public const string HILOS_CHANGE_LOG_BATCH_SEND_BACK_DONE = 'hilos_change_log_batch_send_back_done';
+
     /** Wire signal name for incremental table row mutations. */
     public const string TABLE_MUTATION = 'table_mutation';
 
@@ -3314,6 +3320,9 @@ final class HilosSignalConstants
 
     /** Archive page → archive owner: accept the requested month for return to the database. */
     public const string CHANGE_LOG_ARCHIVER_RETURN_MONTH = 'change_log_archiver_return_month';
+
+    /** Archive page → archive owner: lift night protection for the requested returned month. */
+    public const string CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH = 'change_log_archiver_send_back_month';
 
     /**
      * {@see AbstractHilosChangeLogArchiverAgent} → {@see BackupAgent}: the archive is ready for the journal's SQL, or stuck (HIL-2393).

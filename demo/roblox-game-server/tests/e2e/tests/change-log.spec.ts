@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test'
 import { expect, test } from '../test.js'
+import { fireCronRule } from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
+import { CHANGE_LOG_TRANSFER_RULE } from '../../../../../framework/frontend/scripts/changeLogArchive.mjs'
 
 import {
   borrowSetting,
@@ -349,6 +351,41 @@ archiveTest(
           .getByTestId('modal')
           .getByTestId('hilos-change-log-changes-heading'),
       ).toBeVisible()
+    })
+
+    await test.step('sends the returned month back to the archive overnight', async () => {
+      await page.getByTestId('hilos-change-log-detail-close').click()
+      await expect(page.getByTestId('modal')).toHaveCount(0)
+      await dismissToasts(page)
+
+      await page.getByTestId(`hilos-page-tab-${SECTION[4].key}`).click()
+      await expectChangeLogArchive(expect, page)
+
+      const archiveRow = page
+        .getByRole('table', { name: 'Change Log', exact: true })
+        .getByTestId(`hilos-table-row-${month}`)
+      await archiveRow
+        .getByTestId(`hilos-change-log-batch-send-back-${month}`)
+        .click()
+      const dialog = page.getByRole('dialog').filter({
+        has: page.getByTestId('hilos-change-log-batch-send-back'),
+      })
+      await expect(dialog).toBeVisible()
+      await clickSubmit(
+        expect,
+        dialog.getByTestId('hilos-change-log-batch-send-back-confirm'),
+      )
+      await expect(dialog).toBeHidden()
+      await expect(
+        page
+          .getByTestId('hilos-toast-success')
+          .getByText(`Month ${month} leaves for the archive tonight`, {
+            exact: true,
+          }),
+      ).toBeVisible()
+
+      await fireCronRule(CHANGE_LOG_TRANSFER_RULE)
+      await expect(archiveRow).toContainText('In the archive')
     })
   },
 )

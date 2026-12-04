@@ -12,6 +12,7 @@ import * as appearance from '../../src/admin/appearance/index.js'
 import * as backup from '../../src/admin/backup/index.js'
 import * as changeLog from '../../src/admin/changeLog/index.js'
 import * as changeLogBatchReturn from '../../src/admin/changeLog/hilosChangeLogBatchReturn.js'
+import * as changeLogBatchSendBack from '../../src/admin/changeLog/hilosChangeLogBatchSendBack.js'
 import * as changeLogBatches from '../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { changeLogMutationBadge } from '../../src/admin/changeLog/hilosChangeLog.js'
 import { changeLogHistoryChangeLines } from '../../src/admin/changeLog/hilosChangeLogTable.js'
@@ -845,12 +846,17 @@ const changeLogPresentationValues = [
   'formatChangeLogBatchFileSize',
   'CHANGE_LOG_ARCHIVE_NOTE',
   'CHANGE_LOG_BATCH_WAIT',
+  'CHANGE_LOG_BATCH_SENT_BACK',
+  'isChangeLogBatchSentBack',
   'CHANGE_LOG_ARCHIVE_EMPTY',
   'CHANGE_LOG_ARCHIVE_RETURNED_FILTER',
   'createHilosChangeLogBatchesTable',
   'HILOS_CHANGE_LOG_BATCH_RETURN_ACTION',
   'HILOS_CHANGE_LOG_BATCH_RETURN_COPY',
   'createHilosChangeLogBatchReturn',
+  'HILOS_CHANGE_LOG_BATCH_SEND_BACK_ACTION',
+  'HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY',
+  'createHilosChangeLogBatchSendBack',
   'formatChangeLogCustomTriggers',
   'changeLogTableOpens',
   'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE',
@@ -862,12 +868,15 @@ const changeLogPresentationTypes = [
   'HilosChangeLogBatchesTable',
   'HilosChangeLogBatchReturnTarget',
   'HilosChangeLogBatchReturn',
+  'HilosChangeLogBatchSendBackTarget',
+  'HilosChangeLogBatchSendBack',
 ]
 const changeLogPresentation = {
   changeLogMutationBadge,
   changeLogHistoryChangeLines,
   ...changeLogBatches,
   ...changeLogBatchReturn,
+  ...changeLogBatchSendBack,
   formatChangeLogCustomTriggers,
   changeLogTableOpens,
   CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
@@ -1950,6 +1959,7 @@ describe('core public entries', () => {
       ...exportsOf('admin/changeLog/hilosChangeLogTable.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogBatches.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogBatchReturn.ts'),
+      ...exportsOf('admin/changeLog/hilosChangeLogBatchSendBack.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogTables.ts'),
       ...exportsOf('admin/changeLog/hilosChangeLogTablePolicies.ts'),
     ])

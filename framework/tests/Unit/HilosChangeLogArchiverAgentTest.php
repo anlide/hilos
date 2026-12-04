@@ -31,6 +31,7 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogRetention;
 use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverReturnMonthSignalData;
+use Hilos\Database\ChangeLog\Archive\DTO\ChangeLogArchiverSendBackMonthSignalData;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\Context\HilosDbContext;
@@ -718,6 +719,57 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertSame(['Cannot accept change log return for ' . self::MONTH . ': batch write unavailable'], $agent->errors);
     }
 
+    public function testTheOwnerAnswersAfterLiftingNightProtection(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willReturn($this->batchWithSendBack());
+
+        $answer = $this->askForSendBack($agent);
+
+        self::assertNull($answer->error);
+        self::assertSame('Month ' . self::MONTH . ' leaves for the archive tonight', $answer->successMessage);
+        self::assertSame([], $agent->declarations);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testTheOwnerRelaysTheSendBackValidationRefusal(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $failure = new ValidationException('Only a returned month can be sent back');
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willReturn($this->batchWithSendBack($failure));
+
+        self::assertSame('Only a returned month can be sent back', $this->askForSendBack($agent)->error);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testTheOwnerRefusesSendBackWhileTheBackupHoldsTheBoundary(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $this->mountBatches()->expects(self::never())->method('readForTransfer');
+
+        $answer = ChangeLogArchiveBoundary::tryHold(fn (): HandoverAnswerSignalData => $this->askForSendBack($agent));
+
+        self::assertInstanceOf(HandoverAnswerSignalData::class, $answer);
+        self::assertSame('The archive is being backed up: send month ' . self::MONTH . ' back when the backup is done', $answer->error);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testAFailedSendBackWriteReturnsSafeWordsAndLogsTheCause(): void
+    {
+        $agent = new RecordingChangeLogArchiverAgent();
+        $failure = new DatabaseException('batch write unavailable');
+        $this->mountBatches()->expects(self::once())->method('readForTransfer')->with(self::MONTH)
+            ->willReturn($this->batchWithSendBack($failure));
+
+        $answer = $this->askForSendBack($agent);
+
+        self::assertSame('Month ' . self::MONTH . ' could not be sent back: try again', $answer->error);
+        self::assertNull($answer->errorDetail);
+        self::assertSame(['Cannot send change log month ' . self::MONTH . ' back: batch write unavailable'], $agent->errors);
+    }
+
     public function testTheScheduledReturnRetriesAHitBoundaryAfterOneMinute(): void
     {
         $batches = $this->mountBatches();
@@ -1260,6 +1312,44 @@ final class HilosChangeLogArchiverAgentTest extends TestCase
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
 
         return $answer;
+    }
+
+    private function askForSendBack(RecordingChangeLogArchiverAgent $agent): HandoverAnswerSignalData
+    {
+        $ask = new ChangeLogArchiverSendBackMonthSignalData(
+            month: ChangeLogMonth::fromString(self::MONTH),
+            replySignal: HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_SEND_BACK_DONE,
+            acceptKey: 'send-back-action-tab',
+            requestId: self::REQUEST,
+            action: HilosSignalConstants::HILOS_CHANGE_LOG_BATCH_SEND_BACK,
+            successMessage: 'Month ' . self::MONTH . ' leaves for the archive tonight',
+        );
+        $agent->onSignalAgent(new AgentSignalData($ask), 'agent', HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH);
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertSame($ask->replySignal, $signal->signalName->getName());
+        self::assertInstanceOf(AgentSignalData::class, $signal->data);
+        $answer = $signal->data->data;
+        self::assertInstanceOf(HandoverAnswerSignalData::class, $answer);
+        self::assertSame($ask->acceptKey, $answer->acceptKey);
+        self::assertSame($ask->requestId, $answer->requestId);
+        self::assertSame($ask->action, $answer->action);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $answer;
+    }
+
+    private function batchWithSendBack(?Throwable $failure = null): ChangeLogBatch
+    {
+        $actions = $this->createMock(ChangeLogBatchActions::class);
+        $sendBack = $actions->expects(self::once())->method('sendBack');
+        if ($failure !== null) {
+            $sendBack->willThrowException($failure);
+        }
+        $batch = $this->createMock(ChangeLogBatch::class);
+        $batch->method('__get')->with('actions')->willReturn($actions);
+
+        return $batch;
     }
 
     private function archivedBatchWithRequest(?DatabaseException $failure = null): ChangeLogBatch

@@ -109,6 +109,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
         'communications_channel_test',
         'communications_delivery_retry',
         'hilos_change_log_batch_return',
+        'hilos_change_log_batch_send_back',
         'hilos_change_log_retention_set',
         'hilos_daemon_agent_restart',
         'hilos_i18n_country_add',

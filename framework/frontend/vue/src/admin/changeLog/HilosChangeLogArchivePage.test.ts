@@ -21,6 +21,7 @@ import {
   hilosAdminAccess,
   hilosToasts,
   resolveHilosPath,
+  type ConnectionState,
   type HilosConnection,
   type HilosPageIdentity,
   type HilosRouter,
@@ -51,18 +52,37 @@ const ARCHIVED_BATCH = {
   canReturn: true,
 }
 const ARCHIVED_ROW = { ...ROW, slots: { batch: ARCHIVED_BATCH } }
+const RETURNED_BATCH = {
+  ...BATCH,
+  state: 'returned',
+  protectedFromNight: true,
+  canSendBack: true,
+}
+const RETURNED_ROW = { ...ROW, slots: { batch: RETURNED_BATCH } }
+const SENT_BACK_BATCH = {
+  ...RETURNED_BATCH,
+  protectedFromNight: false,
+  canSendBack: false,
+}
 const ROW_SELECTOR = `table [data-id="hilos-table-row-${ROW.rowKey}"]`
 const OPENER = `[data-id="hilos-change-log-batch-return-${BATCH.month}"]`
 const DIALOG_BODY = '[data-id="hilos-change-log-batch-return"]'
 const CONFIRM = '[data-id="hilos-change-log-batch-return-confirm"]'
 const CANCEL = '[data-id="hilos-change-log-batch-return-cancel"]'
+const SEND_BACK_OPENER = `[data-id="hilos-change-log-batch-send-back-${BATCH.month}"]`
+const SEND_BACK_BODY = '[data-id="hilos-change-log-batch-send-back"]'
+const SEND_BACK_CONFIRM = '[data-id="hilos-change-log-batch-send-back-confirm"]'
+const SEND_BACK_CANCEL = '[data-id="hilos-change-log-batch-send-back-cancel"]'
+const SENT_BACK_STATUS = `[data-id="hilos-change-log-batch-sent-back-${BATCH.month}"]`
+const ACTION_ERROR = '[data-id="hilos-action-error"]'
 
-type Listener = (signal: Record<string, unknown>) => void
+type Listener = (signal: Record<string, unknown> | ConnectionState) => void
 
 const releases: (() => void)[] = []
 afterEach(() => {
   for (const release of releases.splice(0)) release()
   hilosToasts.clear()
+  vi.useRealTimers()
 })
 
 function router(): HilosRouter {
@@ -470,6 +490,181 @@ describe('HilosChangeLogArchivePage', () => {
     cancel.click()
     await nextTick()
     expect(document.querySelector(DIALOG_BODY)).toBeNull()
+  })
+
+  it('updates the sent-back status and clears the action from the live row', async () => {
+    const { wrapper, updateBatch } = await mountPage({ rows: [RETURNED_ROW] })
+    const row = wrapper.get(ROW_SELECTOR)
+    const opener = row.get<HTMLButtonElement>(SEND_BACK_OPENER)
+    expect(opener.text()).toBe('Send back')
+    expect(opener.attributes('aria-haspopup')).toBe('dialog')
+    expect(row.find(SENT_BACK_STATUS).exists()).toBe(false)
+
+    updateBatch(SENT_BACK_BATCH)
+    await nextTick()
+    const detail = row.get(SENT_BACK_STATUS)
+    expect(detail.text()).toBe(
+      'Sent back — the nightly transfer moves it by the retention rule',
+    )
+    expect(detail.element.previousElementSibling?.textContent?.trim()).toBe(
+      'Returned to the database',
+    )
+    expect(row.find(SEND_BACK_OPENER).exists()).toBe(false)
+  })
+
+  it('shows the return refusal ahead of the sent-back status', async () => {
+    const returnRefusal = 'Month 2025-09 could not be read from the archive.'
+    const { wrapper } = await mountPage({
+      rows: [
+        { ...ROW, slots: { batch: { ...SENT_BACK_BATCH, returnRefusal } } },
+      ],
+    })
+    const row = wrapper.get(ROW_SELECTOR)
+    expect(row.text()).toContain(returnRefusal)
+    expect(row.find(SENT_BACK_STATUS).exists()).toBe(false)
+  })
+
+  it('keeps the send-back refusal in the dialog and toasts the accepted retry', async () => {
+    const { wrapper, connection, emit } = await mountPage({
+      rows: [RETURNED_ROW],
+    })
+    const row = wrapper.get(ROW_SELECTOR)
+    await row.get(SEND_BACK_OPENER).trigger('click')
+    const body = document.querySelector(SEND_BACK_BODY)!
+    expect(body.closest('[role="dialog"]')?.getAttribute('aria-label')).toBe(
+      'Send September 2025 back to the archive',
+    )
+    expect(body.textContent).toContain(
+      'The batch stays in the database at your word. Send it back and the nightly transfer moves it by the retention rule — it then disappears from the feed and table history again.',
+    )
+    expect(body.textContent).toContain(
+      'In the archive it stays whole: you can return it at any time.',
+    )
+
+    const confirm =
+      document.querySelector<HTMLButtonElement>(SEND_BACK_CONFIRM)!
+    confirm.click()
+    await nextTick()
+    expect(confirm.getAttribute('aria-busy')).toBe('true')
+    const action = 'hilos_change_log_batch_send_back'
+    expect(connection.sendAction).toHaveBeenCalledExactlyOnceWith(
+      action,
+      { month: BATCH.month },
+      expect.any(String),
+    )
+    const reason =
+      'The archive is being backed up: send month 2025-09 back when the backup is done'
+    emit('actionError', {
+      action,
+      requestId: connection.sendAction.mock.lastCall?.[2],
+      reason,
+    })
+    await flushPromises()
+    expect(document.querySelector(SEND_BACK_BODY)).toBe(body)
+    expect(
+      body.querySelector('[data-id="hilos-change-log-batch-send-back-error"]')
+        ?.textContent,
+    ).toContain(reason)
+    expect(confirm.disabled).toBe(false)
+    expect(hilosToasts.toasts.get()).toEqual([])
+
+    confirm.click()
+    const message = 'Month 2025-09 leaves for the archive tonight'
+    emit('actionSuccess', {
+      action,
+      requestId: connection.sendAction.mock.lastCall?.[2],
+      message,
+    })
+    await flushPromises()
+    expect(connection.sendAction).toHaveBeenCalledTimes(2)
+    expect(document.querySelector(SEND_BACK_BODY)).toBeNull()
+    expect(hilosToasts.toasts.get()).toMatchObject([
+      { message, severity: 'success' },
+    ])
+    expect(row.find(SEND_BACK_OPENER).exists()).toBe(true)
+    expect(row.find(SENT_BACK_STATUS).exists()).toBe(false)
+  })
+
+  it('keeps the send-back dialog ready for a manual retry after 30 seconds without a reply', async () => {
+    vi.useFakeTimers()
+    const { wrapper, connection } = await mountPage({ rows: [RETURNED_ROW] })
+    const row = wrapper.get(ROW_SELECTOR)
+    await row.get(SEND_BACK_OPENER).trigger('click')
+    const body = document.querySelector(SEND_BACK_BODY)!
+    const confirm =
+      document.querySelector<HTMLButtonElement>(SEND_BACK_CONFIRM)!
+
+    confirm.click()
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(body.querySelector(ACTION_ERROR)).toBeNull()
+    expect(confirm.getAttribute('aria-disabled')).toBe('true')
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(document.querySelector(SEND_BACK_BODY)).toBe(body)
+    expect(body.querySelector(ACTION_ERROR)?.textContent?.trim()).toBe(
+      'The action timed out.',
+    )
+    expect(row.find(SEND_BACK_OPENER).exists()).toBe(true)
+    expect(confirm.disabled).toBe(false)
+    expect(confirm.hasAttribute('aria-disabled')).toBe(false)
+    expect(connection.sendAction).toHaveBeenCalledOnce()
+    expect(hilosToasts.toasts.get()).toEqual([])
+  })
+
+  it('reports an unknown send-back result when the live row changes before the connection drops', async () => {
+    const { wrapper, connection, emit, updateBatch } = await mountPage({
+      rows: [RETURNED_ROW],
+    })
+    const row = wrapper.get(ROW_SELECTOR)
+    await row.get(SEND_BACK_OPENER).trigger('click')
+    const body = document.querySelector(SEND_BACK_BODY)!
+    const confirm =
+      document.querySelector<HTMLButtonElement>(SEND_BACK_CONFIRM)!
+
+    confirm.click()
+    updateBatch(SENT_BACK_BATCH)
+    await nextTick()
+    expect(row.find(SENT_BACK_STATUS).exists()).toBe(true)
+
+    emit('state', 'reconnecting')
+    await flushPromises()
+    expect(document.querySelector(SEND_BACK_BODY)).toBe(body)
+    expect(body.querySelector(ACTION_ERROR)?.textContent?.trim()).toBe(
+      'The connection dropped before a reply arrived. The result is unknown.',
+    )
+    expect(confirm.disabled).toBe(true)
+    confirm.click()
+    expect(connection.sendAction).toHaveBeenCalledOnce()
+    expect(hilosToasts.toasts.get()).toEqual([])
+  })
+
+  it('lets a viewer open the send-back dialog and describes the disabled confirmation', async () => {
+    const { wrapper, connection } = await mountPage({
+      rows: [RETURNED_ROW],
+      viewer: true,
+    })
+    const opener = wrapper.get<HTMLButtonElement>(
+      `${ROW_SELECTOR} ${SEND_BACK_OPENER}`,
+    )
+    expect(opener.element.disabled).toBe(false)
+    await opener.trigger('click')
+    const dialog = document
+      .querySelector(SEND_BACK_BODY)!
+      .closest('[role="dialog"]')!
+    const confirm = dialog.querySelector<HTMLButtonElement>(SEND_BACK_CONFIRM)!
+    expect(confirm.textContent?.trim()).toBe('Send back')
+    expect(confirm.disabled).toBe(true)
+    expect(confirm.getAttribute('aria-describedby')).toBe(
+      HILOS_VIEW_MODE_STRIP_TEXT_ID,
+    )
+    confirm.click()
+    expect(connection.sendAction).not.toHaveBeenCalled()
+    const cancel = dialog.querySelector<HTMLButtonElement>(SEND_BACK_CANCEL)!
+    expect(cancel.textContent?.trim()).toBe('Keep in the database')
+    expect(cancel.disabled).toBe(false)
+    cancel.click()
+    await nextTick()
+    expect(document.querySelector(SEND_BACK_BODY)).toBeNull()
   })
 
   it('shows the archive empty message for an unfiltered window with no batches', async () => {

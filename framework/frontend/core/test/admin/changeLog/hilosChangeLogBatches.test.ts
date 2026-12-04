@@ -6,6 +6,7 @@ import {
   formatChangeLogBatchFileSize,
   formatChangeLogBatchMonth,
   formatChangeLogBatchWeight,
+  isChangeLogBatchSentBack,
   resolveHilosChangeLogBatchesRow,
 } from '../../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { type HilosChangeLogContext } from '../../../src/admin/changeLog/hilosChangeLog.js'
@@ -51,6 +52,23 @@ describe('Change Log archive batches', () => {
     })
     expect(row.returnRefusal).toBe(returnRefusal)
   })
+
+  it.each([
+    ['returned', false, true],
+    ['returned', true, false],
+    ['returning', false, false],
+    ['archived', false, false],
+    ['transferring', false, false],
+  ])(
+    'recognizes a %s batch with nightly protection %s as sent back: %s',
+    (state, protectedFromNight, sentBack) => {
+      const row = resolveHilosChangeLogBatchesRow({
+        rowKey: BATCH.month,
+        slots: { batch: { ...BATCH, state, protectedFromNight } },
+      })
+      expect(isChangeLogBatchSentBack(row)).toBe(sentBack)
+    },
+  )
 
   it.each([
     ['transferring', 'Moving to the archive', 'info', 'bi-truck'],
@@ -120,9 +138,13 @@ describe('Change Log archive batches', () => {
           key: 'state',
           label: 'Where',
           card: 'badge',
-          reads: ['returnRefusal'],
+          reads: ['returnRefusal', 'protectedFromNight'],
         },
-        { key: 'actions', label: '', reads: ['month', 'state', 'canReturn'] },
+        {
+          key: 'actions',
+          label: '',
+          reads: ['month', 'state', 'canReturn', 'canSendBack'],
+        },
       ],
       search: { placeholder: 'Month, e.g. 2025-09' },
       filters: [

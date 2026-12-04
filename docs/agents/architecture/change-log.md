@@ -894,7 +894,26 @@ is in the archive.
   the batch returned, clear the manifest digest and protect it from the nightly
   transfer in one write. Sending it back lifts that protection. Returning it
   again restores protection.
-- Let an administrator send a returned batch back to the archive (not in the code yet — HIL-2406).
+- The Archive page accepts the administrator's tracked action
+  `hilos_change_log_batch_send_back` with `{month}` in `YYYY-MM` form. It checks
+  the persisted batch before asking the archive owner:
+  - “Month {m} is not in the archive”
+  - “Month {m} is moving to the archive”
+  - “Month {m} is already in the archive”
+  - “Month {m} is returning to the database: send it back when it is returned”
+  - “Month {m} has already been sent back”
+
+  The owner lifts night protection under the archive boundary in one write
+  and replies during the request. The write needs no background work. If the
+  backup holds the boundary, the owner says “The archive is being backed up:
+  send month {m} back when the backup is done”. If the batch is no longer
+  returned, it says “Only a returned month can be sent back”. If the write
+  fails, it logs the cause and says “Month {m} could not be sent back: try again”.
+  On acceptance the page's toast reflects the retention rule at submission,
+  evaluated for the next nightly run:
+  - “Month {m} leaves for the archive tonight”
+  - “Month {m} leaves for the archive once it is older than the retention”
+  - “Month {m} stays in the database while the journal is kept forever”
 - Once protection is lifted, move the batch on the next nightly run for which
   the whole month is older than the retention term, leaving it in the database
   while retention is forever.
@@ -937,6 +956,8 @@ is in the archive.
   batches filter can produce the usual empty result.
 - In the batches table, put `Weight` (`databaseBytes`) before `File size`
   (`fileBytes`); show an em dash (`—`) for File size until the file exists.
+- Under the returned badge of a sent-back batch, show that it leaves for the
+  archive when the retention rule allows it. Omit the send-back button.
 - The Archive tab does not read the retention rule.
   Use the same two numbers in the Overview's “In archive” tile.
 - Give the Overview an “In archive” tile and the retention rule.
@@ -949,7 +970,7 @@ is in the archive.
 - Follow [What A New Admin Section Owes](admin-view-mode.md#what-a-new-admin-section-owes)
   for viewers in admin view mode. Refuse a viewer's retention change.
   Refuse a viewer's request to return a batch.
-  Refuse a viewer's request to send a batch back (not in the code yet — HIL-2406).
+  Refuse a viewer's request to send a batch back.
 - Give React the same behavior as Vue (not in the code yet — HIL-2407).
   Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
 
