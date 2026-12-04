@@ -612,7 +612,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: before,
                 newValue: after,
-                customTriggerName: null,
+                customTriggerName: 'sync_name',
                 bodyOmitted: false,
               },
               {
@@ -622,7 +622,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'private-before@example.test',
                 newValue: 'private-after@example.test',
-                customTriggerName: null,
+                customTriggerName: 'sync_contact',
                 bodyOmitted: false,
               },
               {
@@ -632,6 +632,16 @@ describe('HilosChangeLogTableHistoryPage', () => {
                 newPresent: true,
                 oldValue: 'private long before',
                 newValue: 'private long after',
+                customTriggerName: 'refresh_description',
+                bodyOmitted: false,
+              },
+              {
+                field: 'status',
+                kind: 'inline',
+                oldPresent: true,
+                newPresent: true,
+                oldValue: 'pending',
+                newValue: 'ready',
                 customTriggerName: null,
                 bodyOmitted: false,
               },
@@ -655,7 +665,7 @@ describe('HilosChangeLogTableHistoryPage', () => {
     expect(get('i', operation).getAttribute('aria-hidden')).toBe('true')
     const changes = row.querySelectorAll('td')[3]!
     const fields = Array.from(changes.querySelectorAll('code'))
-    expect(fields.map(text)).toEqual(['name', 'email', 'description'])
+    expect(fields.map(text)).toEqual(['name', 'email', 'description', 'status'])
     const inline = fields[0]!.parentElement!
     const oldValue = inline.querySelectorAll('span')[1]!
     const newValue = get('strong', inline)
@@ -666,11 +676,33 @@ describe('HilosChangeLogTableHistoryPage', () => {
     expect(get('i', inline).getAttribute('aria-hidden')).toBe('true')
     expect(inline.querySelector('img, b')).toBeNull()
     const fact = fields[1]!.parentElement!
-    expect(text(fact)).toBe('email changed Personal — no value')
+    expect(text(fact)).toBe(
+      'email changed Personal — no value Custom trigger sync_contact',
+    )
     expect(get('i', fact).getAttribute('aria-hidden')).toBe('true')
     expect(text(fields[2]!.parentElement!)).toBe(
-      'description long text changed',
+      'description long text changed Custom trigger refresh_description',
     )
+    for (const [field, name] of [
+      ['name', 'sync_name'],
+      ['email', 'sync_contact'],
+      ['description', 'refresh_description'],
+    ]) {
+      const badge = get(
+        `[data-id="hilos-change-log-history-custom-trigger-101-${field}"]`,
+        changes,
+      )
+      expect(text(badge)).toBe(`Custom trigger ${name}`)
+      expect(get('i', badge).getAttribute('aria-hidden')).toBe('true')
+      expect(badge.parentElement?.querySelector('code')?.textContent).toBe(
+        field,
+      )
+    }
+    expect(
+      changes.querySelector(
+        '[data-id="hilos-change-log-history-custom-trigger-101-status"]',
+      ),
+    ).toBeNull()
     for (const secret of [
       'private-before@example.test',
       'private-after@example.test',

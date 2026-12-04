@@ -20,6 +20,7 @@ import {
 } from '@hilos/core/base'
 import {
   CHANGE_LOG_TABLE_SECTION,
+  CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   type HilosChangeLogReceiptContext,
   type HilosChangeLogTableDetail,
 } from '@hilos/core/admin/change-log'
@@ -256,6 +257,26 @@ describe('HilosChangeLogTableShell', () => {
       expect(text(el('hilos-change-log-table-head-description')!)).toBe('')
     },
   )
+
+  it('labels an untracked table and follows only its available Overview and Triggers tabs', () => {
+    const h = harness()
+    const untrackedTabs = [
+      { page: HilosPages.CHANGE_LOG_TABLE, label: 'Overview' },
+      { page: HilosPages.CHANGE_LOG_TABLE_TRIGGERS, label: 'Triggers' },
+    ]
+    h.act(() => h.answer({ ...table, journaled: false }))
+    h.scopes.page()!.data.set('pageTabs', untrackedTabs)
+    h.fixture.detectChanges()
+    expect(text(el('hilos-change-log-table-head-badges')!)).toBe(
+      `Project ${CHANGE_LOG_TABLES_UNTRACKED_NOTE}`,
+    )
+    expect(text(el('hilos-change-log-table-head-description')!)).toContain(
+      'history is not written',
+    )
+    expect(
+      [...h.root.querySelectorAll('nav[aria-label="Table pages"] a')].map(text),
+    ).toEqual(['Overview', 'Triggers'])
+  })
 
   it('clears stale data on route, error, scope and context changes and unbinds on destroy', () => {
     const h = harness()

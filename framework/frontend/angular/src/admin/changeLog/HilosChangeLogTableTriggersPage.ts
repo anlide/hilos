@@ -33,7 +33,7 @@ import {
 
 import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
 
-/** The current table's server-windowed service trigger interfaces. */
+/** The current table's server-windowed service and custom trigger interfaces. */
 @Component({
   selector: 'hilos-change-log-table-triggers-page',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -51,10 +51,17 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
                 <ng-template [hilosTableCell]="keys.name" let-row>
                   <code class="text-break">{{ row.name }}</code>
                 </ng-template>
-                <ng-template [hilosTableCell]="keys.owner">
-                  <span class="badge bg-body-secondary text-body border">{{
-                    copy.service
-                  }}</span>
+                <ng-template [hilosTableCell]="keys.owner" let-row>
+                  @if (row.owner === 'custom') {
+                    <span
+                      class="badge bg-info-subtle text-info-emphasis border border-info-subtle"
+                      >{{ copy.custom }}</span
+                    >
+                  } @else {
+                    <span class="badge bg-body-secondary text-body border">{{
+                      copy.service
+                    }}</span>
+                  }
                 </ng-template>
                 <ng-template [hilosTableCell]="keys.event" let-row>
                   <span class="small text-nowrap">{{
@@ -62,7 +69,15 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
                   }}</span>
                 </ng-template>
                 <ng-template [hilosTableCell]="keys.writesTo" let-row>
-                  <span class="small">{{ describeTrigger(row).writesTo }}</span>
+                  @if (row.owner === 'custom') {
+                    <code class="text-break text-reset">{{
+                      describeTrigger(row).writesTo
+                    }}</code>
+                  } @else {
+                    <span class="small">{{
+                      describeTrigger(row).writesTo
+                    }}</span>
+                  }
                 </ng-template>
                 <ng-template [hilosTableCell]="keys.migration" let-row>
                   <span class="small text-nowrap">{{

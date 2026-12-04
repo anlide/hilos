@@ -308,12 +308,33 @@ function listenerCounts(h: ReturnType<typeof harness>): number[] {
 
 describe('HilosChangeLogTableTriggersPage', () => {
   it.each(['full', 'view'] as const)(
-    'draws service triggers in event order from the server window under %s access',
+    'draws mixed triggers in server window order under %s access',
     async (access) => {
       const h = harness({
         ...BOT,
         triggers: [{ ...BOT.triggers[0], name: 'snapshot_only' }],
       })
+      const own = {
+        name: 'project_bot_trigger',
+        owner: 'custom',
+        timing: 'AFTER',
+        event: 'UPDATE',
+        table: 'bot',
+        writesTo: [{ table: 'bot', statement: 'UPDATE', columns: ['name'] }],
+        validFromMigration: 72,
+      } satisfies HilosChangeLogTableDetail['triggers'][number]
+      const incoming = {
+        name: 'custom_from_queue',
+        owner: 'custom',
+        timing: 'BEFORE',
+        event: 'UPDATE',
+        table: 'queue',
+        writesTo: [
+          { table: 'bot', statement: 'UPDATE', columns: ['updated_at'] },
+          { table: 'bot', statement: 'INSERT', columns: [] },
+        ],
+        validFromMigration: 9,
+      } satisfies HilosChangeLogTableDetail['triggers'][number]
       bindSessionScope(h.context.connection, h.scopes)
       releases.push(bindAdminAccess(h.scopes))
       h.emit('projectSignal', {
@@ -326,7 +347,14 @@ describe('HilosChangeLogTableTriggersPage', () => {
         },
       })
       expect(hilosAdminAccess.get()).toBe(access)
-      await mountPage(h)
+      await mountPage(h, router(h.scopes), false)
+      h.pushWindow([
+        ROWS[0]!,
+        { rowKey: own.name, slots: { trigger: own } },
+        { rowKey: incoming.name, slots: { trigger: incoming } },
+        ...ROWS.slice(1),
+      ])
+      await settle()
       expect(document.querySelectorAll('h1')).toHaveLength(1)
       expect(text(get('h1'))).toBe('bot')
       const table = get('table')
@@ -343,6 +371,20 @@ describe('HilosChangeLogTableTriggersPage', () => {
           'from migration 071',
         ],
         [
+          'project_bot_trigger',
+          'Custom',
+          'AFTER UPDATE on bot',
+          'bot.name',
+          'from migration 072',
+        ],
+        [
+          'custom_from_queue',
+          'Custom',
+          'BEFORE UPDATE on queue',
+          'bot.updated_at, INSERT into bot',
+          'from migration 009',
+        ],
+        [
           'hilos_cl_bot_after_update',
           'Service',
           'AFTER UPDATE on bot',
@@ -357,13 +399,19 @@ describe('HilosChangeLogTableTriggersPage', () => {
           'from migration 071',
         ],
       ])
+      const incomingRow = get(
+        'tbody tr[data-id="hilos-table-row-custom_from_queue"]',
+      )
+      expect(
+        incomingRow.querySelector('td:nth-child(4) code')?.textContent,
+      ).toBe('bot.updated_at, INSERT into bot')
       const cards = document.querySelectorAll('[data-id^="hilos-table-card-"]')
-      expect(cards).toHaveLength(3)
+      expect(cards).toHaveLength(5)
       expect(cards[0]!.textContent).toContain('AFTER INSERT on bot')
       expect(cards[0]!.textContent).toContain('from migration 071')
       const list = get('[role="list"]', get('[data-id="hilos-table-cards"]'))
       expect(list.getAttribute('aria-labelledby')).toBe(get('h1').id)
-      expect(list.querySelectorAll('[role="listitem"]')).toHaveLength(3)
+      expect(list.querySelectorAll('[role="listitem"]')).toHaveLength(5)
       expect(document.body.textContent).not.toContain('snapshot_only')
       expect(document.body.textContent).toContain(
         CHANGE_LOG_TABLE_COPY.triggersLead,

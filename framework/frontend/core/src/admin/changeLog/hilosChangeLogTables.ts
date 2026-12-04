@@ -47,7 +47,7 @@ export const CHANGE_LOG_TABLES_CHANGES_FIELD = 'changesLast24h'
 /** Row payload key of the last write instant. */
 export const CHANGE_LOG_TABLES_LAST_CHANGE_FIELD = 'lastChangeAt'
 /** Row payload key of the number of custom triggers on the table. */
-const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD = 'customTriggersOn'
+export const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD = 'customTriggersOn'
 /** Row payload key of the number of custom triggers from other tables writing into this one. */
 const CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_INTO_FIELD = 'customTriggersInto'
 

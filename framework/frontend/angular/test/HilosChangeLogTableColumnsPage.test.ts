@@ -375,6 +375,49 @@ describe('HilosChangeLogTableColumnsPage', () => {
     },
   )
 
+  it('uses the real template to show the custom-trigger column mode and inline type', async () => {
+    const inlineTriggerColumn = {
+      name: 'trigger_value',
+      sqlType: 'varchar',
+      mode: 'trig' as const,
+      storage: 'inline' as const,
+      noiseReason: null,
+    }
+    const factTriggerColumn = {
+      ...inlineTriggerColumn,
+      name: 'trigger_fact',
+      storage: 'fact' as const,
+    }
+    const h = harness({
+      ...BOT,
+      columns: [...BOT.columns, inlineTriggerColumn, factTriggerColumn],
+    })
+    await mountPage(h, router(h.scopes), false)
+    h.pushWindow([
+      ...ROWS,
+      {
+        rowKey: inlineTriggerColumn.name,
+        slots: { column: inlineTriggerColumn },
+      },
+      { rowKey: factTriggerColumn.name, slots: { column: factTriggerColumn } },
+    ])
+    await settle()
+    const row = get('tbody tr[data-id="hilos-table-row-trigger_value"]')
+    expect(rows()).toContainEqual([
+      'trigger_value',
+      'String',
+      'Written by a custom trigger',
+    ])
+    expect(rows()).toContainEqual([
+      'trigger_fact',
+      '—',
+      'Written by a custom trigger',
+    ])
+    expect(
+      get('i', row.querySelectorAll('td')[2]!).getAttribute('aria-hidden'),
+    ).toBe('true')
+  })
+
   it.each(['scope', 'route', 'name', 'damaged'] as const)(
     'does not open a window before a permitted answer or for a wrong %s',
     async (wrong) => {

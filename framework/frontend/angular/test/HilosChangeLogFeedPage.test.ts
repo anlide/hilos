@@ -46,6 +46,16 @@ const OVERVIEW: HilosChangeLogOverview = {
   journaledTables: ['bot', 'hilos_user'],
   liveTables: 32,
 }
+const CUSTOM_TRIGGER_CHANGE: HilosChangeLogEntry['changes'][number] = {
+  field: 'message_count',
+  kind: 'inline',
+  oldPresent: true,
+  newPresent: true,
+  oldValue: '1',
+  newValue: '2',
+  customTriggerName: 'count_messages',
+  bodyOmitted: false,
+}
 
 function header(
   overrides: Partial<HilosChangeLogReceiptHeader> = {},
@@ -69,7 +79,10 @@ function header(
   }
 }
 
-function entry(entryId = 11): HilosChangeLogEntry {
+function entry(
+  entryId = 11,
+  changes: HilosChangeLogEntry['changes'] = [],
+): HilosChangeLogEntry {
   return {
     entryId,
     receiptId: 7,
@@ -78,7 +91,7 @@ function entry(entryId = 11): HilosChangeLogEntry {
     table: 'bot',
     recordKey: [3],
     mutation: 'update',
-    changes: [],
+    changes,
   }
 }
 
@@ -86,6 +99,18 @@ function element(id: string, root: ParentNode = document): HTMLElement {
   const found = root.querySelector(`[data-id="${id}"]`)
   expect(found).not.toBeNull()
   return found as HTMLElement
+}
+
+function expectMessageCountTrigger(entryId: number): void {
+  const record = element(`hilos-change-log-entry-${entryId}`)
+  const badge = element(
+    `hilos-change-log-custom-trigger-${entryId}-message_count`,
+    record,
+  )
+  expect(said(badge).trim()).toBe('Custom trigger count_messages')
+  expect(badge.closest('li')?.querySelector('code')?.textContent).toBe(
+    'message_count',
+  )
 }
 
 /**
@@ -764,7 +789,9 @@ describe('HilosChangeLogFeedPage', () => {
         action: HILOS_CHANGE_LOG_ENTRY_READ,
         data: { entryId: 11 },
       })
-      h.source.success(0, { entry: { ...entry(), receiptId: null } })
+      h.source.success(0, {
+        entry: { ...entry(11, [CUSTOM_TRIGGER_CHANGE]), receiptId: null },
+      })
       await settle()
       expect(element('modal').getAttribute('aria-label')).toBe(
         'Change #11 past the application',
@@ -776,6 +803,7 @@ describe('HilosChangeLogFeedPage', () => {
       )
       expect(text).not.toContain('Guest')
       expect(text).not.toContain('System')
+      expectMessageCountTrigger(11)
       const modal = element('modal')
       h.pushWindow()
       await settle()
@@ -845,17 +873,15 @@ describe('HilosChangeLogFeedPage', () => {
       element('hilos-change-log-more').getAttribute('disabled'),
     ).not.toBeNull()
     expect(h.source.sent[1]!.data).toEqual({ receiptId: 7, afterEntryId: 50 })
-    reply(
-      h,
-      1,
-      Array.from({ length: 50 }, (_, index) => entry(index + 51)),
-      header({ entryCount: 103 }),
-      100,
+    const second = Array.from({ length: 50 }, (_, index) =>
+      entry(index + 51, index === 0 ? [CUSTOM_TRIGGER_CHANGE] : []),
     )
+    reply(h, 1, second, header({ entryCount: 103 }), 100)
     await settle()
     expect(element('hilos-change-log-detail-count').textContent).toContain(
       'Shown 100 of 103',
     )
+    expectMessageCountTrigger(51)
     const heading = element('hilos-change-log-changes-heading')
     // jsdom draws no layout and so implements no scrollIntoView.
     const scroll = vi.fn()
@@ -896,14 +922,9 @@ describe('HilosChangeLogFeedPage', () => {
     element('hilos-change-log-retry').click()
     await settle()
     expect(h.source.sent[4]!.data).toEqual({ receiptId: 7, afterEntryId: 50 })
-    reply(
-      h,
-      4,
-      Array.from({ length: 50 }, (_, index) => entry(index + 51)),
-      header({ entryCount: 103 }),
-      100,
-    )
+    reply(h, 4, second, header({ entryCount: 103 }), 100)
     await settle()
+    expectMessageCountTrigger(51)
     element('hilos-change-log-more').click()
     await settle()
     reply(

@@ -191,6 +191,24 @@ function injectRouter(): HilosRouter {
                             line.text
                           }}</span>
                         }
+                        @if (line.customTriggerName !== null) {
+                          <span
+                            class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                            [attr.data-id]="
+                              'hilos-change-log-history-custom-trigger-' +
+                              row.rowKey +
+                              '-' +
+                              line.field
+                            "
+                          >
+                            <i
+                              class="bi bi-lightning-charge me-1"
+                              aria-hidden="true"
+                            ></i>
+                            {{ receiptCopy.customTrigger }}
+                            {{ line.customTriggerName }}
+                          </span>
+                        }
                       }
                     </div>
                   }

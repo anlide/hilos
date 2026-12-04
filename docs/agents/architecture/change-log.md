@@ -1253,8 +1253,7 @@ under the table explains these counts and the exclusion of journal service
 triggers. `Open` links to the live table name when the detail route resolves.
 It is available for journaled tables and, in Vue, for untracked tables with a
 custom trigger on them. Rendering the counts and opening untracked trigger
-sources are pending in React (not in the code yet — HIL-2431) and Angular
-(not in the code yet — HIL-2432).
+sources are pending in React (not in the code yet — HIL-2431).
 
 The standalone Noisy columns page (`/hilos/change-log/noisy`) answers in its
 first `page_response` with the compatible snapshot in
@@ -1903,8 +1902,8 @@ and announcement timing.
   trigger changed in the receipt and history. The field badge uses the trigger
   name saved with that change. The column mode comes from the declared schema.
 - Match Vue in React (not in the code yet — HIL-2431).
-- Match Vue in Angular and cover the behavior in component tests because the
-  Angular demos have no tables of their own (not in the code yet — HIL-2432).
+- Match Vue in Angular and cover the snapshot rendering in component tests
+  because the Angular demos have no tables of their own.
 
 ### The Demo Triggers
 

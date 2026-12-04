@@ -15,6 +15,7 @@ import {
 import {
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   CHANGE_LOG_TABLE_SECTION,
   changeLogTableJournalSince,
   formatChangeLogTableOwner,
@@ -65,6 +66,9 @@ import {
             <span class="badge bg-body-secondary text-body border">{{
               formatChangeLogTableOwner(table.owner)
             }}</span>
+            @if (!table.journaled) {
+              {{ ' ' }}
+            }
             @if (table.journaled) {
               <span
                 class="badge bg-success-subtle text-success-emphasis border border-success-subtle"
@@ -72,6 +76,10 @@ import {
                 <i class="bi bi-journal-check me-1" aria-hidden="true"></i>
                 {{ copy.journaled }}
               </span>
+            } @else {
+              <span class="badge bg-body-secondary text-body border">{{
+                untrackedNote
+              }}</span>
             }
           </span>
         }
@@ -117,6 +125,7 @@ export class HilosChangeLogTableShell {
   })
   protected readonly current = signal<HilosChangeLogTableDetail | null>(null)
   protected readonly copy = copy
+  protected readonly untrackedNote = CHANGE_LOG_TABLES_UNTRACKED_NOTE
   protected readonly formatChangeLogTableOwner = formatChangeLogTableOwner
   protected readonly since = computed(() => {
     const table = this.current()

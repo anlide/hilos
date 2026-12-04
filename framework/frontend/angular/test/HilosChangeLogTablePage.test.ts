@@ -98,6 +98,28 @@ const BOT = {
       writesTo: [],
       validFromMigration: 71,
     },
+    {
+      name: 'project_bot_trigger',
+      owner: 'custom',
+      timing: 'AFTER',
+      event: 'UPDATE',
+      table: 'bot',
+      writesTo: [{ table: 'bot', statement: 'UPDATE', columns: ['name'] }],
+      validFromMigration: 72,
+    },
+    {
+      name: 'write_bot_from_queue',
+      owner: 'custom',
+      timing: 'AFTER',
+      event: 'INSERT',
+      table: 'queue',
+      writesTo: [
+        { table: 'bot', statement: 'UPDATE', columns: ['name', 'description'] },
+        { table: 'bot', statement: 'INSERT', columns: [] },
+        { table: 'bot', statement: 'DELETE', columns: [] },
+      ],
+      validFromMigration: 73,
+    },
   ],
 }
 const SESSION = {
@@ -115,7 +137,17 @@ const SESSION = {
       noiseReason: null,
     },
   ],
-  triggers: [],
+  triggers: [
+    {
+      name: 'project_session_trigger',
+      owner: 'custom',
+      timing: 'AFTER',
+      event: 'UPDATE',
+      table: 'hilos_session',
+      writesTo: [{ table: 'bot', statement: 'UPDATE', columns: ['name'] }],
+      validFromMigration: 72,
+    },
+  ],
 }
 
 type Listener = (signal: {
@@ -385,8 +417,25 @@ describe('HilosChangeLogTablePage', () => {
       'Columns 5 with value 2 · as fact 1 · noisy 1',
     )
     expect(text(element('hilos-change-log-table-link-triggers'))).toBe(
-      'Triggers 3 Service 3',
+      'Triggers 5 Service 3 · Custom 2',
     )
+    const writers = element('hilos-change-log-table-custom-writers')
+    expect(text(writers)).toContain(
+      'A custom project trigger writes into this table',
+    )
+    expect(
+      Array.from(
+        writers.querySelectorAll(
+          '[data-id="hilos-change-log-table-custom-writer"]',
+        ),
+        text,
+      ),
+    ).toEqual([
+      'write_bot_from_queue on queue writes name, description; inserts rows; deletes rows',
+    ])
+    expect(text(writers)).toContain(CHANGE_LOG_TABLE_COPY.customWritersRule)
+    expect(text(writers)).toContain(CHANGE_LOG_TABLE_COPY.customWritersDelivery)
+    expect(text(writers)).not.toContain('project_bot_trigger')
     for (const [part, suffix] of [
       ['history', '/history'],
       ['columns', '/columns'],
@@ -500,37 +549,54 @@ describe('HilosChangeLogTablePage', () => {
     expect(timeZone.listenerCount()).toBe(0)
   })
 
-  it('shows an unjournaled table with its explanation and only the Triggers tile', async () => {
-    const h = harness(SESSION)
-    await mountOverview(h, router({ tableId: 'hilos_session' }))
-    expect(text(get('h1'))).toBe('hilos_session')
-    expect(text(element('hilos-change-log-table-head-badges'))).toBe(
-      'Framework',
-    )
-    expect(text(element('hilos-change-log-table-head-description'))).toBe(
-      CHANGE_LOG_TABLE_COPY.untracked,
-    )
-    expect(document.body.textContent).toContain(CHANGE_LOG_TABLE_COPY.untracked)
-    expect(
-      document.querySelector('[data-id="hilos-change-log-table-link-history"]'),
-    ).toBeNull()
-    expect(
-      document.querySelector('[data-id="hilos-change-log-table-link-columns"]'),
-    ).toBeNull()
-    expect(text(element('hilos-change-log-table-link-triggers'))).toBe(
-      'Triggers 0 Service 0',
-    )
-    expect(
-      element('hilos-change-log-table-link-triggers').getAttribute('href'),
-    ).toBe('/hilos/change-log/table/hilos_session/triggers')
-    expect(
-      Array.from(
-        document.querySelectorAll('nav[aria-label="Table pages"] a'),
-        text,
-      ),
-    ).toEqual(['Overview', 'Triggers'])
-    expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
-  })
+  it.each([
+    { triggers: SESSION.triggers, tile: 'Triggers 1 Custom 1' },
+    { triggers: [], tile: 'Triggers 0 —' },
+  ])(
+    'shows an unjournaled table with only the $tile tile',
+    async ({ triggers, tile }) => {
+      const h = harness({ ...SESSION, triggers })
+      await mountOverview(h, router({ tableId: 'hilos_session' }))
+      expect(text(get('h1'))).toBe('hilos_session')
+      expect(text(element('hilos-change-log-table-head-badges'))).toBe(
+        'Framework No journal label — not written',
+      )
+      expect(text(element('hilos-change-log-table-head-description'))).toBe(
+        CHANGE_LOG_TABLE_COPY.untracked,
+      )
+      expect(
+        Array.from(
+          document.querySelectorAll('hilos-change-log-table-page p'),
+          text,
+        ),
+      ).toContain(
+        `${CHANGE_LOG_TABLE_COPY.untracked} ${CHANGE_LOG_TABLE_COPY.untrackedTriggers}`,
+      )
+      expect(
+        Array.from(
+          document.querySelectorAll(
+            '[data-id^="hilos-change-log-table-link-"]',
+          ),
+          text,
+        ),
+      ).toEqual([tile])
+      expect(
+        document.querySelector(
+          '[data-id="hilos-change-log-table-custom-writers"]',
+        ),
+      ).toBeNull()
+      expect(
+        element('hilos-change-log-table-link-triggers').getAttribute('href'),
+      ).toBe('/hilos/change-log/table/hilos_session/triggers')
+      expect(
+        Array.from(
+          document.querySelectorAll('nav[aria-label="Table pages"] a'),
+          text,
+        ),
+      ).toEqual(['Overview', 'Triggers'])
+      expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
+    },
+  )
 
   it('creates no list windows, reading bindings or actions, including on a damaged answer', async () => {
     const h = harness()

@@ -20,6 +20,7 @@ import { CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE } from '../../src/admin/changeLo
 import {
   changeLogTableOpens,
   formatChangeLogCustomTriggers,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
 } from '../../src/admin/changeLog/hilosChangeLogTables.js'
 import * as communications from '../../src/admin/communications/index.js'
 import * as channelSummary from '../../src/admin/communications/hilosCommunicationsChannel.js'
@@ -859,6 +860,7 @@ const changeLogPresentationValues = [
   'createHilosChangeLogBatchSendBack',
   'formatChangeLogCustomTriggers',
   'changeLogTableOpens',
+  'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD',
   'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE',
 ]
 const changeLogPresentationTypes = [
@@ -879,6 +881,7 @@ const changeLogPresentation = {
   ...changeLogBatchSendBack,
   formatChangeLogCustomTriggers,
   changeLogTableOpens,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
   CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
 }
 

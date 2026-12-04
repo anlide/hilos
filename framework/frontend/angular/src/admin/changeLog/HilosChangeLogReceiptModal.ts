@@ -281,7 +281,25 @@ import {
                             >{{ newValue.text }}</strong
                           >
                         }
-                      } @else {
+                      }
+                      @if (field.customTriggerName !== null) {
+                        <span
+                          class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                          [attr.data-id]="
+                            'hilos-change-log-custom-trigger-' +
+                            entry.entryId +
+                            '-' +
+                            field.field
+                          "
+                        >
+                          <i
+                            class="bi bi-lightning-charge me-1"
+                            aria-hidden="true"
+                          ></i>
+                          {{ copy.customTrigger }} {{ field.customTriggerName }}
+                        </span>
+                      }
+                      @if (field.kind === 'long') {
                         <div class="row g-2 mt-1 p-2">
                           <div [class]="field.newValue ? 'col-sm-6' : 'col-12'">
                             @if (field.newValue) {

@@ -289,6 +289,62 @@ describe('HilosChangeLogReceiptModal', () => {
     ).toBe('Absent')
   })
 
+  it('identifies the recorded custom trigger beside each changed field', () => {
+    const { detail } = render(
+      dialog([
+        entry({
+          changes: (
+            [
+              ['message_count', 'inline', 'count_messages'],
+              ['email', 'fact', 'sync_contact'],
+              ['description', 'long', 'refresh_description'],
+              ['name', 'inline', null],
+            ] as const
+          ).map(([field, kind, customTriggerName]) => ({
+            field,
+            kind,
+            oldPresent: true,
+            newPresent: true,
+            oldValue: field === 'email' ? 'private old' : 'old value',
+            newValue: field === 'email' ? 'private new' : 'new value',
+            customTriggerName,
+            bodyOmitted: false,
+          })),
+        }),
+      ]),
+    )
+    for (const [field, name] of [
+      ['message_count', 'count_messages'],
+      ['email', 'sync_contact'],
+      ['description', 'refresh_description'],
+    ]) {
+      const badge = detail.querySelector(
+        `[data-id="hilos-change-log-custom-trigger-11-${field}"]`,
+      ) as HTMLElement
+      expect(badge.textContent?.trim()).toBe(`Custom trigger ${name}`)
+      expect(badge.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+      expect(badge.closest('li')?.querySelector('code')?.textContent).toBe(
+        field,
+      )
+    }
+    const longBadge = detail.querySelector(
+      '[data-id="hilos-change-log-custom-trigger-11-description"]',
+    )!
+    expect(longBadge.nextElementSibling?.textContent).toContain(
+      CHANGE_LOG_RECEIPT_COPY.oldValue,
+    )
+    expect(
+      detail.querySelector(
+        '[data-id="hilos-change-log-custom-trigger-11-name"]',
+      ),
+    ).toBeNull()
+    expect(detail.textContent).not.toContain('private old')
+    expect(detail.textContent).not.toContain('private new')
+    expect(
+      detail.querySelectorAll('[data-id^="hilos-change-log-custom-trigger-"]'),
+    ).toHaveLength(3)
+  })
+
   it('shows fact changes without putting personal values in the DOM', () => {
     const { detail } = render(
       dialog([

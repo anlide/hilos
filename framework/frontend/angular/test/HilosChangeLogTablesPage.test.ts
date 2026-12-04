@@ -59,8 +59,8 @@ const ROWS = [
         },
         changesLast24h: 0,
         lastChangeAt: null,
-        customTriggersOn: 0,
-        customTriggersInto: 0,
+        customTriggersOn: 2,
+        customTriggersInto: 3,
       },
     },
   },
@@ -110,7 +110,7 @@ function harness(noisy: unknown = NOISY) {
     connection: connection as unknown as HilosChangeLogContext['connection'],
     scopes,
   }
-  function pushWindow(rows = ROWS) {
+  function pushWindow(rows: unknown[] = ROWS) {
     for (const listener of listeners.get('projectSignal') ?? []) {
       listener({
         type: 'page_response',
@@ -280,7 +280,7 @@ describe('HilosChangeLogTablesPage', () => {
       )
       expect(tracked.textContent).not.toContain('77')
       const trackedCells = tracked.querySelectorAll('td')
-      expect(text(trackedCells[3]!)).toBe('')
+      expect(text(trackedCells[3]!)).toBe('on 2 · into 3')
       expect(text(trackedCells[4]!)).toBe('0')
       expect(text(trackedCells[5]!)).toBe('—')
       const untracked = get('table [data-id="hilos-table-row-hilos_session"]')
@@ -293,7 +293,10 @@ describe('HilosChangeLogTablesPage', () => {
         Array.from(untracked.querySelectorAll('td'))
           .slice(2, 6)
           .map((cell) => text(cell)),
-      ).toEqual(['—', '', '—', '—'])
+      ).toEqual(['—', '—', '—', '—'])
+      expect(document.body.textContent).toContain(
+        "Custom triggers are the project's own logic",
+      )
       expect(
         get('[data-id="hilos-table-card-hilos_session"]').textContent,
       ).toContain(CHANGE_LOG_TABLES_UNTRACKED_NOTE)
@@ -345,6 +348,90 @@ describe('HilosChangeLogTablesPage', () => {
       }
     },
   )
+
+  it('formats either trigger count without a zero part', async () => {
+    const h = harness()
+    await mountPage(h)
+    h.pushWindow([
+      {
+        rowKey: 'on_only',
+        slots: {
+          table: {
+            name: 'on_only',
+            owner: 'project',
+            journaled: true,
+            columns: null,
+            changesLast24h: 0,
+            lastChangeAt: null,
+            customTriggersOn: 4,
+            customTriggersInto: 0,
+          },
+        },
+      },
+      {
+        rowKey: 'into_only',
+        slots: {
+          table: {
+            name: 'into_only',
+            owner: 'project',
+            journaled: true,
+            columns: null,
+            changesLast24h: 0,
+            lastChangeAt: null,
+            customTriggersOn: 0,
+            customTriggersInto: 5,
+          },
+        },
+      },
+    ])
+    await settle()
+    expect(
+      text(
+        get('table [data-id="hilos-table-row-on_only"]').querySelectorAll(
+          'td',
+        )[3]!,
+      ),
+    ).toBe('on 4')
+    expect(
+      text(
+        get('table [data-id="hilos-table-row-into_only"]').querySelectorAll(
+          'td',
+        )[3]!,
+      ),
+    ).toBe('into 5')
+  })
+
+  it('opens an untracked table with its own custom trigger', async () => {
+    const h = harness()
+    const { r } = await mountPage(h, true)
+    h.pushWindow([
+      {
+        rowKey: 'hilos_session',
+        slots: {
+          table: {
+            name: 'hilos_session',
+            owner: 'framework',
+            journaled: false,
+            columns: null,
+            changesLast24h: null,
+            lastChangeAt: null,
+            customTriggersOn: 1,
+            customTriggersInto: 0,
+          },
+        },
+      },
+    ])
+    await settle()
+    const link = get('[data-id="hilos-change-log-open-table-hilos_session"]')
+    expect(text(link)).toBe('Open')
+    expect(link.getAttribute('aria-label')).toBe('Open hilos_session')
+    expect(link.getAttribute('href')).toBe(
+      '/hilos/change-log/table/hilos_session',
+    )
+    expect(r.resolvePath).toHaveBeenCalledWith(HilosPages.CHANGE_LOG_TABLE, {
+      tableId: 'hilos_session',
+    })
+  })
 
   it('unregisters the table and releases every connection binding on unmount', async () => {
     const h = harness()

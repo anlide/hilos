@@ -11,6 +11,8 @@ import {
   CHANGE_LOG_COLUMN_MODES_TITLE,
   CHANGE_LOG_TABLES_CHANGES_FIELD,
   CHANGE_LOG_TABLES_COLUMNS_FIELD,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
   CHANGE_LOG_TABLES_LAST_CHANGE_FIELD,
   CHANGE_LOG_TABLES_NAME_FIELD,
   CHANGE_LOG_TABLES_NOTE,
@@ -18,8 +20,10 @@ import {
   CHANGE_LOG_TABLES_OWNER_FIELD,
   CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  changeLogTableOpens,
   createHilosChangeLogTablesTable,
   formatChangeLogColumnCounts,
+  formatChangeLogCustomTriggers,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
   formatChangeLogTableOwner,
@@ -75,6 +79,11 @@ import {
             columnCounts(row.columns)
           }}</span>
         </ng-template>
+        <ng-template [hilosTableCell]="keys.customTriggers" let-row>
+          <span [class.text-body-secondary]="!row.journaled">{{
+            customTriggers(row)
+          }}</span>
+        </ng-template>
         <ng-template [hilosTableCell]="keys.changes" let-row>
           <span [class.text-body-secondary]="!row.journaled">{{
             changes(row.changesLast24h)
@@ -98,6 +107,9 @@ import {
           }
         </ng-template>
       </hilos-viewport-table>
+      <p class="small text-body-secondary mt-2 mb-0">
+        {{ text.customTriggersNote }}
+      </p>
 
       <section class="mt-4" data-id="hilos-change-log-column-modes">
         <h2 class="h5">{{ text.modesTitle }}</h2>
@@ -131,6 +143,7 @@ export class HilosChangeLogTablesPage {
   protected readonly text = {
     note: CHANGE_LOG_TABLES_NOTE,
     untracked: CHANGE_LOG_TABLES_UNTRACKED_NOTE,
+    customTriggersNote: CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
     open: CHANGE_LOG_TABLES_OPEN_LABEL,
     modesTitle: CHANGE_LOG_COLUMN_MODES_TITLE,
   } as const
@@ -138,6 +151,7 @@ export class HilosChangeLogTablesPage {
     name: CHANGE_LOG_TABLES_NAME_FIELD,
     owner: CHANGE_LOG_TABLES_OWNER_FIELD,
     columns: CHANGE_LOG_TABLES_COLUMNS_FIELD,
+    customTriggers: CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
     changes: CHANGE_LOG_TABLES_CHANGES_FIELD,
     lastChange: CHANGE_LOG_TABLES_LAST_CHANGE_FIELD,
     actions: HILOS_TABLE_ACTIONS_KEY,
@@ -145,6 +159,7 @@ export class HilosChangeLogTablesPage {
   protected readonly modes = CHANGE_LOG_COLUMN_MODES
   protected readonly owner = formatChangeLogTableOwner
   protected readonly columnCounts = formatChangeLogColumnCounts
+  protected readonly customTriggers = formatChangeLogCustomTriggers
   protected readonly changes = formatChangeLogTableChanges
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
   protected readonly lastChange = (at: string | null): string => {
@@ -171,13 +186,12 @@ export class HilosChangeLogTablesPage {
   }
 
   /**
-   * Address the Tracked table page of a journaled table, once the router gives
-   * that page an address; resolved once for each drawn actions cell.
+   * Address an openable table once the router gives it a page address.
    *
    * @param row The tables row whose actions cell is drawn.
    */
   protected tablePath(row: HilosChangeLogTablesRow): string | undefined {
-    return row.journaled
+    return changeLogTableOpens(row)
       ? this.router?.resolvePath(HilosPages.CHANGE_LOG_TABLE, {
           [CHANGE_LOG_TABLE_ROUTE_PARAM]: row.name,
         })

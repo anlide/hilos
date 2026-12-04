@@ -10,12 +10,16 @@ import {
 import {
   CHANGE_LOG_TABLE_COPY,
   CHANGE_LOG_TABLE_SECTION,
+  changeLogIncomingTriggers,
   changeLogTableColumnCounts,
+  changeLogTableTriggerCounts,
   formatChangeLogColumnCounts,
+  formatChangeLogTriggerCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
   readHilosChangeLogTable,
   type HilosChangeLogReceiptContext,
+  type HilosChangeLogTableDetail,
 } from '@hilos/core/admin/change-log'
 import { HilosPages, hilosReaderDisplay, hilosTabLinks } from '@hilos/core/base'
 
@@ -37,7 +41,9 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
       <ng-template #pageBody>
         @if (table(); as current) {
           @if (!current.journaled) {
-            <p class="alert alert-secondary small py-2">{{ copy.untracked }}</p>
+            <p class="alert alert-secondary small py-2">
+              {{ copy.untracked }} {{ copy.untrackedTriggers }}
+            </p>
           }
           <div class="row row-cols-1 row-cols-sm-3 g-3 mb-3">
             @if (current.journaled) {
@@ -117,13 +123,48 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
                       {{ current.triggers.length }}
                     </div>
                     <div class="small text-body-secondary">
-                      Service {{ current.triggers.length }}
+                      {{ triggerSummary(current) }}
                     </div>
                   </div>
                 </a>
               </div>
             }
           </div>
+          @if (incoming().length) {
+            <div
+              class="alert alert-info small py-3 mb-0"
+              data-id="hilos-change-log-table-custom-writers"
+            >
+              <h2 class="small fw-semibold mb-1">
+                <i class="bi bi-lightning-charge me-1" aria-hidden="true"></i
+                >{{ copy.customWritersTitle }}
+              </h2>
+              @for (writer of incoming(); track writer.name) {
+                <p class="mb-1" data-id="hilos-change-log-table-custom-writer">
+                  <code class="text-reset">{{ writer.name }}</code> on
+                  <code class="text-reset">{{ writer.source }}</code>
+                  @for (column of writer.columns; track $index) {
+                    <span>{{ $first ? ' writes ' : ', ' }}</span
+                    ><code class="text-reset">{{ column }}</code>
+                  }
+                  @if (writer.inserts) {
+                    <span>{{
+                      (writer.columns.length ? '; ' : ' ') + 'inserts rows'
+                    }}</span>
+                  }
+                  @if (writer.deletes) {
+                    <span>{{
+                      (writer.columns.length || writer.inserts ? '; ' : ' ') +
+                        'deletes rows'
+                    }}</span>
+                  }
+                </p>
+              }
+              <p class="mb-0">
+                {{ copy.customWritersRule }} {{ copy.customWritersDelivery }}
+              </p>
+            </div>
+          }
         }
       </ng-template>
     </hilos-change-log-table-shell>
@@ -137,6 +178,9 @@ export class HilosChangeLogTablePage {
   readonly context = input.required<HilosChangeLogReceiptContext>()
   protected readonly copy = CHANGE_LOG_TABLE_COPY
   protected readonly changeLogTableColumnCounts = changeLogTableColumnCounts
+  protected readonly triggerSummary = (
+    table: HilosChangeLogTableDetail,
+  ): string => formatChangeLogTriggerCounts(changeLogTableTriggerCounts(table))
   protected readonly formatChangeLogColumnCounts = formatChangeLogColumnCounts
   protected readonly formatChangeLogTableChanges = formatChangeLogTableChanges
   private readonly router = inject(HILOS_ROUTER)
@@ -154,6 +198,10 @@ export class HilosChangeLogTablePage {
   protected readonly table = computed(() =>
     readHilosChangeLogTable(this.pageTable()),
   )
+  protected readonly incoming = computed(() => {
+    const table = this.table()
+    return table ? changeLogIncomingTriggers(table) : []
+  })
   constructor() {
     effect((onCleanup) => {
       onCleanup(
