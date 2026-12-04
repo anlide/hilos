@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\CLI\Commands;
 
 use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupProgressMarker;
 use Hilos\Backup\BackupRestorer;
 use Hilos\Backup\BackupScope;
@@ -14,7 +15,9 @@ use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\RestorePhase;
 use Hilos\Constants\ExitCode;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Process;
+use JsonException;
 
 /**
  * BackupRestoreRunCommand - the short-lived child that replays one backup.
@@ -123,6 +126,8 @@ HELP;
      *     migration level of a schema archive that records none
      * @param list<string> $args Positional args; $args[0] is the backup id
      * @return int Exit code (0 on success, non-zero on failure)
+     * @throws InvalidFormatException When the restored copy has an invalid omission month
+     * @throws JsonException When the completion snapshot cannot be encoded
      */
     public function execute(array $options, array $args): int
     {
@@ -171,7 +176,7 @@ HELP;
         }
 
         try {
-            new BackupRestorer()->restore($id, $scope, $decision, $migrationIndex, static function (
+            $metadata = new BackupRestorer()->restore($id, $scope, $decision, $migrationIndex, static function (
                 RestorePhase $phase,
             ): void {
                 // Flushed line by line: the pipe buffers, and a phase that arrives when the run is
@@ -189,6 +194,7 @@ HELP;
             return ExitCode::ERROR;
         }
 
+        echo BackupProgressMarker::restoreOmissionsStatement(BackupJournalArchiveMonthOmission::listOf($metadata->journalArchive));
         echo "Restore completed: {$id}\n";
 
         return ExitCode::SUCCESS;

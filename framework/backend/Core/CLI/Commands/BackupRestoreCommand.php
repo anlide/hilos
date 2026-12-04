@@ -11,6 +11,7 @@ use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupEstimator;
 use Hilos\Backup\BackupHistoryScanner;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupProgress;
 use Hilos\Backup\BackupRestorer;
@@ -197,7 +198,7 @@ HELP;
      * @throws EnvException When the hot path needs daemon host/port env values and they are missing or invalid
      * @throws InvalidMountedCollectionException When a mounted collection has no valid class chain or table
      * @throws NamedDatabaseException When a mounted database name or configured binding cannot be resolved
-     * @throws InvalidFormatException When backup metadata carries an ambiguous or invalid moment
+     * @throws InvalidFormatException When backup metadata carries an ambiguous or invalid moment or archive month
      */
     public function execute(array $options, array $args): int
     {
@@ -291,6 +292,11 @@ HELP;
             return ExitCode::ERROR;
         }
 
+        $journalArchiveOmissions = BackupJournalArchiveMonthOmission::listOf($metadata->journalArchive);
+        foreach ($journalArchiveOmissions as $omission) {
+            echo '  Will not be restored: ' . $omission->describe() . "\n";
+        }
+
         if (!isset($options[BackupConstants::YES_OPTION])) {
             echo "Error: restoring is destructive; confirm with --yes\n";
 
@@ -306,8 +312,8 @@ HELP;
         }
 
         return isset($options[BackupConstants::COLD_OPTION])
-            ? $this->runCold($metadata, $root, $scope, $decision, $migrationIndex)
-            : $this->runHot($id, $scope, $decision, $migrationIndex);
+            ? $this->runCold($metadata, $root, $scope, $decision, $migrationIndex, $journalArchiveOmissions)
+            : $this->runHot($id, $scope, $decision, $migrationIndex, $journalArchiveOmissions);
     }
 
     /**
@@ -408,6 +414,7 @@ HELP;
      * @param BackupScope $scope Scope of the stored backup
      * @param RestoreEnvDecision $decision Recorded ENV guard verdict
      * @param ?int $migrationIndex Migration level the operator named, or null when they named none
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      * @return int Exit code (0 success, 1 failed)
      */
     private function runCold(
@@ -416,6 +423,7 @@ HELP;
         BackupScope $scope,
         RestoreEnvDecision $decision,
         ?int $migrationIndex,
+        array $journalArchiveOmissions,
     ): int {
         $id = $metadata->id;
         echo "Restoring {$id} (scope={$scope->value}) cold, in this process\n";
@@ -452,14 +460,14 @@ HELP;
             echo $failure->databaseTouched()
                 ? "The database may be left partially replaced - check it before starting the system\n"
                 : "The database was not touched\n";
-            $this->announceColdOutcome($id, $scope, false, $failure->getMessage(), $startedAt);
+            $this->announceColdOutcome($id, $scope, false, $failure->getMessage(), $startedAt, $journalArchiveOmissions);
 
             return ExitCode::ERROR;
         }
 
-        echo "Restore completed\n";
+        self::printRestoreCompleted($journalArchiveOmissions);
         $this->recordColdRestore($metadata, $root, (int)round(microtime(true) - $startedAt));
-        $this->announceColdOutcome($id, $scope, true, null, $startedAt);
+        $this->announceColdOutcome($id, $scope, true, null, $startedAt, $journalArchiveOmissions);
 
         return ExitCode::SUCCESS;
     }
@@ -484,6 +492,7 @@ HELP;
      * @param bool $success Whether the engine replayed the archive
      * @param ?string $failureDetail Why it did not, or null on success
      * @param float $startedAt Microtime the run started
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      */
     private function announceColdOutcome(
         string $id,
@@ -491,6 +500,7 @@ HELP;
         bool $success,
         ?string $failureDetail,
         float $startedAt,
+        array $journalArchiveOmissions,
     ): void {
         try {
             Hilos::$db?->reHydrateDbBackedCollections();
@@ -512,6 +522,7 @@ HELP;
             (int)round(microtime(true) - $startedAt),
             rehydrateComplete: true,
             initiatorIdentities: [],
+            journalArchiveOmissions: $journalArchiveOmissions,
         );
     }
 
@@ -559,6 +570,7 @@ HELP;
      * @param BackupScope $scope Scope of the stored backup
      * @param RestoreEnvDecision $decision Recorded ENV guard verdict
      * @param ?int $migrationIndex Migration level the operator named, or null when they named none
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      * @return int Exit code (0 success, 1 refused/failed/silent daemon)
      * @throws EnvException When daemon host/port env values are missing or invalid
      */
@@ -567,6 +579,7 @@ HELP;
         BackupScope $scope,
         RestoreEnvDecision $decision,
         ?int $migrationIndex,
+        array $journalArchiveOmissions,
     ): int {
         $payload = [
             BackupConstants::FIELD_BACKUP_ID => $id,
@@ -595,7 +608,7 @@ HELP;
 
         echo "Restore accepted: {$id} (scope={$scope->value}); the node is entering protected mode\n";
 
-        return $this->monitor();
+        return $this->monitor($journalArchiveOmissions);
     }
 
     /**
@@ -606,10 +619,11 @@ HELP;
      * runtime row. A daemon that stops answering mid-run is reported after a bounded number
      * of silent polls rather than waited on forever.
      *
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      * @return int Exit code mirroring the run's terminal outcome
      * @throws EnvException When daemon host/port env values are missing or invalid
      */
-    private function monitor(): int
+    private function monitor(array $journalArchiveOmissions): int
     {
         $lastPhase = null;
         $silentPolls = 0;
@@ -655,7 +669,7 @@ HELP;
                 $rehydrated = (bool)($reply->payload[BackupConstants::FIELD_REHYDRATE_COMPLETE] ?? false);
 
                 if ($outcome === BackupStatus::SUCCESS) {
-                    echo "Restore completed\n";
+                    self::printRestoreCompleted($journalArchiveOmissions);
                     echo self::closedSystemLine($rehydrated);
 
                     return ExitCode::SUCCESS;
@@ -674,6 +688,17 @@ HELP;
             }
 
             sleep(self::MONITOR_POLL_SECONDS);
+        }
+    }
+
+    /**
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months to report after success
+     */
+    private static function printRestoreCompleted(array $journalArchiveOmissions): void
+    {
+        echo "Restore completed\n";
+        foreach ($journalArchiveOmissions as $omission) {
+            echo '  Not restored: ' . $omission->describe() . "\n";
         }
     }
 

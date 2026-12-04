@@ -32,6 +32,9 @@ enum RestorePhase: string
     /** Running the anonymization pass over the imported data. */
     case ANONYMIZING = 'anonymizing';
 
+    /** Reconciling the active journal archive with the restored batches and their files. */
+    case RESTORING_JOURNAL_ARCHIVE = 'restoring-journal-archive';
+
     /**
      * Putting the journal's service triggers back from their files, after every write the restore
      * makes itself (HIL-1451); announced only when the installation has the change-log database.
@@ -53,6 +56,9 @@ enum RestorePhase: string
     /** Terminal: the restore failed; the runtime row carries the reason. */
     case FAILED = 'failed';
 
+    /** The weights are expressed in hundredths of the entire run. */
+    private const int WEIGHT_DECIMAL_PLACES = 2;
+
     /**
      * What share of a run each phase takes; the entries sum to a whole run.
      *
@@ -66,9 +72,10 @@ enum RestorePhase: string
         self::PENDING->value => 0.0,
         self::VERIFYING->value => 0.05,
         self::EXTRACTING->value => 0.15,
-        self::IMPORTING->value => 0.55,
+        self::IMPORTING->value => 0.50,
         self::MIGRATING->value => 0.08,
         self::ANONYMIZING->value => 0.10,
+        self::RESTORING_JOURNAL_ARCHIVE->value => 0.05,
         self::INSTALLING_TRIGGERS->value => 0.02,
         self::REHYDRATING->value => 0.05,
         self::SUCCEEDED->value => 0.0,
@@ -105,6 +112,6 @@ enum RestorePhase: string
             $before += $case->weight();
         }
 
-        return $before;
+        return round($before, self::WEIGHT_DECIMAL_PLACES);
     }
 }

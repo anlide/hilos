@@ -7,6 +7,10 @@ namespace Hilos\Tests\Unit;
 use Hilos\Backup\BackupConnectionMeta;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
+use Hilos\Backup\BackupJournalArchiveFileStatus;
+use Hilos\Backup\BackupJournalArchiveMeta;
+use Hilos\Backup\BackupJournalArchiveMetaBatch;
+use Hilos\Backup\BackupJournalArchiveOmission;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
@@ -16,6 +20,7 @@ use Hilos\Backup\RestorePhase;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\CLI\Commands\BackupRestoreCommand;
 use Hilos\Core\CLI\Commands\CommandChannelResult;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Migration;
 use Hilos\Environment\EnvAccessor;
@@ -367,17 +372,30 @@ final class BackupRestoreCommandTest extends TestCase
 
     public function testMissingYesIsAnInvalidArgumentAfterAllChecksPass(): void
     {
-        $this->storeBackup('b1', 'archive payload');
+        $this->listCodeMigrations(1, 2, 3);
+        $this->storeBackup(
+            'b1',
+            'archive payload',
+            connections: [new BackupConnectionMeta(0, 'db', 1)],
+            journalArchive: $this->archiveWithOmittedMonths(),
+        );
 
         $output = $this->runCommand(args: ['b1']);
 
         $this->assertSame(ExitCode::INVALID_ARGUMENT, $output['code']);
-        $this->assertStringContainsString('--yes', $output['text']);
+        $this->assertStringContainsString(
+            "2 migration(s) will be applied after the import\n"
+            . "  Will not be restored: journal archive month 2026-02 not taken into the copy: its archive file is missing\n"
+            . "  Will not be restored: journal archive month 2026-03 not taken into the copy: "
+            . "its archive file does not match the digest the journal names for it\n"
+            . "Error: restoring is destructive; confirm with --yes\n",
+            $output['text'],
+        );
     }
 
     public function testHotPathSendsTheRecordedDecisionAndMonitorsToSuccess(): void
     {
-        $this->storeBackup('b1', 'archive payload');
+        $this->storeBackup('b1', 'archive payload', journalArchive: $this->archiveWithOmittedMonths());
         $probe = new BackupRestoreCommandProbe();
         $probe->replies = [
             CommandReplyDTO::ok('r1', [BackupConstants::FIELD_BACKUP_ID => 'b1']),
@@ -391,7 +409,13 @@ final class BackupRestoreCommandTest extends TestCase
         $output = $this->runCommand($probe, ['b1'], [BackupConstants::YES_OPTION => true]);
 
         $this->assertSame(ExitCode::SUCCESS, $output['code']);
-        $this->assertStringContainsString('Restore completed', $output['text']);
+        $this->assertStringContainsString(
+            "Restore completed\n"
+            . "  Not restored: journal archive month 2026-02 not taken into the copy: its archive file is missing\n"
+            . "  Not restored: journal archive month 2026-03 not taken into the copy: "
+            . "its archive file does not match the digest the journal names for it\n",
+            $output['text'],
+        );
         $this->assertSame(BackupConstants::RESTORE_REQUEST_COMMAND, $probe->sent[0]['command']);
         $this->assertSame(
             RestoreEnvDecision::ALLOW->value,
@@ -403,7 +427,7 @@ final class BackupRestoreCommandTest extends TestCase
 
     public function testHotPathReportsAFailedRunWithItsReason(): void
     {
-        $this->storeBackup('b1', 'archive payload');
+        $this->storeBackup('b1', 'archive payload', journalArchive: $this->archiveWithOmittedMonths());
         $probe = new BackupRestoreCommandProbe();
         $probe->replies = [
             CommandReplyDTO::ok('r1'),
@@ -421,6 +445,8 @@ final class BackupRestoreCommandTest extends TestCase
         $this->assertSame(ExitCode::ERROR, $output['code']);
         $this->assertStringContainsString('phase=importing, connections=0, step=import:', $output['text']);
         $this->assertStringContainsString('may be left partially replaced', $output['text']);
+        $this->assertStringNotContainsString('Restore completed', $output['text']);
+        $this->assertStringNotContainsString('  Not restored:', $output['text']);
     }
 
     public function testSilentDaemonIsAnErrorSuggestingColdNotAFallback(): void
@@ -579,6 +605,7 @@ final class BackupRestoreCommandTest extends TestCase
      * @param string $archiveEnv Environment recorded in the sidecar
      * @param list<BackupConnectionMeta> $connections Connections recorded in the sidecar
      * @param BackupScope $scope Scope the fixture is stored and recorded under
+     * @param ?BackupJournalArchiveMeta $journalArchive Batch list recorded in the sidecar, when present
      */
     private function storeBackup(
         string $id,
@@ -586,6 +613,7 @@ final class BackupRestoreCommandTest extends TestCase
         string $archiveEnv = 'test',
         array $connections = [],
         BackupScope $scope = BackupScope::FULL,
+        ?BackupJournalArchiveMeta $journalArchive = null,
     ): void {
         $scopeDir = $this->root . '/' . $scope->value;
         if (!is_dir($scopeDir)) {
@@ -606,12 +634,38 @@ final class BackupRestoreCommandTest extends TestCase
             keep: false,
             status: BackupStatus::SUCCESS,
             sha256: (string)hash_file(BackupVerifier::DIGEST_ALGO, $archivePath),
+            journalArchive: $journalArchive,
         );
         file_put_contents(
             $scopeDir . '/' . BackupCreator::archiveBaseName($id, $archiveEnv, $scope)
             . BackupCreator::SIDECAR_EXTENSION,
             json_encode($metadata->toArray()),
         );
+    }
+
+    /**
+     * @return BackupJournalArchiveMeta Sidecar batch list with one missing file and one damaged file
+     */
+    private function archiveWithOmittedMonths(): BackupJournalArchiveMeta
+    {
+        return new BackupJournalArchiveMeta([
+            new BackupJournalArchiveMetaBatch(
+                '2026-02',
+                ChangeLogBatchState::Archived,
+                1,
+                str_repeat('a', 64),
+                BackupJournalArchiveFileStatus::NotTaken,
+                BackupJournalArchiveOmission::Missing,
+            ),
+            new BackupJournalArchiveMetaBatch(
+                '2026-03',
+                ChangeLogBatchState::Archived,
+                1,
+                str_repeat('b', 64),
+                BackupJournalArchiveFileStatus::NotTaken,
+                BackupJournalArchiveOmission::Damaged,
+            ),
+        ]);
     }
 
     /**

@@ -639,8 +639,11 @@ describe('backupProgressPercent', () => {
     expect(backupProgressPercent(anchors('verifying', 0), NOW_MS)).toBe(0)
     expect(backupProgressPercent(anchors('extracting', 0), NOW_MS)).toBe(5)
     expect(backupProgressPercent(anchors('importing', 0), NOW_MS)).toBe(20)
-    expect(backupProgressPercent(anchors('migrating', 0), NOW_MS)).toBe(75)
-    expect(backupProgressPercent(anchors('anonymizing', 0), NOW_MS)).toBe(83)
+    expect(backupProgressPercent(anchors('migrating', 0), NOW_MS)).toBe(70)
+    expect(backupProgressPercent(anchors('anonymizing', 0), NOW_MS)).toBe(78)
+    expect(
+      backupProgressPercent(anchors('restoring-journal-archive', 0), NOW_MS),
+    ).toBe(88)
     expect(
       backupProgressPercent(anchors('installing-triggers', 0), NOW_MS),
     ).toBe(93)
@@ -650,13 +653,13 @@ describe('backupProgressPercent', () => {
   it('fills a phase from its own share of the run', () => {
     // Dumping owns 70 of the 100 seconds, so half of it is 35 percent of the whole run.
     expect(backupProgressPercent(anchors('dumping', 35), NOW_MS)).toBe(35)
-    // Importing owns 55 seconds and starts at 20 percent: a fifth of it lands at 31.
+    // Importing starts at 20 percent and adds 11 points over its first 11 seconds.
     expect(backupProgressPercent(anchors('importing', 11), NOW_MS)).toBe(31)
   })
 
   it('stops a phase that outlives its share at its own ceiling', () => {
     expect(backupProgressPercent(anchors('dumping', 5000), NOW_MS)).toBe(70)
-    expect(backupProgressPercent(anchors('importing', 5000), NOW_MS)).toBe(75)
+    expect(backupProgressPercent(anchors('importing', 5000), NOW_MS)).toBe(70)
   })
 
   it('never fills the bar while the run is still going', () => {

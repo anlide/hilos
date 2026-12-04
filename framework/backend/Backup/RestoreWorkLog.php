@@ -25,9 +25,10 @@ final class RestoreWorkLog
     /**
      * @param string $archivePath Archive selected for this invocation
      * @param FullRestorePlan $plan Checked destinations and the original primary marker
+     * @param list<string> $journalArchiveWarnings Descriptions of the selected copy's omitted journal months
      * @throws RestoreFailedException When the required evidence cannot be appended
      */
-    public static function begin(string $archivePath, FullRestorePlan $plan): void
+    public static function begin(string $archivePath, FullRestorePlan $plan, array $journalArchiveWarnings): void
     {
         // Serialization boundary: these records contain no credentials, dump data or SQL diagnostics.
         $targets = [];
@@ -41,12 +42,16 @@ final class RestoreWorkLog
                 'server' => $target->address,
             ];
         }
-        self::append([
+        $record = [
             'archive' => $archivePath,
             'targets' => $targets,
             'primaryMarker' => $plan->marker?->marker,
             'step' => 'prepared; no database write started',
-        ]);
+        ];
+        if ($journalArchiveWarnings !== []) {
+            $record['journalArchiveWarnings'] = $journalArchiveWarnings;
+        }
+        self::append($record);
     }
 
     /**

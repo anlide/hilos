@@ -13,6 +13,7 @@ use Hilos\Backup\Exception\BackupException;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Process;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
@@ -98,7 +99,7 @@ final class BackupCreator
     public const string ARCHIVE_EXTENSION = BackupHistoryScanner::ARCHIVE_EXTENSION;
     public const string SIDECAR_EXTENSION = BackupHistoryScanner::SIDECAR_EXTENSION;
 
-    private const string METADATA_FILENAME = 'metadata.json';
+    public const string METADATA_FILENAME = 'metadata.json';
 
     /**
      * Prefix every unpublished artifact of this engine carries, work directories included.
@@ -475,6 +476,7 @@ final class BackupCreator
      * @return BackupMetadata The published sidecar metadata
      * @throws BackupException When a declared reference class cannot be resolved to a table
      * @throws BackupDumpFailedException When the archive files were not placed, or an archive or publish step fails
+     * @throws InvalidFormatException When an archive warning names an invalid month
      */
     private function pack(
         string $id,

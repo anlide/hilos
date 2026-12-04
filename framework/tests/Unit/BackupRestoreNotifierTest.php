@@ -7,10 +7,13 @@ namespace Hilos\Tests\Unit;
 use Closure;
 use Hilos\Auth\Session\SessionIdentityRef;
 use Hilos\Backup\Agent\BackupAgent;
-use Hilos\Core\CLI\Commands\BackupRestoreCommand;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
+use Hilos\Backup\BackupJournalArchiveOmission;
 use Hilos\Backup\BackupNotificationType;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\RestoreNotifier;
+use Hilos\Core\CLI\Commands\BackupRestoreCommand;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Fs\FsPath;
@@ -19,6 +22,7 @@ use Hilos\Notification\DeferredNotificationQueue;
 use Hilos\Notification\NotificationDraft;
 use Hilos\Notification\NotificationSeverity;
 use Hilos\Users\AdminAudience;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -95,15 +99,26 @@ final class BackupRestoreNotifierTest extends TestCase
             $this->assertCount(2, $hotDrafts);
 
             $cold = Closure::bind(
-                static function (BackupRestoreCommand $command, float $startedAt): void {
-                    $command->announceColdOutcome('2026-08-15_10-30-00', BackupScope::FULL, true, null, $startedAt);
+                static function (BackupRestoreCommand $command, string $backupId, float $startedAt): void {
+                    $command->announceColdOutcome(
+                        $backupId,
+                        BackupScope::FULL,
+                        true,
+                        null,
+                        $startedAt,
+                        [new BackupJournalArchiveMonthOmission('2026-02', BackupJournalArchiveOmission::Missing)],
+                    );
                 },
                 null,
                 BackupRestoreCommand::class,
             );
-            $cold(new BackupRestoreCommand(), $startedAt);
+            $cold(new BackupRestoreCommand(), self::BACKUP_ID, $startedAt);
             $coldDrafts = $this->queued();
             $this->assertCount(2, $coldDrafts);
+            $this->assertStringEndsWith(
+                ' Not restored: journal archive month 2026-02 not taken into the copy: its archive file is missing.',
+                $coldDrafts[0]->body,
+            );
             foreach ([...$hotDrafts, ...$coldDrafts] as $draft) {
                 $this->assertSame('2026-08-18T10:30:00.000000Z', $draft->data['startedAt']);
                 $this->assertSame('Restore completed', $draft->title);
@@ -189,11 +204,23 @@ final class BackupRestoreNotifierTest extends TestCase
         self::assertSame('Backup ' . self::BACKUP_ID . ' (full) was restored in 93s.', $draft->body);
     }
 
-    public function testTheSuccessNotificationCarriesTheWholeRunInItsData(): void
+    public function testTheSuccessNotificationNamesOmittedMonthsInTheBodyAndKeepsTheRunData(): void
     {
         $this->arrange();
 
-        $this->notifySuccess([]);
+        $this->notifySuccess([], [
+            new BackupJournalArchiveMonthOmission('2026-02', BackupJournalArchiveOmission::Missing),
+            new BackupJournalArchiveMonthOmission('2026-03', BackupJournalArchiveOmission::Damaged),
+        ]);
+
+        $draft = $this->queued()[0];
+        self::assertSame(
+            'Backup ' . self::BACKUP_ID . ' (full) was restored in 93s.'
+            . ' Not restored: journal archive month 2026-02 not taken into the copy: its archive file is missing;'
+            . ' journal archive month 2026-03 not taken into the copy: its archive file does not match'
+            . ' the digest the journal names for it.',
+            $draft->body,
+        );
 
         self::assertSame([
             'backupId' => self::BACKUP_ID,
@@ -204,7 +231,54 @@ final class BackupRestoreNotifierTest extends TestCase
             'initiatedBy' => 'cli',
             'rehydrateComplete' => true,
             'failureSummary' => null,
-        ], $this->queued()[0]->data);
+        ], $draft->data);
+    }
+
+    /** @return iterable<string, array{int, string}> Omitted month count and expected ending of the notification body */
+    public static function omittedMonthCounts(): iterable
+    {
+        yield 'all months named' => [12, '.'];
+        yield 'one more month' => [13, '; and 1 more month. Details are on the backups page.'];
+        yield 'two more months' => [14, '; and 2 more months. Details are on the backups page.'];
+    }
+
+    /**
+     * @param int $months Consecutive damaged archive months recorded by the copy
+     * @param string $expectedEnding Text after the first twelve month descriptions
+     */
+    #[DataProvider('omittedMonthCounts')]
+    public function testEachRecipientGetsOneSuccessNotificationNamingAtMostTwelveMonths(int $months, string $expectedEnding): void
+    {
+        $this->arrange();
+        $lastMonth = ChangeLogMonth::fromString('2026-03');
+        $omissions = [];
+        for ($offset = 0; $offset < $months; ++$offset) {
+            $omissions[] = new BackupJournalArchiveMonthOmission(
+                $lastMonth->monthsEarlier($offset)->toString(),
+                BackupJournalArchiveOmission::Damaged,
+            );
+        }
+        $descriptions = array_map(
+            static fn(BackupJournalArchiveMonthOmission $omission): string => $omission->describe(),
+            array_slice($omissions, 0, 12),
+        );
+        $expectedBody = 'Backup ' . self::BACKUP_ID . ' (full) was restored in 93s.'
+            . ' Not restored: ' . implode('; ', $descriptions) . $expectedEnding;
+
+        $this->notifySuccess([]);
+        $ordinaryDrafts = $this->queued();
+        $this->notifySuccess([], $omissions);
+        $drafts = $this->queued();
+
+        self::assertSame([7, 12], array_map(static fn(NotificationDraft $draft): int => $draft->userId, $drafts));
+        foreach ($drafts as $index => $draft) {
+            $ordinary = $ordinaryDrafts[$index];
+            self::assertSame($ordinary->type, $draft->type);
+            self::assertSame($ordinary->title, $draft->title);
+            self::assertSame($ordinary->severity, $draft->severity);
+            self::assertSame($ordinary->data, $draft->data);
+            self::assertSame($expectedBody, $draft->body);
+        }
     }
 
     public function testARunSomebodyAskedForSaysSoInItsData(): void
@@ -229,6 +303,7 @@ final class BackupRestoreNotifierTest extends TestCase
             durationSeconds: 12,
             rehydrateComplete: false,
             initiatorIdentities: [],
+            journalArchiveOmissions: [new BackupJournalArchiveMonthOmission('2026-02', BackupJournalArchiveOmission::Missing)],
         );
 
         $draft = $this->queued()[0];
@@ -325,8 +400,9 @@ final class BackupRestoreNotifierTest extends TestCase
      * Announces one successful run of the fixture backup.
      *
      * @param list<SessionIdentityRef> $initiatorIdentities Identities photographed before the swap
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months missing from the fixture backup
      */
-    private function notifySuccess(array $initiatorIdentities): void
+    private function notifySuccess(array $initiatorIdentities, array $journalArchiveOmissions = []): void
     {
         new RestoreNotifier()->notifyOutcome(
             self::BACKUP_ID,
@@ -337,6 +413,7 @@ final class BackupRestoreNotifierTest extends TestCase
             durationSeconds: 93,
             rehydrateComplete: true,
             initiatorIdentities: $initiatorIdentities,
+            journalArchiveOmissions: $journalArchiveOmissions,
         );
     }
 

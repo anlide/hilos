@@ -34,6 +34,15 @@ final class ChangeLogArchiveBoundary
     private const string FILE_NAME = '.hilos-change-log-archive.lock';
 
     /**
+     * @param string $name Top-level entry in the archive directory
+     * @return bool Whether the name belongs to the archive boundary
+     */
+    public static function isServiceFile(string $name): bool
+    {
+        return $name === self::FILE_NAME;
+    }
+
+    /**
      * Run the work inside the boundary when no other process holds it; never wait.
      *
      * One attempt: an agent may not pause its worker for a holder, so a held boundary is answered

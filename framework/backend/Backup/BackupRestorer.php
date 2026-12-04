@@ -14,6 +14,8 @@ use Hilos\Backup\Exception\RestoreFailedException;
 use Hilos\Backup\FullRestore\PreparedTarget;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Process;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBusy;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database;
@@ -29,6 +31,7 @@ use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
 use Hilos\Database\MigrationClaimHolder;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\Context\FsContext;
 use Hilos\HilosException;
 use Hilos\Fs\Exception\FilePermissionException;
 use Hilos\Fs\FsException;
@@ -59,7 +62,7 @@ use Throwable;
  *
  * Dumps carry no triggers. After importing every connection, the engine migrates the
  * data databases (the primary track also moves the journal schema), anonymizes, settles
- * restored deliveries, then installs the journal's service triggers from their files.
+ * restored deliveries, restores the journal archive, then installs the journal's service triggers.
  * That last step runs only on installations with the journal and follows every restore write.
  *
  * The ENV decision is made by {@see RestoreEnvGuard} in the caller and arrives here
@@ -98,7 +101,8 @@ final class BackupRestorer
      *     which carries its level in the rows it imports - the CLI refuses the combination rather
      *     than letting the engine invent a second refusal for it
      * @param ?Closure(RestorePhase): void $onPhase Observer told as each phase begins; the cold
-     *     CLI prints them inline, the hot child runs unobserved (its supervisor reports coarsely)
+     *     CLI prints them inline and the hot child reports them to its supervisor
+     * @return BackupMetadata Metadata of the selected copy after successful restoration
      * @throws RestoreFailedException When any step refuses or fails; the raised failure says
      *     whether the database was already being replaced ({@see RestoreFailedException::databaseTouched()})
      * @throws EnvException When the backup storage env value cannot be read
@@ -111,7 +115,7 @@ final class BackupRestorer
         RestoreEnvDecision $decision,
         ?int $migrationIndexOverride = null,
         ?Closure $onPhase = null,
-    ): void {
+    ): BackupMetadata {
         $callerIndex = Database::getCurrentIndex();
         try {
             $targetCarriesJournal = RestoreMigrationGuard::targetCarriesJournal();
@@ -139,25 +143,6 @@ final class BackupRestorer
                 throw new RestoreFailedException("Restore refused by the migration guard: {$migration->reason}");
             }
 
-            // Built before the first destructive step rather than after the imports: the refusals
-            // it carries - a malformed verdict, a salt the platform will not mint - must land while
-            // a REQUIRE_ANONYMIZATION run still holds whatever the target held.
-            $anonymizer = null;
-            if ($decision === RestoreEnvDecision::REQUIRE_ANONYMIZATION) {
-                if ($scope === BackupScope::SCHEMA_ONLY) {
-                    // Asked before the anonymizer is built: a schema-only archive carries no rows,
-                    // so there is nothing to anonymize and nothing the coverage gate could refuse
-                    // over. Building it here would let a configuration gap block a restore that
-                    // this run cannot be harmed by.
-                    Logger::info('Restore: anonymization skipped, this archive carries schema only', [
-                        'id' => $id,
-                        'scope' => $scope->value,
-                    ]);
-                } else {
-                    $anonymizer = $this->resolveAnonymizer();
-                }
-            }
-
             if ($onPhase !== null) {
                 $onPhase(RestorePhase::VERIFYING);
             }
@@ -183,16 +168,32 @@ final class BackupRestorer
                 usort($connections, static fn (BackupConnectionMeta $a, BackupConnectionMeta $b): int
                     => $a->index <=> $b->index);
 
-                // First of the two refusals that read the unpacked archive, because it judges the
-                // dump's form rather than its data: a schema archive that names no migration level
-                // cannot be restored correctly by anyone, so it is refused before the registry is
-                // even consulted.
+                // The dump must name a usable migration level before the archive or registry is checked.
                 $levels = $this->resolveMarkerLevels($scope, $connections, $workDir, $migrationIndexOverride);
 
-                // Judge the registry against the extracted declarations while the target still
-                // holds its original data. FULL input and destination preparation follows this gate.
-                if ($anonymizer !== null) {
-                    $anonymizer->validateArchive($this->readArchiveSchemas($connections, $workDir));
+                $fs = Hilos::$fs;
+                if ($fs?->hasDirectory(FsContext::CHANGE_LOG_ARCHIVE) !== true) {
+                    $fs = null;
+                    try {
+                        BackupJournalArchiveRestore::checkWithoutDirectory($workDir, $metadata->journalArchive);
+                    } catch (Throwable $failure) {
+                        throw RestoreFailedException::beforeDestructive($failure->getMessage(), $failure);
+                    }
+                }
+
+                // The missing directory refusal takes precedence over collecting and checking the PII verdicts.
+                // The target still holds its original data at each of these gates.
+                $anonymizer = null;
+                if ($decision === RestoreEnvDecision::REQUIRE_ANONYMIZATION) {
+                    if ($scope === BackupScope::SCHEMA_ONLY) {
+                        Logger::info('Restore: anonymization skipped, this archive carries schema only', [
+                            'id' => $id,
+                            'scope' => $scope->value,
+                        ]);
+                    } else {
+                        $anonymizer = $this->resolveAnonymizer();
+                        $anonymizer->validateArchive($this->readArchiveSchemas($connections, $workDir));
+                    }
                 }
 
                 // FULL admits every input and pins every target before any import can run. Its primary
@@ -207,9 +208,9 @@ final class BackupRestorer
                 $restoresPrimary = $this->carriesPrimary($connections);
                 $keptMarker = $plan !== null ? $plan->inputs->marker : ($restoresPrimary ? $this->readKeptMarker() : null);
 
-                $phase = RestorePhase::IMPORTING;
+                $phase = RestorePhase::EXTRACTING;
                 $affected = array_map(static fn (BackupConnectionMeta $connection): int => $connection->index, $connections);
-                $step = 'recheck prepared inputs';
+                $step = 'prepare journal archive';
                 $databaseTouched = false;
                 $beforeWrite = static function () use ($plan, $archivePath, $metadata, &$databaseTouched): void {
                     if (!$databaseTouched && $plan !== null) {
@@ -221,12 +222,31 @@ final class BackupRestorer
                     // The next operation can write even when it reports failure. DDL has no rollback here.
                     $databaseTouched = true;
                 };
-                try {
+                $runRestore = function (?BackupJournalArchiveRestorePlan $archivePlan) use (
+                    $anonymizer,
+                    $archivePath,
+                    $beforeWrite,
+                    $connections,
+                    $id,
+                    $keptMarker,
+                    $levels,
+                    $metadata,
+                    $onPhase,
+                    $plan,
+                    $restoresPrimary,
+                    $scope,
+                    $workDir,
+                    &$affected,
+                    &$phase,
+                    &$step,
+                ): void {
+                    $phase = RestorePhase::IMPORTING;
+                    $step = 'recheck prepared inputs';
                     if ($onPhase !== null) {
                         $onPhase(RestorePhase::IMPORTING);
                     }
                     if ($plan !== null) {
-                        RestoreWorkLog::begin($archivePath, $plan->inputs);
+                        RestoreWorkLog::begin($archivePath, $plan->inputs, $metadata->journalArchive?->warnings() ?? []);
                         foreach ($plan->cleanup as $drop) {
                             $affected = [$drop->index];
                             $step = 'drop ' . $drop->table;
@@ -330,6 +350,40 @@ final class BackupRestorer
                         RestoreWorkLog::starting($id, $phase, $affected, $step);
                     }
                     $this->settleRestoredDeliveries($scope, $restoresPrimary);
+                    if ($archivePlan !== null) {
+                        $phase = RestorePhase::RESTORING_JOURNAL_ARCHIVE;
+                        $affected = [ChangeLogDatabase::CONNECTION_INDEX];
+                        $step = 'restore journal archive';
+                        if ($onPhase !== null) {
+                            $onPhase($phase);
+                        }
+                        RestoreWorkLog::starting($id, $phase, $affected, $step);
+                        BackupJournalArchiveRestore::apply($archivePlan, $id);
+                    }
+                };
+                try {
+                    if ($fs !== null) {
+                        $archive = $fs->getDirectory(FsContext::CHANGE_LOG_ARCHIVE);
+                        $held = ChangeLogArchiveBoundary::tryHold(static function () use (
+                            $archive,
+                            $workDir,
+                            $metadata,
+                            $anonymizer,
+                            $runRestore,
+                        ): void {
+                            $runRestore(BackupJournalArchiveRestore::prepare(
+                                $archive,
+                                $workDir,
+                                $metadata->journalArchive,
+                                $anonymizer !== null,
+                            ));
+                        });
+                        if ($held === ChangeLogArchiveBusy::BoundaryHeld) {
+                            throw new RestoreFailedException('the change log archive boundary is held by another process');
+                        }
+                    } else {
+                        $runRestore(null);
+                    }
                     if ($targetCarriesJournal) {
                         $phase = RestorePhase::INSTALLING_TRIGGERS;
                         $affected = [DatabaseConnectionDefaults::PRIMARY_INDEX, ChangeLogDatabase::CONNECTION_INDEX];
@@ -352,6 +406,8 @@ final class BackupRestorer
             } finally {
                 $this->removeDirectory($workDir);
             }
+
+            return $metadata;
         } finally {
             if (Database::getCurrentIndex() !== $callerIndex) {
                 Database::useConnection($callerIndex);

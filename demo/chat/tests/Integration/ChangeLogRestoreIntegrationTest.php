@@ -27,7 +27,10 @@ use Hilos\Backup\RestorePhase;
 use Hilos\Constants\AppEnv;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalReceiptData;
@@ -43,6 +46,8 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Object\Collection\ChangeLogBatches;
 use Hilos\Database\Schema\Schema;
+use Hilos\Fs\Context\FsContext;
+use Hilos\Fs\DirectoryScope;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -109,6 +114,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     private string $storeRoot = '';
 
     private string|false $previousBackupDir = false;
+
+    private ?FsContext $previousFs = null;
 
     private ?BackupMetadata $baseline = null;
 
@@ -251,6 +258,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 RestorePhase::IMPORTING,
                 RestorePhase::MIGRATING,
                 RestorePhase::ANONYMIZING,
+                RestorePhase::RESTORING_JOURNAL_ARCHIVE,
                 RestorePhase::INSTALLING_TRIGGERS,
             ], $phases);
             $this->assertSame(self::JOURNAL_TABLES, $this->tableNames(ChangeLogDatabase::configuredName()));
@@ -345,20 +353,34 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertSame([0, 1], array_column($archive->connections, 'index'));
         $this->assertSame(109, $archive->connections[0]->migrationIndex);
         $this->assertNotNull($archive->sha256);
-        $this->assertArchiveHasNoTriggers(BackupScope::FULL);
+        $unpacked = $this->assertArchiveHasNoTriggers(BackupScope::FULL);
+        $this->removeJournalArchiveList($unpacked);
         $this->assertStringContainsString('CREATE TABLE `moderator_prompt_piece`',
-            file_get_contents($this->storeRoot . '/unpacked/db-0.sql'));
+            file_get_contents($unpacked . '/db-0.sql'));
         foreach ($historicalTables as $table) {
             $this->assertStringContainsString('CREATE TABLE `' . $table . '`',
-                file_get_contents($this->storeRoot . '/unpacked/db-1.sql'));
+                file_get_contents($unpacked . '/db-1.sql'));
         }
 
         $this->assertSame(74, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
+        $archiveDirectory = Hilos::$fs->getDirectory(FsContext::CHANGE_LOG_ARCHIVE);
+        $activeFile = ChangeLogBatchFile::fileName(ChangeLogMonth::fromString(self::BATCH_MONTH), 1);
+        $activeContents = 'Batch archived after the historical copy';
+        FsPath::write($archiveDirectory[$activeFile]->getPath(), $activeContents);
+
         $decision = RestoreEnvGuard::decide(AppEnv::fromString($archive->env), AppEnv::TEST, false)->decision;
         $this->assertSame(RestoreEnvDecision::REQUIRE_ANONYMIZATION, $decision);
         new BackupRestorer()->restore(self::ARCHIVE_ID, BackupScope::FULL, $decision);
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+
+        $entries = array_filter($archiveDirectory->entries(), static fn (string $name): bool =>
+            !ChangeLogArchiveBoundary::isServiceFile($name));
+        $this->assertSame(['superseded'], array_values($entries));
+        $superseded = $archiveDirectory['superseded']->getPath();
+        $runs = FsPath::entries($superseded);
+        $this->assertCount(1, $runs);
+        $this->assertSame($activeContents, FsPath::read($superseded . '/' . $runs[0] . '/' . $activeFile));
 
         $this->assertSame(183, Migration::getCurrentIndex());
         $botCounts = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` IN (?, ?, ?) ORDER BY `id`', $botIds)->rows();
@@ -559,6 +581,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->previousFs = Hilos::$fs;
         $this->triggerFixture = new TriggerFixtureState();
         $this->previousBackupDir = getenv('BACKUP_DIR');
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -567,6 +590,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
         $this->storeRoot = sys_get_temp_dir() . '/hilos-chat-change-log-restore-' . bin2hex(random_bytes(6));
         putenv('BACKUP_DIR=' . $this->storeRoot);
+        Hilos::$fs = new ChangeLogRestoreArchiveFsContext($this->storeRoot . '/archive');
+        Hilos::$fs->configure();
     }
 
     /** Acquires the stand baseline only for cases whose body uses that pair. */
@@ -616,6 +641,9 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             },
             function () use (&$databaseRestored): void {
                 $this->triggerFixture?->restore($databaseRestored && $this->visibilityLeases === [] && $this->ordinaryJournal === null);
+            },
+            function (): void {
+                Hilos::$fs = $this->previousFs;
             },
             function (): void {
                 if ($this->storeRoot !== '') {
@@ -1083,8 +1111,11 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         return array_column(Database::rows(), null, 'TRIGGER_NAME');
     }
 
-    /** @param BackupScope $scope Scope of the archive to unpack */
-    private function assertArchiveHasNoTriggers(BackupScope $scope): void
+    /**
+     * @param BackupScope $scope Scope of the archive to unpack
+     * @return string Directory containing the unpacked copy
+     */
+    private function assertArchiveHasNoTriggers(BackupScope $scope): string
     {
         $archive = BackupRestorer::locateArchive($this->storeRoot, self::ARCHIVE_ID, $scope);
         $directory = $this->storeRoot . '/unpacked';
@@ -1098,6 +1129,43 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $this->assertIsString($sql);
             $this->assertDoesNotMatchRegularExpression('/\bTRIGGER\b/i', $sql, $path);
         }
+
+        return $directory;
+    }
+
+    /**
+     * Repack the historical fixture in the format that predated the archive list.
+     *
+     * @param string $unpacked Directory containing the unpacked historical copy
+     */
+    private function removeJournalArchiveList(string $unpacked): void
+    {
+        $path = BackupRestorer::locateArchive($this->storeRoot, self::ARCHIVE_ID, BackupScope::FULL);
+        $internal = $unpacked . '/' . BackupCreator::METADATA_FILENAME;
+        $inside = json_decode(FsPath::read($internal), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertArrayHasKey(BackupMetadata::journalArchive, $inside);
+        unset($inside[BackupMetadata::journalArchive]);
+        FsPath::write($internal, json_encode($inside, JSON_THROW_ON_ERROR));
+        $this->assertArrayNotHasKey(
+            BackupMetadata::journalArchive,
+            json_decode(FsPath::read($internal), true, flags: JSON_THROW_ON_ERROR),
+        );
+
+        exec('tar -czf ' . escapeshellarg($path) . ' -C ' . escapeshellarg($unpacked) . ' .', $output, $exitCode);
+        $this->assertSame(0, $exitCode, 'The historical archive must repack');
+        clearstatcache(true, $path);
+
+        $sidecar = substr($path, 0, -strlen(BackupCreator::ARCHIVE_EXTENSION)) . BackupCreator::SIDECAR_EXTENSION;
+        $outside = json_decode(FsPath::read($sidecar), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertArrayHasKey(BackupMetadata::journalArchive, $outside);
+        unset($outside[BackupMetadata::journalArchive]);
+        $outside[BackupMetadata::sizeBytes] = FsPath::size($path);
+        $outside[BackupMetadata::sha256] = FsPath::hash(BackupVerifier::DIGEST_ALGO, $path);
+        FsPath::write($sidecar, json_encode($outside, JSON_THROW_ON_ERROR));
+        $this->assertArrayNotHasKey(
+            BackupMetadata::journalArchive,
+            json_decode(FsPath::read($sidecar), true, flags: JSON_THROW_ON_ERROR),
+        );
     }
 
     private function publishArchiveWithoutJournal(): void
@@ -1132,6 +1200,21 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     }
 
 
+}
+
+/** Registers the test's private journal archive with the same scope as Chat. */
+final class ChangeLogRestoreArchiveFsContext extends FsContext
+{
+    /** @param string $path Temporary archive directory */
+    public function __construct(private readonly string $path)
+    {
+    }
+
+    /** Registers the private archive directory for backup and restore. */
+    public function configure(): void
+    {
+        $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, $this->path, DirectoryScope::CLUSTER);
+    }
 }
 
 /**

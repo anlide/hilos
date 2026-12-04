@@ -20,6 +20,15 @@ final class BackupJournalArchiveMonthOmission extends BaseDTO
     public const string month = 'month';
     public const string reason = 'reason';
 
+    /** Warning template shared by the copy and restore reports. */
+    private const string WARNING_NOT_TAKEN = 'journal archive month %s not taken into the copy: %s';
+
+    /** Reason a missing batch names in its warning. */
+    private const string WARNING_REASON_MISSING = 'its archive file is missing';
+
+    /** Reason a damaged batch names in its warning. */
+    private const string WARNING_REASON_DAMAGED = 'its archive file does not match the digest the journal names for it';
+
     /**
      * @param string $month UTC month of the batch in YYYY-MM form
      * @param BackupJournalArchiveOmission $reason Why the copy did not take the batch's file
@@ -64,6 +73,17 @@ final class BackupJournalArchiveMonthOmission extends BaseDTO
             BackupJournalArchiveOmission::tryFrom(self::requireString($data, self::reason))
                 ?? throw new InvalidFormatException('Unknown journal archive omission reason'),
         );
+    }
+
+    /**
+     * @return string Warning naming the month and why the copy did not take its file
+     */
+    public function describe(): string
+    {
+        return sprintf(self::WARNING_NOT_TAKEN, $this->month, match ($this->reason) {
+            BackupJournalArchiveOmission::Missing => self::WARNING_REASON_MISSING,
+            BackupJournalArchiveOmission::Damaged => self::WARNING_REASON_DAMAGED,
+        });
     }
 
     /**

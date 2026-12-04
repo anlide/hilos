@@ -1274,7 +1274,7 @@ final class BackupAgentTest extends TestCase
             $this->spawned[] = $args;
             // Every child has exited cleanly by the time a case polls it; a case that never polls never asks.
             $child = $this->createMock(Process::class);
-            $child->method('getStatus')->willReturn([Process::STATUS_RUNNING => false]);
+            $child->method('observe')->willReturn([Process::STATUS_RUNNING => false]);
             $child->method('getExitCode')->willReturn(0);
 
             return $child;

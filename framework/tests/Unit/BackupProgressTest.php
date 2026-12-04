@@ -35,8 +35,9 @@ final class BackupProgressTest extends TestCase
         $this->assertSame(0, $this->percentAt(RestorePhase::VERIFYING, 0.0));
         $this->assertSame(5, $this->percentAt(RestorePhase::EXTRACTING, 0.0));
         $this->assertSame(20, $this->percentAt(RestorePhase::IMPORTING, 0.0));
-        $this->assertSame(75, $this->percentAt(RestorePhase::MIGRATING, 0.0));
-        $this->assertSame(83, $this->percentAt(RestorePhase::ANONYMIZING, 0.0));
+        $this->assertSame(70, $this->percentAt(RestorePhase::MIGRATING, 0.0));
+        $this->assertSame(78, $this->percentAt(RestorePhase::ANONYMIZING, 0.0));
+        $this->assertSame(88, $this->percentAt(RestorePhase::RESTORING_JOURNAL_ARCHIVE, 0.0));
         $this->assertSame(93, $this->percentAt(RestorePhase::INSTALLING_TRIGGERS, 0.0));
         $this->assertSame(95, $this->percentAt(RestorePhase::REHYDRATING, 0.0));
     }
@@ -45,14 +46,14 @@ final class BackupProgressTest extends TestCase
     {
         // Dumping owns 70 of the 100 seconds, so half of it is 35 percent of the whole run.
         $this->assertSame(35, $this->percentAt(BackupPhase::DUMPING, 35.0));
-        // Importing owns 55 seconds and starts at 20 percent: a fifth of it lands at 31.
+        // Importing starts at 20 percent and adds 11 points over its first 11 seconds.
         $this->assertSame(31, $this->percentAt(RestorePhase::IMPORTING, 11.0));
     }
 
     public function testAPhaseThatOutlivesItsShareStopsAtItsOwnCeiling(): void
     {
         $this->assertSame(70, $this->percentAt(BackupPhase::DUMPING, 5000.0));
-        $this->assertSame(75, $this->percentAt(RestorePhase::IMPORTING, 5000.0));
+        $this->assertSame(70, $this->percentAt(RestorePhase::IMPORTING, 5000.0));
     }
 
     public function testTheBarNeverFillsWhileTheRunIsStillGoing(): void

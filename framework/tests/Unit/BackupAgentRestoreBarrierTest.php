@@ -8,6 +8,14 @@ use Closure;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupRunKind;
 use Hilos\Backup\BackupConstants;
+use Hilos\Backup\BackupJournalArchiveFileStatus;
+use Hilos\Backup\BackupJournalArchiveMeta;
+use Hilos\Backup\BackupJournalArchiveMetaBatch;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
+use Hilos\Backup\BackupJournalArchiveOmission;
+use Hilos\Backup\BackupMetadata;
+use Hilos\Backup\BackupNotificationType;
+use Hilos\Backup\BackupProgressMarker;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\RestoreEnvDecision;
@@ -18,18 +26,24 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Feature\Definition\BackupFeature;
 use Hilos\Core\Process;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DTO\DbReHydrateOutcome;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\Notification\DeferredNotificationQueue;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
 use Hilos\Runtime\State\Item\BackupRuntime as StateBackupRuntime;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RestoreRuntime as StateRestoreRuntime;
@@ -38,6 +52,8 @@ use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Users\AdminAudience;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -275,6 +291,62 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $this->assertFalse($this->restoreRow()->databaseTouched);
     }
 
+    /** @return iterable<string, array{bool}> Whether the next observation confirms an ordinary exit */
+    public static function childStatesAtTheDeadline(): iterable
+    {
+        yield 'exits during the progress read' => [true];
+        yield 'still running when stopped' => [false];
+    }
+
+    /**
+     * @param bool $exited Whether the child stopped on its own before the timeout decision
+     */
+    #[DataProvider('childStatesAtTheDeadline')]
+    public function testThePollerChecksForExitAndFinalOutputAtTheDeadline(bool $exited): void
+    {
+        $agent = $this->admittedRestore();
+        $omissions = [new BackupJournalArchiveMonthOmission('2026-02', BackupJournalArchiveOmission::Missing)];
+        $statement = BackupProgressMarker::restoreOmissionsStatement($omissions);
+        $child = $this->createMock(Process::class);
+        $child->method('observe')->willReturnOnConsecutiveCalls(
+            [Process::STATUS_RUNNING => true],
+            [Process::STATUS_RUNNING => !$exited],
+        );
+        $child->method('getStdOut')->willReturnOnConsecutiveCalls(
+            $exited ? substr($statement, 0, -1) : $statement,
+            substr($statement, -1),
+        );
+        // A stopped child can still return zero through its own termination handler.
+        $child->method('getExitCode')->willReturn(ExitCode::SUCCESS);
+        $child->expects($exited ? $this->never() : $this->once())->method('halt');
+
+        $reported = Closure::bind(
+            static function (BackupAgent $agent, Process $child): array {
+                $agent->childProcess = $child;
+                $agent->currentBackupId = $agent->pendingRestoreId;
+                $agent->currentScope = BackupScope::FULL;
+                $agent->runKind = BackupRunKind::RESTORE;
+                $agent->startedAt = microtime(true) - 5.0;
+                $agent->timeoutSeconds = 1.0;
+                $agent->pollRunningBackup();
+
+                return $agent->pendingRestoreJournalArchiveOmissions;
+            },
+            null,
+            BackupAgent::class,
+        )($agent, $child);
+
+        self::assertEquals($omissions, $reported);
+        self::assertContains(SignalTypeConstants::DB_REHYDRATE, $this->queuedSignalTypes());
+        self::assertTrue($this->restoreRow()->databaseTouched);
+        self::assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
+
+        $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+
+        self::assertSame(($exited ? BackupStatus::SUCCESS : BackupStatus::ERROR)->value, $this->restoreRow()->outcome);
+        self::assertSame($exited ? null : 'timed out after 1s', $this->restoreRow()->failureReason);
+    }
+
     public function testAClosedBarrierOpensTheWindowAndFinishesTheRun(): void
     {
         $agent = $this->admittedRestore();
@@ -287,6 +359,135 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $this->assertSame(BackupStatus::SUCCESS->value, $this->restoreRow()->outcome);
         $this->assertTrue($this->restoreRow()->rehydrateComplete);
         $this->assertFalse($this->restoreRow()->running);
+    }
+
+    /** @return iterable<string, array{?BackupScope, bool}> Index row at admission and whether the child reports its copy */
+    public static function omissionSources(): iterable
+    {
+        yield 'matching row removed after admission' => [BackupScope::FULL, false];
+        yield 'copy has not reached the index' => [null, true];
+        yield 'index contains a schema copy with the same id' => [BackupScope::SCHEMA_ONLY, true];
+    }
+
+    /**
+     * @param ?BackupScope $indexedScope Scope of the indexed copy, or null before it has been indexed
+     * @param bool $childReportsCopy Whether the completed child reports the omissions of its verified copy
+     */
+    #[DataProvider('omissionSources')]
+    public function testTheSuccessNoticeNamesTheOmittedMonthsOfTheRestoredCopy(?BackupScope $indexedScope, bool $childReportsCopy): void
+    {
+        $root = sys_get_temp_dir() . '/hilos-restore-barrier-' . uniqid();
+        FsPath::ensureDirectory($root);
+        RtTruthSourceRegistry::registerDaemon(StateBackupHistory::RT_COLLECTION);
+
+        try {
+            Hilos::$env = new class ($root) extends EnvAccessor {
+                /**
+                 * @param string $root Directory holding the notice queue
+                 */
+                public function __construct(private readonly string $root)
+                {
+                    parent::__construct();
+                }
+
+                /**
+                 * @return array<string, array<string, mixed>> Framework catalog with the fixture's CLI entry
+                 */
+                protected function getCatalog(): array
+                {
+                    return parent::getCatalog() + [
+                        EnvConstants::BACKUP_CLI_ENTRY->name => [EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_STRING],
+                    ];
+                }
+
+                /**
+                 * @param string $key Environment variable name
+                 * @return mixed Fixture override or normal environment value
+                 */
+                public function effectiveValueFor(string $key): mixed
+                {
+                    return match ($key) {
+                        EnvConstants::BACKUP_DIR->name => $this->root,
+                        EnvConstants::BACKUP_CLI_ENTRY->name => '/app/cli.php',
+                        default => parent::effectiveValueFor($key),
+                    };
+                }
+            };
+            BackupAgentRestoreBarrierTestHilos::initBrowser();
+            new BackupFeature()->mount(Hilos::$rt);
+            $journalArchive = new BackupJournalArchiveMeta([
+                new BackupJournalArchiveMetaBatch(
+                    '2026-02',
+                    ChangeLogBatchState::Archived,
+                    1,
+                    null,
+                    BackupJournalArchiveFileStatus::NotTaken,
+                    BackupJournalArchiveOmission::Missing,
+                ),
+            ]);
+            if ($indexedScope !== null) {
+                Hilos::$rt->hilosBackupHistories->actions->syncToScan([new BackupMetadata(
+                    id: self::BACKUP_ID,
+                    createdAt: '2026-08-13T10:30:00+00:00',
+                    env: 'test',
+                    scope: $indexedScope,
+                    connections: [],
+                    sizeBytes: 512,
+                    durationSeconds: 4,
+                    keep: false,
+                    status: BackupStatus::SUCCESS,
+                    journalArchive: $indexedScope === BackupScope::FULL ? $journalArchive : null,
+                )], null);
+            }
+            $this->queuedSignalTypes();
+
+            $agent = new BackupAgent();
+            $agent->onSignalCommand(new CommandRequestDTO('restore', BackupConstants::RESTORE_REQUEST_COMMAND, [
+                BackupConstants::FIELD_BACKUP_ID => self::BACKUP_ID,
+                BackupConstants::FIELD_SCOPE => BackupScope::FULL->value,
+                BackupConstants::FIELD_DECISION => RestoreEnvDecision::ALLOW->value,
+            ]), '', '');
+            $this->assertSame(
+                [
+                    SignalTypeConstants::RT_SYNC_UPDATED,
+                    SignalTypeConstants::PROTECTED_MODE_PROGRESS,
+                    SignalTypeConstants::PROTECTED_MODE_ENABLE,
+                    SignalTypeConstants::COMMAND_REPLY,
+                ],
+                $this->queuedSignalTypes(),
+            );
+            $this->assertTrue($this->restoreRow()->running);
+
+            Hilos::$rt->hilosBackupHistories->actions->syncToScan([], null);
+            $this->assertNull(Hilos::$rt->hilosBackupHistories[self::BACKUP_ID]);
+            $this->endRestoreChild(
+                $agent,
+                ExitCode::SUCCESS,
+                BackupScope::FULL,
+                $childReportsCopy
+                    ? BackupProgressMarker::restoreOmissionsStatement(BackupJournalArchiveMonthOmission::listOf($journalArchive))
+                    : null,
+            );
+            $agent->onDbReHydrateComplete(new DbReHydrateOutcome(true, []));
+
+            $batch = DeferredNotificationQueue::take();
+            $this->assertNotNull($batch);
+            $this->assertCount(1, $batch->drafts);
+            $this->assertSame(BackupNotificationType::RESTORE_SUCCEEDED, $batch->drafts[0]->type);
+            $this->assertStringEndsWith(
+                ' Not restored: journal archive month 2026-02 not taken into the copy: its archive file is missing.',
+                $batch->drafts[0]->body,
+            );
+            DeferredNotificationQueue::release($batch->batch);
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(StateBackupHistory::RT_COLLECTION);
+            Hilos::initBrowser();
+            Hilos::resetBrowser();
+            foreach (glob($root . '/' . DeferredNotificationQueue::FILE_NAME . '*') ?: [] as $leftover) {
+                FsPath::delete($leftover);
+            }
+            rmdir($root);
+        }
     }
 
     public function testAnUnclosedBarrierKeepsTheNodeShutAndNamesWhoDidNotComeBack(): void
@@ -546,14 +747,20 @@ final class BackupAgentRestoreBarrierTest extends TestCase
      *
      * @param BackupAgent $agent Agent whose restore child has just exited
      * @param ?int $exitCode Exit code the child reported, or null when it was killed
+     * @param ?BackupScope $scope Scope carried by the child when the outcome notice is under test
+     * @param ?string $stdout Final child output, if the fixture supplies one
      */
-    private function endRestoreChild(BackupAgent $agent, ?int $exitCode): void
+    private function endRestoreChild(BackupAgent $agent, ?int $exitCode, ?BackupScope $scope = null, ?string $stdout = null): void
     {
         $end = Closure::bind(
-            static function (BackupAgent $agent, ?int $exitCode): void {
+            static function (BackupAgent $agent, ?int $exitCode, ?BackupScope $scope, ?string $stdout): void {
                 $agent->currentBackupId = $agent->pendingRestoreId;
+                $agent->currentScope = $scope;
                 $agent->runKind = BackupRunKind::RESTORE;
                 $agent->startedAt = microtime(true);
+                if ($stdout !== null) {
+                    $agent->consumeChildProgress($stdout);
+                }
                 $agent->finishChild(
                     $exitCode === ExitCode::SUCCESS,
                     $exitCode === ExitCode::SUCCESS ? null : 'child exited with code ' . $exitCode,
@@ -564,7 +771,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
             BackupAgent::class,
         );
 
-        $end($agent, $exitCode);
+        $end($agent, $exitCode, $scope, $stdout);
     }
 
     /**
@@ -629,6 +836,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
                 $agent->pendingRestoreInitiator,
                 $agent->pendingRestoreInitiatorSessionTokenHash,
                 $agent->pendingRestoreInitiatorIdentities,
+                $agent->pendingRestoreJournalArchiveOmissions,
                 $agent->pendingRestoreTimeout,
                 $agent->pendingRestoreSince,
                 $agent->pendingCarryover,
@@ -651,6 +859,36 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         return $view instanceof RestoreRuntime
             ? $view
             : throw new RuntimeException('The restore runtime singleton is not mounted.');
+    }
+}
+
+/**
+ * Project facade naming the administrator who receives restore notices.
+ */
+final class BackupAgentRestoreBarrierTestHilos extends Hilos
+{
+    protected const string ADMIN_AUDIENCE = BackupAgentRestoreBarrierTestAudience::class;
+
+    /**
+     * @return HilosDbContext Unused database context for the CLI-initiated restore
+     */
+    protected static function createDb(): HilosDbContext
+    {
+        return new class extends HilosDbContext {};
+    }
+}
+
+/**
+ * Audience of the restored database.
+ */
+final class BackupAgentRestoreBarrierTestAudience extends AdminAudience
+{
+    /**
+     * @return list<int> Fixture administrator
+     */
+    protected static function userIds(): array
+    {
+        return [7];
     }
 }
 

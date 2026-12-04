@@ -30,15 +30,6 @@ final class BackupJournalArchiveMeta extends BaseDTO
     /** The one version of the list this code writes and reads. */
     public const int FORMAT_VERSION = 1;
 
-    /** Recorded for each archived batch the copy did not take: its month, then the reason. */
-    private const string WARNING_NOT_TAKEN = 'journal archive month %s not taken into the copy: %s';
-
-    /** Reason a {@see BackupJournalArchiveOmission::Missing} batch names in its warning. */
-    private const string WARNING_REASON_MISSING = 'its archive file is missing';
-
-    /** Reason a {@see BackupJournalArchiveOmission::Damaged} batch names in its warning. */
-    private const string WARNING_REASON_DAMAGED = 'its archive file does not match the digest the journal names for it';
-
     /**
      * @param list<BackupJournalArchiveMetaBatch> $batches Listed batches, one per month, months ascending
      * @throws BackupMetadataIncompleteException When a month repeats or the months do not ascend
@@ -156,21 +147,14 @@ final class BackupJournalArchiveMeta extends BaseDTO
      * output of a cold backup run name the same months for the same reasons.
      *
      * @return list<string> One warning per not taken batch, in month order, naming the month and the reason
+     * @throws InvalidFormatException When a listed month is not a YYYY-MM month
      */
     public function warnings(): array
     {
-        $warnings = [];
-        foreach ($this->batches as $batch) {
-            if ($batch->omissionReason === null) {
-                continue;
-            }
-            $warnings[] = sprintf(self::WARNING_NOT_TAKEN, $batch->month, match ($batch->omissionReason) {
-                BackupJournalArchiveOmission::Missing => self::WARNING_REASON_MISSING,
-                BackupJournalArchiveOmission::Damaged => self::WARNING_REASON_DAMAGED,
-            });
-        }
-
-        return $warnings;
+        return array_map(
+            static fn(BackupJournalArchiveMonthOmission $omission): string => $omission->describe(),
+            BackupJournalArchiveMonthOmission::listOf($this),
+        );
     }
 
     /**

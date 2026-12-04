@@ -328,6 +328,11 @@ PHP);
         }, running: $outcome === 'timeout', exitCode: 1);
         if ($outcome === 'timeout') {
             self::setProperty($agent, 'timeoutSeconds', 0.0);
+            $child->expects(self::once())->method('stopFromStatus')
+                ->with(self::identicalTo([Process::STATUS_RUNNING => true]))
+                ->willReturnCallback(static function () use ($id): void {
+                    self::assertSame($id, JournalReceiptScope::currentId());
+                });
         }
         if ($outcome === 'stop' || $outcome === 'halt error') {
             $child->method('halt')->willReturnCallback(function () use ($outcome, $failure, $id): void {
@@ -427,11 +432,11 @@ PHP);
             return '';
         });
         $child->method('getStdErr')->willReturn('');
-        $child->method('getStatus')->willReturnCallback(static function () use (&$polls): array {
+        $child->method('observe')->willReturnCallback(static function () use (&$polls): array {
             return [Process::STATUS_RUNNING => $polls < 3];
         });
         $child->method('getExitCode')->willReturn(0);
-        $child->expects(self::never())->method('stop');
+        $child->expects(self::never())->method('stopFromStatus');
         $child->expects($stop ? self::once() : self::never())->method('halt')->willReturnCallback(
             static function () use (&$resumedId): void {
                 self::assertSame($resumedId, JournalReceiptScope::currentId());
@@ -1112,7 +1117,7 @@ PHP);
         $child->method('tick')->willReturnCallback($tick);
         $child->method('getStdOut')->willReturn('');
         $child->method('getStdErr')->willReturn('');
-        $child->method('getStatus')->willReturn([Process::STATUS_RUNNING => $running]);
+        $child->method('observe')->willReturn([Process::STATUS_RUNNING => $running]);
         $child->method('getExitCode')->willReturn($exitCode);
         self::setProperty($this->backup, 'childProcess', $child);
         return $child;

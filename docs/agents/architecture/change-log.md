@@ -721,6 +721,11 @@ bytes per row. When its row estimate is zero, use the selected values' bytes.
 - In a project with the journal, register the archive as a `$fs`
   [cluster directory](filesystem.md#node-or-cluster) and refuse startup if it is
   missing or configured as a node directory.
+- On an installation with a registered archive directory, a restore uses it
+  for the copy's active archive and keeps a sibling `superseded/` directory for
+  displaced entries. No archive process reads or cleans `superseded/`, so its
+  entries remain there. A restore cannot proceed when an entry to move already
+  has a name in `superseded/`.
 - The journal database stores one batch row per UTC receipt month taken for
   transfer. With no row, the month is wholly in the database and has never been
   archived. A row holds its state (moving to the archive, in the archive,
@@ -984,22 +989,41 @@ is in the archive.
   (`journalArchiveOmissions`), and the copy keeps its success status.
   The archive keeps batches indefinitely. Requiring every batch would let one
   broken batch block every later full copy of the database.
-- Restore exactly the batches of the copy with their saved states (not in the code yet — HIL-2394).
-  Check each file the copy marks as taken before the first import, and refuse
-  restore before touching the database if any required file is missing or
-  broken (not in the code yet — HIL-2394).
-  Treat a batch marked as not taken as optional and name its month in the restore
-  result (not in the code yet — HIL-2394).
-- Keep later archive files outside the active set (not in the code yet — HIL-2394).
-  Keep each returned batch in the database exactly once and preserve its
-  protection (not in the code yet — HIL-2394).
-  If restore fails after import starts, keep the cluster closed until the result
-  is consistent ([protected mode](protected-mode.md)) (not in the code yet — HIL-2394).
-- Restore an empty archive from any `SCHEMA_ONLY` or `SCHEMA_SEED` copy and
-  from a `FULL` copy made before the archive (not in the code yet — HIL-2394).
-- In an anonymized restore, activate batches processed by the same rules and
-  parameters as the database journal rows, so a batch returned later is already
-  processed (not in the code yet — HIL-2395).
+- Restore the journal batch rows from the copy's SQL with their saved states.
+  On an installation with a registered archive directory, restore the exact
+  file versions the copy's list marks `included`. Before the first import,
+  prepare the file plan and verify that the included months and files agree and
+  that every file matches its listed digest. Refuse before import if an
+  included file is missing or broken, or if an included batch has no registered
+  archive directory. Hold the archive boundary from plan preparation through
+  application; if restore retries, prepare a fresh plan.
+  The mandatory `FULL` restore operation log lists every omitted month and its
+  reason from the selected copy in the preparation record.
+- After import and settlement of pending deliveries, compare the restored
+  journal rows with the prepared copy list before moving any archive files.
+  Refuse if the restored batch months or saved states disagree with the copy
+  list. A batch marked `not_taken` is optional. Before confirmation, the CLI
+  prints each omitted month as `Will not be restored: <description>`. After
+  either cold or hot restore succeeds, the CLI prints `Not restored: <description>`
+  for every omitted month. The success notification uses the same wording for
+  the first 12 omitted months. If there are more, it gives their count and
+  directs the reader to the backups page for the full list.
+  The description is the copy's omission reason:
+  `journal archive month <M> not taken into the copy: <reason>`.
+- Move every existing top-level file, symlink, or directory in the registered
+  archive directory into `superseded/`, except the cluster marker, the existing
+  `superseded/` directory, and top-level `*.part` files. Remove top-level
+  `*.part` files and delete nothing else. Then place only the copy's `included`
+  files in the active archive. Refuse if a name to move is already present in
+  `superseded/`. A restore from `SCHEMA_ONLY`, `SCHEMA_SEED`, or a `FULL` copy
+  made before the archive has an empty active archive.
+- Keep each returned batch in the database exactly once and preserve its
+  protection. If restore fails after import starts, keep the cluster closed
+  until the result is consistent ([protected mode](protected-mode.md)).
+- An anonymized restore of a copy with included archive batches is refused
+  until HIL-2395 implements their anonymization. That work activates batches
+  processed by the same rules and parameters as the database journal rows, so a
+  batch returned later is already processed (not in the code yet — HIL-2395).
 
 By the owner's decision of 2026-11-22, a `FULL` copy grows with the retained
 history, as do copy time, restore time, and temporary space.
@@ -1825,11 +1849,16 @@ journal refuses an archive without connection 1 before the first import:
 roll back with the data`.
 
 A full copy also carries the journal's archive.
-A restore brings back the archive of its copy (not in the code yet — HIL-2394).
-See [In A Backup](#in-a-backup) for both rules.
+Restore prepares and verifies the copy's included archive files before the
+first import. After the journal SQL is restored and pending deliveries settle,
+it compares the journal rows with the prepared copy list, then restores the
+archive and announces `RestorePhase::RESTORING_JOURNAL_ARCHIVE`
+(`restoring-journal-archive`). See [In A Backup](#in-a-backup) for the file
+selection and reconciliation rules.
 
 Restore order is **import → migrations → anonymization → pending deliveries →
-installing-triggers → rehydrating → verification window → unfreeze**.
+journal archive → installing-triggers → rehydrating → verification window →
+unfreeze**.
 `BackupRestorer` imports every connection, but never runs the migrator on the
 journal connection: the primary track owns its schema. This also leaves a
 schema-only restore with six empty journal tables and an empty batch table, without
@@ -1840,8 +1869,8 @@ not ask the journal dump for one; its sidecar still records the primary level.
 Migrations precede anonymization because the anonymizer needs the schema the
 code knows.
 
-After anonymization and the settlement of restored pending deliveries, the
-engine announces `RestorePhase::INSTALLING_TRIGGERS` (`installing-triggers`).
+After the journal archive is restored, the engine announces
+`RestorePhase::INSTALLING_TRIGGERS` (`installing-triggers`).
 It takes the primary schema rollout claim again, installs the service and custom
 triggers from the project's files through `JournalTriggerInstaller`, and releases
 the claim on success or failure, restoring the caller's connection. Installing

@@ -33,6 +33,7 @@ use Hilos\Backup\BackupDump;
 use Hilos\Backup\BackupEstimator;
 use Hilos\Backup\BackupHistoryScanner;
 use Hilos\Backup\BackupJournalArchive;
+use Hilos\Backup\BackupJournalArchiveMonthOmission;
 use Hilos\Backup\BackupJournalArchivePlacer;
 use Hilos\Backup\BackupPhase;
 use Hilos\Backup\BackupProgress;
@@ -79,9 +80,16 @@ use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\ProtectedModeOperatorTrait;
 use Hilos\Core\Agent\ProtectedModeTestDriverTrait;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Exception\Process\FailedToClosePipeException;
+use Hilos\Core\Exception\Process\FailedToGetStatusException;
+use Hilos\Core\Exception\Process\FailedToReadStdOutException;
+use Hilos\Core\Exception\Process\FailedToSetStdErrException;
+use Hilos\Core\Exception\Process\FailedToTerminateProcessException;
+use Hilos\Core\Exception\Process\FailedToWriteStdInException;
 use Hilos\Core\Exception\ProcessException;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -477,6 +485,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      *     only thing left to recognize the initiator by once the announcement is due (HIL-279).
      */
     private ?array $pendingRestoreInitiatorIdentities = null;
+
+    /** @var list<BackupJournalArchiveMonthOmission> Omission snapshot for this restore, confirmed by its child on success */
+    private array $pendingRestoreJournalArchiveOmissions = [];
 
     /** Child timeout (seconds) of the accepted restore, read at admission; 0.0 when none is pending. */
     private float $pendingRestoreTimeout = 0.0;
@@ -1597,6 +1608,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->pendingRestoreInitiator = $initiator;
         $this->pendingRestoreInitiatorSessionTokenHash = $this->resolveInitiatorSessionTokenHash($initiator);
         $this->pendingRestoreInitiatorIdentities = $this->captureInitiatorIdentities($initiatorUserId);
+        $histories = $this->historiesView();
+        $history = $histories === null ? null : $histories[$id];
+        $this->pendingRestoreJournalArchiveOmissions = $history?->scope === $scope->value ? $history->journalArchiveOmissions : [];
         $this->restoreView()?->actions->markRunning($id, $scope, $this->restoreEstimate($id, $scope));
         $this->reportRestoreProgress();
         $this->restoreReleaseGate->forgetSessionsOwed();
@@ -2513,6 +2527,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @throws RtTruthSourceWriteNotAllowedException When this agent is not the row's truth source
      * @throws EnvException When the child of an attempt the archive owner let go cannot find its CLI entry
      * @throws FramePopOrderException When the stamped index rescan of a failed attempt leaves the execution frame stack imbalanced
+     * @throws FailedToGetStatusException When the child cannot be observed
+     * @throws FailedToReadStdOutException When the child's stdout cannot be read
+     * @throws FailedToSetStdErrException When the child's stderr cannot be read
+     * @throws FailedToWriteStdInException When the child's stdin cannot be flushed
+     * @throws FailedToTerminateProcessException When the child cannot be stopped
+     * @throws FailedToClosePipeException When the child's pipes cannot be closed
+     * @throws EventLoopException When the child's stdin watch cannot be installed
      */
     private function pollRunningBackup(): void
     {
@@ -2528,30 +2549,38 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        if ($this->childProcess === null) {
+        $child = $this->childProcess;
+        if ($child === null) {
             $this->expireStalePendingRestore();
 
             return;
         }
 
-        $this->childProcess->tick();
-        $this->consumeChildProgress($this->childProcess->getStdOut());
+        $child->tick();
+        // Reap a child that exited since tick() so its final stdout reaches the run before completion.
+        $status = $child->observe();
+        $this->consumeChildProgress($child->getStdOut());
         $this->beatRunProgress();
 
-        if ($this->childProcess->getStatus()[Process::STATUS_RUNNING] === true) {
-            if (microtime(true) - $this->startedAt >= $this->timeoutSeconds) {
-                $this->childProcess->stop();
-                $this->childProcess->halt();
-                // No exit code to read from a child we killed, and a killed restore is assumed to
-                // have been writing: the pessimistic half of that guess costs a look, the
-                // optimistic half costs a database nobody checked.
+        if ($status[Process::STATUS_RUNNING] && microtime(true) - $this->startedAt >= $this->timeoutSeconds) {
+            // Progress handling can straddle the child's exit. Decide whether to stop it from a fresh observation.
+            $status = $child->observe();
+            if ($status[Process::STATUS_RUNNING]) {
+                $child->stopFromStatus($status);
+                $child->halt();
+                // Once we have asked the child to stop, a restore may have been interrupted while writing.
                 $this->finishChild(false, "timed out after {$this->timeoutSeconds}s", null);
-            }
 
+                return;
+            }
+            $this->consumeChildProgress($child->getStdOut());
+        }
+
+        if ($status[Process::STATUS_RUNNING]) {
             return;
         }
 
-        $exitCode = $this->childProcess->getExitCode();
+        $exitCode = $child->getExitCode();
         if ($exitCode === 0 && $this->childStage === BackupRunStage::Dump) {
             $this->beginPlacement();
         } elseif ($exitCode === 0) {
@@ -3406,14 +3435,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
-     * Puts whatever phase announcements the child has printed into the runtime row.
+     * Applies the child's phase announcements and remembers the completed restore's omission snapshot.
      *
-     * The chunk is passed in rather than read here: the tick already drains the child's stdout
-     * into the process buffer, and taking it at the one call site keeps the pipe out of this
-     * method - which is what lets the phase channel be tested without a live child.
+     * The poller passes the chunks already drained into the process buffer. Keeping the pipe
+     * out of this method lets the phase channel be tested without a live child.
      *
-     * Anything that is not a phase of the run in flight is dropped without a word: the child's own
-     * output, an unknown token, a create phase arriving during a restore. A phase equal to the one
+     * Unknown markers and ordinary child output are ignored. A phase equal to the one
      * already on the row is dropped too, because the row's instant is what a progress bar measures
      * from and re-stamping it would walk the bar backwards inside its own phase.
      *
@@ -3435,17 +3462,21 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $read = BackupProgressMarker::read($this->childProgressTail . $chunk);
         $this->childProgressTail = $read->tail;
 
-        if ($chunk !== '' && $this->runKind === BackupRunKind::RESTORE) {
-            $this->reportProtectedModeProgress();
-        }
+        if ($this->runKind === BackupRunKind::RESTORE) {
+            if ($chunk !== '') {
+                $this->reportProtectedModeProgress();
+            }
+            if ($read->restoreOmissions !== null) {
+                $this->pendingRestoreJournalArchiveOmissions = $read->restoreOmissions;
+            }
+            if ($read->phases !== []) {
+                $this->applyRestorePhases($read->phases);
+            }
 
-        if ($read->phases === []) {
             return;
         }
 
-        if ($this->runKind === BackupRunKind::RESTORE) {
-            $this->applyRestorePhases($read->phases);
-
+        if ($read->phases === []) {
             return;
         }
 
@@ -3974,6 +4005,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $this->restoreElapsedSeconds(),
             $complete,
             $this->pendingRestoreInitiatorIdentities ?? [],
+            $this->pendingRestoreJournalArchiveOmissions,
         );
     }
 
@@ -4495,6 +4527,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->pendingRestoreInitiator = null;
         $this->pendingRestoreInitiatorSessionTokenHash = null;
         $this->pendingRestoreInitiatorIdentities = null;
+        $this->pendingRestoreJournalArchiveOmissions = [];
         $this->pendingCarryover = null;
         $this->awaitingRehydrate = false;
         $this->rehydrateChildSucceeded = false;

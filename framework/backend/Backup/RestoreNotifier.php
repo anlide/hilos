@@ -18,7 +18,7 @@ use Throwable;
 /**
  * RestoreNotifier - announces how a restore ended to the people who administer the node (HIL-279).
  *
- * One terminal notification per run, raised by both entrances to the engine: the agent's hot path
+ * A terminal outcome is raised by both entrances to the engine: the agent's hot path
  * ({@see BackupAgent}) and the cold CLI path that runs with the daemon down. The two paths differ
  * only in what they can say about the initiator, so the composing lives here and neither writes a
  * draft of its own.
@@ -56,8 +56,11 @@ final class RestoreNotifier
     /** Appended to the failure reason when it cut the line short. */
     private const string DETAIL_ELLIPSIS = '…';
 
-    /** Where the reader is sent for everything the one line had to leave out. */
+    /** Where the reader is sent for details left out of the notification. */
     private const string DETAILS_HINT = 'Details are on the backups page.';
+
+    /** Maximum number of omitted archive months described in a success notification. */
+    private const int OMISSIONS_NAMED = 12;
 
     /**
      * Announces the outcome of one restore run to the administrators and the initiator.
@@ -70,6 +73,7 @@ final class RestoreNotifier
      * @param int $durationSeconds How long the run took, in seconds
      * @param bool $rehydrateComplete Whether every process confirmed re-reading the replaced database
      * @param list<SessionIdentityRef> $initiatorIdentities Initiator identities photographed before the swap
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      */
     public function notifyOutcome(
         string $backupId,
@@ -80,6 +84,7 @@ final class RestoreNotifier
         int $durationSeconds,
         bool $rehydrateComplete,
         array $initiatorIdentities,
+        array $journalArchiveOmissions = [],
     ): void {
         try {
             $this->emitOutcome(
@@ -91,6 +96,7 @@ final class RestoreNotifier
                 $durationSeconds,
                 $rehydrateComplete,
                 $initiatorIdentities,
+                $journalArchiveOmissions,
             );
         } catch (Throwable $e) {
             Logger::logAgentError(
@@ -124,7 +130,7 @@ final class RestoreNotifier
     }
 
     /**
-     * Composes the draft and emits it once per recipient.
+     * Queues one restore outcome notification per recipient.
      *
      * @param string $backupId Id of the archive that was replayed
      * @param BackupScope $scope Scope the archive was captured under
@@ -134,6 +140,7 @@ final class RestoreNotifier
      * @param int $durationSeconds How long the run took, in seconds
      * @param bool $rehydrateComplete Whether every process confirmed re-reading the replaced database
      * @param list<SessionIdentityRef> $initiatorIdentities Initiator identities photographed before the swap
+     * @param list<BackupJournalArchiveMonthOmission> $journalArchiveOmissions Months the copy did not take
      */
     private function emitOutcome(
         string $backupId,
@@ -144,6 +151,7 @@ final class RestoreNotifier
         int $durationSeconds,
         bool $rehydrateComplete,
         array $initiatorIdentities,
+        array $journalArchiveOmissions,
     ): void {
         $recipients = $this->recipients($initiatorIdentities);
         if ($recipients === []) {
@@ -162,6 +170,21 @@ final class RestoreNotifier
             $failureSummary === null => self::DETAILS_HINT,
             default => $failureSummary . ' ' . self::DETAILS_HINT,
         };
+        if ($success && $journalArchiveOmissions !== []) {
+            $descriptions = array_map(
+                static fn(BackupJournalArchiveMonthOmission $omission): string => $omission->describe(),
+                array_slice($journalArchiveOmissions, 0, self::OMISSIONS_NAMED),
+            );
+            $remaining = count($journalArchiveOmissions) - count($descriptions);
+            $body .= ' Not restored: ' . implode('; ', $descriptions);
+            if ($remaining === 0) {
+                $body .= '.';
+            } else {
+                $month = $remaining === 1 ? 'month' : 'months';
+                $body .= "; and {$remaining} more {$month}. " . self::DETAILS_HINT;
+            }
+        }
+
         $data = [
             'backupId' => $backupId,
             'scope' => $scope->value,
@@ -173,11 +196,8 @@ final class RestoreNotifier
             'failureSummary' => $failureSummary,
         ];
 
+        // The notifications library sends the queued drafts after the hot freeze or cold startup.
         foreach ($recipients as $userId) {
-            // Queued rather than emitted, because this line is written where the door has nobody
-            // behind it (HIL-771): under the freeze every agent but the initiator is stopped, and
-            // on the cold CLI path the daemon is down entirely. The notifications library sends
-            // them when it next starts.
             DeferredNotificationQueue::defer(new NotificationDraft(
                 userId: $userId,
                 type: $success ? BackupNotificationType::RESTORE_SUCCEEDED : BackupNotificationType::RESTORE_FAILED,
