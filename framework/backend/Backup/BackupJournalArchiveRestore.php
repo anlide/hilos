@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Backup;
 
+use Closure;
 use Hilos\Backup\Exception\BackupMetadataIncompleteException;
 use Hilos\Backup\Exception\RestoreFailedException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -12,9 +13,16 @@ use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\ChangeLog\Archive\ChangeLogArchiveBoundary;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchRows;
+use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\ChangeLogBatch as EntityChangeLogBatch;
+use Hilos\Database\Entity\Item\ChangeLogEntry;
+use Hilos\Database\View\Item\ChangeLogBatch;
 use Hilos\Fs\Exception\DirectoryCreateException;
 use Hilos\Fs\Exception\DirectoryNotFoundException;
 use Hilos\Fs\Exception\FileDeleteException;
@@ -27,17 +35,23 @@ use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Utils\Logger;
+use Throwable;
 
 /**
  * Reconciles the journal archive directory with a restored copy.
  *
  * The restore engine holds the archive boundary from preparation through application. The copy
  * vouches for each file before SQL import; the imported journal vouches for the batch list before
- * any active file is moved. On retry, the current directory is planned again under the same boundary.
+ * any active file is moved. Rewritten files are checked against the restored schema before publication,
+ * then their digests and sizes replace the imported file metadata. On retry, the current directory
+ * is planned again under the same boundary.
+ *
+ * @phpstan-import-type RewrittenBatch from BackupJournalArchiveRestorePlan
  */
 final class BackupJournalArchiveRestore
 {
     private const string PART_SUFFIX = '.part';
+    private const string REWRITTEN_DIRECTORY = 'rewritten-journal-archive';
     private const string SUPERSEDED_DIRECTORY = 'superseded';
     private const string SUPERSEDED_UTC_FORMAT = 'Ymd\THis\Z';
     private const string SUPERSEDED_STAGING_DIRECTORY = '.hilos-restore-superseded';
@@ -65,40 +79,55 @@ final class BackupJournalArchiveRestore
      * @param FsDirectory $archive Target archive directory under the held boundary
      * @param string $workDir Unpacked copy
      * @param ?BackupJournalArchiveMeta $sidecarList List from the verified copy's sidecar
-     * @param bool $anonymizing Whether this restore will anonymize the imported data
+     * @param ?Closure(ChangeLogMonth, string, array<string, int|string|null>): array<string, int|string|null> $transform Archive row rewrite
      * @return BackupJournalArchiveRestorePlan Verified list and planned directory changes
-     * @throws RestoreFailedException When the list, a required file or free space refuses the restore
+     * @throws RestoreFailedException When copy verification, creation of the rewrite directory or the free-space check fails
      * @throws BackupMetadataIncompleteException When the unpacked metadata is incomplete
      * @throws InvalidFormatException When a listed file has no valid month or version
      * @throws LogicException When an included file has no digest
      * @throws DirectoryNotFoundException When the target archive directory is absent
      * @throws FileNotFoundException When required metadata or a verified file disappears
      * @throws FileReadException When metadata, the target directory or a verified file size cannot be read
+     * @throws Throwable When the archive file rewrite fails
      */
     public static function prepare(
         FsDirectory $archive,
         string $workDir,
         ?BackupJournalArchiveMeta $sidecarList,
-        bool $anonymizing,
+        ?Closure $transform,
     ): BackupJournalArchiveRestorePlan {
         $batches = self::readCopyList($workDir, $sidecarList, allowMissingMetadata: false);
         $sourceDirectory = $workDir . '/' . BackupJournalArchivePlacer::DIRECTORY;
+        $rewrittenDirectory = $workDir . '/' . self::REWRITTEN_DIRECTORY;
         $place = [];
+        $rewritten = [];
         foreach ($batches as $batch) {
             if ($batch->fileStatus !== BackupJournalArchiveFileStatus::Included) {
                 continue;
             }
-            if ($anonymizing) {
-                throw new RestoreFailedException(
-                    "an anonymized restore cannot carry journal archive files yet: month {$batch->month} is in the copy",
-                );
-            }
-            $name = ChangeLogBatchFile::fileName(ChangeLogMonth::fromString($batch->month), $batch->fileVersion);
+            $month = ChangeLogMonth::fromString($batch->month);
+            $name = ChangeLogBatchFile::fileName($month, $batch->fileVersion);
             $source = $sourceDirectory . '/' . $name;
             if (!self::isRegularFile($source)) {
                 throw new RestoreFailedException("journal archive month {$batch->month} is missing from the copy");
             }
-            if (!self::matchesFile($source, $batch)) {
+            $digest = self::includedDigest($batch);
+            if ($transform !== null) {
+                try {
+                    FsPath::ensureDirectory($rewrittenDirectory);
+                } catch (DirectoryCreateException $failure) {
+                    throw new RestoreFailedException(
+                        "Journal archive month {$batch->month}: cannot create the working directory for prepared batches",
+                        previous: $failure,
+                    );
+                }
+                $preparedPath = $rewrittenDirectory . '/' . $name;
+                $rewritten[$name] = [
+                    BackupJournalArchiveRestorePlan::BATCH_KEY => $batch,
+                    BackupJournalArchiveRestorePlan::PATH_KEY => $preparedPath,
+                    ...ChangeLogBatchFile::rewrite($source, $preparedPath, $month, $batch->fileVersion, $digest, $transform),
+                ];
+            } elseif (!self::matchesFile($source, $digest)) {
                 throw new RestoreFailedException(
                     "journal archive month {$batch->month} does not match the digest the copy names for it",
                 );
@@ -122,7 +151,8 @@ final class BackupJournalArchiveRestore
                     $parts[] = $name;
                     continue;
                 }
-                if (isset($place[$name]) && self::matchesFile($path, $place[$name])) {
+                if (isset($place[$name]) && self::matchesFile($path, $rewritten[$name][ChangeLogBatchFile::SHA256_KEY]
+                    ?? self::includedDigest($place[$name]))) {
                     unset($place[$name]);
                     ++$kept;
                     continue;
@@ -133,7 +163,7 @@ final class BackupJournalArchiveRestore
 
         $needed = 0;
         foreach (array_keys($place) as $name) {
-            $needed += FsPath::size($sourceDirectory . '/' . $name);
+            $needed += $rewritten[$name][ChangeLogBatchFile::BYTES_KEY] ?? FsPath::size($sourceDirectory . '/' . $name);
         }
         $free = FsPath::freeSpace($root);
         if ($free < $needed) {
@@ -142,7 +172,7 @@ final class BackupJournalArchiveRestore
             );
         }
 
-        return new BackupJournalArchiveRestorePlan($archive, $sourceDirectory, $batches, $place, $setAside, $parts, $kept);
+        return new BackupJournalArchiveRestorePlan($archive, $sourceDirectory, $batches, $place, $rewritten, $setAside, $parts, $kept);
     }
 
     /**
@@ -152,14 +182,18 @@ final class BackupJournalArchiveRestore
      * @throws DirectoryCreateException When a superseded directory cannot be created
      * @throws FileDeleteException When a stale temporary file cannot be removed
      * @throws FileMoveException When an active entry cannot be moved to superseded
+     * @throws FileReadException When rewritten files do not match the restored schema, counts or digests
      * @throws LogicException When an included file has no digest or the rehydrated collection has no entity class
-     * @throws DatabaseException When rehydrating the collection fails
-     * @throws HilosException When the batch list cannot be read
+     * @throws DatabaseException When rehydrating the collection or reading the live columns fails
+     * @throws HilosException When the batch list cannot be read or the transaction updating the digests and sizes fails
      */
     public static function apply(BackupJournalArchiveRestorePlan $plan, string $id): void
     {
         $stamp = gmdate(self::SUPERSEDED_UTC_FORMAT);
-        self::assertRestoredBatches($plan->batches);
+        $restored = self::assertRestoredBatches($plan->batches);
+        if ($plan->rewritten !== []) {
+            self::verifyRewrittenFiles($plan, $restored);
+        }
 
         $root = $plan->archive->getPath();
         $supersededDirectory = null;
@@ -189,7 +223,17 @@ final class BackupJournalArchiveRestore
             FsPath::delete($root . '/' . $name);
         }
         foreach ($plan->place as $name => $batch) {
-            self::placeFile($plan->sourceDirectory . '/' . $name, $root . '/' . $name, $batch);
+            $file = $plan->rewritten[$name] ?? null;
+            self::placeFile(
+                $file[BackupJournalArchiveRestorePlan::PATH_KEY] ?? $plan->sourceDirectory . '/' . $name,
+                $root . '/' . $name,
+                $batch->month,
+                $file[ChangeLogBatchFile::SHA256_KEY] ?? self::includedDigest($batch),
+            );
+        }
+        if ($plan->rewritten !== []) {
+            self::recordRewrittenFiles($plan->rewritten, $restored);
+            Hilos::$db->reHydrateCollection(HilosDbContext::changeLogBatches);
         }
 
         Logger::info('Restore: journal archive restored', [
@@ -273,14 +317,16 @@ final class BackupJournalArchiveRestore
 
     /**
      * @param list<BackupJournalArchiveMetaBatch> $batches Expected rows
+     * @return array<string, ChangeLogBatch> Restored rows keyed by month
      * @throws RestoreFailedException When a month is missing, extra or differs from its listed state, version or digest
      * @throws LogicException When the rehydrated collection has no entity class
      * @throws DatabaseException When rehydrating the collection fails
      * @throws HilosException When the batch list cannot be read
      */
-    private static function assertRestoredBatches(array $batches): void
+    private static function assertRestoredBatches(array $batches): array
     {
         $expected = array_column($batches, null, BackupJournalArchiveMetaBatch::month);
+        $restored = [];
         Hilos::$db->reHydrateCollection(HilosDbContext::changeLogBatches);
         foreach (Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO())[TableConstants::RESULT_KEY_ROWS] as $row) {
             $month = $row->month;
@@ -290,11 +336,78 @@ final class BackupJournalArchiveRestore
             ) {
                 throw new RestoreFailedException("journal archive month {$month} differs between the restored journal and the copy's list");
             }
+            $restored[$month] = $row;
             unset($expected[$month]);
         }
         if ($expected !== []) {
             $month = array_key_first($expected);
             throw new RestoreFailedException("journal archive month {$month} differs between the restored journal and the copy's list");
+        }
+
+        return $restored;
+    }
+
+    /**
+     * @param BackupJournalArchiveRestorePlan $plan Verified source list and rewritten files
+     * @param array<string, ChangeLogBatch> $restored Restored batches keyed by month
+     * @throws RestoreFailedException When a rewritten batch has a different entry count than the restored journal
+     * @throws DatabaseException When the journal schema or its physical columns cannot be read
+     * @throws FileReadException When an output differs from the restored schema or an active file no longer matches
+     */
+    private static function verifyRewrittenFiles(BackupJournalArchiveRestorePlan $plan, array $restored): void
+    {
+        $liveColumns = ChangeLogBatchRows::forJournal()->liveColumns();
+        foreach ($plan->rewritten as $name => $file) {
+            $month = $file[BackupJournalArchiveRestorePlan::BATCH_KEY]->month;
+            $entries = $restored[$month]->entries;
+            if ($file[ChangeLogBatchFile::COUNTS_KEY][ChangeLogEntry::_table] !== $entries) {
+                throw new RestoreFailedException("journal archive month {$month} has a different entry count than the restored journal");
+            }
+            $digest = $file[ChangeLogBatchFile::SHA256_KEY];
+            ChangeLogBatchFile::verifyForDeletion($file[BackupJournalArchiveRestorePlan::PATH_KEY], $digest, $entries, $liveColumns);
+            if (!isset($plan->place[$name])) {
+                ChangeLogBatchFile::verifyDigest($plan->archive->getPath() . '/' . $name, $digest);
+            }
+        }
+    }
+
+    /**
+     * Restore owns the stopped target under the archive boundary. The owner's ordinary actions
+     * transition a batch between states, so only restore can reconcile these two file fields in place.
+     *
+     * @param array<string, RewrittenBatch> $rewritten Prepared files, all published or verified in place
+     * @param array<string, ChangeLogBatch> $restored Restored batches keyed by month
+     * @throws RestoreFailedException When a batch no longer matches its restored metadata
+     * @throws LogicException When an included file has no digest
+     * @throws HilosException When the journal transaction fails
+     */
+    private static function recordRewrittenFiles(array $rewritten, array $restored): void
+    {
+        $index = ChangeLogDatabase::CONNECTION_INDEX;
+        Database::transactionStart($index);
+        try {
+            foreach ($rewritten as $file) {
+                $batch = $file[BackupJournalArchiveRestorePlan::BATCH_KEY];
+                $digest = $file[ChangeLogBatchFile::SHA256_KEY];
+                $bytes = $file[ChangeLogBatchFile::BYTES_KEY];
+                $affected = Database::sql(
+                    'UPDATE `' . EntityChangeLogBatch::_table . '` SET `' . EntityChangeLogBatch::file_sha256 . '` = ?, `'
+                    . EntityChangeLogBatch::file_bytes . '` = ? WHERE `' . EntityChangeLogBatch::month . '` = ? AND `'
+                    . EntityChangeLogBatch::state . '` = ? AND `' . EntityChangeLogBatch::file_version . '` = ? AND `'
+                    . EntityChangeLogBatch::file_sha256 . '` = ?',
+                    [$digest, $bytes, $batch->month, ChangeLogBatchState::Archived->value, $batch->fileVersion, self::includedDigest($batch)],
+                    tryReconnect: false,
+                    index: $index,
+                )->affectedRows();
+                $row = $restored[$batch->month];
+                if ($affected !== 1 && !($affected === 0 && $row->fileSha256 === $digest && $row->file_bytes === $bytes)) {
+                    throw new RestoreFailedException("cannot record rewritten journal archive month {$batch->month}");
+                }
+            }
+            Database::transactionCommit($index);
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent($index);
+            throw $failure;
         }
     }
 
@@ -309,14 +422,13 @@ final class BackupJournalArchiveRestore
 
     /**
      * @param string $path Candidate file path
-     * @param BackupJournalArchiveMetaBatch $batch Included batch whose digest vouches for the file
+     * @param string $digest Expected digest
      * @return bool Whether the file can be read and has the named digest
-     * @throws LogicException When an included file has no digest
      */
-    private static function matchesFile(string $path, BackupJournalArchiveMetaBatch $batch): bool
+    private static function matchesFile(string $path, string $digest): bool
     {
         try {
-            ChangeLogBatchFile::verifyDigest($path, self::includedDigest($batch));
+            ChangeLogBatchFile::verifyDigest($path, $digest);
         } catch (FileReadException) {
             return false;
         }
@@ -325,15 +437,14 @@ final class BackupJournalArchiveRestore
     }
 
     /**
-     * @param string $source Verified file in the unpacked copy
+     * @param string $source Verified file in the private work directory
      * @param string $target Final path in the archive directory
-     * @param BackupJournalArchiveMetaBatch $batch Included batch being placed
+     * @param string $month Included batch's month
+     * @param string $digest Digest the published file must match
      * @throws RestoreFailedException When the file cannot be placed
-     * @throws LogicException When an included file has no digest
      */
-    private static function placeFile(string $source, string $target, BackupJournalArchiveMetaBatch $batch): void
+    private static function placeFile(string $source, string $target, string $month, string $digest): void
     {
-        $digest = self::includedDigest($batch);
         $part = $target . self::PART_SUFFIX;
         try {
             FsPath::copy($source, $part);
@@ -346,7 +457,7 @@ final class BackupJournalArchiveRestore
             } catch (FileDeleteException $cleanup) {
                 $reason .= '. ' . $cleanup->getMessage();
             }
-            throw new RestoreFailedException("cannot place journal archive month {$batch->month}: {$reason}", 0, $failure);
+            throw new RestoreFailedException("cannot place journal archive month {$month}: {$reason}", 0, $failure);
         }
     }
 

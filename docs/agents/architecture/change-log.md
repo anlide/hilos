@@ -1013,17 +1013,24 @@ is in the archive.
 - Restore the journal batch rows from the copy's SQL with their saved states.
   On an installation with a registered archive directory, restore the exact
   file versions the copy's list marks `included`. Before the first import,
-  prepare the file plan and verify that the included months and files agree and
-  that every file matches its listed digest. Refuse before import if an
-  included file is missing or broken, or if an included batch has no registered
-  archive directory. Hold the archive boundary from plan preparation through
-  application; if restore retries, prepare a fresh plan.
+  compare the packed and sidecar lists and verify each included file against
+  its source SHA-256. For an anonymized restore, read and verify each source
+  batch, rewrite its rows in the private restore work directory with the same
+  rules and parameters as the SQL anonymizer, and verify the resulting file.
+  Use the output digest and compressed size to plan reuse and placement.
+  Refuse before import if an included file is missing or broken, preparation
+  fails, or an included batch has no registered archive directory. The old
+  SQL and active archive files are still in place at that point. Hold the
+  archive boundary from plan preparation through application.
   The mandatory `FULL` restore operation log lists every omitted month and its
   reason from the selected copy in the preparation record.
 - After import and settlement of pending deliveries, compare the restored
   journal rows with the prepared copy list before moving any archive files.
-  Refuse if the restored batch months or saved states disagree with the copy
-  list. A batch marked `not_taken` is optional. Before confirmation, the CLI
+  Refuse if the restored months, states, file versions, or source digests
+  disagree with the copy list. For anonymized outputs, also compare the
+  entry counts with the batch rows and check the columns against the restored
+  journal schema.
+  A batch marked `not_taken` is optional. Before confirmation, the CLI
   prints each omitted month as `Will not be restored: <description>`. After
   either cold or hot restore succeeds, the CLI prints `Not restored: <description>`
   for every omitted month. The success notification uses the same wording for
@@ -1032,19 +1039,27 @@ is in the archive.
   The description is the copy's omission reason:
   `journal archive month <M> not taken into the copy: <reason>`.
 - Move every existing top-level file, symlink, or directory in the registered
-  archive directory into `superseded/`, except the cluster marker, the existing
-  `superseded/` directory, and top-level `*.part` files. Remove top-level
-  `*.part` files and delete nothing else. Then place only the copy's `included`
-  files in the active archive. Refuse if a name to move is already present in
+  archive directory into `superseded/`, except the cluster marker, the archive
+  boundary lock, the existing `superseded/` directory, regular top-level
+  `*.part` files, and regular files that already match an included file's
+  name and expected SHA-256.
+  An anonymized restore matches against the prepared output, so a same-name
+  raw batch with a different digest goes to `superseded/`. Remove the stale
+  `*.part` files, then publish the remaining included files through verified
+  `.part` files. Refuse if a name to move is already present in
   `superseded/`. A restore from `SCHEMA_ONLY`, `SCHEMA_SEED`, or a `FULL` copy
   made before the archive has an empty active archive.
-- Keep each returned batch in the database exactly once and preserve its
-  protection. If restore fails after import starts, keep the cluster closed
-  until the result is consistent ([protected mode](protected-mode.md)).
-- An anonymized restore of a copy with included archive batches is refused
-  until HIL-2395 implements their anonymization. That work activates batches
-  processed by the same rules and parameters as the database journal rows, so a
-  batch returned later is already processed (not in the code yet — HIL-2395).
+- Once every anonymized file has been published or verified in place, record
+  the output SHA-256 and compressed size for every included batch in one
+  journal transaction. Keep each returned batch in SQL exactly once and
+  preserve its protection. A batch returned from an anonymized archive after
+  restore already contains the anonymized rows.
+- If publication stops after placing some files, the restored SQL still
+  carries the source SHA-256 and size. Keep the cluster closed after a failure
+  past the start of import ([protected mode](protected-mode.md)). Retry from
+  the same original copy. Restore prepares the outputs again, verifies and
+  keeps matching files already published, and records their output SHA-256
+  and size along with those of the newly published files.
 
 By the owner's decision of 2026-11-22, a `FULL` copy grows with the retained
 history, as do copy time, restore time, and temporary space.
@@ -1960,16 +1975,19 @@ journal refuses an archive without connection 1 before the first import:
 roll back with the data`.
 
 A full copy also carries the journal's archive.
-Restore prepares and verifies the copy's included archive files before the
-first import. After the journal SQL is restored and pending deliveries settle,
-it compares the journal rows with the prepared copy list, then restores the
-archive and announces `RestorePhase::RESTORING_JOURNAL_ARCHIVE`
-(`restoring-journal-archive`). See [In A Backup](#in-a-backup) for the file
-selection and reconciliation rules.
+Before the first import, restore verifies the included files and prepares any
+anonymized outputs in its private work directory. After SQL anonymization and
+settlement of pending deliveries, it announces
+`RestorePhase::RESTORING_JOURNAL_ARCHIVE` (`restoring-journal-archive`).
+At that phase it checks restored batch metadata and verifies the prepared
+outputs against the restored journal schema before changing the active archive.
+After publication, it records the output SHA-256 and size in the journal,
+including for matching outputs retained from an earlier attempt with the same
+copy. See [In A Backup](#in-a-backup) for the refusal and retry rules.
 
-Restore order is **import → migrations → anonymization → pending deliveries →
-journal archive → installing-triggers → rehydrating → verification window →
-unfreeze**.
+Restore order is **archive preparation → import → migrations → SQL
+anonymization → pending deliveries → journal archive → installing-triggers →
+rehydrating → verification window → unfreeze**.
 `BackupRestorer` imports every connection, but never runs the migrator on the
 journal connection: the primary track owns its schema. This also leaves a
 schema-only restore with six empty journal tables and an empty batch table, without

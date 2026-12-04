@@ -14,6 +14,7 @@ use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogValue;
 use Hilos\Files\ContentHash;
+use Hilos\Fs\Exception\FileMoveException;
 use Hilos\Fs\Exception\FileNotFoundException;
 use Hilos\Fs\Exception\FilePermissionException;
 use Hilos\Fs\Exception\FileReadException;
@@ -31,6 +32,9 @@ final class ChangeLogBatchFile
 {
     public const string TABLE_KEY = 'table';
     public const string ROW_KEY = 'row';
+    public const string SHA256_KEY = 'sha256';
+    public const string BYTES_KEY = 'bytes';
+    public const string COUNTS_KEY = 'counts';
 
     private const string FORMAT = 'hilos-change-log-batch';
     private const int FORMAT_VERSION = 1;
@@ -41,6 +45,7 @@ final class ChangeLogBatchFile
     private const string FILE_VERSION_KEY = 'fileVersion';
     private const string WRITTEN_AT_KEY = 'writtenAt';
     private const string END_KEY = 'end';
+    private const string REWRITE_PART_SUFFIX = '.part';
 
     private const int STREAM_BUFFER_ROWS = 1024;
     private const int RECORD_HASH_BYTES = 32;
@@ -111,6 +116,69 @@ final class ChangeLogBatchFile
     }
 
     /**
+     * Read the verified copy in the caller's private restore directory. Expose the prepared file only after readback.
+     * The caller owns cleanup of the directory, including any interrupted part.
+     *
+     * @param string $sourcePath Absolute path of the private unpacked batch
+     * @param string $preparedPath Unused absolute path in the private directory, with an unused sibling part path
+     * @param ChangeLogMonth $month Month named in the copy list
+     * @param int $version File version named in the copy list
+     * @param string $expectedSha256 Digest of the compressed input named in the copy list
+     * @param Closure(ChangeLogMonth, string, array<string, int|string|null>): array<string, int|string|null> $transform Column-preserving rewrite
+     * @return array{sha256: string, bytes: int, counts: array<string, int>} Prepared digest, compressed size and counts by physical table
+     *
+     * @throws FileReadException When the input or readback does not verify
+     * @throws FileWriteException When the prepared file cannot be completed
+     * @throws Throwable Any row transformation failure
+     *
+     * @internal
+     */
+    public static function rewrite(
+        string $sourcePath,
+        string $preparedPath,
+        ChangeLogMonth $month,
+        int $version,
+        string $expectedSha256,
+        Closure $transform,
+    ): array {
+        $monthKey = $month->toString();
+        $partPath = $preparedPath . self::REWRITE_PART_SUFFIX;
+        if (file_exists($preparedPath) || is_link($preparedPath) || file_exists($partPath) || is_link($partPath)) {
+            throw new FileWriteException("Journal archive month {$monthKey}: the preparation path is already occupied");
+        }
+
+        try {
+            self::verifyDigest($sourcePath, $expectedSha256);
+            $header = [];
+            $checkHeader = static function (array $metadata) use ($sourcePath, $month, $version, &$header): void {
+                self::verifyBatchHeader($sourcePath, $metadata, $month, $version);
+                $header = $metadata;
+            };
+            $source = self::scan($sourcePath, verifyHeader: $checkHeader);
+            $source->rewind();
+            $counts = self::write($partPath, $header, self::rewriteRows($source, $month, $transform));
+            self::assertCounts($partPath, $counts, $source->getReturn(), 'input counts');
+
+            $readback = self::scan($partPath);
+            foreach ($readback as $row) {
+                // Consume the finished gzip through its end counts and trailer.
+            }
+            self::assertCounts($partPath, $readback->getReturn(), $counts, 'written counts');
+            $result = [
+                self::SHA256_KEY => self::digest($partPath, null),
+                self::BYTES_KEY => FsPath::size($partPath),
+                self::COUNTS_KEY => $counts,
+            ];
+            FsPath::move($partPath, $preparedPath);
+            return $result;
+        } catch (FileReadException $failure) {
+            throw new FileReadException("Journal archive month {$monthKey}: cannot verify the archive batch", previous: $failure);
+        } catch (FileWriteException | FileNotFoundException | FileMoveException $failure) {
+            throw new FileWriteException("Journal archive month {$monthKey}: cannot complete the prepared archive batch", previous: $failure);
+        }
+    }
+
+    /**
      * @param string $path Absolute path of the batch file
      * @return iterable<array{table: string, row: array<string, int|string|null>}> Validated SQL rows in file order
      * @throws FileReadException During iteration if the file is absent, unreadable, incomplete, or malformed
@@ -173,11 +241,7 @@ final class ChangeLogBatchFile
                     : ChangeLogBatchReturnRefusal::FileDamaged;
                 throw new ChangeLogBatchReturnFileException($refusal, "Cannot verify change log batch {$path}", $failure);
             }
-            $checkHeader = static function (array $header) use ($path, $month, $version): void {
-                if ($header[self::MONTH_KEY] !== $month->toString() || $header[self::FILE_VERSION_KEY] !== $version) {
-                    throw self::readFailure($path, 'header month or version differs from batch metadata');
-                }
-            };
+            $checkHeader = static fn (array $header) => self::verifyBatchHeader($path, $header, $month, $version);
             try {
                 $readTrailer = static fn (): string => self::readGzipTrailerFromHandle($snapshot, $path, $snapshotBytes);
                 $trailer = $withinPortion === null ? $readTrailer() : $withinPortion($readTrailer);
@@ -351,6 +415,26 @@ final class ChangeLogBatchFile
         } while (count($portion) === $limit);
 
         return $steps->getReturn();
+    }
+
+    /**
+     * @param iterable<array{table: string, row: array<string, int|string|null>}> $rows Decoded SQL rows
+     * @param ChangeLogMonth $month Archive month passed to the transformation
+     * @param Closure(ChangeLogMonth, string, array<string, int|string|null>): array<string, int|string|null> $transform Row rewrite
+     * @return Generator<int, array{table: string, row: array<string, int|string|null>}> Rewritten SQL rows in input order
+     * @throws FileWriteException When the transformation changes the column keys or their order
+     * @throws Throwable Any input stream or transformation failure
+     */
+    private static function rewriteRows(iterable $rows, ChangeLogMonth $month, Closure $transform): Generator
+    {
+        foreach ($rows as $item) {
+            $table = $item[self::TABLE_KEY];
+            $row = $transform($month, $table, $item[self::ROW_KEY]);
+            if (array_keys($row) !== array_keys($item[self::ROW_KEY])) {
+                throw new FileWriteException("The rewrite changed the columns for {$table}");
+            }
+            yield [self::TABLE_KEY => $table, self::ROW_KEY => $row];
+        }
     }
 
     /**
@@ -671,6 +755,20 @@ final class ChangeLogBatchFile
     }
 
     /**
+     * @param string $path Absolute path of the batch file
+     * @param array<string, mixed> $header Structurally validated header
+     * @param ChangeLogMonth $month Expected archive month
+     * @param int $version Expected file version
+     * @throws FileReadException When the header identifies a different batch
+     */
+    private static function verifyBatchHeader(string $path, array $header, ChangeLogMonth $month, int $version): void
+    {
+        if ($header[self::MONTH_KEY] !== $month->toString() || $header[self::FILE_VERSION_KEY] !== $version) {
+            throw self::readFailure($path, 'header month or version differs from batch metadata');
+        }
+    }
+
+    /**
      * @param array<mixed> $row SQL row
      * @return bool Whether every column has a named key and scalar SQL value
      */
@@ -767,12 +865,17 @@ final class ChangeLogBatchFile
      * @param string $path Absolute batch path
      * @param ?array<string, list<string>> $liveColumns When set, verify columns and yield one empty step per row
      * @param bool $allowPreviousColumns Whether to accept a batch written before trigger names were stored
+     * @param ?Closure(array<string, mixed>): void $verifyHeader Optional check of the validated header against the batch
      * @return Generator<int, array{table: string, row: array<string, int|string|null>}|null, mixed, array<string, int>> Scan steps and counts
      *
      * @throws FileReadException When the batch cannot be read to a valid end
      */
-    private static function scan(string $path, ?array $liveColumns = null, bool $allowPreviousColumns = false): Generator
-    {
+    private static function scan(
+        string $path,
+        ?array $liveColumns = null,
+        bool $allowPreviousColumns = false,
+        ?Closure $verifyHeader = null,
+    ): Generator {
         $gzipTrailer = self::readGzipTrailer($path);
         // warning-suppressed: false becomes FileReadException below
         $gzip = @gzopen($path, 'rb');
@@ -782,7 +885,14 @@ final class ChangeLogBatchFile
 
         $finished = false;
         try {
-            $counts = yield from self::scanStream($gzip, $path, $gzipTrailer, $liveColumns, allowPreviousColumns: $allowPreviousColumns);
+            $counts = yield from self::scanStream(
+                $gzip,
+                $path,
+                $gzipTrailer,
+                $liveColumns,
+                $verifyHeader,
+                allowPreviousColumns: $allowPreviousColumns,
+            );
             $finished = true;
             return $counts;
         } finally {

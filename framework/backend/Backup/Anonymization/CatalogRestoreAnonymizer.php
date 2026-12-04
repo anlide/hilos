@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Backup\Anonymization;
 
+use Closure;
+use Hilos\Backup\BackupConstants;
 use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Backup\Exception\RestoreFailedException;
 use Hilos\Backup\RestoreAnonymizer;
+use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
@@ -71,6 +75,37 @@ final class CatalogRestoreAnonymizer implements RestoreAnonymizer
             PiiRegistry::collect(),
             new AnonymizationSqlBuilder(RandomHelper::secureHex(self::SALT_BYTES)),
         );
+    }
+
+    /**
+     * Reuse one transformer across all batches prepared for this restore. It compiles
+     * verdicts on the first row of each table and preserves the physical row layout,
+     * including older rows that omit a later non-personal column.
+     * Calling the transformer can throw AnonymizationConfigException during preparation.
+     *
+     * @return Closure(ChangeLogMonth, string, array<string, int|string|null>): array<string, int|string|null> Month, table and SQL row to rewrite
+     * @internal
+     */
+    public function journalArchiveRowTransformer(): Closure
+    {
+        $verdictsByTable = [];
+
+        return function (ChangeLogMonth $month, string $table, array $row) use (&$verdictsByTable): array {
+            $verdicts = $verdictsByTable[$table] ??= $this->journalArchiveColumnVerdicts($month, $table);
+            foreach ($row as $column => $value) {
+                if (!array_key_exists($column, $verdicts)) {
+                    throw new AnonymizationConfigException("Journal archive month {$month->toString()}: {$table}.{$column} has no PII verdict");
+                }
+
+                $row[$column] = match ($verdicts[$column]) {
+                    null => $value,
+                    AnonymizationStrategy::NULLIFY => null,
+                    AnonymizationStrategy::MASK => $value === null ? null : BackupConstants::ANONYMIZATION_MASK,
+                };
+            }
+
+            return $row;
+        };
     }
 
     /**
@@ -160,6 +195,34 @@ final class CatalogRestoreAnonymizer implements RestoreAnonymizer
                 $failure,
             );
         }
+    }
+
+    /**
+     * @param ChangeLogMonth $month Archive month being prepared
+     * @param string $table Physical journal table
+     * @return array<string, AnonymizationStrategy|null> File strategies by column, with null for non-personal columns
+     * @throws AnonymizationConfigException When the table has no verdict or declares a strategy the file pass cannot apply
+     */
+    private function journalArchiveColumnVerdicts(ChangeLogMonth $month, string $table): array
+    {
+        $index = ChangeLogDatabase::CONNECTION_INDEX;
+        $strategies = $this->registry->strategiesFor($index, $table);
+        $notPersonal = $this->registry->notPersonalColumns($index, $table);
+        if ($strategies === null || $notPersonal === null) {
+            throw new AnonymizationConfigException("Journal archive month {$month->toString()}: {$table} has no PII verdict");
+        }
+        if ($this->registry->isPurged($index, $table)) {
+            throw new AnonymizationConfigException("Journal archive month {$month->toString()}: {$table} cannot be purged in an archive file");
+        }
+        foreach ($strategies as $column => $strategy) {
+            if ($strategy !== AnonymizationStrategy::NULLIFY && $strategy !== AnonymizationStrategy::MASK) {
+                throw new AnonymizationConfigException(
+                    "Journal archive month {$month->toString()}: {$table}.{$column} has no file equivalent for {$strategy->value}",
+                );
+            }
+        }
+
+        return $strategies + array_fill_keys($notPersonal, null);
     }
 
     /**

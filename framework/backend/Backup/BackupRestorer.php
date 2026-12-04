@@ -375,7 +375,7 @@ final class BackupRestorer
                                 $archive,
                                 $workDir,
                                 $metadata->journalArchive,
-                                $anonymizer !== null,
+                                $anonymizer?->journalArchiveRowTransformer(),
                             ));
                         });
                         if ($held === ChangeLogArchiveBusy::BoundaryHeld) {
@@ -958,13 +958,13 @@ final class BackupRestorer
      * missing, it is a registry that classifies nothing, and the coverage gate is the one
      * that says so - naming the tables it found unclassified, which "no registry" could not.
      *
-     * @return RestoreAnonymizer Anonymizer over this installation's declarations
+     * @return CatalogRestoreAnonymizer Anonymizer over this installation's declarations
      * @throws RestoreFailedException When the declared registry is not a registry, or the
      *     platform's secure random source refuses to mint this run's salt
      * @throws InvalidMountedCollectionException When a mounted collection has no valid class chain or table
      * @throws NamedDatabaseException When a mounted database name or configured binding cannot be resolved
      */
-    private function resolveAnonymizer(): RestoreAnonymizer
+    private function resolveAnonymizer(): CatalogRestoreAnonymizer
     {
         try {
             return CatalogRestoreAnonymizer::fromCatalog();

@@ -9,6 +9,7 @@ use Demo\Chat\Agents\Hilos\DemoHilosChangeLogArchiverAgent;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
+use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupJournalArchiveFileStatus;
 use Hilos\Backup\BackupJournalArchiveMeta;
@@ -39,10 +40,14 @@ use Hilos\Database\ChangeLog\Archive\ChangeLogBatchTransfer;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Archive\ChangeLogNightlyTransfer;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database as FrameworkDatabase;
+use Hilos\Database\Entity\Item\ChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
+use Hilos\Database\Entity\Item\ChangeLogField;
 use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogTable;
+use Hilos\Database\Entity\Item\ChangeLogValue;
 use Hilos\Database\View\Item\ChangeLogBatch;
 use Hilos\Fs\Context\FsContext;
 use Hilos\Fs\DirectoryScope;
@@ -82,11 +87,22 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         yield 'retry after a blocked destination' => [true];
     }
 
-    /** @return iterable<string, array{bool, string}> File problem and its restore refusal */
+    /** @return iterable<string, array{bool, RestoreEnvDecision, string}> File problem, restore mode, and expected refusal */
     public static function includedFileProblems(): iterable
     {
-        yield 'missing second file' => [true, 'is missing from the copy'];
-        yield 'damaged second file' => [false, 'does not match the digest the copy names for it'];
+        $missing = 'journal archive month ' . self::RETURNED_MONTH . ' is missing from the copy';
+        yield 'missing second file' => [true, RestoreEnvDecision::ALLOW, $missing];
+        yield 'damaged second file' => [
+            false,
+            RestoreEnvDecision::ALLOW,
+            'journal archive month ' . self::RETURNED_MONTH . ' does not match the digest the copy names for it',
+        ];
+        yield 'missing second file with anonymization' => [true, RestoreEnvDecision::REQUIRE_ANONYMIZATION, $missing];
+        yield 'damaged second file with anonymization' => [
+            false,
+            RestoreEnvDecision::REQUIRE_ANONYMIZATION,
+            'Journal archive month ' . self::RETURNED_MONTH . ': cannot verify the archive batch',
+        ];
     }
 
     /** @return iterable<string, array{BackupScope}> Schema copies and a full copy with an explicitly empty list */
@@ -141,7 +157,7 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         FsPath::write($this->archive() . '/' . self::STALE_PART, 'unfinished copy');
 
         if ($retry) {
-            self::failArchivePublication($this->archive() . '/' . $includedFile);
+            self::failArchivePublication($this->archive() . '/' . $includedFile, $archived);
             self::assertBatchesMatch($list);
             self::assertSame($returnedOperation, self::journalOperation($returned));
             self::assertSame([self::SUPERSEDED], self::archiveEntries($this->archive()));
@@ -232,10 +248,11 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
 
     /**
      * @param bool $missing Whether the copied file was lost or damaged
+     * @param RestoreEnvDecision $decision Restore environment verdict
      * @param string $reason Expected diagnostic about the second month's file
      */
     #[DataProvider('includedFileProblems')]
-    public function testRefusesBeforeImportWhenAnIncludedFileCannotBeVerified(bool $missing, string $reason): void
+    public function testRefusesBeforeImportWhenAnIncludedFileCannotBeVerified(bool $missing, RestoreEnvDecision $decision, string $reason): void
     {
         $first = ChangeLogMonth::fromString(self::ARCHIVED_MONTH);
         $second = ChangeLogMonth::fromString(self::RETURNED_MONTH);
@@ -243,7 +260,8 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         $this->recordOperation($second);
         self::transfer($first, 1);
         self::transfer($second, 1);
-        $this->takeCopy();
+        $list = $this->takeCopy()->journalArchive;
+        self::assertNotNull($list);
         $archive = $this->copyPath();
         $unpacked = $this->unpack($archive);
         $file = $unpacked . '/' . BackupJournalArchivePlacer::DIRECTORY . '/' . ChangeLogBatchFile::fileName($second, 1);
@@ -256,21 +274,129 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         }
         self::repack($archive, $unpacked);
 
-        $this->assertRefusedBeforeImport('journal archive month ' . self::RETURNED_MONTH . ' ' . $reason);
+        $this->assertRefusedBeforeImport($reason, $decision);
+        self::assertBatchesMatch($list);
     }
 
-    /** An ordinary full copy with an included file is refused in an anonymizing restore. */
-    public function testRefusesToAnonymizeACopyWithAnIncludedFile(): void
+    /** A full restore applies the same verdict to SQL rows and archived rows that will be returned later. */
+    public function testAnonymizesAnIncludedBatchAndReturnsItToTheJournal(): void
     {
         $archived = ChangeLogMonth::fromString(self::ARCHIVED_MONTH);
-        $this->recordOperation($archived);
+        $returned = ChangeLogMonth::fromString(self::RETURNED_MONTH);
+        $fieldId = self::insertJournalRow(ChangeLogField::_table, [
+            ChangeLogField::table_id => $this->journalTableId,
+            ChangeLogField::name => 'body',
+        ]);
+        $this->recordPersonalOperation($archived, $fieldId);
+        $this->recordPersonalOperation($returned, $fieldId);
+        $archivedOperation = self::journalOperation($archived);
+        $liveOperation = self::journalOperation($returned);
         self::transfer($archived, 1);
-        $this->takeCopy();
+        self::transfer($returned, 1);
+        self::returnMonth($returned);
 
-        $this->assertRefusedBeforeImport(
-            'an anonymized restore cannot carry journal archive files yet: month ' . self::ARCHIVED_MONTH . ' is in the copy',
-            RestoreEnvDecision::REQUIRE_ANONYMIZATION,
+        $savedBatch = Hilos::$db->changeLogBatches[self::ARCHIVED_MONTH];
+        $savedReturned = Hilos::$db->changeLogBatches[self::RETURNED_MONTH];
+        $copy = $this->takeCopy();
+        self::assertNotNull($copy->journalArchive);
+        self::assertSame(
+            [BackupJournalArchiveFileStatus::Included, BackupJournalArchiveFileStatus::InSql],
+            array_column($copy->journalArchive->batches, BackupJournalArchiveMetaBatch::fileStatus),
         );
+        $archive = $this->copyPath();
+        $sidecar = self::sidecarPath($archive);
+        $copyDigest = FsPath::hash(BackupVerifier::DIGEST_ALGO, $archive);
+        $savedSidecar = FsPath::read($sidecar);
+        $name = ChangeLogBatchFile::fileName($archived, 1);
+        $path = $this->archive() . '/' . $name;
+        $savedFile = FsPath::read($path);
+        $savedRows = iterator_to_array(ChangeLogBatchFile::read($path), false);
+
+        self::restore(decision: RestoreEnvDecision::REQUIRE_ANONYMIZATION);
+
+        $batch = Hilos::$db->changeLogBatches[self::ARCHIVED_MONTH];
+        $restoredReturned = Hilos::$db->changeLogBatches[self::RETURNED_MONTH];
+        self::assertSame(self::batchFacts($savedBatch), self::batchFacts($batch));
+        self::assertSame(self::batchFacts($savedReturned), self::batchFacts($restoredReturned));
+        self::assertSame($savedReturned->fileSha256, $restoredReturned->fileSha256);
+        self::assertSame($savedReturned->file_bytes, $restoredReturned->file_bytes);
+        self::assertTrue($restoredReturned->protected_from_night);
+        self::assertSame([$name, self::SUPERSEDED], self::archiveEntries($this->archive()));
+        self::assertSame($savedFile, $this->supersededFiles()[$name]);
+        self::assertNotSame($savedBatch->fileSha256, $batch->fileSha256);
+        self::assertSame(FsPath::hash(BackupVerifier::DIGEST_ALGO, $path), $batch->fileSha256);
+        self::assertSame(FsPath::size($path), $batch->file_bytes);
+        self::assertSame($copyDigest, FsPath::hash(BackupVerifier::DIGEST_ALGO, $archive));
+        self::assertSame($savedSidecar, FsPath::read($sidecar));
+        self::assertSame(self::anonymizedOperation($savedRows), iterator_to_array(ChangeLogBatchFile::read($path), false));
+        self::assertSame([], self::journalOperation($archived));
+        self::assertSame(self::anonymizedOperation($liveOperation), self::journalOperation($returned));
+
+        self::returnMonth($archived);
+        self::assertSame(self::anonymizedOperation($archivedOperation), self::journalOperation($archived));
+        self::assertTrue(Hilos::$db->changeLogBatches[self::ARCHIVED_MONTH]->protected_from_night);
+        self::returnMonth($archived);
+        self::assertSame(self::anonymizedOperation($archivedOperation), self::journalOperation($archived));
+        self::assertSame(self::anonymizedOperation($liveOperation), self::journalOperation($returned));
+    }
+
+    /** Retries the original copy after a publication failure left only the first anonymized file active. */
+    public function testRetriesAnonymizedRestoreAfterPublishingTheFirstBatch(): void
+    {
+        $first = ChangeLogMonth::fromString(self::ARCHIVED_MONTH);
+        $second = ChangeLogMonth::fromString(self::RETURNED_MONTH);
+        $fieldId = self::insertJournalRow(ChangeLogField::_table, [
+            ChangeLogField::table_id => $this->journalTableId,
+            ChangeLogField::name => 'body',
+        ]);
+        $this->recordPersonalOperation($first, $fieldId);
+        $this->recordPersonalOperation($second, $fieldId);
+        self::transfer($first, 1);
+        self::transfer($second, 1);
+        $list = $this->takeCopy()->journalArchive;
+        self::assertNotNull($list);
+        self::assertSame(
+            [BackupJournalArchiveFileStatus::Included, BackupJournalArchiveFileStatus::Included],
+            array_column($list->batches, BackupJournalArchiveMetaBatch::fileStatus),
+        );
+        $copyDigest = FsPath::hash(BackupVerifier::DIGEST_ALGO, $this->copyPath());
+        $firstName = ChangeLogBatchFile::fileName($first, 1);
+        $secondName = ChangeLogBatchFile::fileName($second, 1);
+        $firstPath = $this->archive() . '/' . $firstName;
+        $secondPath = $this->archive() . '/' . $secondName;
+        $before = self::fileContents($this->archive());
+        $firstRows = iterator_to_array(ChangeLogBatchFile::read($firstPath), false);
+        $secondRows = iterator_to_array(ChangeLogBatchFile::read($secondPath), false);
+
+        self::failArchivePublication($secondPath, $second, RestoreEnvDecision::REQUIRE_ANONYMIZATION);
+
+        self::assertBatchesMatch($list);
+        self::assertSame(strlen($before[$firstName]), Hilos::$db->changeLogBatches[self::ARCHIVED_MONTH]->file_bytes);
+        self::assertSame(strlen($before[$secondName]), Hilos::$db->changeLogBatches[self::RETURNED_MONTH]->file_bytes);
+        self::assertSame([$firstName, self::SUPERSEDED], self::archiveEntries($this->archive()));
+        self::assertSame([$firstName => $before[$firstName]], $this->supersededFiles());
+        self::assertSame(self::anonymizedOperation($firstRows), iterator_to_array(ChangeLogBatchFile::read($firstPath), false));
+        $firstLink = $this->root . '/published-first-batch';
+        self::assertTrue(link($firstPath, $firstLink));
+        $inode = fileinode($firstLink);
+        self::assertIsInt($inode);
+
+        self::restore(decision: RestoreEnvDecision::REQUIRE_ANONYMIZATION);
+
+        clearstatcache(true, $firstPath);
+        self::assertSame($inode, fileinode($firstPath), 'Retry keeps the first published file');
+        self::assertSame($copyDigest, FsPath::hash(BackupVerifier::DIGEST_ALGO, $this->copyPath()));
+        self::assertSame([$firstName, $secondName, self::SUPERSEDED], self::archiveEntries($this->archive()));
+        foreach ([self::ARCHIVED_MONTH => $firstRows, self::RETURNED_MONTH => $secondRows] as $month => $rows) {
+            $name = ChangeLogBatchFile::fileName(ChangeLogMonth::fromString($month), 1);
+            $path = $this->archive() . '/' . $name;
+            $batch = Hilos::$db->changeLogBatches[$month];
+            self::assertNotSame(hash(BackupVerifier::DIGEST_ALGO, $before[$name]), $batch->fileSha256, $month);
+            self::assertNotSame(strlen($before[$name]), $batch->file_bytes, $month);
+            self::assertSame(FsPath::hash(BackupVerifier::DIGEST_ALGO, $path), $batch->fileSha256, $month);
+            self::assertSame(FsPath::size($path), $batch->file_bytes, $month);
+            self::assertSame(self::anonymizedOperation($rows), iterator_to_array(ChangeLogBatchFile::read($path), false), $month);
+        }
     }
 
     /** A sidecar carrying the omission from a different version of the copy is refused before import. */
@@ -472,6 +598,61 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
     }
 
     /**
+     * Supplies historical personal values that current journal triggers do not capture.
+     *
+     * @param ChangeLogMonth $month Receipt month shared by the entry and its changes
+     * @param int $fieldId Journal field shared by the live and archived operations
+     */
+    private function recordPersonalOperation(ChangeLogMonth $month, int $fieldId): void
+    {
+        $at = $month->startMs();
+        $receiptId = self::insertJournalRow(ChangeLogReceipt::_table, [
+            ChangeLogReceipt::created_at => $at,
+            ChangeLogReceipt::channel => 'web',
+            ChangeLogReceipt::action => self::OWNER,
+            ChangeLogReceipt::actor_user_id => 12,
+            ChangeLogReceipt::subject_user_id => 13,
+            ChangeLogReceipt::session_id => 14,
+            ChangeLogReceipt::agent => 'fixture-agent',
+            ChangeLogReceipt::source => 'fixture-source',
+            ChangeLogReceipt::open_handovers => 2,
+        ]);
+        $entryId = self::insertJournalRow(ChangeLogEntry::_table, [
+            ChangeLogEntry::created_at => $at,
+            ChangeLogEntry::receipt_id => $receiptId,
+            ChangeLogEntry::table_id => $this->journalTableId,
+            ChangeLogEntry::record_key => 'fixture record',
+            ChangeLogEntry::record_key_hash => hash(BackupVerifier::DIGEST_ALGO, 'fixture record', true),
+            ChangeLogEntry::mutation_type => TableMutationType::Update->value,
+        ]);
+        self::insertJournalRow(ChangeLogChange::_table, [
+            ChangeLogChange::created_at => $at,
+            ChangeLogChange::log_id => $entryId,
+            ChangeLogChange::field_id => $fieldId,
+            ChangeLogChange::kind => 'inline',
+            ChangeLogChange::old_present => 1,
+            ChangeLogChange::new_present => 1,
+            ChangeLogChange::old_value => 'fixture before',
+            ChangeLogChange::new_value => 'fixture after',
+            ChangeLogChange::custom_trigger_name => 'fixture_change',
+        ]);
+        $changeId = self::insertJournalRow(ChangeLogChange::_table, [
+            ChangeLogChange::created_at => $at,
+            ChangeLogChange::log_id => $entryId,
+            ChangeLogChange::field_id => $fieldId,
+            ChangeLogChange::kind => 'long',
+            ChangeLogChange::old_present => 1,
+            ChangeLogChange::new_present => 1,
+        ]);
+        self::insertJournalRow(ChangeLogValue::_table, [
+            ChangeLogValue::created_at => $at,
+            ChangeLogValue::change_id => $changeId,
+            ChangeLogValue::old_value => str_repeat('fixture before ', 1000),
+            ChangeLogValue::new_value => str_repeat('fixture after ', 1000),
+        ]);
+    }
+
+    /**
      * @param string $table Journal table receiving a historical fixture row
      * @param array<string, int|string> $values Column values
      * @return int New row id
@@ -527,9 +708,54 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         return iterator_to_array(ChangeLogBatchRows::forJournal()->operations($month, [], self::PORTION_ROWS), false);
     }
 
+    /**
+     * @param list<array{table: string, row: array<string, int|string|null>}> $operation Rows before restore
+     * @return list<array{table: string, row: array<string, int|string|null>}> Expected rows after restore
+     */
+    private static function anonymizedOperation(array $operation): array
+    {
+        foreach ($operation as &$item) {
+            $row = &$item[ChangeLogBatchFile::ROW_KEY];
+            switch ($item[ChangeLogBatchFile::TABLE_KEY]) {
+                case ChangeLogReceipt::_table:
+                    $row[ChangeLogReceipt::actor_user_id] = null;
+                    $row[ChangeLogReceipt::subject_user_id] = null;
+                    $row[ChangeLogReceipt::session_id] = null;
+                    $row[ChangeLogReceipt::agent] = BackupConstants::ANONYMIZATION_MASK;
+                    $row[ChangeLogReceipt::source] = BackupConstants::ANONYMIZATION_MASK;
+                    break;
+                case ChangeLogEntry::_table:
+                    $row[ChangeLogEntry::record_key] = BackupConstants::ANONYMIZATION_MASK;
+                    $row[ChangeLogEntry::record_key_hash] = null;
+                    break;
+                case ChangeLogChange::_table:
+                case ChangeLogValue::_table:
+                    foreach ([ChangeLogChange::old_value, ChangeLogChange::new_value] as $column) {
+                        if ($row[$column] !== null) {
+                            $row[$column] = BackupConstants::ANONYMIZATION_MASK;
+                        }
+                    }
+                    break;
+            }
+        }
+
+        return $operation;
+    }
+
+    /**
+     * @param ChangeLogBatch $batch Batch before or after restore
+     * @return array{string, string, int, int, int, list<int>, bool} Batch fields retained during anonymization
+     */
+    private static function batchFacts(ChangeLogBatch $batch): array
+    {
+        return [$batch->month, $batch->state, $batch->entries, $batch->database_bytes, $batch->fileVersion,
+            $batch->openReceipts, $batch->protected_from_night];
+    }
+
     /** @param BackupJournalArchiveMeta $list Batch rows the copy names */
     private static function assertBatchesMatch(BackupJournalArchiveMeta $list): void
     {
+        Hilos::$db->reHydrateCollection(HilosDbContext::changeLogBatches);
         $window = Hilos::$db->changeLogBatches->queryPageItems(new TableQueryDTO());
         self::assertSame(count($list->batches), $window[TableConstants::RESULT_KEY_TOTAL_COUNT]);
         $rows = [];
@@ -583,12 +809,19 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         return $record;
     }
 
-    /** @param string $target Final path of the included file in this case's private archive */
-    private static function failArchivePublication(string $target): void
-    {
+    /**
+     * @param string $target Final path of the included file in this case's private archive
+     * @param ChangeLogMonth $month Month whose publication is blocked
+     * @param RestoreEnvDecision $decision Restore environment verdict
+     */
+    private static function failArchivePublication(
+        string $target,
+        ChangeLogMonth $month,
+        RestoreEnvDecision $decision = RestoreEnvDecision::ALLOW,
+    ): void {
         FsPath::delete($target);
         try {
-            self::restore(onPhase: static function (RestorePhase $phase) use ($target): void {
+            self::restore(decision: $decision, onPhase: static function (RestorePhase $phase) use ($target): void {
                 if ($phase === RestorePhase::RESTORING_JOURNAL_ARCHIVE) {
                     FsPath::ensureDirectory($target);
                 }
@@ -597,7 +830,7 @@ final class ChangeLogArchiveRestoreIntegrationTest extends IntegrationTestCase
         } catch (RestoreFailedException $failure) {
             self::assertTrue($failure->databaseTouched());
             self::assertStringContainsString('phase=' . RestorePhase::RESTORING_JOURNAL_ARCHIVE->value, $failure->getMessage());
-            self::assertStringContainsString('cannot place journal archive month ' . self::ARCHIVED_MONTH, $failure->getMessage());
+            self::assertStringContainsString('cannot place journal archive month ' . $month->toString(), $failure->getMessage());
             self::assertInstanceOf(FileAlreadyExistsException::class, $failure->getPrevious()?->getPrevious());
         }
         self::assertDirectoryExists($target);

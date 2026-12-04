@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Database\ChangeLog\Archive;
 use Closure;
 use ErrorException;
 use FilesystemIterator;
+use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchFile;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnFileException;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchReturnRefusal;
@@ -75,6 +76,117 @@ final class ChangeLogBatchFileTest extends TestCase
         self::assertSame(9007199254740993, $entry['row'][ChangeLogEntry::id]);
         self::assertSame(str_repeat('abcd', 16), $entry['row'][ChangeLogEntry::record_key_hash]);
         self::assertSame(['end' => $counts], json_decode($lines[5], true, flags: JSON_THROW_ON_ERROR));
+    }
+
+    public function testRewritePreservesHeaderRowOrderAndPreviousColumns(): void
+    {
+        $source = $this->directory . '/selected.jsonl.gz';
+        $prepared = $this->directory . '/prepared.jsonl.gz';
+        $header = ['month' => '2026-09', 'fileVersion' => 3, 'writtenAt' => 1791201600000];
+        $month = ChangeLogMonth::fromString($header['month']);
+        $rows = self::rows();
+        unset($rows[2]['row'][ChangeLogChange::custom_trigger_name]);
+        $rows[2]['row'] = array_reverse($rows[2]['row'], preserve_keys: true);
+        $nextEntry = $rows[1];
+        ++$nextEntry['row'][ChangeLogEntry::id];
+        $rows[] = $nextEntry;
+        $counts = ChangeLogBatchFile::write($source, $header, $rows);
+        $digest = FsPath::hash('sha256', $source);
+
+        $seen = [];
+        $result = ChangeLogBatchFile::rewrite(
+            $source,
+            $prepared,
+            $month,
+            $header['fileVersion'],
+            $digest,
+            static function (ChangeLogMonth $batchMonth, string $table, array $row) use ($month, &$seen): array {
+                self::assertSame($month, $batchMonth);
+                $seen[] = [ChangeLogBatchFile::TABLE_KEY => $table, ChangeLogBatchFile::ROW_KEY => $row];
+                if ($table === ChangeLogEntry::_table) {
+                    $row[ChangeLogEntry::record_key_hash] = null;
+                }
+                return $row;
+            },
+        );
+
+        self::assertSame($rows, $seen);
+        $rows[1]['row'][ChangeLogEntry::record_key_hash] = null;
+        $rows[4]['row'][ChangeLogEntry::record_key_hash] = null;
+        self::assertSame($rows, iterator_to_array(ChangeLogBatchFile::read($prepared)));
+        self::assertSame($this->lines($source)[0], $this->lines($prepared)[0]);
+        self::assertSame($digest, FsPath::hash('sha256', $source));
+        self::assertSame($counts, $result[ChangeLogBatchFile::COUNTS_KEY]);
+        self::assertSame(FsPath::hash('sha256', $prepared), $result[ChangeLogBatchFile::SHA256_KEY]);
+        self::assertSame(FsPath::size($prepared), $result[ChangeLogBatchFile::BYTES_KEY]);
+        self::assertFileDoesNotExist($prepared . '.part');
+    }
+
+    #[DataProvider('rewriteInputMistakes')]
+    public function testRewriteRefusesAnInvalidBatchWithoutFinishingTheOutput(
+        string $expectedMonth,
+        int $expectedVersion,
+        bool $interruptedCopy,
+        string $reason,
+    ): void {
+        $source = $this->directory . '/selected.jsonl.gz';
+        $prepared = $this->directory . '/prepared.jsonl.gz';
+        ChangeLogBatchFile::write($source, self::header(), self::rows());
+        if ($interruptedCopy) {
+            FsPath::write($source, substr(FsPath::read($source), 0, -1));
+        }
+
+        try {
+            ChangeLogBatchFile::rewrite(
+                $source,
+                $prepared,
+                ChangeLogMonth::fromString($expectedMonth),
+                $expectedVersion,
+                FsPath::hash('sha256', $source),
+                static fn (ChangeLogMonth $month, string $table, array $row): array => $row,
+            );
+            self::fail('Rewrite accepted the wrong batch');
+        } catch (FileReadException $failure) {
+            self::assertStringContainsString($expectedMonth, $failure->getMessage());
+            self::assertStringContainsString($reason, $failure->getPrevious()->getMessage());
+            self::assertFileDoesNotExist($prepared);
+        }
+    }
+
+    public static function rewriteInputMistakes(): iterable
+    {
+        yield 'different month' => ['2026-07', 1, false, 'header month or version differs'];
+        yield 'different version' => ['2026-08', 2, false, 'header month or version differs'];
+        yield 'interrupted copy' => ['2026-08', 1, true, 'gzip'];
+    }
+
+    public function testRewritePropagatesATransformationRefusalWithoutFinishingTheOutput(): void
+    {
+        $source = $this->directory . '/selected.jsonl.gz';
+        $prepared = $this->directory . '/prepared.jsonl.gz';
+        $header = self::header();
+        ChangeLogBatchFile::write($source, $header, self::rows());
+        $refusal = new AnonymizationConfigException("Journal archive month {$header['month']}: journal value classification is incomplete");
+
+        try {
+            ChangeLogBatchFile::rewrite(
+                $source,
+                $prepared,
+                ChangeLogMonth::fromString($header['month']),
+                $header['fileVersion'],
+                FsPath::hash('sha256', $source),
+                static function (ChangeLogMonth $month, string $table, array $row) use ($refusal): array {
+                    if ($table === ChangeLogValue::_table) {
+                        throw $refusal;
+                    }
+                    return $row;
+                },
+            );
+            self::fail('Rewrite accepted a refused row');
+        } catch (AnonymizationConfigException $failure) {
+            self::assertSame($refusal, $failure);
+            self::assertFileDoesNotExist($prepared);
+        }
     }
 
     public function testNamesEachVersionAndExclusivePublicationKeepsTheExistingFile(): void
