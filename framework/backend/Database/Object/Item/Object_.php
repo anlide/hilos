@@ -6,10 +6,16 @@ namespace Hilos\Database\Object\Item;
 
 use Closure;
 use Hilos\Auth\AccountOperation\AccountMergeTransfer;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
@@ -21,6 +27,8 @@ use Hilos\Core\TruthSource\DbWriteGuard;
 use Hilos\Core\TruthSource\Exception\CreateNotAllowedException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\AccountMergeFenceSnapshot;
 use Hilos\Database\AccountMergeRowWrite;
@@ -29,6 +37,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
+use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Exception\PropertyNotAccessibleException;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Objects;
@@ -304,6 +313,7 @@ abstract class Object_
             if ($idString !== '') {
                 $admission = AccountMergeRowWrite::complete($this, $fence, delete: true);
                 $this->queueDbSyncDeleted($collectionKey, $idString, $row, $admission);
+                $this->queueCustomTriggerFired(CustomTriggerFiredSignalData::DELETE, $idString);
             }
         });
     }
@@ -362,6 +372,78 @@ abstract class Object_
         }
 
         $this->entity->restoreStored($this->entitySync->toArray(), related: true);
+    }
+
+    /**
+     * Reconciles the held object and its saved snapshot with a fresh row without writing to storage.
+     *
+     * @param TEntity $stored Freshly read row for this object's key
+     * @param bool $announce Whether to publish the change and queue DB sync
+     * @param bool $receiptFree Whether the announcement is a read-back rather than this agent's write
+     * @throws DatabaseException When the Entity's logical database cannot be resolved
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException Whatever a subscriber to the announcement raises
+     * @throws ObjectGetIdStringNotImplementedException When the stored row has no primary key
+     */
+    public function acceptStoredRow(Entity $stored, bool $announce = true, bool $receiptFree = true): void
+    {
+        $before = $this->entitySync->toArray();
+        $after = $stored->toArray();
+        $diff = [];
+        $previous = [];
+        foreach ($after as $column => $value) {
+            if ($value !== $before[$column]) {
+                $diff[$column] = $value;
+                $previous[$column] = $before[$column];
+            }
+        }
+        if ($diff === []) {
+            return;
+        }
+
+        Database::onRollback(function () use ($before, $diff, $previous): void {
+            $this->restoreSaved($before, related: true);
+            $this->announceUndoneUpdate($diff, $previous);
+        }, index: $stored::getDatabase()->connectionIndex);
+        $this->restoreSaved($after, related: true);
+        if ($announce) {
+            if ($receiptFree) {
+                $this->announceDbSync(false, $diff, $previous, receiptFree: true);
+            } else {
+                $this->broadcastDbSyncAfterSync(false, $diff, $previous);
+            }
+        }
+    }
+
+    /**
+     * Queues a creation read back from storage. The collection announces local membership.
+     *
+     * @throws DatabaseException When the Entity's logical database cannot be resolved
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException Whatever a subscriber to the announcement raises
+     * @throws ObjectGetIdStringNotImplementedException When the stored row has no primary key
+     */
+    public function announceStoredCreation(): void
+    {
+        $this->announceDbSync(true, $this->entitySync->toArray(), [], receiptFree: true);
+    }
+
+    /**
+     * Queues a confirmed storage deletion, including when the collection had no held snapshot.
+     *
+     * @param string $idString Key of the deleted row
+     * @param array<string, mixed> $row Saved snapshot, empty if the owner did not hold it
+     * @throws DatabaseException When the Entity's logical database cannot be resolved
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     */
+    public static function announceStoredDeletion(string $idString, array $row): void
+    {
+        $collectionKey = static::getCollectionKey();
+        if ($collectionKey === '' || Hilos::$sr === null) {
+            return;
+        }
+
+        self::enqueueDbSyncDeleted($collectionKey, $idString, $row, (static::ENTITY_CLASS)::getDatabase()->connectionIndex, null, null);
     }
 
     /**
@@ -547,6 +629,27 @@ abstract class Object_
      */
     protected function broadcastDbSyncAfterSync(bool $isCreate, array $result, array $previous, ?DbSyncAdmissionData $admission = null): void
     {
+        $this->announceDbSync($isCreate, $result, $previous, $admission);
+    }
+
+    /**
+     * @param bool $isCreate True for a new row
+     * @param array<string, mixed> $result Full row for create, diff for update
+     * @param array<string, mixed> $previous Previous values of updated columns
+     * @param ?DbSyncAdmissionData $admission Successful scoped write coordinates, or null for legacy rows
+     * @param bool $receiptFree Whether this process read back a change made by storage
+     * @throws DatabaseException When the Entity's logical database cannot be resolved
+     * @throws SourceChangeSubscriberException Whatever a subscriber to the announcement raises
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     * @throws ObjectGetIdStringNotImplementedException When the row has no primary key
+     */
+    private function announceDbSync(
+        bool $isCreate,
+        array $result,
+        array $previous,
+        ?DbSyncAdmissionData $admission = null,
+        bool $receiptFree = false,
+    ): void {
         $collectionKey = static::getCollectionKey();
         if ($collectionKey === '' || $result === []) {
             return;
@@ -554,12 +657,12 @@ abstract class Object_
 
         $idString = $this->getIdString();
         if ($isCreate) {
-            $this->queueDbSyncCreated($collectionKey, $idString, $result, $admission);
+            $this->queueDbSyncCreated($collectionKey, $idString, $result, $admission, $receiptFree);
 
             return;
         }
 
-        $this->queueDbSyncUpdated($collectionKey, $idString, $result, $previous, $admission);
+        $this->queueDbSyncUpdated($collectionKey, $idString, $result, $previous, $admission, $receiptFree);
         SourceChangeBus::publish(SourceChange::dbUpdated(
             $collectionKey,
             $idString,
@@ -577,11 +680,17 @@ abstract class Object_
      * @param string $idString Item ID as string
      * @param array<string, mixed> $row Full row data
      * @param ?DbSyncAdmissionData $admission Successful scoped write coordinates, or null for legacy rows
+     * @param bool $receiptFree Whether this is a read-back announcement
      * @throws DatabaseException When the Entity's logical database cannot be resolved
      */
-    private function queueDbSyncCreated(string $collectionKey, string $idString, array $row, ?DbSyncAdmissionData $admission = null): void
-    {
-        $receiptId = JournalReceiptScope::currentId();
+    private function queueDbSyncCreated(
+        string $collectionKey,
+        string $idString,
+        array $row,
+        ?DbSyncAdmissionData $admission,
+        bool $receiptFree,
+    ): void {
+        $receiptId = $receiptFree ? null : JournalReceiptScope::currentId();
         Hilos::$sr?->queueDbSyncSignal(
             SignalConstants::DB_SYNC_CREATED,
             new DbSyncCreatedSignalData(
@@ -606,6 +715,7 @@ abstract class Object_
      * @param array<string, mixed> $row Diff row data
      * @param array<string, mixed> $previous Previous values of changed columns
      * @param ?DbSyncAdmissionData $admission Successful scoped write coordinates, or null for legacy rows
+     * @param bool $receiptFree Whether this is a read-back announcement
      * @throws DatabaseException When the Entity's logical database cannot be resolved
      */
     private function queueDbSyncUpdated(
@@ -614,8 +724,9 @@ abstract class Object_
         array $row,
         array $previous,
         ?DbSyncAdmissionData $admission = null,
+        bool $receiptFree = false,
     ): void {
-        $receiptId = JournalReceiptScope::currentId();
+        $receiptId = $receiptFree ? null : JournalReceiptScope::currentId();
         Hilos::$sr?->queueDbSyncSignal(
             SignalConstants::DB_SYNC_UPDATED,
             new DbSyncUpdatedSignalData(
@@ -645,7 +756,37 @@ abstract class Object_
      */
     protected function queueDbSyncDeleted(string $collectionKey, string $idString, array $row, ?DbSyncAdmissionData $admission = null): void
     {
-        $receiptId = JournalReceiptScope::currentId();
+        if (Hilos::$sr === null) {
+            return;
+        }
+
+        self::enqueueDbSyncDeleted(
+            $collectionKey,
+            $idString,
+            $row,
+            $this->entity::getDatabase()->connectionIndex,
+            JournalReceiptScope::currentId(),
+            $admission,
+        );
+    }
+
+    /**
+     * @param string $collectionKey Collection key for broadcast
+     * @param string $idString Item ID as string
+     * @param array<string, mixed> $row Previous row data
+     * @param int $connectionIndex Connection that owns the transaction boundary
+     * @param ?int $receiptId Receipt behind a write, null for a read-back
+     * @param ?DbSyncAdmissionData $admission Successful scoped write coordinates, or null for legacy rows
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     */
+    private static function enqueueDbSyncDeleted(
+        string $collectionKey,
+        string $idString,
+        array $row,
+        int $connectionIndex,
+        ?int $receiptId,
+        ?DbSyncAdmissionData $admission,
+    ): void {
         Hilos::$sr?->queueDbSyncSignal(
             SignalConstants::DB_SYNC_DELETED,
             new DbSyncDeletedSignalData(
@@ -658,7 +799,7 @@ abstract class Object_
                 writerAgentId: $receiptId === null && $admission === null ? null : ExecutionContext::currentAgentId(),
                 admission: $admission,
             ),
-            connectionIndex: $this->entity::getDatabase()->connectionIndex,
+            connectionIndex: $connectionIndex,
         );
     }
 
@@ -846,6 +987,45 @@ abstract class Object_
     }
 
     /**
+     * Queues read-back work on the source write's connection and captures its origin before commit.
+     *
+     * @param CustomTriggerFiredSignalData::INSERT|CustomTriggerFiredSignalData::UPDATE|CustomTriggerFiredSignalData::DELETE $event SQL event
+     * @param string $idString Key of the source row
+     * @throws NamedDatabaseException When the source binding or its physical identity is invalid
+     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
+     * @throws InvalidArgumentException When the outgoing signal cannot be named
+     */
+    private function queueCustomTriggerFired(string $event, string $idString): void
+    {
+        $receiptId = JournalReceiptScope::currentId();
+        if ($receiptId === null || Hilos::$sr === null) {
+            return;
+        }
+
+        $binding = $this->entity::getDatabase();
+        $catalog = CustomTriggerWriteColumnSource::forWrite($binding);
+        if ($catalog === null || $catalog->touchedBy($binding, $this->entity::_table, $event) === []) {
+            return;
+        }
+
+        $payload = new CustomTriggerFiredSignalData(
+            static::getCollectionKey(),
+            $idString,
+            $event,
+            $receiptId,
+            ExecutionContext::currentAgentId(),
+        );
+        Database::afterCommit(static function () use ($payload): void {
+            Hilos::$sr?->queueSignal(
+                new SignalSource(SignalSource::WORKER),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED),
+                new AgentSignalData($payload),
+            );
+        }, index: $binding->connectionIndex);
+    }
+
+    /**
      * @param Closure(): void $guard Write door to judge inside the failure/revert boundary
      * @param ?AccountMergeFenceSnapshot $fence Current write coordinates
      * @param bool $transfer Whether the transfer already assigned this revision
@@ -862,8 +1042,11 @@ abstract class Object_
             if ($isCreate) {
                 $previous = [];
                 $this->entity->save();
+                $didWrite = true;
                 $result = $this->entity->toArray();
             } else {
+                // saveDiff can succeed without issuing SQL. Check the write intent before a trigger can change the stored values.
+                $didWrite = JournalReceiptScope::currentId() !== null && $this->entity->toArray() !== $before;
                 $this->entity->saveDiff($this->entitySync);
                 $changedColumns = array_flip($this->getChangedColumns());
                 $result = array_intersect_key($this->entity->toArray(), $changedColumns);
@@ -888,6 +1071,12 @@ abstract class Object_
         // Outside the failure path on purpose: the row stands in the table by now, and an
         // announcement that fails does not take the object back from it.
         $admission = $result === [] ? null : AccountMergeRowWrite::complete($this, $fence, transfer: $transfer);
+        if ($didWrite && JournalReceiptScope::currentId() !== null && Hilos::$sr !== null && static::getCollectionKey() !== '') {
+            $this->queueCustomTriggerFired(
+                $isCreate ? CustomTriggerFiredSignalData::INSERT : CustomTriggerFiredSignalData::UPDATE,
+                $this->getIdString(),
+            );
+        }
         $this->broadcastDbSyncAfterSync($isCreate, $result, $previous, $admission);
     }
 }

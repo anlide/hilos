@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Closure;
 use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Database\Database;
@@ -33,7 +34,7 @@ final class JournalTriggerInstaller
         $originalIndex = Database::getCurrentIndex();
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            [$files, $database, $session] = self::preflight(readOnly: false);
+            [$files, $database, $session, $classifyKeys] = self::preflight(readOnly: false);
             $tryReconnect = $session === null;
             $live = self::checkedCatalog($files, $session);
 
@@ -55,11 +56,11 @@ final class JournalTriggerInstaller
                 }
             }
 
-            self::verifyCatalog($files, $database, $session);
+            $live = self::verifyCatalog($files, $database, $session);
         } finally {
             Database::useConnection($originalIndex);
         }
-        CustomTriggerWriteColumnSource::publish($files);
+        CustomTriggerWriteColumnSource::publish($files, $classifyKeys($live));
     }
 
     /**
@@ -70,6 +71,18 @@ final class JournalTriggerInstaller
      * @throws DatabaseException When preflight, catalog reading or verification fails
      */
     public static function verify(bool $beforeOfflineWrite = false): array
+    {
+        [$files] = self::verifyWithDeliveryKeys($beforeOfflineWrite);
+        return $files;
+    }
+
+    /**
+     * @internal
+     * @param bool $beforeOfflineWrite Allow an uninstalled service set when no custom source or installed custom trigger exists
+     * @return array{list<CustomTriggerFile>, array<string, CustomTriggerDeliveryKey|string>} Confirmed active files and their target keys
+     * @throws DatabaseException When preflight, catalog reading or verification fails
+     */
+    public static function verifyWithDeliveryKeys(bool $beforeOfflineWrite = false): array
     {
         $indices = Database::getConfiguredIndices();
         $primaryConfigured = in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, $indices, true);
@@ -84,7 +97,7 @@ final class JournalTriggerInstaller
             if ($beforeOfflineWrite && $primaryConfigured && self::hasInstalledCustomTrigger()) {
                 throw new DatabaseException('Installed custom triggers need the change log.');
             }
-            return [];
+            return [[], []];
         }
         Database::getDatabase(DatabaseNames::CHANGE_LOG);
 
@@ -92,16 +105,17 @@ final class JournalTriggerInstaller
         try {
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
             if ($beforeOfflineWrite && CustomTriggerFiles::sourceEntries() === [] && !self::hasInstalledCustomTrigger()) {
-                return [];
+                return [[], []];
             }
 
-            [$files, $database, $session] = self::preflight(readOnly: true);
-            self::verifyCatalog($files, $database, $session);
+            [$files, $database, $session, $classifyKeys] = self::preflight(readOnly: true);
+            $live = self::verifyCatalog($files, $database, $session);
 
-            return array_values(array_filter(
+            $customFiles = array_values(array_filter(
                 $files,
                 static fn(JournalTriggerFile|CustomTriggerFile $file): bool => $file instanceof CustomTriggerFile && !$file->tombstone,
             ));
+            return [$customFiles, $classifyKeys($live)];
         } finally {
             Database::useConnection($originalIndex);
         }
@@ -124,15 +138,17 @@ final class JournalTriggerInstaller
 
     /**
      * @param bool $readOnly Whether verification can use the current applied level and an absent directory
-     * @return array{array<string, JournalTriggerFile|CustomTriggerFile>, string, array{int, string, string, bool, string}|null}
-     *     Expected files keyed by name, journal schema name and pinned custom session
+     * @return array{
+     *     array<string, JournalTriggerFile|CustomTriggerFile>, string, array{int, string, string, bool, string}|null,
+     *     Closure(array<string, array<string, mixed>>): array<string, CustomTriggerDeliveryKey|string>
+     * } Expected files by name, journal schema name, pinned custom session and delivery key classifier
      * @throws DatabaseException When schema or file preflight fails
      */
     private static function preflight(bool $readOnly): array
     {
         try {
             $session = null;
-            [$plan, $customFiles, $migrationIndex] = JournalTriggerGenerator::planWithCustomFiles(
+            [$plan, $customFiles, $migrationIndex, $classifyKeys] = JournalTriggerGenerator::planWithCustomFiles(
                 static function (int $migrationIndex, array $liveTables, array $schemas) use (&$session, $readOnly): array {
                     $baseTables = [];
                     return CustomTriggerFiles::readForInstallation(
@@ -161,7 +177,7 @@ final class JournalTriggerInstaller
                 ...JournalTriggerFiles::readAll($plan, $migrationIndex, allowAbsent: $readOnly),
                 ...$customFiles,
             ], null, 'name');
-            return [$files, ChangeLogDatabase::configuredName(), $session];
+            return [$files, ChangeLogDatabase::configuredName(), $session, $classifyKeys];
         } catch (HilosException $e) {
             throw new DatabaseException('Trigger preflight failed: ' . $e->getMessage(), previous: $e);
         }
@@ -188,9 +204,10 @@ final class JournalTriggerInstaller
      * @param array<string, JournalTriggerFile|CustomTriggerFile> $files Expected trigger files keyed by name
      * @param string $database Journal database name
      * @param array{int, string, string, bool, string}|null $session Session used to preflight custom triggers
+     * @return array<string, array<string, mixed>> Confirmed installed triggers keyed by name
      * @throws DatabaseException When the primary catalog cannot be confirmed against the files
      */
-    private static function verifyCatalog(array $files, string $database, ?array $session): void
+    private static function verifyCatalog(array $files, string $database, ?array $session): array
     {
         $live = self::checkedCatalog($files, $session);
         foreach ($files as $name => $file) {
@@ -199,6 +216,8 @@ final class JournalTriggerInstaller
                 throw new DatabaseException(self::failurePrefix($file) . 'installed state differs from its file');
             }
         }
+
+        return $live;
     }
 
     /**
@@ -346,8 +365,11 @@ final class JournalTriggerInstaller
     {
         try {
             return array_column(Database::sql(
-                'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE, CHARACTER_SET_CLIENT'
-                . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME',
+                'SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, SQL_MODE,'
+                . ' CHARACTER_SET_CLIENT, DATABASE_COLLATION'
+                . ' FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()'
+                . ' AND BINARY TRIGGER_SCHEMA = BINARY DATABASE() AND BINARY EVENT_OBJECT_SCHEMA = BINARY DATABASE()'
+                . ' ORDER BY TRIGGER_NAME',
                 tryReconnect: $tryReconnect,
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX,
             )->rows(), null, 'TRIGGER_NAME');

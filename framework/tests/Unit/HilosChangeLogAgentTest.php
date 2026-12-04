@@ -8,22 +8,36 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
+use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
 use Hilos\Database\ChangeLog\ChangeLogAgedReceipt;
 use Hilos\Database\ChangeLog\ChangeLogAgedReceipts;
+use Hilos\Database\ChangeLog\CustomTriggerFile;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerHeader;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\ChangeLogEntry;
+use Hilos\Database\View\Collection\ChangeLogEntries as DbChangeLogEntries;
 use Hilos\Database\View\Collection\ChangeLogReceipts as DbChangeLogReceipts;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogAgent;
@@ -38,8 +52,11 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /** The journal reader's interest follows mounted metadata without reading persisted rows. */
 final class HilosChangeLogAgentTest extends TestCase
@@ -190,6 +207,51 @@ final class HilosChangeLogAgentTest extends TestCase
         ], ChangeLogReadExtendedJournalAgent::readDbCollections());
     }
 
+    public function testCommittedSourceWriteForwardsAllMutationKindsToTheWholeOwner(): void
+    {
+        $agent = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
+            [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'create'],
+            [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'update'],
+            [ChangeLogEntry::record_key => [7, 'floor:2'], ChangeLogEntry::mutation_type => 'delete'],
+            [ChangeLogEntry::record_key => [8, '002'], ChangeLogEntry::mutation_type => 'update'],
+        ]);
+
+        self::assertCount(1, $agent->outgoing);
+        [[$name, $rows]] = $agent->outgoing;
+        self::assertSame(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, $name);
+        self::assertInstanceOf(CustomTriggerRowsSignalData::class, $rows);
+        self::assertSame('project_journaled', $rows->collectionKey);
+        self::assertSame(['inventory_recount'], $rows->triggers);
+        self::assertSame([[7, 'floor:2']], $rows->created);
+        self::assertSame([[7, 'floor:2'], [8, '002']], $rows->updated);
+        self::assertSame([[7, 'floor:2']], $rows->deleted);
+    }
+
+    public function testAnEmptyReceiptSendsNoRows(): void
+    {
+        self::assertSame([], $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [])->outgoing);
+    }
+
+    public function testAChangedTableWithoutAWholeOwnerIsLoggedWithoutSendingRows(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'custom-trigger-delivery-');
+        Logger::setLogFile($log);
+        try {
+            $agent = $this->forwardCustomTriggerRows(Hilos::class, [
+                [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+            ]);
+
+            self::assertSame([], $agent->outgoing);
+            self::assertStringContainsString(
+                'Custom trigger inventory_recount changed unit_project_journaled: no single whole owner, nothing delivered',
+                file_get_contents($log),
+            );
+        } finally {
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
     public function testTheRequestReachesAgeForTestAndTheReplyCarriesTheReceipts(): void
     {
         $monthsAgo = 2;
@@ -281,6 +343,71 @@ final class HilosChangeLogAgentTest extends TestCase
             'Change log age did not receive an age request',
             $agent->replies[0]->payload[CommandConstants::FIELD_MESSAGE],
         );
+    }
+
+    /**
+     * @param class-string<Hilos> $app Topology declaring the affected collection's owner, if any
+     * @param list<array{record_key: list<int|string>, mutation_type: string}> $touches Receipt rows for the affected table
+     * @return ChangeLogReceiverAgent Journal agent with recorded outgoing signals
+     */
+    private function forwardCustomTriggerRows(string $app, array $touches): ChangeLogReceiverAgent
+    {
+        $triggerSource = new TriggerSourceState();
+        $appClass = new ReflectionProperty(Hilos::class, 'appClass');
+        $previousApp = Hilos::appClass();
+        $databaseProperties = [];
+        foreach ([
+            'configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql', 'closedByHand',
+            'transactionIndex', 'transactionSessions',
+        ] as $property) {
+            $reflection = new ReflectionProperty(Database::class, $property);
+            $databaseProperties[] = [$reflection, $reflection->getValue()];
+        }
+
+        $entries = $this->createMock(DbChangeLogEntries::class);
+        $entries->expects(self::once())->method('receiptTouches')
+            ->with(41, [ChangeLogReadProjectEntity::_table])
+            ->willReturn($touches === [] ? [] : [ChangeLogReadProjectEntity::_table => $touches]);
+        $db = $this->createStub(HilosDbContext::class);
+        $db->method('__get')->willReturnMap([[HilosDbContext::changeLogEntries, $entries]]);
+        $db->method('getMountedEntities')->willReturn([
+            'project_source' => ChangeLogReadSourceEntity::class,
+            'project_journaled' => ChangeLogReadProjectEntity::class,
+        ]);
+
+        try {
+            $appClass->setValue(null, $app);
+            Hilos::$db = $db;
+            Database::configure(database: 'trigger_delivery_fixture');
+            JournalTriggerFiles::setPath(__DIR__);
+            CustomTriggerWriteColumnSource::publish([new CustomTriggerFile(
+                'inventory_recount',
+                0,
+                false,
+                'fixture statement',
+                ChangeLogReadSourceEntity::_table,
+                'AFTER',
+                CustomTriggerFiredSignalData::INSERT,
+                new CustomTriggerHeader([ChangeLogReadProjectEntity::_table => ['count']], [], []),
+            )]);
+            $agent = new ChangeLogReceiverAgent();
+            $source = new AgentSignalData(new CustomTriggerFiredSignalData(
+                'project_source',
+                '11',
+                CustomTriggerFiredSignalData::INSERT,
+                41,
+                'business-writer',
+            ));
+            $agent->onSignalAgent($source, 'source', HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED);
+
+            return $agent;
+        } finally {
+            foreach ($databaseProperties as [$property, $value]) {
+                $property->setValue(null, $value);
+            }
+            $triggerSource->restore();
+            $appClass->setValue(null, $previousApp);
+        }
     }
 
     /**
@@ -400,6 +527,22 @@ final class ChangeLogReadProjectEntity extends Entity
     public const bool _journaled = true;
 }
 
+final class ChangeLogReadSourceEntity extends Entity
+{
+    public const string _table = 'unit_project_source';
+}
+
+abstract class ChangeLogReadOwnerApp extends Hilos
+{
+    public const array AGENTS = [ChangeLogReadOwnerAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => ChangeLogReadOwnerAgent::class]];
+}
+
+abstract class ChangeLogReadOwnerAgent extends AbstractAgent
+{
+    public const string AGENT_TYPE = 'inventory_owner';
+    public const array OWNS_DB = ['project_journaled' => [TruthSourceOperation::Update]];
+}
+
 final class ChangeLogReadProjectObject extends Object_
 {
     public const string ENTITY_CLASS = ChangeLogReadProjectEntity::class;
@@ -420,10 +563,22 @@ final class ChangeLogReceiverAgent extends AbstractHilosChangeLogAgent
     /** @var list<CommandReplyDTO> Replies the command handler sent */
     public array $replies = [];
 
+    /** @var list<array{string, SignalDataInterface}> Signals sent by the journal agent */
+    public array $outgoing = [];
+
     /** @param CommandReplyDTO $reply Reply the handler built */
     public function replyToCommand(CommandReplyDTO $reply): void
     {
         $this->replies[] = $reply;
+    }
+
+    /**
+     * @param string $signalName Name selected by the sender
+     * @param SignalDataInterface $data Inner payload delivered to the owner
+     */
+    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    {
+        $this->outgoing[] = [$signalName, $data];
     }
 
     /** @param string $message Attribution diagnostic */

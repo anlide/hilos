@@ -48,7 +48,9 @@ final class JournalTriggerGenerator
      * @param Closure(int, array<string, true>, array<string, LiveTableSchema>): list<CustomTriggerFile> $readCustomFiles
      *     Reader given the applied level, exact primary base-table names and live schemas
      * @param bool $readOnly Whether to plan against successful migration history without the rollout check
-     * @return array{list<JournalTriggerFile>, list<CustomTriggerFile>, int} Service plan, checked custom files and applied migration level
+     * @return array{list<JournalTriggerFile>, list<CustomTriggerFile>, int,
+     *     Closure(array<string, array<string, mixed>>): array<string, CustomTriggerDeliveryKey|string>}
+     *     Service plan, checked custom files, applied level and key classification from the verified installed catalog
      * @throws HilosException When migration, schema, placement, or file preflight fails
      */
     public static function planWithCustomFiles(Closure $readCustomFiles, bool $readOnly = false): array
@@ -94,10 +96,43 @@ final class JournalTriggerGenerator
             }
 
             usort($files, static fn(JournalTriggerFile $a, JournalTriggerFile $b): int => strcmp($a->name, $b->name));
-            return [$files, $customFiles, $migrationIndex];
+            return [
+                $files,
+                $customFiles,
+                $migrationIndex,
+                static fn(array $installed): array => self::deliveryKeys($customFiles, $schemas, $types, $installed),
+            ];
         } finally {
             Database::useConnection($originalIndex);
         }
+    }
+
+    /**
+     * @param list<CustomTriggerFile> $files Custom files from preflight
+     * @param array<string, LiveTableSchema> $schemas Tables in the physical primary schema
+     * @param JournalTriggerColumnTypes $types Column definitions from that schema
+     * @param array<string, array<string, mixed>> $installed Verified installed triggers indexed by name
+     * @return array<string, CustomTriggerDeliveryKey|string> Physical delivery key or refusal by target table
+     */
+    private static function deliveryKeys(
+        array $files,
+        array $schemas,
+        JournalTriggerColumnTypes $types,
+        array $installed,
+    ): array {
+        $keys = [];
+        foreach ($files as $file) {
+            if ($file->tombstone) {
+                continue;
+            }
+            foreach ([...array_keys($file->header->writes), ...$file->header->inserts, ...$file->header->deletes] as $table) {
+                $keys[$table] ??= isset($schemas[$table])
+                    ? $types->deliveryKey($schemas[$table], $installed)
+                    : 'physical target table is unconfirmed';
+            }
+        }
+
+        return $keys;
     }
 
     /**

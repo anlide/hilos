@@ -1778,40 +1778,112 @@ and announcement timing.
 
 ### The Owners Of The Rows It Touches
 
-- Deliver each row a custom trigger changed to its owner, which holds and
-  announces the new value so every screen shows it without a reload (not in the code yet — HIL-2425).
+- The framework brings custom trigger changes to the owner of the touched table.
+  The owner rereads and announces the new values so open screens can update.
 - Attribute the receipt to the agent whose write fired the trigger, such as the
   agent that wrote the message in chat, regardless of which agent opened the
   receipt. Take that agent from the writer on the same announcement the
   delivery below starts from, even when the table the trigger hangs on is not
   journaled (not in the code yet — HIL-2426).
 - On a cluster, deliver the row to its owner on whichever node holds it (not in the code yet — HIL-2433).
-- The ORM already announces each row it saves, after the commit, with the
-  receipt and the writer of that write ([The Receipt](#the-receipt)). Catch the
-  rows a custom trigger touched on that announcement, when it is for the table
-  the trigger hangs on and for the trigger's event. The trigger's `writes`,
+- For a successful ORM write under a receipt, `CustomTriggerWriteColumns::touchedBy`
+  checks the source table and SQL event against the trigger's `writes`,
   `inserts into` and `deletes from` declarations
   ([The Header Is Checked Against The Body](#the-header-is-checked-against-the-body))
-  name the touched tables, and the journal rows of that receipt in those
-  tables, whether an update, an insert or a delete, give the keys of the
-  touched rows. The framework, not the project, sends each touched table's
-  owner those keys after the commit, and the owner rereads the rows and
-  announces what changed: the new values, a new row, or a removed row. In
-  chat, a bot's saved message leads to the `bot` row whose counter the trigger
-  incremented. The write itself does no extra work; the journal is read once
-  per such announcement and never polled. The leaf that builds the delivery
-  names its classes and methods here in the same commit
-  (not in the code yet — HIL-2425).
-- Nothing reaches the owner after raw SQL inside the application, because the
-  ORM does not announce it, or after a write without a receipt, because no
-  receipt leads to the keys. Nor does it after a write past the application:
-  a database client, `cli-offline-write` commands, `daemon-spawned` children
-  and commands the master answers itself ([The Receipt](#the-receipt)). After
-  any of these the journal still records the change, under the active receipt
-  or with a NULL receipt number ([What A Trigger Writes](#what-a-trigger-writes)),
-  while the owner, every agent holding the row and every open screen keep the
-  old value. A Bots page in chat opened afterwards reads the database and shows
-  the new count; whether a page may read past the owner's copy is P-1599.
+  for direct targets based on the write intent, regardless of how many rows
+  the statement matched. Delivery does not follow cascading trigger effects.
+  The source write runs no additional SQL for delivery. Trigger verification
+  also confirms the ordered physical primary keys and their column definitions
+  from the existing schema reads. The target key verdicts belong to the same
+  physical primary database and expire with the verified trigger catalog.
+  `Object_::queueCustomTriggerFired` queues one `CHANGE_LOG_CUSTOM_TRIGGER_FIRED`
+  for the journal agent when the source connection commits. The payload carries
+  the source collection, key, event, receipt number and writer. The source
+  table can be unjournaled, as with a bot's message in chat.
+- `CustomTriggerDelivery::forward` reads the receipt's rows in the selected
+  tables once through `ChangeLogEntries::receiptTouches`. It groups the keys
+  by table and recorded mutation and keeps a key under each kind it appears
+  under. The receipt reader accepts exact integers in the PHP integer range
+  and exact UTF-8 strings from confirmed physical types. Fractional numeric
+  types, binary types, BIT, YEAR, ZEROFILL and unknown forms are excluded.
+  Text, ENUM, SET, dates and times must arrive as strings. The catalog
+  counts column checks for the exact table and reads their owning columns
+  and complete expressions from `SHOW CREATE TABLE`. This still finds a
+  check whose constraint name survived a column rename. A root
+  `JSON_VALID` gives its own field JSON semantics. A comparison using
+  `JSON_VALID` and a table-level CHECK leave the field's text semantics.
+  An unconfirmed check or owner excludes any text key it may affect.
+  ENUM and SET require losslessly read, nonempty labels that remain
+  distinct under the column's collation. SET labels must also be
+  unambiguous in the comma-separated form. All three installed services
+  must preserve each string component through `JSON_ARRAY` and their
+  local variable to the physical journal schema, resolved using MariaDB's
+  identifier case rules. Both ORM reads must preserve UTF-8.
+  For an InnoDB CHAR key in a confirmed character set, both the journal
+  reader and owner require the exact declared width in characters and a
+  final character other than the padding space. Such a value reads the
+  same with either `PAD_CHAR_TO_FULL_LENGTH` mode, including on other
+  holders and replacement sessions. A failed CHAR reread reaches the SQL
+  failure boundary before any replay.
+  Boolean keys require a validated declaration confirming that the
+  stored domain is 0 and 1. The reader logs each skipped entry with its
+  table, receipt and reason and continues reading.
+  A table with eligible keys gets one `CHANGE_LOG_CUSTOM_TRIGGER_ROWS`
+  carrying the primary key values in their declared order, as stored in the
+  journal. `WholeCollectionOwner::typeOf` addresses it to the sole owner
+  with `Update` over the whole collection. A creator with only `Add` does
+  not count. The usual agent route can start the recipient. Both signal
+  envelopes leave the receipt empty, so rereading and announcing a change
+  do not join the source receipt.
+- `CustomTriggerRowsReread::apply` requires the recipient to declare
+  `Update` over the whole collection. Before reading a touched row, it checks
+  the complete primary key against the verified physical key and the Entity's
+  declared columns and types. The Object, full and partial loads, any enabled
+  lazy lookup and DB sync must use the same address, including when a load
+  delegates to the Entity collection or Entity. Each concrete mount supplies
+  its lexical class name, its confirmed strategy and its address calculation
+  through `declareCustomTriggerRowAddress`, including mounts with the stock
+  single-integer loader. The shared validator checks both the exact class
+  and the actual strategy of the current DB mount, including after a remount.
+  A mount without that agreement skips the row before business reads.
+  A single-column text key can contain a colon. A composite key can contain a colon inside a
+  component only when at most one column is non-integer. Integer parts use
+  canonical decimal text in the Object and DB-sync address, including `0`.
+  The owner checks that the calculation returns a native string, then
+  checks that the address is nonempty and can travel unchanged in DB sync.
+  A single empty text key or boolean false has an empty standard address.
+  The owner reads each accepted key once using the original typed
+  values in primary-key order. The returned row must carry those same key
+  components, with mapped booleans compared as 0 or 1. An SQL-equal result
+  under another exact address counts as absence at the requested address.
+  A recorded deletion can then remove the old address while the new address
+  receives its own announcement.
+  For a held row, `Object_::acceptStoredRow` applies
+  and announces the changed values. For a cold update, the owner reads the
+  row without retaining it and emits `DB_SYNC_UPDATED` with only mapped
+  columns declared by the triggers and an empty `previous`. A process that
+  already holds the row receives the current values even when the owner holds
+  no copy.
+- Raw SQL inside the application does not start delivery on its own. If an
+  ORM write under the same receipt starts delivery to the same table, its
+  journal query also picks up rows recorded there by the raw SQL. Writes
+  without a receipt supply no keys for this delivery. Writes past the
+  application, including database clients, `cli-offline-write` commands,
+  `daemon-spawned` children and commands the master answers itself, do not
+  start delivery ([The Receipt](#the-receipt)).
+- Each unusable key or address is logged without its raw value and skipped for
+  a create, update or delete, even when the owner holds no copy. The owner
+  skips before selecting the row, accessing an Object or publishing a source
+  change or DB sync. The database write and journal entry remain, and open
+  screens can keep a stale value. The remaining usable keys are delivered.
+- Delivery stops for a table without a single updating whole-collection
+  owner or when a frame is lost. A technical reread failure is logged and
+  stops the rest of the batch. Earlier announcements remain in effect. The
+  journal keeps the changes, under the active receipt or with a NULL receipt number
+  ([What A Trigger Writes](#what-a-trigger-writes)), and cached rows and open
+  screens can stay stale. A Bots page in chat opened afterwards reads the
+  database and shows the new count. Whether a page may read past the owner's
+  copy is P-1599.
 
 ### What The Section Shows
 

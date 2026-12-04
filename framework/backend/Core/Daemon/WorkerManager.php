@@ -27,6 +27,8 @@ use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
+use Hilos\Database\ChangeLog\CustomTriggerRowsReread;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
@@ -3211,7 +3213,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * @throws InvalidArgumentException When a command handler cannot name its reply
      * @throws RtTruthSourceWriteNotAllowedException When a connection liveness transition reaches an
      *     agent that does not own the connection row it names
-     * @throws HilosException Whatever the applied write emptying a dropped collection raises
+     * @throws HilosException When framework read-back or the write emptying a dropped collection fails
      * @throws RandomException When the worker cannot mint a handoff challenge
      */
     private function handleAgentMessage(DaemonAgentMessageDTO $data): ?DeliveryRefusalReason
@@ -3718,6 +3720,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         Hilos::$ac?->logApiAgentAction($apiRequestKey, $agent->getType(), $agent->getIndex(), $name, $signalData->toArray());
                     }
                     $this->onAgentSignalHandled($name, $signalData);
+                    if ($name === HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS) {
+                        $payload = (Hilos::$sr?->createAgentSignalPayloadDTO($name, $signalData) ?? $signalData)->data;
+                        if (!$payload instanceof CustomTriggerRowsSignalData) {
+                            throw new InvalidAgentSignalPayloadException($name, CustomTriggerRowsSignalData::class, $payload);
+                        }
+                        CustomTriggerRowsReread::apply($agent, $payload);
+                        return null;
+                    }
                     $dispatch = function () use ($data, $signalData, $name, $agent, $sender, $agentId): ?Throwable {
                         $agentFailure = null;
                         $parsedAgentSignalData = $signalData;

@@ -282,6 +282,11 @@ final class ChatSignalRouterTest extends TestCase
         $this->assertArrayNotHasKey(HilosSignalConstants::HILOS_MODERATION_VERDICT, Hilos::getAgentSignalRoutes());
     }
 
+    public function testCustomTriggerRowsUseTheOwnerRouteOutsideTheRegistry(): void
+    {
+        $this->assertArrayNotHasKey(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, Hilos::getAgentSignalRoutes());
+    }
+
     public function testNameModerationVerdictRoutesByKindToTheUsersLibrary(): void
     {
         $destinations = new ChatSignalRouter()->getDestinations(new SignalDTO(

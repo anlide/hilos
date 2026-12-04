@@ -11,6 +11,7 @@ use Demo\Chat\Database\Object\Item\Bot as ObjectBot;
 use Generator;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Database\ChangeLog\CustomTriggerRowAddress;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\SqlSortDirection;
@@ -30,6 +31,20 @@ final class Bots extends Objects
     public const string OBJECT_CLASS = ObjectBot::class;
     public const string ENTITY_COLLECTION_CLASS = EntityBots::class;
     public const string COLLECTION_KEY = ChatDbContext::bots;
+
+    /**
+     * The whole-table mount and reads by column index bots by their integer ID, used by Object and DB sync.
+     *
+     * @return CustomTriggerRowAddress Confirms the decimal address of a single integer key
+     */
+    protected function declareCustomTriggerRowAddress(): CustomTriggerRowAddress
+    {
+        return new CustomTriggerRowAddress(
+            self::class,
+            self::LAZY_STRATEGY_NONE,
+            static fn(array $key, string $address): ?string => count($key) === 1 && is_int($key[0]) ? $address : null,
+        );
+    }
 
     /**
      * @return Generator<int, ObjectBot> Stored profiles in primary-key order for the bots window

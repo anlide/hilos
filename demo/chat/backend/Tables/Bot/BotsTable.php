@@ -7,6 +7,7 @@ namespace Demo\Chat\Tables\Bot;
 use Demo\Chat\Browser\ChatBrowserContext;
 use Demo\Chat\Browser\ChatBrowserSource;
 use Demo\Chat\Database\ChatDbContext;
+use Demo\Chat\Database\Entity\Item\Bot as EntityBot;
 use Demo\Chat\Database\Object\Item\Bot as ObjectBot;
 use Demo\Chat\Database\View\Item\Bot as DbBot;
 use Demo\Chat\Hilos;
@@ -208,6 +209,8 @@ final class BotsTable extends TableDefinition implements ViewportTable
             if ($count === null) {
                 return null;
             }
+        } elseif ($change->mutationType === TableMutationType::Update) {
+            $count = $change->row[EntityBot::message_count] ?? null;
         }
 
         $dbBot = Hilos::$db->bots[$botId] ?? null;

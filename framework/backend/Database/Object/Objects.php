@@ -24,6 +24,7 @@ use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableSortWhitelist;
 use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
+use Hilos\Database\ChangeLog\CustomTriggerRowAddress;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
@@ -158,6 +159,33 @@ abstract class Objects implements IteratorAggregate, ArrayAccess, Countable
         $self->restoreMountState();
 
         return $self;
+    }
+
+    /**
+     * @internal
+     * @return ?CustomTriggerRowAddress Declaration confirmed for this concrete DB mount
+     */
+    final public function customTriggerRowAddressing(): ?CustomTriggerRowAddress
+    {
+        if (!$this->databaseBacked) {
+            return null;
+        }
+
+        $address = $this->declareCustomTriggerRowAddress();
+        return $address !== null && $address->declaringClass === static::class && $address->strategy === $this->_lazyStrategy
+            ? $address : null;
+    }
+
+    /**
+     * All available loaders, including delegated Entity loaders, must agree with Object and DB sync.
+     * Use self::class to bind the declaration to the class that makes it.
+     * A mount declaring a boolean key must guarantee that its stored domain is 0 and 1.
+     *
+     * @return ?CustomTriggerRowAddress Pure address calculation for the declared strategy
+     */
+    protected function declareCustomTriggerRowAddress(): ?CustomTriggerRowAddress
+    {
+        return null;
     }
 
     /**

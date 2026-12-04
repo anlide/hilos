@@ -39,11 +39,12 @@ final class CustomTriggerWriteColumnSource
      * Publishes the exact batch confirmed against the current primary catalog.
      *
      * @param array<array-key, CustomTriggerFile|JournalTriggerFile> $files Confirmed source files
+     * @param array<string, CustomTriggerDeliveryKey|string> $deliveryKeys Confirmed physical target keys or refusals
      * @throws NamedDatabaseException When the primary binding has no physical identity
      */
-    public static function publish(array $files): void
+    public static function publish(array $files, array $deliveryKeys = []): void
     {
-        self::$snapshot = new CustomTriggerWriteColumns($files);
+        self::$snapshot = new CustomTriggerWriteColumns($files, $deliveryKeys);
         self::$offlinePreparationAllowed = false;
     }
 
@@ -59,9 +60,9 @@ final class CustomTriggerWriteColumnSource
             return;
         }
 
-        $files = JournalTriggerInstaller::verify();
+        [$files, $deliveryKeys] = JournalTriggerInstaller::verifyWithDeliveryKeys();
         if (in_array(DatabaseConnectionDefaults::PRIMARY_INDEX, Database::getConfiguredIndices(), true)) {
-            self::publish($files);
+            self::publish($files, $deliveryKeys);
         }
     }
 
@@ -86,7 +87,8 @@ final class CustomTriggerWriteColumnSource
         }
 
         self::invalidate();
-        self::publish(JournalTriggerInstaller::verify(beforeOfflineWrite: true));
+        [$files, $deliveryKeys] = JournalTriggerInstaller::verifyWithDeliveryKeys(beforeOfflineWrite: true);
+        self::publish($files, $deliveryKeys);
     }
 
     /**

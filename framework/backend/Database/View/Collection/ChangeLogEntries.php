@@ -7,12 +7,18 @@ namespace Hilos\Database\View\Collection;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumns;
 use Hilos\Database\ChangeLog\Section\ChangeLogEntry as SectionChangeLogEntry;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\DatabaseConnectionException;
+use Hilos\Database\Exception\DatabaseParamsException;
+use Hilos\Database\Exception\DatabaseRuntimeException;
+use Hilos\Database\Exception\InvalidMountedCollectionException;
+use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Object\Collection\ChangeLogEntries as ObjectChangeLogEntries;
 use Hilos\Database\View\Item\ChangeLogEntry;
 use Hilos\HilosException;
@@ -119,6 +125,23 @@ class ChangeLogEntries extends DbCollection
     {
         return $this->getObjectCollection()?->receiptEntries($receiptId, $afterEntryId, $limit, $openReceiptMonths)
             ?? ChangeLogReadCollection::fromArray([]);
+    }
+
+    /**
+     * @param int $receiptId Receipt whose journal rows are read
+     * @param list<string> $tables Exact physical names of the selected journaled target tables
+     * @param CustomTriggerWriteColumns $catalog Verified primary catalog selecting the targets
+     * @return array<string, list<array{record_key: list<int|string>, mutation_type: string}>> Rows by table, in journal order
+     * @throws DatabaseException When the collection has no database binding
+     * @throws NamedDatabaseException When the physical journal schema is invalid
+     * @throws DatabaseConnectionException When the row connection is unavailable
+     * @throws DatabaseParamsException When the query parameters are invalid
+     * @throws DatabaseRuntimeException When journal SQL fails
+     * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity
+     */
+    public function receiptTouches(int $receiptId, array $tables, CustomTriggerWriteColumns $catalog): array
+    {
+        return $this->getObjectCollection()?->receiptTouches($receiptId, $tables, $catalog) ?? [];
     }
 
     /**

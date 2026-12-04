@@ -22,6 +22,7 @@ use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
 use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Moderation\ModerationCommandConstants;
 use Hilos\Moderation\DTO\ModerationObserveCommandData;
 
@@ -2394,6 +2395,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => HilosAgentType::HILOS_INDEX,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => HilosAgentType::HILOS_INDEX,
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => HilosAgentType::HILOS_CHANGE_LOG,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
@@ -2848,6 +2850,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosSignalConstants::MAINTENANCE_AGENT_DISABLE => ManualMaintenanceDisableSignalData::class,
             HilosSignalConstants::MAINTENANCE_AGENT_PASS => ManualMaintenancePassSignalData::class,
             HilosSignalConstants::INTEGRATIONS_ENV_PORTION => IntegrationsEnvPortionSignalData::class,
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => CustomTriggerFiredSignalData::class,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => ChangeLogArchiverPrepareBackupSignalData::class,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_RETURN_MONTH => ChangeLogArchiverReturnMonthSignalData::class,
             HilosSignalConstants::CHANGE_LOG_ARCHIVER_SEND_BACK_MONTH => ChangeLogArchiverSendBackMonthSignalData::class,

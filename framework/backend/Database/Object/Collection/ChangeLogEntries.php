@@ -10,6 +10,8 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Database\ChangeLog\CustomTriggerDeliveryKey;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumns;
 use Hilos\Database\ChangeLog\Section\ChangeLogEntry;
 use Hilos\Database\ChangeLog\Section\ChangeLogFieldChange;
 use Hilos\Database\ChangeLog\Section\ChangeLogHistoryAnchor;
@@ -24,15 +26,24 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Collection\ChangeLogEntries as EntityChangeLogEntries;
 use Hilos\Database\Entity\Item\ChangeLogChange as EntityChangeLogChange;
+use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogField as EntityChangeLogField;
 use Hilos\Database\Entity\Item\ChangeLogReceipt as EntityChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogTable as EntityChangeLogTable;
 use Hilos\Database\Entity\Item\ChangeLogValue as EntityChangeLogValue;
+use Hilos\Database\Exception\DatabaseConnectionException;
+use Hilos\Database\Exception\DatabaseParamsException;
+use Hilos\Database\Exception\DatabaseRuntimeException;
+use Hilos\Database\Exception\InvalidMountedCollectionException;
+use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Object\Item\ChangeLogEntry as ObjectChangeLogEntry;
 use Hilos\Database\Object\Objects;
+use Hilos\Database\PhpType;
+use Hilos\Database\Schema\JournaledTables;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Utils\Logger;
 
 /**
  * @extends Objects<ObjectChangeLogEntry>
@@ -122,6 +133,131 @@ class ChangeLogEntries extends Objects
             $openReceiptMonths,
             reuseApplicationTransaction: true,
         );
+    }
+
+    /**
+     * Projects the live journal rows needed for read-back. A receipt can span time partitions.
+     *
+     * @param int $receiptId Receipt whose journal rows are read
+     * @param list<string> $tables Exact physical names of the selected journaled target tables
+     * @param CustomTriggerWriteColumns $catalog Verified primary catalog selecting the targets
+     * @return array<string, list<array{record_key: list<int|string>, mutation_type: string}>> Rows by table, in journal order
+     * @throws DatabaseException When the collection has no database binding
+     * @throws NamedDatabaseException When the physical journal schema is invalid
+     * @throws DatabaseConnectionException When the row connection is unavailable
+     * @throws DatabaseParamsException When the query parameters are invalid
+     * @throws DatabaseRuntimeException When journal SQL fails
+     * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity
+     */
+    public function receiptTouches(int $receiptId, array $tables, CustomTriggerWriteColumns $catalog): array
+    {
+        if ($tables === []) {
+            return [];
+        }
+
+        $keys = array_fill_keys($tables, 'target table has no mounted Entity in the verified database');
+        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+        $readsUtf8 = Database::getConnectionConfig($binding->connectionIndex)->charset === DatabaseConnectionDefaults::CHARSET;
+        $logTable = $binding->getSqlTableName($this->getTableName());
+        $dictionary = $binding->getSqlTableName(EntityChangeLogTable::_table);
+        $placeholders = implode(', ', array_fill(0, count($keys), '?'));
+        $rows = Database::sql(
+            'SELECT t.`name`, l.`record_key`, l.`mutation_type`'
+            . " FROM {$logTable} l FORCE INDEX (`idx_hcl_receipt`) JOIN {$dictionary} t ON t.`id` = l.`table_id`"
+            . " WHERE l.`receipt_id` = ? AND t.`name` IN ({$placeholders}) ORDER BY l.`created_at`, l.`id`",
+            [$receiptId, ...array_keys($keys)],
+            index: $binding->connectionIndex,
+        )->rows();
+
+        foreach (JournaledTables::mounted() as $collectionKey => $entity) {
+            if (isset($keys[$entity::_table]) && $catalog->matchesDatabase($entity::getDatabase())) {
+                $keys[$entity::_table] = self::receiptKeyMapping($catalog, $collectionKey, $entity);
+            }
+        }
+
+        $touches = [];
+        foreach ($rows as $row) {
+            $table = $row[EntityChangeLogTable::name];
+            $mapping = $keys[$table] ?? 'physical table is unconfirmed';
+            $key = is_string($mapping) ? $mapping : self::deliveryKey($row[EntityChangeLogEntry::record_key], $readsUtf8, ...$mapping);
+            if (is_string($key)) {
+                Logger::warning('Custom trigger journal row skipped.', ['table' => $table, 'receiptId' => $receiptId, 'reason' => $key]);
+                continue;
+            }
+            $touches[$table][] = [
+                EntityChangeLogEntry::record_key => $key,
+                EntityChangeLogEntry::mutation_type => $row[EntityChangeLogEntry::mutation_type],
+            ];
+        }
+        return $touches;
+    }
+
+    /**
+     * @param CustomTriggerWriteColumns $catalog Verified physical catalog
+     * @param string $collectionKey Mounted collection of the target
+     * @param class-string<Entity> $entity Entity mapped to the physical table
+     * @return array{CustomTriggerDeliveryKey, list<value-of<PhpType>>}|string Physical key and mapped types, or a refusal reason
+     * @throws NamedDatabaseException When the target binding has no physical identity
+     * @throws DatabaseException When the target connection is not configured
+     */
+    private static function receiptKeyMapping(CustomTriggerWriteColumns $catalog, string $collectionKey, string $entity): array|string
+    {
+        $primary = (array)$entity::_primary;
+        $key = $catalog->deliveryKey($entity::getDatabase(), $entity::_table, $primary);
+        if (is_string($key)) {
+            return $key;
+        }
+
+        $mappedTypes = [];
+        foreach ($key->columns as $column => $physical) {
+            $mapped = $entity::_types[$column] ?? null;
+            if ($physical->value === $mapped) {
+                $mappedTypes[] = $mapped;
+                continue;
+            }
+            if ($physical === PhpType::INTEGER && $mapped === PhpType::BOOLEAN->value
+                && Hilos::$db->mountedObjectCollection($collectionKey)?->customTriggerRowAddressing()?->confirmsBooleanDomain === true) {
+                $mappedTypes[] = $mapped;
+                continue;
+            }
+            return 'mapped primary key type or domain is unconfirmed for ' . $column;
+        }
+
+        return [$key, $mappedTypes];
+    }
+
+    /**
+     * Decode the original journal array with strict UTF-8 and preserve the JSON scalar types.
+     * A JSON number outside the PHP integer range is never a text component.
+     *
+     * @param string $recordKey Stored record key as written by the service trigger
+     * @param bool $readsUtf8 Whether the journal connection reads text as UTF-8 without narrowing it
+     * @param CustomTriggerDeliveryKey $physicalKey Confirmed physical primary key and its CHAR widths
+     * @param list<value-of<PhpType>> $types Confirmed component types in primary key order
+     * @return list<int|string>|string Exact wire components or a refusal reason
+     */
+    private static function deliveryKey(string $recordKey, bool $readsUtf8, CustomTriggerDeliveryKey $physicalKey, array $types): array|string
+    {
+        $decoded = json_decode($recordKey);
+        if (!is_array($decoded) || count($decoded) !== count($types)) {
+            return 'journal key is not a portable array of the confirmed width';
+        }
+        foreach ($types as $position => $type) {
+            $part = $decoded[$position];
+            if (!$readsUtf8 && is_string($part)) {
+                return 'journal connection does not confirm exact UTF-8 reads';
+            }
+            $exact = match ($type) {
+                PhpType::INTEGER->value => is_int($part),
+                PhpType::BOOLEAN->value => $part === 0 || $part === 1,
+                default => is_string($part),
+            };
+            if (!$exact) {
+                return 'journal key component is not an exact value of its physical type';
+            }
+        }
+
+        return $physicalKey->paddingRefusal($decoded) ?? $decoded;
     }
 
     /**

@@ -77,6 +77,8 @@ use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\Settings\Library\DTO\SettingDeleteSignalData;
 use Hilos\Database\Settings\Library\DTO\SettingPresetApplySignalData;
 use Hilos\Database\Settings\Library\DTO\SettingResetSignalData;
@@ -3307,6 +3309,12 @@ final class HilosSignalConstants
      * owes no master anything for it. Carried by {@see DeferredNoticesSentSignalData}.
      */
     public const string BACKUP_AGENT_NOTICES_SENT = 'backup_agent_notices_sent';
+
+    /** ORM writer → journal agent: a committed source write, carried by {@see CustomTriggerFiredSignalData}. */
+    public const string CHANGE_LOG_CUSTOM_TRIGGER_FIRED = 'change_log_custom_trigger_fired';
+
+    /** Journal agent → whole-collection owner: keys to reread, carried by {@see CustomTriggerRowsSignalData}. */
+    public const string CHANGE_LOG_CUSTOM_TRIGGER_ROWS = 'change_log_custom_trigger_rows';
 
     /**
      * {@see BackupAgent} → {@see AbstractHilosChangeLogArchiverAgent}: bring the archive to a whole state for this attempt (HIL-2393).

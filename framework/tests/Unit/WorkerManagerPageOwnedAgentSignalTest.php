@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
@@ -29,6 +30,11 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
+use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\DatabaseException;
+use Hilos\Database\Object\Objects;
 use Hilos\Hilos;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
@@ -178,6 +184,61 @@ final class WorkerManagerPageOwnedAgentSignalTest extends TestCase
         self::assertSame(0, $this->manager->agent->signalCalls);
     }
 
+    public function testCustomTriggerRowsEnterTheOwnerContextWithoutAPageRouter(): void
+    {
+        $this->manager->servesPages = false;
+        $previousDb = Hilos::$db;
+        $db = $this->createMock(HilosDbContext::class);
+        $db->expects(self::once())->method('getObjectCollection')->with(PageOwnedSignalTestAgent::COLLECTION)
+            ->willReturnCallback(static function (): ?Objects {
+                self::assertSame(PageOwnedSignalTestAgent::AGENT_TYPE, ExecutionContext::currentAgentId());
+                return null;
+            });
+        Hilos::$db = $db;
+        try {
+            $rows = new CustomTriggerRowsSignalData(PageOwnedSignalTestAgent::COLLECTION, ['recount'], [], [[7]], []);
+            $this->deliver(
+                HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+                new AgentSignalData(new SignalData($rows->toArray())),
+                17,
+                1100,
+            );
+            $this->dispatch();
+
+            self::assertSame(0, $this->manager->agent->signalCalls);
+            self::assertEquals([new WorkerAgentSignalOutcomeDTO(17, DeliveryOutcome::Done)], $this->sent);
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
+    public function testAFrameworkRereadFailureRefusesTheDelivery(): void
+    {
+        $previousDb = Hilos::$db;
+        $db = $this->createMock(HilosDbContext::class);
+        $failure = new DatabaseException('fixture reread failed');
+        $db->expects(self::once())->method('getObjectCollection')->with(PageOwnedSignalTestAgent::COLLECTION)->willThrowException($failure);
+        Hilos::$db = $db;
+        try {
+            $rows = new CustomTriggerRowsSignalData(PageOwnedSignalTestAgent::COLLECTION, ['recount'], [], [[7]], []);
+            try {
+                $this->deliver(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new AgentSignalData($rows), 18, 1100);
+                self::fail('The reread failure must reach worker containment');
+            } catch (DatabaseException $actual) {
+                self::assertSame($failure, $actual);
+            }
+            $this->dispatch();
+
+            self::assertSame(0, $this->manager->agent->signalCalls);
+            self::assertEquals(
+                [new WorkerAgentSignalOutcomeDTO(18, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)],
+                $this->sent,
+            );
+        } finally {
+            Hilos::$db = $previousDb;
+        }
+    }
+
     public function testAnAnsweredPageExceptionRefusesTheDeliveryAndKeepsTheActionReply(): void
     {
         $action = $this->createStub(ActionErrorSignalDataInterface::class);
@@ -316,6 +377,8 @@ final class PageOwnedSignalTestAgent extends AbstractAgent
 {
     public const string AGENT_TYPE = 'unit_page_owned_signal';
     public const string SIGNAL = 'agent_owned_signal';
+    public const string COLLECTION = 'unit_trigger_rows';
+    public const array OWNS_DB = [self::COLLECTION => [TruthSourceOperation::Update]];
 
     public int $signalCalls = 0;
 

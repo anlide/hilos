@@ -3,6 +3,15 @@ import type { Page, TestInfo } from '@playwright/test'
 import { test as base, expect } from '../test.js'
 
 import {
+  SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_PAGE_RESUBSCRIBE,
+  SIGNAL_TYPE_PAGE_SUBSCRIBE,
+  SIGNAL_TYPE_PAGE_UNSUBSCRIBE,
+  SIGNAL_TYPE_TABLE_VIEWPORT,
+  SIGNAL_TYPE_TABLE_VIEWPORT_DELTA,
+  SIGNAL_TYPE_TABLE_VIEWPORT_FROZEN,
+} from '../../../../../framework/frontend/core/src/protocol/constants.js'
+import {
   ROWS,
   expectBreadcrumbLabels,
   cleanupFixtures,
@@ -34,9 +43,25 @@ import {
   tableRowKeys,
   tableTotal,
   grantAdminToSelf,
+  markDocument,
+  expectDocumentUnchanged,
 } from '../../../../../framework/frontend/e2e/index.js'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
-import { createBotExtras } from '../helpers/bots.js'
+import {
+  dictateModelAnswer,
+  forgetModelKey,
+  modelKey,
+  readModelRequests,
+} from '../../../../../framework/frontend/scripts/standModel.mjs'
+import { PAGE_ADMIN_BOTS } from '../../../frontend/src/pages/keys.js'
+import {
+  activateBot,
+  type ActivatedBot,
+  answerBotNow,
+  createBotExtras,
+  restoreBot,
+  watchBotSearch,
+} from '../helpers/bots.js'
 
 // spec-owner: demo — chat's bots and their admin screen
 
@@ -2084,4 +2109,101 @@ test.describe('server geometry', () => {
       await reader.close()
     }
   })
+})
+
+test("a bot's reply raises its message count on the open bots page", async ({
+  page,
+  cleanup,
+}) => {
+  const tableWindows = countTableWindows(page)
+  const delivery = watchDeliveryFrames(page)
+  const windows = await watchBotSearch(page)
+  await grantAdminToSelf(expect, page)
+  const key = modelKey()
+  cleanup.defer(() => forgetModelKey(key))
+  const activated: ActivatedBot[] = []
+  cleanup.defer(async () => {
+    for (const bot of activated.reverse()) {
+      await restoreBot(page, bot, windows)
+    }
+  })
+
+  const botId = await activateBot(page, 'Elena', key, activated, windows)
+  await markDocument(page)
+  const opening = {
+    connection: delivery.connections.at(-1),
+    packets: delivery.packets.length,
+    sent: delivery.sent.length,
+    windows: tableWindows(),
+  }
+  expect(opening.connection).toBeDefined()
+  expect(opening.windows).toBeGreaterThan(0)
+
+  const row = page.getByTestId(`hilos-table-row-${botId}`)
+  const count = row.getByRole('cell', { name: /^\d+$/ })
+  await expect(count).toBeVisible()
+  const expected = Number(await count.innerText()) + 1
+
+  await dictateModelAnswer(key, "Elena's reply")
+  expect(await readModelRequests(key)).toHaveLength(0)
+  const commandStart = delivery.packets.length
+  await answerBotNow(botId)
+  await expect
+    .poll(
+      () =>
+        delivery.packets.slice(commandStart).some(({ frames }) =>
+          frames.some(({ socket, wire, failure }) => {
+            const envelope = deliveryObject(wire)
+            const data = deliveryObject(envelope.data)
+            const updated = deliveryObject(data.row)
+            const bot = deliveryObject(deliveryObject(updated.slots).bots)
+            return (
+              socket === opening.connection?.socket &&
+              failure === undefined &&
+              envelope.type === SIGNAL_TYPE_TABLE_VIEWPORT_DELTA &&
+              data.page === PAGE_ADMIN_BOTS &&
+              data.tableKey === 'bots' &&
+              data.kind === 'row_updated' &&
+              data.rowKey === botId &&
+              bot.messageCount === expected
+            )
+          }),
+        ),
+      {
+        message: `Elena's live count reaches ${expected} on the original socket`,
+      },
+    )
+    .toBe(true)
+  await expect(
+    row.getByRole('cell', { name: String(expected), exact: true }),
+  ).toBeVisible()
+  expect(await readModelRequests(key)).toHaveLength(1)
+
+  await expectDocumentUnchanged(expect, page)
+  expect(delivery.connections.at(-1)).toBe(opening.connection)
+  expect(opening.connection?.closed).toBeUndefined()
+  expect(tableWindows()).toBe(opening.windows)
+  expect(
+    delivery.sent.slice(opening.sent).filter(({ wire }) => {
+      const { type } = deliveryObject(wire)
+      return (
+        type === SIGNAL_TYPE_PAGE_SUBSCRIBE ||
+        type === SIGNAL_TYPE_PAGE_UNSUBSCRIBE ||
+        type === SIGNAL_TYPE_TABLE_VIEWPORT
+      )
+    }),
+  ).toEqual([])
+  expect(
+    delivery.packets
+      .slice(opening.packets)
+      .flatMap(({ frames }) => frames)
+      .filter(({ wire }) => {
+        const { type } = deliveryObject(wire)
+        return (
+          type === SIGNAL_TYPE_PAGE_RESPONSE ||
+          type === SIGNAL_TYPE_PAGE_RESUBSCRIBE ||
+          type === SIGNAL_TYPE_TABLE_VIEWPORT_FROZEN
+        )
+      }),
+  ).toEqual([])
 })

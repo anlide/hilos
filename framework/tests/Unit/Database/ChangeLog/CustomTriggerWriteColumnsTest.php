@@ -143,6 +143,45 @@ final class CustomTriggerWriteColumnsTest extends TestCase
         self::assertSame(['invoice_total' => true], $columns->forTable($primary, 'invoice_line'));
     }
 
+    public function testIndexesTriggerTargetsAndKeepsWritesByTrigger(): void
+    {
+        $columns = new CustomTriggerWriteColumns([
+            self::customFile(
+                'invoice_totals',
+                new CustomTriggerHeader(['invoice' => ['total']], ['invoice', 'invoice_audit'], ['invoice', 'invoice_draft']),
+                timing: 'BEFORE',
+                event: 'UPDATE',
+            ),
+            self::customFile('invoice_tax', new CustomTriggerHeader(['invoice' => ['tax']], [], []), event: 'UPDATE'),
+            self::customFile('invoice_state', new CustomTriggerHeader(['invoice' => ['state']], [], [])),
+            self::customFile(
+                'retired_totals',
+                new CustomTriggerHeader(['invoice' => ['retired']], [], []),
+                tombstone: true,
+                event: 'UPDATE',
+            ),
+        ]);
+        $primary = Database::getDatabase(DatabaseNames::PRIMARY);
+        Database::configure(index: 2, database: 'secondary_fixture');
+        Database::registerDatabase('secondary', schemaIndex: 2, connectionIndex: DatabaseConnectionDefaults::PRIMARY_INDEX);
+        $secondary = Database::getDatabase('secondary');
+
+        self::assertSame([
+            'invoice' => ['invoice_totals', 'invoice_tax'],
+            'invoice_audit' => ['invoice_totals'],
+            'invoice_draft' => ['invoice_totals'],
+        ], $columns->touchedBy($primary, 'invoice_line', 'UPDATE'));
+        self::assertSame(['invoice' => ['invoice_state']], $columns->touchedBy($primary, 'invoice_line', 'INSERT'));
+        self::assertSame([], $columns->touchedBy($primary, 'invoice_line', 'DELETE'));
+        self::assertSame([], $columns->touchedBy($primary, 'invoice', 'UPDATE'));
+        self::assertSame([], $columns->touchedBy($secondary, 'invoice_line', 'UPDATE'));
+        self::assertSame(['total'], $columns->writesByTrigger($primary, 'invoice_totals', 'invoice'));
+        self::assertSame(['tax'], $columns->writesByTrigger($primary, 'invoice_tax', 'invoice'));
+        self::assertSame([], $columns->writesByTrigger($primary, 'invoice_totals', 'invoice_audit'));
+        self::assertSame([], $columns->writesByTrigger($primary, 'retired_totals', 'invoice'));
+        self::assertSame([], $columns->writesByTrigger($secondary, 'invoice_totals', 'invoice'));
+    }
+
     public function testSnapshotsCaptureTheirOwnFileSetAndPrimarySchema(): void
     {
         $firstFile = self::customFile('invoice_total', new CustomTriggerHeader(['invoice' => ['total']], [], []));

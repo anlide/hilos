@@ -8,14 +8,20 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
+use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
+use Hilos\Database\ChangeLog\CustomTriggerDelivery;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
@@ -34,6 +40,10 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
 
     public const array AGENT_COMMANDS = [
         CliCommands::CHANGE_LOG_TEST_AGE => ChangeLogAgeCommandData::class,
+    ];
+
+    public const array AGENT_SIGNALS = [
+        HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => CustomTriggerFiredSignalData::class,
     ];
 
     public const array OWNS_DB = [HilosDbContext::changeLogReceipts => [TruthSourceOperation::Update]];
@@ -60,6 +70,32 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     public static function readDbCollections(): array
     {
         return array_values(array_unique([...parent::readDbCollections(), ...array_keys(JournaledTables::mounted())]));
+    }
+
+    /**
+     * Forwards the journaled effects of a committed ORM write to the affected owners.
+     *
+     * @param AgentSignalData $data Wrapped source write
+     * @param string $sender Sender as named by the transport
+     * @param string $name Signal name
+     * @throws AgentUnknownSignalException When the agent does not declare this name
+     * @throws InvalidAgentSignalPayloadException When the payload is not the committed source write
+     * @throws HilosException When the journal read or forwarding fails
+     */
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        switch ($name) {
+            case HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED:
+                $fired = $data->data;
+                if (!$fired instanceof CustomTriggerFiredSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, CustomTriggerFiredSignalData::class, $fired);
+                }
+                CustomTriggerDelivery::forward($fired, $this);
+                return;
+
+            default:
+                throw new AgentUnknownSignalException($name);
+        }
     }
 
     /**

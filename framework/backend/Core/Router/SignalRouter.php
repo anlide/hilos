@@ -54,6 +54,8 @@ use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Core\TruthSource\WholeCollectionOwner;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\Database;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Hilos;
@@ -477,9 +479,15 @@ class SignalRouter
         ?Closure $current = null,
     ): void {
         if ($signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && $signalData instanceof AgentSignalData) {
-            $receiptId = JournalReceiptScope::stampHandover();
-            if ($receiptId !== null) {
-                $signalData = new AgentSignalData($signalData->data, $receiptId);
+            if ($signalData->data instanceof ReceiptFreeSignalData) {
+                if ($signalData->receiptId !== null) {
+                    $signalData = new AgentSignalData($signalData->data);
+                }
+            } else {
+                $receiptId = JournalReceiptScope::stampHandover();
+                if ($receiptId !== null) {
+                    $signalData = new AgentSignalData($signalData->data, $receiptId);
+                }
             }
         }
 
@@ -2575,6 +2583,9 @@ class SignalRouter
         if ($signalName === HilosSignalConstants::HILOS_MODERATION_VERDICT) {
             return $this->getModerationVerdictDestinations($signal);
         }
+        if ($signalName === HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS) {
+            return $this->getCustomTriggerRowsDestinations($signal);
+        }
 
         $hilosClass = $this->hilosClass();
         $agentType = $hilosClass::getAgentSignalRoutes()[$signalName] ?? null;
@@ -2654,6 +2665,36 @@ class SignalRouter
     }
 
     /**
+     * Routes by the registered whole-table claim using topology alone.
+     *
+     * @param SignalDTO $signal Custom trigger rows from an accepted source
+     * @return list<AgentDestination> The collection's owner, or empty when unresolved
+     */
+    private function getCustomTriggerRowsDestinations(SignalDTO $signal): array
+    {
+        if (!$signal->data instanceof AgentSignalData) {
+            Logger::error('Custom trigger rows signal carries no agent signal data');
+            return [];
+        }
+
+        $payload = $signal->data->data;
+        try {
+            $rows = $payload instanceof CustomTriggerRowsSignalData ? $payload : CustomTriggerRowsSignalData::fromArray($payload->toArray());
+        } catch (InvalidFormatException $e) {
+            Logger::error("Custom trigger rows signal carries an invalid payload: {$e->getMessage()}");
+            return [];
+        }
+
+        $owner = WholeCollectionOwner::typeOf($rows->collectionKey);
+        if ($owner === null) {
+            Logger::error("Custom trigger rows for {$rows->collectionKey}: no single whole owner, nothing delivered");
+            return [];
+        }
+
+        return [new AgentDestination($owner)];
+    }
+
+    /**
      * Tells whether a node id names the node this router runs on.
      *
      * The standalone id is local too; unknown named ids still remain remote.
@@ -2680,15 +2721,16 @@ class SignalRouter
      * @param AgentSignalData $signalData Wrapped agent signal payload
      * @return AgentSignalData Validated or passthrough wrapper
      * @throws BrokenSignalPayloadDtoException When topology declares a class that cannot be hydrated at all
-     * @throws InvalidAgentSignalPayloadException When topology declares a DTO, or the signal is a moderation
-     *     verdict, and the payload does not match
+     * @throws InvalidAgentSignalPayloadException When the payload does not match its topology or framework DTO
      */
     public function createAgentSignalPayloadDTO(string $signalName, AgentSignalData $signalData): AgentSignalData
     {
         // Registry values are class-strings; anything else means the signal declares no DTO.
-        $dtoClass = $signalName === HilosSignalConstants::HILOS_MODERATION_VERDICT
-            ? ModerationVerdictSignalData::class
-            : $this->hilosClass()::getAgentSignalDtoRoutes()[$signalName] ?? null;
+        $dtoClass = match ($signalName) {
+            HilosSignalConstants::HILOS_MODERATION_VERDICT => ModerationVerdictSignalData::class,
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS => CustomTriggerRowsSignalData::class,
+            default => $this->hilosClass()::getAgentSignalDtoRoutes()[$signalName] ?? null,
+        };
         if (!is_string($dtoClass)) {
             return $signalData;
         }

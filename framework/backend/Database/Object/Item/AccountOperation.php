@@ -12,11 +12,7 @@ use Hilos\Auth\AccountOperation\AccountOperationKind;
 use Hilos\Auth\AccountOperation\AccountMergeChoice;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Source\SourceChange;
-use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
-use Hilos\Database\Database;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Utils\Helpers\JsonHelper;
 
@@ -164,36 +160,7 @@ class AccountOperation extends Object_
      */
     public function acceptStored(EntityAccountOperation $stored, bool $announce = false): void
     {
-        $before = $this->entitySync->toArray();
-        $after = $stored->toArray();
-        $diff = [];
-        $previous = [];
-        foreach ($after as $column => $value) {
-            if ($value !== $before[$column]) {
-                $diff[$column] = $value;
-                $previous[$column] = $before[$column];
-            }
-        }
-        if ($diff === []) {
-            return;
-        }
-
-        $index = $stored::getDatabase()->connectionIndex;
-        Database::onRollback(function () use ($before, $diff, $previous): void {
-            $this->restoreSaved($before, related: true);
-            SourceChangeBus::publishToMirrors(SourceChange::dbUpdated(
-                static::getCollectionKey(),
-                $this->getIdString(),
-                $previous,
-                ExecutionContext::currentAcceptKey(),
-                ExecutionContext::currentRequestId(),
-                previous: $diff,
-            ));
-        }, index: $index);
-        $this->restoreSaved($after, related: true);
-        if ($announce) {
-            $this->broadcastDbSyncAfterSync(false, $diff, $previous);
-        }
+        $this->acceptStoredRow($stored, $announce, receiptFree: false);
     }
 
     /**

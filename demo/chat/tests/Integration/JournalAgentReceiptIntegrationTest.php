@@ -8,12 +8,14 @@ use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Agents\BotAgent;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Chat\Agents\LibraryAgent;
 use Demo\Chat\Constants\ChatEventType;
 use Demo\Chat\Constants\ChatSignalConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
+use Demo\Chat\Database\Entity\Item\Bot as EntityBot;
 use Demo\Chat\Database\Settings\SettingsCatalog;
 use Demo\Chat\Database\View\Item\Bot;
 use Demo\Chat\Hilos;
@@ -22,6 +24,7 @@ use Demo\Chat\Runtime\State\Item\BotAgentStatus;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Demo\Chat\Tables\Bot\BotTableRow;
 use Demo\Chat\Tables\ChatTableContext;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageRouteParams;
@@ -38,11 +41,14 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Sync\DTO\DbSyncSignalDataInterface;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\ChangeLog\JournalReceiptData;
 use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
@@ -50,10 +56,12 @@ use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseNames;
 use Hilos\Database\Migration;
 use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\HilosException;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -93,6 +101,12 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     private ?int $botId = null;
 
     private ?ChatAgent $recipient = null;
+
+    private ?int $humanAuthorId = null;
+
+    private ?int $humanMessageEventId = null;
+
+    private ?JournalReceiptSyncWorker $triggerWorker = null;
 
     /**
      * @throws HilosException When the scoped setting write or journal query fails
@@ -186,9 +200,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * A bot's reply hands its receipt to the chat, journals the counter change under it and leaves the held profile.
-     *
-     * characterization: HIL-2425 turns the held profile's count
+     * A bot's reply hands its receipt to the chat, journals the counter change and refreshes the held profile.
      *
      * @throws HilosException When the bot handover, message write, or journal query fails
      */
@@ -206,6 +218,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertNotNull($humanReceipt);
         $this->assertReceiptContextCleared();
 
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
         $bot = $this->botWithCompletedResult("  An autonomous bot reply\n");
         $heldProfile = Hilos::$db->bots[$this->botId];
         $this->assertFirstWindowCount('before-bot-reply', 0);
@@ -261,12 +275,14 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $messages = Database::rows();
         $this->assertCount(1, $messages);
         $this->assertSame('An autonomous bot reply', Hilos::$db->eventMessages[(int) $messages[0]['event_id']]->message);
+        $this->assertTriggerDelivery($router, $receiptId, $this->botId);
         $this->assertFirstWindowCount('after-bot-reply', 1);
         $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
-        $this->assertSame(0, $heldProfile->messageCount);
+        $this->assertSame(1, $heldProfile->messageCount);
         $this->assertEditsKeepPublishedCount($bot);
         $closedReceipt = $this->receipt($receiptId);
         $this->assertNotNull($closedReceipt);
+        $this->assertSame($bot->getId(), $closedReceipt['agent']);
         $this->assertSame(0, (int) $closedReceipt['open_handovers']);
         $this->assertSame(1, $this->logCount($receiptId));
         $this->assertSame(2, $this->newReceiptCount());
@@ -322,16 +338,16 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Delivering the chat's row facts to the journal agent leaves the bot as the receipt's agent:
-     * the facts name the chat as their writer, but event and event_message are not journaled.
+     * Delivering the chat's row facts and the trigger notifications leaves the bot as the receipt's agent.
      *
-     * characterization: HIL-2425/HIL-2426 turn this assertion
+     * HIL-2426 turns this assertion.
      */
     public function testDeliveredBotReplyFactsLeaveTheBotAsReceiptAgent(): void
     {
         $router = new JournalReceiptSyncRouter();
         Hilos::$sr = $router;
         $bot = $this->botWithCompletedResult('An autonomous bot reply');
+        $heldProfile = Hilos::$db->bots[$this->botId];
         $this->underAgent($bot, static fn () => $bot->onTick());
         $frame = $this->nextBotMessage();
         $this->assertInstanceOf(AgentSignalData::class, $frame->data);
@@ -351,15 +367,54 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
             [ChatDbContext::eventMessages, $receiptId, $this->recipient->getId()],
         ], $this->receiptFacts($this->queuedRowFacts()));
 
-        try {
-            $router->deliverTo();
-        } finally {
-            self::releaseFixtureClaims(DemoHilosChangeLogAgent::AGENT_TYPE);
-        }
+        $this->assertTriggerDelivery($router, $receiptId, $this->botId);
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(1, $heldProfile->messageCount);
+        $botFacts = array_values(array_filter(
+            $this->queuedRowFacts(),
+            static fn (DbSyncSignalDataInterface $fact): bool => $fact->collectionKey === ChatDbContext::bots,
+        ));
+        $this->assertCount(1, $botFacts);
+        $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $botFacts[0]);
+        $this->assertSame((string) $this->botId, $botFacts[0]->idString);
+        $this->assertSame([EntityBot::message_count => 1], $botFacts[0]->row);
+        $this->assertNull($botFacts[0]->receiptId);
+        $this->assertNull($botFacts[0]->writerAgentId);
         $closedReceipt = $this->receipt($receiptId);
         $this->assertNotNull($closedReceipt);
         $this->assertSame(0, (int) $closedReceipt['open_handovers']);
         $this->assertSame($bot->getId(), $closedReceipt['agent']);
+        $this->assertReceiptContextCleared();
+    }
+
+    /** A committed human message reaches the journal without notifying the bot library. */
+    public function testCommittedHumanMessageDoesNotNotifyTheBotLibrary(): void
+    {
+        $this->botId = (int) Hilos::$db->bots->actions->create('Receipt Bot')->id;
+        $heldProfile = Hilos::$db->bots[$this->botId];
+        $this->humanAuthorId = Hilos::$db->users->actions->createWithName('Human author')->id;
+        $this->assertNotNull($this->humanAuthorId);
+        $this->recipient = new ChatAgent();
+        OwnershipDeclaration::claimAll($this->recipient);
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
+
+        $receiptId = $this->underAgent($this->recipient, fn (): ?int => JournalReceiptScope::run(
+            JournalReceiptData::agent(ChatSignalConstants::MESSAGE, $this->recipient->getId()),
+            function (): ?int {
+                Database::transaction(DatabaseNames::PRIMARY, function (): void {
+                    $this->humanMessageEventId = Hilos::$db->events->actions->addMessage('Human message', userId: $this->humanAuthorId)->id;
+                });
+                return JournalReceiptScope::currentId();
+            },
+        ));
+
+        $this->assertNotNull($receiptId);
+        $this->assertNotNull($this->humanMessageEventId);
+        $this->assertTriggerDelivery($router, $receiptId, null);
+        $this->assertSame([], $this->counterChangesAboveBaseline());
+        $this->assertSame(0, $heldProfile->messageCount);
+        $this->assertNull($this->receipt($receiptId));
         $this->assertReceiptContextCleared();
     }
 
@@ -482,7 +537,15 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                         if ($this->recipient !== null) {
                             $rows = Database::sql('SELECT `event_id` FROM `event_message` WHERE `author_bot_id` = ?', [$this->botId])->rows();
                             $eventIds = array_map(static fn (array $row): int => (int)$row['event_id'], $rows);
+                            if ($this->humanMessageEventId !== null) {
+                                $eventIds[] = $this->humanMessageEventId;
+                            }
                             $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteByIds($eventIds));
+                        }
+                    },
+                    function (): void {
+                        if ($this->humanAuthorId !== null) {
+                            Hilos::$db->users[$this->humanAuthorId]->actions->delete();
                         }
                     },
                     function (): void {
@@ -501,6 +564,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                     },
                 );
             },
+            fn () => $this->triggerWorker?->handleDaemonMessage(new AgentStopDTO(LibraryAgent::AGENT_TYPE)),
+            fn () => $this->triggerWorker?->handleDaemonMessage(new AgentStopDTO(DemoHilosChangeLogAgent::AGENT_TYPE)),
             function (): void {
                 if ($this->recipient !== null) {
                     self::releaseFixtureClaims($this->recipient->getId());
@@ -591,6 +656,33 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
             self::assertArrayNotHasKey(BotTableRow::messageCount, $status->row->toArray());
         } finally {
             RtTruthSourceRegistry::unregisterAgent($bot->getId());
+        }
+    }
+
+    /**
+     * @param JournalReceiptSyncRouter $router Router that captured the committed message's trigger frame
+     * @param int $receiptId Receipt carried to the journal
+     * @param ?int $updatedBotKey Bot row sent to the library, absent for a human message
+     */
+    private function assertTriggerDelivery(JournalReceiptSyncRouter $router, int $receiptId, ?int $updatedBotKey): void
+    {
+        $this->triggerWorker = new JournalReceiptSyncWorker();
+        $delivered = $router->deliverTo($this->triggerWorker);
+
+        $expected = [HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED];
+        if ($updatedBotKey !== null) {
+            $expected[] = HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS;
+        }
+        $this->assertSame($expected, array_map(static fn (SignalDTO $frame): string => $frame->signalName->getName(), $delivered));
+        $this->assertInstanceOf(AgentSignalData::class, $delivered[0]->data);
+        $this->assertInstanceOf(CustomTriggerFiredSignalData::class, $delivered[0]->data->data);
+        $this->assertSame($receiptId, $delivered[0]->data->data->receiptId);
+        $this->assertSame(ChatDbContext::eventMessages, $delivered[0]->data->data->collectionKey);
+        if ($updatedBotKey !== null) {
+            $this->assertInstanceOf(AgentSignalData::class, $delivered[1]->data);
+            $this->assertInstanceOf(CustomTriggerRowsSignalData::class, $delivered[1]->data->data);
+            $this->assertSame(ChatDbContext::bots, $delivered[1]->data->data->collectionKey);
+            $this->assertSame([[$updatedBotKey]], $delivered[1]->data->data->updated);
         }
     }
 

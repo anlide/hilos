@@ -4,22 +4,39 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Database;
 
+use Hilos\Auth\AccountOperation\AccountOperationKind;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Source\SourceChangeProvenance;
 use Hilos\Core\Source\SourceChangeSubscriberInterface;
+use Hilos\Core\Source\SourceMirrorSubscriberInterface;
 use Hilos\Core\Source\Subscriber\OutboundRtSyncSubscriber;
 use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
-use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
+use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
+use Hilos\Database\Entity\Item\AccountOperation as EntityAccountOperation;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Object\Item\AccountOperation as ObjectAccountOperation;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
+use Hilos\Database\View\Item\DbItem;
 use Hilos\Hilos;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for the announcement a row update makes on the source bus (HIL-761).
@@ -79,6 +96,114 @@ final class ObjectUpdateAnnouncementTest extends TestCase
         $this->assertNotNull($signal);
         $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $signal->data);
         $this->assertSame(['value' => 'before'], $signal->data->previous);
+    }
+
+    public function testAcceptingAStoredRowAnnouncesTheDiffWithoutTheAmbientReceipt(): void
+    {
+        $seen = [];
+        SourceChangeBus::subscribe(new UpdateAnnouncementRecorder($seen));
+        $object = UpdateAnnouncementObject::persisted(7, 'before');
+        $stored = UpdateAnnouncementEntity::fromRow(['id' => 7, 'value' => 'after']);
+        $this->underReceipt(static function () use ($object, $stored): void {
+            $object->acceptStoredRow($stored);
+            $object->acceptStoredRow($stored);
+        });
+
+        self::assertSame('after', $object->currentValue());
+        self::assertFalse($object->hasChanges());
+        self::assertCount(1, $seen);
+        self::assertSame(['value' => 'after'], $seen[0][0]->row);
+        self::assertSame(['value' => 'before'], $seen[0][0]->previous);
+        $data = Hilos::$sr->getNextQueuedSignal()?->data;
+        self::assertInstanceOf(DbSyncUpdatedSignalData::class, $data);
+        self::assertSame(['value' => 'after'], $data->row);
+        self::assertSame(['value' => 'before'], $data->previous);
+        self::assertNull($data->receiptId);
+        self::assertNull($data->writerAgentId);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testRollingBackAStoredRowRestoresTheHeldObjectAndItsMirrors(): void
+    {
+        $seen = [];
+        $mirrored = [];
+        SourceChangeBus::subscribe(new UpdateAnnouncementRecorder($seen));
+        SourceChangeBus::subscribe(new UpdateAnnouncementMirror($mirrored));
+        $object = UpdateAnnouncementObject::persisted(7, 'before');
+        $view = new class ($object) extends DbItem {
+        };
+        $stored = UpdateAnnouncementEntity::fromRow(['id' => 7, 'value' => 'after']);
+        $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
+
+        Database::transactionStart($index);
+        try {
+            $object->acceptStoredRow($stored);
+            self::assertSame('after', $object->currentValue());
+            self::assertSame(['value' => 'after'], $view->toArray(withId: false));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            Database::transactionRollback($index);
+        }
+
+        self::assertSame('before', $object->currentValue());
+        self::assertSame(['value' => 'before'], $view->toArray(withId: false));
+        self::assertFalse($object->hasChanges());
+        self::assertSame([['value' => 'after'], ['value' => 'before']], $mirrored);
+        self::assertSame([], $seen);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testAccountOperationRefreshKeepsItsQuietAndAttributedPaths(): void
+    {
+        $seen = [];
+        SourceChangeBus::subscribe(new UpdateAnnouncementRecorder($seen));
+        $row = [
+            EntityAccountOperation::id => 7,
+            EntityAccountOperation::kind => AccountOperationKind::Erasure->value,
+            EntityAccountOperation::root_user_id => 8,
+            EntityAccountOperation::circle_user_ids => '[8]',
+            EntityAccountOperation::stage => EntityAccountOperation::INITIAL_STAGE,
+            EntityAccountOperation::created_at => 1,
+            EntityAccountOperation::updated_at => 1,
+        ];
+        $object = ObjectAccountOperation::fromEntity(EntityAccountOperation::fromRow($row));
+        $quiet = EntityAccountOperation::fromRow([...$row, EntityAccountOperation::stage => 'ready']);
+        $announced = EntityAccountOperation::fromRow([...$row, EntityAccountOperation::stage => 'finished']);
+        $this->underReceipt(function (int $receiptId) use ($object, $quiet, $announced, &$seen): void {
+            $object->acceptStored($quiet);
+            self::assertSame('ready', $object->stage);
+            self::assertSame([], $seen);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            $object->acceptStored($announced, announce: true);
+            $data = Hilos::$sr->getNextQueuedSignal()?->data;
+            self::assertInstanceOf(DbSyncUpdatedSignalData::class, $data);
+            self::assertSame([EntityAccountOperation::stage => 'ready'], $data->previous);
+            self::assertSame($receiptId, $data->receiptId);
+            self::assertSame(self::AGENT, $data->writerAgentId);
+            self::assertSame('accept-row', $data->origin);
+            self::assertSame('request-row', $data->originRequestId);
+            self::assertCount(1, $seen);
+        });
+    }
+
+    public function testTriggerDeliveryRoundTripsWithoutRetainingTheReceipt(): void
+    {
+        $rows = new CustomTriggerRowsSignalData(UpdateAnnouncementObjects::COLLECTION_KEY, ['recount'], [[7, '001']], [[8, '002']], []);
+        $this->underReceipt(function () use ($rows): void {
+            Hilos::$sr->queueSignal(
+                new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('reread_fixture'),
+                new AgentSignalData($rows),
+            );
+            $data = Hilos::$sr->getNextQueuedSignal()?->data;
+            self::assertInstanceOf(AgentSignalData::class, $data);
+            $wire = AgentSignalData::fromArray($data->toArray());
+            self::assertNull($wire->receiptId);
+            self::assertInstanceOf(CustomTriggerRowsSignalData::class, $wire->data);
+            self::assertSame($rows->toArray(), $wire->data->toArray());
+        });
     }
 
     /**
@@ -157,6 +282,24 @@ final class ObjectUpdateAnnouncementTest extends TestCase
         // Nothing to assert but the absence of trouble: with no DB context and no signal router
         // mounted, a subscriber that took an interest in this fact would raise on the way.
         $this->assertSame('after', $object->currentValue());
+    }
+
+    /** @param callable(int): void $work Work entered with receipt and writer attribution */
+    private function underReceipt(callable $work): void
+    {
+        $frame = new ReflectionProperty(JournalReceiptScope::class, 'ids');
+        $before = $frame->getValue();
+        $receiptId = 41;
+        $active = [['id' => $receiptId, 'handovers' => 0, 'receipt' => null]];
+        $token = ExecutionContext::push(new ExecutionFrame(agentId: self::AGENT, acceptKey: 'accept-row', requestId: 'request-row'));
+        $frame->setValue(null, $active);
+        try {
+            $work($receiptId);
+            self::assertSame($active, $frame->getValue());
+        } finally {
+            $frame->setValue(null, $before);
+            ExecutionContext::pop($token);
+        }
     }
 }
 
@@ -301,5 +444,20 @@ final class UpdateAnnouncementRecorder implements SourceChangeSubscriberInterfac
     public function onSourceChange(SourceChange $change, SourceChangeProvenance $provenance): void
     {
         $this->seen[] = [$change, $provenance];
+    }
+}
+
+/** Records the immediate update and the values a rollback puts back. */
+final class UpdateAnnouncementMirror implements SourceMirrorSubscriberInterface
+{
+    /** @param list<array<string, mixed>> $rows Values heard so far, by reference */
+    public function __construct(private array &$rows)
+    {
+    }
+
+    /** @param SourceChange $change Update sent to the mirror */
+    public function onSourceChange(SourceChange $change, SourceChangeProvenance $provenance): void
+    {
+        $this->rows[] = $change->row;
     }
 }

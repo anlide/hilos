@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Database;
 
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Source\SourceChange;
@@ -24,6 +28,12 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\Database\ChangeLog\CustomTriggerFile;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
+use Hilos\Database\ChangeLog\CustomTriggerHeader;
+use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -39,6 +49,7 @@ use Hilos\Database\View\Collection\DbCollection;
 use Hilos\Database\View\Item\DbItem;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotFoundException;
 use Hilos\Runtime\Exception\Rt\StateCollectionNotFoundException;
 use Hilos\Runtime\Row\RtRowArena;
@@ -114,7 +125,7 @@ final class TransactionMemoryRollbackTest extends TestCase
         parent::setUp();
 
         foreach (['configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql', 'closedByHand',
-            'currentIndex', 'transactionIndex'] as $property) {
+            'currentIndex', 'transactionIndex', 'transactionSessions'] as $property) {
             $reflection = new ReflectionProperty(Database::class, $property);
             $this->previousDatabaseConfiguration[$property] = $reflection->getValue();
             $reflection->setValue(null, match ($property) {
@@ -475,6 +486,72 @@ final class TransactionMemoryRollbackTest extends TestCase
 
         $this->assertSame('after', $object->mark());
         $this->assertSame([TableMutationType::Update, '7', ['mark' => 'after']], $this->reaction->seen[0] ?? null);
+    }
+
+    public function testOnlyCommittedSourceWritesQueueFiredWithTheirOriginalReceiptAndWriter(): void
+    {
+        $catalog = new TriggerSourceState();
+        $receipt = new ReflectionProperty(JournalReceiptScope::class, 'ids');
+        $previousReceipt = $receipt->getValue();
+        $activeReceipt = [['id' => 41, 'handovers' => 0, 'receipt' => null]];
+        try {
+            Database::configure(database: 'trigger_source_fixture');
+            JournalTriggerFiles::setPath(__DIR__);
+            $files = [];
+            foreach ([CustomTriggerFiredSignalData::INSERT, CustomTriggerFiredSignalData::UPDATE, CustomTriggerFiredSignalData::DELETE] as $event) {
+                $files[] = new CustomTriggerFile(
+                    'memory_rows_' . strtolower($event),
+                    0,
+                    false,
+                    'fixture statement',
+                    MemoryRollbackEntity::_table,
+                    'AFTER',
+                    $event,
+                    new CustomTriggerHeader(['target_table' => ['total']], [], []),
+                );
+            }
+            CustomTriggerWriteColumnSource::publish($files);
+
+            $receipt->setValue(null, $activeReceipt);
+            Database::transactionStart();
+            ExecutionContext::run(new ExecutionFrame(self::AGENT), static function (): void {
+                $object = MemoryRollbackObject::fresh('initial');
+                $object->sync();
+                $object->sync();
+                $object->acceptStoredRow(MemoryRollbackEntity::stored(MemoryRollbackEntity::MINTED_ID, 'read-back'));
+                $object->remark('edited');
+                $object->sync();
+                $object->delete();
+            });
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame($activeReceipt, $receipt->getValue());
+            $receipt->setValue(null, $previousReceipt);
+            Database::transactionCommit();
+
+            $fired = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                if ($signal->signalName->getName() === HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED) {
+                    self::assertInstanceOf(AgentSignalData::class, $signal->data);
+                    self::assertNull($signal->data->receiptId);
+                    $fired[] = $signal->data->data;
+                }
+            }
+            self::assertEquals(array_map(
+                static fn (string $event): CustomTriggerFiredSignalData => new CustomTriggerFiredSignalData(
+                    MemoryRollbackObjects::COLLECTION_KEY, (string)MemoryRollbackEntity::MINTED_ID, $event, 41, self::AGENT,
+                ),
+                [CustomTriggerFiredSignalData::INSERT, CustomTriggerFiredSignalData::UPDATE, CustomTriggerFiredSignalData::DELETE],
+            ), $fired);
+
+            $receipt->setValue(null, $activeReceipt);
+            Database::transactionStart();
+            MemoryRollbackObject::fresh('rolled-back')->sync();
+            Database::transactionRollback();
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $receipt->setValue(null, $previousReceipt);
+            $catalog->restore();
+        }
     }
 
     /**

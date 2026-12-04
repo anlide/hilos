@@ -80,6 +80,55 @@ export async function openBotEdit(
   }
 }
 
+/** A seeded bot's state before activation. */
+export interface ActivatedBot {
+  name: string
+  description: string
+  active: boolean
+}
+
+/**
+ * Activate a leader and put a unique key in the prompt it will send to the model.
+ *
+ * @returns The activated bot's id.
+ */
+export async function activateBot(
+  page: Page,
+  name: string,
+  key: string,
+  activated: ActivatedBot[],
+  windows: Awaited<ReturnType<typeof watchBotSearch>>,
+): Promise<number> {
+  const id = Number(await openBotEdit(page, name, windows))
+  const description = page.getByTestId('admin-bots-description')
+  const active = page.getByTestId('admin-bots-active')
+  const originalDescription = await description.inputValue()
+  activated.push({
+    name,
+    description: originalDescription,
+    active: await active.isChecked(),
+  })
+  await typeInto(description, `${originalDescription} ${key}`)
+  await active.check()
+  await clickSubmit(expect, page.getByTestId('admin-bots-save'))
+  await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
+
+  return id
+}
+
+/** Restore a seeded bot so another spec sees its original fixture. */
+export async function restoreBot(
+  page: Page,
+  bot: ActivatedBot,
+  windows: Awaited<ReturnType<typeof watchBotSearch>>,
+): Promise<void> {
+  await openBotEdit(page, bot.name, windows)
+  await typeInto(page.getByTestId('admin-bots-description'), bot.description)
+  await page.getByTestId('admin-bots-active').setChecked(bot.active)
+  await clickSubmit(expect, page.getByTestId('admin-bots-save'))
+  await expect(page.getByTestId('admin-bots-save')).toHaveCount(0)
+}
+
 /**
  * Have one active bot go to the model now.
  *
