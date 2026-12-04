@@ -11,6 +11,8 @@ import {
 import { HilosChangeLogTableColumnsPage } from '../src/admin/changeLog/HilosChangeLogTableColumnsPage.js'
 import {
   BOT,
+  CUSTOM_TRIGGER,
+  TRIGGER_WRITTEN_COLUMN,
   answerTable,
   mountMetadataPage,
   tableHarness,
@@ -100,6 +102,29 @@ describe('HilosChangeLogTableColumnsPage', () => {
         .getAttribute('aria-current'),
     ).toBe('page')
     expect(h.source.sendAction).not.toHaveBeenCalled()
+  })
+
+  it('shows a trigger-written column with its value storage and journal mode', () => {
+    const h = tableHarness(
+      {
+        ...BOT,
+        columns: [...BOT.columns, TRIGGER_WRITTEN_COLUMN],
+        triggers: [...BOT.triggers, CUSTOM_TRIGGER],
+      },
+      PAGE,
+    )
+    mountColumns(h)
+    act(() =>
+      h.pushMetadataWindow(PAGE, TABLE, [
+        {
+          rowKey: TRIGGER_WRITTEN_COLUMN.name,
+          slots: { column: TRIGGER_WRITTEN_COLUMN },
+        },
+      ]),
+    )
+    expect(cells()).toEqual([
+      ['message_count', 'Number', 'Written by a custom trigger'],
+    ])
   })
 
   it('requests its preset after the first window and accepts only the matching page, table and request', () => {

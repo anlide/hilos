@@ -293,7 +293,7 @@ export function HilosChangeLogReceiptModal({
                   {entry.details.fields.map((field) => (
                     <li key={field.field} className="small text-break">
                       <code className="text-break">{field.field}</code>
-                      {field.kind === 'fact' ? (
+                      {field.kind === 'fact' && (
                         <>
                           {field.newValue && <span> {copy.changed}</span>}{' '}
                           <span className="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1 text-wrap text-start">
@@ -304,7 +304,8 @@ export function HilosChangeLogReceiptModal({
                             {field.oldValue.text}
                           </span>
                         </>
-                      ) : field.kind === 'inline' ? (
+                      )}
+                      {field.kind === 'inline' && (
                         <>
                           {field.newValue && (
                             <span className="visually-hidden">
@@ -335,7 +336,23 @@ export function HilosChangeLogReceiptModal({
                             </>
                           )}
                         </>
-                      ) : (
+                      )}
+                      {field.customTriggerName !== null && (
+                        <>
+                          {' '}
+                          <span
+                            className="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                            data-id={`hilos-change-log-custom-trigger-${entry.entryId}-${field.field}`}
+                          >
+                            <i
+                              className="bi bi-lightning-charge me-1"
+                              aria-hidden="true"
+                            />
+                            {copy.customTrigger} {field.customTriggerName}
+                          </span>
+                        </>
+                      )}
+                      {field.kind === 'long' && (
                         <div className="row g-2 mt-1 p-2">
                           <div
                             className={field.newValue ? 'col-sm-6' : 'col-12'}

@@ -16,6 +16,7 @@ import { createStandCommandChannel } from '../../../../../framework/frontend/scr
 export const PRODUCT_DELETE_COMMAND = 'test:ecommerce-shop:product-delete'
 
 const COMMAND_TIMEOUT_MS = 5_000
+const PRODUCT_DELETE_REFUSAL = `${PRODUCT_DELETE_COMMAND} failed: ${PRODUCT_DELETE_COMMAND} failed: The product fixture could not be deleted`
 
 const command = createStandCommandChannel({ timeoutMs: COMMAND_TIMEOUT_MS })
 
@@ -35,12 +36,40 @@ export async function deleteCatalogProduct(
  *
  * @param cleanup The test-scoped cleanup registrar.
  * @param name The product name to delete on teardown.
+ * @param clearBlockingStock Confirms and clears stock from an interrupted edit, when applicable.
  */
 export function deferCatalogProductDelete(
   cleanup: TestCleanup,
   name: string,
+  clearBlockingStock?: () => Promise<boolean>,
 ): void {
-  cleanup.defer(() => deleteCatalogProduct(name))
+  cleanup.defer(async () => {
+    try {
+      await deleteCatalogProduct(name)
+    } catch (refusal) {
+      if (
+        !clearBlockingStock ||
+        !(refusal instanceof Error) ||
+        refusal.message !== PRODUCT_DELETE_REFUSAL
+      ) {
+        throw refusal
+      }
+
+      try {
+        if (await clearBlockingStock()) {
+          await deleteCatalogProduct(name)
+          return
+        }
+      } catch (error) {
+        throw new AggregateError(
+          [refusal, error],
+          `${refusal.message}\nStock cleanup or delete retry failed: ${String(error)}`,
+          { cause: error },
+        )
+      }
+      throw refusal
+    }
+  })
 }
 
 /**

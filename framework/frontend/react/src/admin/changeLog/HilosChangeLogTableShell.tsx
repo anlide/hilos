@@ -1,6 +1,7 @@
 import { useContext, useMemo, type ReactNode } from 'react'
 import {
   CHANGE_LOG_TABLE_COPY as copy,
+  CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
   changeLogTableJournalSince,
@@ -86,10 +87,14 @@ export function HilosChangeLogTableShell({
             <span className="badge bg-body-secondary text-body border">
               {formatChangeLogTableOwner(table.owner)}
             </span>
-            {table.journaled && (
+            {table.journaled ? (
               <span className="badge bg-success-subtle text-success-emphasis border border-success-subtle">
                 <i className="bi bi-journal-check me-1" aria-hidden="true" />
                 {copy.journaled}
+              </span>
+            ) : (
+              <span className="badge bg-body-secondary text-body border">
+                {CHANGE_LOG_TABLES_UNTRACKED_NOTE}
               </span>
             )}
           </span>

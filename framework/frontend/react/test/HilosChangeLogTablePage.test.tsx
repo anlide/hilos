@@ -3,6 +3,7 @@ import { act, cleanup, screen, within } from '@testing-library/react'
 import {
   CHANGE_LOG_TABLE_COPY,
   CHANGE_LOG_TABLE_SECTION,
+  CHANGE_LOG_TABLES_UNTRACKED_NOTE,
 } from '@hilos/core/admin/change-log'
 import {
   HilosPages,
@@ -13,31 +14,16 @@ import {
 
 import {
   BOT,
+  CUSTOM_TRIGGER,
   TABLE_TABS,
+  TRIGGER_WRITTEN_COLUMN,
+  UNTRACKED_TRIGGER_SOURCE,
   answerTable,
   mountTable as mountOverview,
   tableHarness,
   tableRouter,
   updateTable,
 } from './helpers/changeLogTable.js'
-
-const SESSION = {
-  name: 'hilos_session',
-  owner: 'framework',
-  journaled: false,
-  changesLast24h: null,
-  lastChangeAt: null,
-  columns: [
-    {
-      name: 'id',
-      sqlType: 'int',
-      mode: null,
-      storage: null,
-      noiseReason: null,
-    },
-  ],
-  triggers: [],
-}
 
 const releases: (() => void)[] = []
 
@@ -175,38 +161,108 @@ describe('HilosChangeLogTablePage', () => {
     expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
   })
 
+  it('counts both trigger owners and describes only incoming writes to this table', () => {
+    const attached = {
+      ...CUSTOM_TRIGGER,
+      name: 'bot_summary',
+      table: 'bot',
+      writesTo: [{ table: 'bot_summary', statement: 'INSERT', columns: [] }],
+    }
+    const h = tableHarness({
+      ...BOT,
+      columns: [...BOT.columns, TRIGGER_WRITTEN_COLUMN],
+      triggers: [
+        ...BOT.triggers,
+        attached,
+        {
+          ...CUSTOM_TRIGGER,
+          writesTo: [
+            ...CUSTOM_TRIGGER.writesTo,
+            { table: 'bot', statement: 'INSERT', columns: [] },
+            { table: 'bot', statement: 'DELETE', columns: [] },
+            { table: 'queue', statement: 'UPDATE', columns: ['priority'] },
+          ],
+        },
+      ],
+    })
+    mountOverview(h)
+    const tile = within(element('hilos-change-log-table-link-triggers'))
+    expect(tile.getByText('5')).toBeTruthy()
+    expect(tile.getByText('Service 3 · Custom 2')).toBeTruthy()
+    expect(
+      within(element('hilos-change-log-table-link-columns')).getByText(
+        'with value 3 · as fact 1 · noisy 1',
+      ),
+    ).toBeTruthy()
+    const note = element('hilos-change-log-table-custom-writers')
+    const heading = within(note).getByRole('heading', {
+      level: 2,
+      name: CHANGE_LOG_TABLE_COPY.customWritersTitle,
+    })
+    expect(heading.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+    expect(note.hasAttribute('role')).toBe(false)
+    expect(note.hasAttribute('aria-live')).toBe(false)
+    const writers = note.querySelectorAll(
+      '[data-id="hilos-change-log-table-custom-writer"]',
+    )
+    expect(Array.from(writers, text)).toEqual([
+      'chat_bot_message_count on event_message writes message_count; inserts rows; deletes rows',
+    ])
+    expect(Array.from(writers[0]!.querySelectorAll('code'), text)).toEqual([
+      'chat_bot_message_count',
+      'event_message',
+      'message_count',
+    ])
+    expect(text(note.lastElementChild!)).toBe(
+      `${CHANGE_LOG_TABLE_COPY.customWritersRule} ${CHANGE_LOG_TABLE_COPY.customWritersDelivery}`,
+    )
+    updateTable(h, { ...BOT, triggers: [...BOT.triggers, attached] })
+    expect(
+      screen.queryByRole('heading', {
+        name: CHANGE_LOG_TABLE_COPY.customWritersTitle,
+      }),
+    ).toBeNull()
+    expect(tile.getByText('Service 3 · Custom 1')).toBeTruthy()
+    expect(h.connection.registerTableWindow).not.toHaveBeenCalled()
+  })
+
   it('draws an untracked table with its explanation, two tabs and only the triggers tile', () => {
-    const h = tableHarness(SESSION)
+    const h = tableHarness(UNTRACKED_TRIGGER_SOURCE)
     const { container } = mountOverview(
       h,
-      tableRouter(h, { tableId: 'hilos_session' }),
+      tableRouter(h, { tableId: UNTRACKED_TRIGGER_SOURCE.name }),
     )
     expect(
-      screen.getByRole('heading', { name: 'hilos_session', level: 1 }),
+      screen.getByRole('heading', { name: 'event_message', level: 1 }),
     ).toBeTruthy()
-    expect(text(element('hilos-change-log-table-head-badges', container))).toBe(
-      'Framework',
-    )
+    expect(
+      Array.from(
+        element('hilos-change-log-table-head-badges', container).children,
+        text,
+      ),
+    ).toEqual(['Project', CHANGE_LOG_TABLES_UNTRACKED_NOTE])
     expect(
       text(element('hilos-change-log-table-head-description', container)),
     ).toBe(CHANGE_LOG_TABLE_COPY.untracked)
-    expect(screen.getAllByText(CHANGE_LOG_TABLE_COPY.untracked)).toHaveLength(2)
+    expect(
+      screen.getByText(
+        `${CHANGE_LOG_TABLE_COPY.untracked} ${CHANGE_LOG_TABLE_COPY.untrackedTriggers}`,
+      ),
+    ).toBeTruthy()
     expect(
       Array.from(
         container.querySelectorAll('[data-id^="hilos-change-log-table-link-"]'),
         (link) => link.getAttribute('href'),
       ),
-    ).toEqual(['/hilos/change-log/table/hilos_session/triggers'])
-    expect(
-      within(
-        element('hilos-change-log-table-link-triggers', container),
-      ).getByText('0'),
-    ).toBeTruthy()
-    expect(
-      within(
-        element('hilos-change-log-table-link-triggers', container),
-      ).getByText('Service 0'),
-    ).toBeTruthy()
+    ).toEqual(['/hilos/change-log/table/event_message/triggers'])
+    const tile = within(
+      element('hilos-change-log-table-link-triggers', container),
+    )
+    expect(tile.getByText('1')).toBeTruthy()
+    expect(tile.getByText('Custom 1')).toBeTruthy()
+    updateTable(h, { ...UNTRACKED_TRIGGER_SOURCE, triggers: [] })
+    expect(tile.getByText('0')).toBeTruthy()
+    expect(tile.getByText('—')).toBeTruthy()
     const tabs = screen.getByRole('navigation', { name: 'Table pages' })
     expect(
       within(tabs)

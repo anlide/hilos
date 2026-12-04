@@ -1246,14 +1246,13 @@ demo binds it through its own Change Log context on its own frontend. The page
 draws the viewport and the core's column-mode reference. Viewport filters do not narrow
 the reference list. An untracked table carries its explicit no-label note and
 dashes for journal facts.
-Vue's **Custom triggers** column shows `on` for triggers that fire on writes to
-the table and `into` for triggers on other tables that write into it. Zero
-counts are omitted. An em dash marks a row with both counts at zero. The note
-under the table explains these counts and the exclusion of journal service
-triggers. `Open` links to the live table name when the detail route resolves.
-It is available for journaled tables and, in Vue, for untracked tables with a
-custom trigger on them. Rendering the counts and opening untracked trigger
-sources are pending in React (not in the code yet — HIL-2431).
+In Vue, React and Angular, the **Custom triggers** column shows `on` for
+triggers that fire on writes to the table and `into` for triggers on other
+tables that write into it. Zero counts are omitted. An em dash marks a row
+with both counts at zero. The note under the table explains these counts and
+the exclusion of journal service triggers. `Open` links to the live table name
+when the detail route resolves. It is available for journaled tables and for
+untracked tables with a custom trigger on them.
 
 The standalone Noisy columns page (`/hilos/change-log/noisy`) answers in its
 first `page_response` with the compatible snapshot in
@@ -1901,7 +1900,12 @@ and announcement timing.
 - Show the mode of a column a custom trigger writes, and mark the field the
   trigger changed in the receipt and history. The field badge uses the trigger
   name saved with that change. The column mode comes from the declared schema.
-- Match Vue in React (not in the code yet — HIL-2431).
+- React matches Vue's custom-trigger behavior on Tracked tables, Overview,
+  Columns, Triggers, History and the receipt. The ecommerce-shop
+  `change-log-stock.spec.ts` checks the installed warehouse triggers and the
+  mode of `product.stock_units`. It sets stock from 0 to 7 and opens the receipt
+  from the matching History row. Both views show the saved insert trigger name,
+  and the receipt shows the stock action and the values 0 and 7.
 - Match Vue in Angular and cover the snapshot rendering in component tests
   because the Angular demos have no tables of their own.
 

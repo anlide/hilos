@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, screen, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  isInaccessible,
+  screen,
+  within,
+} from '@testing-library/react'
 import {
   ActionLifecycle,
   HilosPages,
@@ -21,6 +27,7 @@ import type {
 import { HilosChangeLogTableHistoryPage } from '../src/admin/changeLog/HilosChangeLogTableHistoryPage.js'
 import {
   BOT,
+  TRIGGER_FIELD_CHANGES,
   answerTable,
   mountMetadataPage,
   tableHarness,
@@ -300,6 +307,43 @@ describe('HilosChangeLogTableHistoryPage', () => {
     expect(
       masked.querySelector('[data-id="hilos-change-log-history-receipt-102"]'),
     ).toBeNull()
+  })
+
+  it('identifies the recorded custom trigger beside the field it changed', () => {
+    const h = harness()
+    const { container } = mountPage(h, router(h), false)
+    act(() =>
+      h.pushWindow([
+        {
+          rowKey: '201',
+          slots: { history: historySlot({ changes: TRIGGER_FIELD_CHANGES }) },
+        },
+      ]),
+    )
+
+    const row = get(container, 'table [data-id="hilos-table-row-201"]')
+    for (const [field, name] of [
+      ['message_count', 'chat_bot_message_count'],
+      ['email', 'sync_contact'],
+      ['description', 'refresh_description'],
+    ]) {
+      const badge = within(row).getByText(`Custom trigger ${name}`)
+      expect(badge.getAttribute('data-id')).toBe(
+        `hilos-change-log-history-custom-trigger-201-${field}`,
+      )
+      expect(isInaccessible(badge)).toBe(false)
+      expect(badge.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+      expect(badge.parentElement?.querySelector('code')?.textContent).toBe(
+        field,
+      )
+    }
+    const inline = within(row).getByText('message_count').parentElement!
+    expect(text(inline)).toContain(
+      'Was 1 Now 2 Custom trigger chat_bot_message_count',
+    )
+    const ordinary = within(row).getByText('name').parentElement!
+    expect(text(ordinary)).toBe('name Was Draft Now Published')
+    expect(within(row).getAllByText(/^Custom trigger /)).toHaveLength(3)
   })
 
   it('renders operations and each field kind without exposing personal or long bodies', () => {

@@ -95,21 +95,31 @@ export function HilosChangeLogTableTriggersPage({
               [CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD]: (row) => (
                 <code className="text-break">{row.name}</code>
               ),
-              [CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD]: () => (
-                <span className="badge bg-body-secondary text-body border">
-                  {copy.service}
-                </span>
-              ),
+              [CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD]: (row) =>
+                row.owner === 'custom' ? (
+                  <span className="badge bg-info-subtle text-info-emphasis border border-info-subtle">
+                    {copy.custom}
+                  </span>
+                ) : (
+                  <span className="badge bg-body-secondary text-body border">
+                    {copy.service}
+                  </span>
+                ),
               [CHANGE_LOG_TABLE_TRIGGERS_EVENT_FIELD]: (row) => (
                 <span className="small text-nowrap">
                   {formatChangeLogTrigger(row).fires}
                 </span>
               ),
-              [CHANGE_LOG_TABLE_TRIGGERS_WRITES_TO_FIELD]: (row) => (
-                <span className="small">
-                  {formatChangeLogTrigger(row).writesTo}
-                </span>
-              ),
+              [CHANGE_LOG_TABLE_TRIGGERS_WRITES_TO_FIELD]: (row) =>
+                row.owner === 'custom' ? (
+                  <code className="text-break">
+                    {formatChangeLogTrigger(row).writesTo}
+                  </code>
+                ) : (
+                  <span className="small">
+                    {formatChangeLogTrigger(row).writesTo}
+                  </span>
+                ),
               [CHANGE_LOG_TABLE_TRIGGERS_MIGRATION_FIELD]: (row) => (
                 <span className="small text-nowrap">
                   {formatChangeLogTrigger(row).validFrom}

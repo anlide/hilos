@@ -287,6 +287,22 @@ export function HilosChangeLogTableHistoryPage({
                             {line.text}
                           </span>
                         )}
+                        {line.customTriggerName !== null && (
+                          <>
+                            {' '}
+                            <span
+                              className="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                              data-id={`hilos-change-log-history-custom-trigger-${row.rowKey}-${line.field}`}
+                            >
+                              <i
+                                className="bi bi-lightning-charge me-1"
+                                aria-hidden="true"
+                              />
+                              {CHANGE_LOG_RECEIPT_COPY.customTrigger}{' '}
+                              {line.customTriggerName}
+                            </span>
+                          </>
+                        )}
                       </>
                     )}
                   </div>

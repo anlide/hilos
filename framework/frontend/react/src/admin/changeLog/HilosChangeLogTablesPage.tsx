@@ -4,6 +4,8 @@ import {
   CHANGE_LOG_COLUMN_MODES_TITLE,
   CHANGE_LOG_TABLES_CHANGES_FIELD,
   CHANGE_LOG_TABLES_COLUMNS_FIELD,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,
+  CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
   CHANGE_LOG_TABLES_LAST_CHANGE_FIELD,
   CHANGE_LOG_TABLES_NAME_FIELD,
   CHANGE_LOG_TABLES_NOTE,
@@ -11,8 +13,10 @@ import {
   CHANGE_LOG_TABLES_OWNER_FIELD,
   CHANGE_LOG_TABLES_UNTRACKED_NOTE,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  changeLogTableOpens,
   createHilosChangeLogTablesTable,
   formatChangeLogColumnCounts,
+  formatChangeLogCustomTriggers,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
   formatChangeLogTableOwner,
@@ -96,6 +100,11 @@ export function HilosChangeLogTablesPage({
               {formatChangeLogColumnCounts(row.columns)}
             </span>
           ),
+          [CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD]: (row) => (
+            <span className={muted(row.journaled)}>
+              {formatChangeLogCustomTriggers(row)}
+            </span>
+          ),
           [CHANGE_LOG_TABLES_CHANGES_FIELD]: (row) => (
             <span className={muted(row.journaled)}>
               {formatChangeLogTableChanges(row.changesLast24h)}
@@ -107,9 +116,7 @@ export function HilosChangeLogTablesPage({
             </span>
           ),
           [HILOS_TABLE_ACTIONS_KEY]: (row) => {
-            // Resolved once for each drawn actions cell: only a journaled
-            // table whose detail page has an address offers Open.
-            const path = row.journaled
+            const path = changeLogTableOpens(row)
               ? router?.resolvePath(HilosPages.CHANGE_LOG_TABLE, {
                   [CHANGE_LOG_TABLE_ROUTE_PARAM]: row.name,
                 })
@@ -129,6 +136,9 @@ export function HilosChangeLogTablesPage({
           },
         }}
       />
+      <p className="small text-body-secondary mt-2 mb-0">
+        {CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE}
+      </p>
 
       <section className="mt-4" data-id="hilos-change-log-column-modes">
         <h2 className="h5">{CHANGE_LOG_COLUMN_MODES_TITLE}</h2>

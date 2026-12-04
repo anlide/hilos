@@ -11,6 +11,8 @@ import {
 import { HilosChangeLogTableTriggersPage } from '../src/admin/changeLog/HilosChangeLogTableTriggersPage.js'
 import {
   BOT,
+  CUSTOM_TRIGGER,
+  TRIGGER_WRITTEN_COLUMN,
   answerTable,
   mountMetadataPage,
   tableHarness,
@@ -513,7 +515,14 @@ describe('HilosChangeLogTableTriggersPage', () => {
   it.each(['full', 'view'] as const)(
     'keeps public metadata visible under %s access without personal values or mutations',
     (access) => {
-      const h = tableHarness(BOT, PAGE)
+      const h = tableHarness(
+        {
+          ...BOT,
+          columns: [...BOT.columns, TRIGGER_WRITTEN_COLUMN],
+          triggers: [...BOT.triggers, CUSTOM_TRIGGER],
+        },
+        PAGE,
+      )
       bindSessionScope(h.context.connection, h.context.scopes)
       releases.push(bindAdminAccess(h.context.scopes))
       act(() =>
@@ -529,9 +538,23 @@ describe('HilosChangeLogTableTriggersPage', () => {
       )
       expect(hilosAdminAccess.get()).toBe(access)
       const { container } = mountTriggers(h)
-      act(() => h.pushMetadataWindow(PAGE, TABLE, ROWS))
-      expect(cells()).toHaveLength(3)
+      act(() =>
+        h.pushMetadataWindow(PAGE, TABLE, [
+          ...ROWS,
+          { rowKey: CUSTOM_TRIGGER.name, slots: { trigger: CUSTOM_TRIGGER } },
+        ]),
+      )
+      expect(cells()).toHaveLength(4)
       expect(cells()[0]![1]).toBe('Service')
+      expect(cells().at(-1)).toEqual([
+        'chat_bot_message_count',
+        'Custom',
+        'AFTER INSERT on event_message',
+        'bot.message_count',
+        'from migration 183',
+      ])
+      const table = screen.getByRole('table', { name: 'bot' })
+      expect(within(table).getByText('bot.message_count').tagName).toBe('CODE')
       expect(container.textContent).not.toContain('Ada')
       expect(
         container.querySelector('[data-id="hilos-table-main-action"]'),

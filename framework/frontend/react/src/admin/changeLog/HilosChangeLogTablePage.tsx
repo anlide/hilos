@@ -1,11 +1,14 @@
-import { useContext, useMemo } from 'react'
+import { Fragment, useContext, useMemo } from 'react'
 import {
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_SECTION,
+  changeLogIncomingTriggers,
   changeLogTableColumnCounts,
+  changeLogTableTriggerCounts,
   formatChangeLogColumnCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
+  formatChangeLogTriggerCounts,
   readHilosChangeLogTable,
 } from '@hilos/core/admin/change-log'
 import { HilosPages, hilosReaderDisplay, hilosTabLinks } from '@hilos/core/base'
@@ -35,6 +38,7 @@ export function HilosChangeLogTablePage({
     [context],
   )
   const table = readHilosChangeLogTable(useSignal(tableSection))
+  const incoming = table ? changeLogIncomingTriggers(table) : []
   const identity = useSignal(router.pageIdentity)
   const route = useSignal(router.currentRoute)
   const tabs = hilosTabLinks(
@@ -59,7 +63,9 @@ export function HilosChangeLogTablePage({
       {table && (
         <>
           {!table.journaled && (
-            <p className="alert alert-secondary small py-2">{copy.untracked}</p>
+            <p className="alert alert-secondary small py-2">
+              {copy.untracked} {copy.untrackedTriggers}
+            </p>
           )}
           <div className="row row-cols-1 row-cols-sm-3 g-3 mb-3">
             {table.journaled && historyPath && (
@@ -129,13 +135,52 @@ export function HilosChangeLogTablePage({
                       {table.triggers.length}
                     </div>
                     <div className="small text-body-secondary">
-                      Service {table.triggers.length}
+                      {formatChangeLogTriggerCounts(
+                        changeLogTableTriggerCounts(table),
+                      )}
                     </div>
                   </div>
                 </HilosLink>
               </div>
             )}
           </div>
+          {incoming.length > 0 && (
+            <div
+              className="alert alert-info small py-3 mb-0"
+              data-id="hilos-change-log-table-custom-writers"
+            >
+              <h2 className="small fw-semibold mb-1">
+                <i className="bi bi-lightning-charge me-1" aria-hidden="true" />
+                {copy.customWritersTitle}
+              </h2>
+              {incoming.map((writer) => (
+                <p
+                  key={writer.name}
+                  className="mb-1"
+                  data-id="hilos-change-log-table-custom-writer"
+                >
+                  <code>{writer.name}</code> on <code>{writer.source}</code>
+                  {writer.columns.map((column, index) => (
+                    <Fragment key={`${column}-${index}`}>
+                      {index === 0 ? ' writes ' : ', '}
+                      <code>{column}</code>
+                    </Fragment>
+                  ))}
+                  {writer.inserts &&
+                    (writer.columns.length > 0
+                      ? '; inserts rows'
+                      : ' inserts rows')}
+                  {writer.deletes &&
+                    (writer.columns.length > 0 || writer.inserts
+                      ? '; deletes rows'
+                      : ' deletes rows')}
+                </p>
+              ))}
+              <p className="mb-0">
+                {copy.customWritersRule} {copy.customWritersDelivery}
+              </p>
+            </div>
+          )}
         </>
       )}
     </HilosChangeLogTableShell>

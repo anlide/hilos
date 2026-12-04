@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  isInaccessible,
+  render,
+  within,
+} from '@testing-library/react'
 import { StrictMode } from 'react'
 import { HilosPages, createSignal } from '@hilos/core/base'
 import * as core from '@hilos/core/base'
@@ -20,6 +26,7 @@ import type {
 import { HilosChangeLogReceiptModal } from '../src/admin/changeLog/HilosChangeLogReceiptModal.js'
 import { HilosRouterContext } from '../src/hilosRouterContext.js'
 import { readerMomentText } from '../../test-support/readerMomentText.js'
+import { TRIGGER_FIELD_CHANGES } from './helpers/changeLogTable.js'
 
 function header(
   overrides: Partial<HilosChangeLogReceiptHeader> = {},
@@ -308,6 +315,34 @@ describe('HilosChangeLogReceiptModal', () => {
       mounted.unmount()
       release()
     }
+  })
+
+  it('identifies the recorded custom trigger beside the field it changed', () => {
+    const { detail } = mountModal(
+      dialog([entry({ changes: TRIGGER_FIELD_CHANGES })]),
+    )
+    for (const [field, name] of [
+      ['message_count', 'chat_bot_message_count'],
+      ['email', 'sync_contact'],
+      ['description', 'refresh_description'],
+    ]) {
+      const badge = within(detail).getByText(`Custom trigger ${name}`)
+      expect(badge.getAttribute('data-id')).toBe(
+        `hilos-change-log-custom-trigger-11-${field}`,
+      )
+      expect(isInaccessible(badge)).toBe(false)
+      expect(badge.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+      expect(badge.closest('li')?.querySelector('code')?.textContent).toBe(
+        field,
+      )
+    }
+    const inline = within(detail).getByText('message_count').closest('li')!
+    expect(inline.textContent).toMatch(
+      /Was\s+1\s+Now\s+2 Custom trigger chat_bot_message_count/,
+    )
+    const ordinary = within(detail).getByText('name').closest('li')!
+    expect(within(ordinary).queryByText(/^Custom trigger /)).toBeNull()
+    expect(within(detail).getAllByText(/^Custom trigger /)).toHaveLength(3)
   })
 
   it('shows complete escaped long values and distinct absent, NULL, and empty sides', () => {

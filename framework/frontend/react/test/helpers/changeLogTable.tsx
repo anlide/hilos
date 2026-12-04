@@ -13,6 +13,7 @@ import {
 } from '@hilos/core/base'
 import {
   CHANGE_LOG_TABLE_SECTION,
+  type HilosChangeLogFieldChange,
   type HilosChangeLogReceiptContext,
 } from '@hilos/core/admin/change-log'
 
@@ -92,6 +93,52 @@ export const BOT = {
       validFromMigration: 71,
     },
   ],
+}
+
+export const TRIGGER_WRITTEN_COLUMN = {
+  name: 'message_count',
+  sqlType: 'int',
+  mode: 'trig',
+  storage: 'inline',
+  noiseReason: null,
+}
+
+export const CUSTOM_TRIGGER = {
+  name: 'chat_bot_message_count',
+  owner: 'custom',
+  timing: 'AFTER',
+  event: 'INSERT',
+  table: 'event_message',
+  writesTo: [{ table: 'bot', statement: 'UPDATE', columns: ['message_count'] }],
+  validFromMigration: 183,
+}
+
+export const TRIGGER_FIELD_CHANGES: readonly HilosChangeLogFieldChange[] = (
+  [
+    [TRIGGER_WRITTEN_COLUMN.name, 'inline', CUSTOM_TRIGGER.name, '1', '2'],
+    ['email', 'fact', 'sync_contact', null, null],
+    ['description', 'long', 'refresh_description', 'short', 'longer'],
+    ['name', 'inline', null, 'Draft', 'Published'],
+  ] as const
+).map(([field, kind, customTriggerName, oldValue, newValue]) => ({
+  field,
+  kind,
+  customTriggerName,
+  oldPresent: true,
+  newPresent: true,
+  oldValue,
+  newValue,
+  bodyOmitted: false,
+}))
+
+export const UNTRACKED_TRIGGER_SOURCE = {
+  name: 'event_message',
+  owner: 'project',
+  journaled: false,
+  changesLast24h: null,
+  lastChangeAt: null,
+  columns: [{ ...BOT.columns[0], mode: null }],
+  triggers: [CUSTOM_TRIGGER],
 }
 
 export const TABLE_TABS = [

@@ -1,10 +1,12 @@
 import { act, cleanup, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
+import { CHANGE_LOG_TABLE_COPY as copy } from '@hilos/core/admin/change-log'
 import { HilosPages, resolvePageTitle } from '@hilos/core/base'
 import { readTextWithoutAriaHidden } from '../../test/breadcrumb.js'
 import {
   BOT,
   TABLE_TABS,
+  UNTRACKED_TRIGGER_SOURCE,
   answerTable,
   mountTable,
   tableHarness,
@@ -97,6 +99,33 @@ describe('HilosChangeLogTableShell', () => {
       expect(h.connection.on).not.toHaveBeenCalled()
     },
   )
+
+  it('shows the no-label status and eligible links on Triggers', () => {
+    const h = tableHarness(
+      UNTRACKED_TRIGGER_SOURCE,
+      HilosPages.CHANGE_LOG_TABLE_TRIGGERS,
+    )
+    const { container } = mountTable(
+      h,
+      tableRouter(h, { tableId: UNTRACKED_TRIGGER_SOURCE.name }),
+      true,
+    )
+    expect(screen.getByText('No journal label — not written')).toBeTruthy()
+    expect(screen.queryByText(copy.journaled)).toBeNull()
+    expect(
+      container.querySelector(
+        '[data-id="hilos-change-log-table-head-description"]',
+      )?.textContent,
+    ).toBe(copy.untracked)
+    const tabs = within(screen.getByRole('navigation', { name: 'Table pages' }))
+    expect(tabs.getAllByRole('link').map((link) => link.textContent)).toEqual([
+      'Overview',
+      'Triggers',
+    ])
+    expect(
+      tabs.getByRole('link', { name: 'Triggers' }).getAttribute('aria-current'),
+    ).toBe('page')
+  })
 
   it.each([
     ['57', '/hilos/change-log/table/bot/history/57'],
