@@ -349,6 +349,10 @@ reads through each master must show the same receipt and single entry IDs,
 actor, action, writer agent, `block` values `0` → `1` and complete attribution
 header, with the leader and term unchanged. Point it with
 `composer run test:cluster:e2e -- --grep 'cluster change log:'`.
+The second test in that file checks that only the archive's owner node runs the
+transfer rule, one version 1 batch is readable through every node, and a return
+through one master appears in the open and freshly visited Archive and in fresh
+Change Log feed reads through every master. Run it with the same grep.
 The backup spec asks
 the harness to stop the slave holding its archive; after placement moves,
 `cluster/after-loss` checks the archive's out-of-reach row and offline log refusal.

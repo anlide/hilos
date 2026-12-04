@@ -1065,9 +1065,16 @@ history, as do copy time, restore time, and temporary space.
 
 ### One Archive Per Cluster
 
-- Use a cluster scenario to prove that each month moves once into one batch file
-  in the shared directory, every node can read the archive, and a batch returned
-  through one master is visible through every master (not in the code yet — HIL-2410).
+- The Binance cluster scenario proves that the archive rule runs only on its
+  owner node (firing it on another node is refused), one month is archived as a
+  single version 1 batch readable through every node, and a return started
+  through one master appears in the open Archive, after a fresh Archive visit,
+  and in fresh Change Log feed reads through every master. It does not enumerate
+  archive files or change leaders.
+- `ChangeLogArchiveTransferIntegrationTest` verifies that an interrupted
+  transfer resumes with the same file version, including on the first tick of
+  a newly created archive owner. At startup, the cluster checks that its nodes
+  see the same archive directory, as described in [The Guard](filesystem.md#the-guard).
 
 ### In Tests
 
@@ -1089,6 +1096,9 @@ history, as do copy time, restore time, and temporary space.
   ages the receipt and its two entries into adjacent UTC months. It sets
   retention to three months, explicitly fires the transfer rule, and waits
   until the receipt's month is archived.
+- The fixture's third argument accepts `{ host }`. In a cluster test this is
+  the node that owns the archive; pausing and firing the nightly rule happen
+  only on that node.
 - Cleanup waits for the last aging request. If that request returns no success
   reply, cleanup repeats it to obtain the month from the server. If the receipt
   is still open, there is no aged month to forget. Cleanup forgets the reported
@@ -2117,7 +2127,7 @@ file-gallery-manager: its primary and then its replica are lost and returned, an
 the same oracle holds both servers to one journal.
 These proofs do not promise exactly-once business operations when a reply is lost.
 
-The archive is one per cluster (not in the code yet — HIL-2410). See
+The archive is one per cluster. See
 [One Archive Per Cluster](#one-archive-per-cluster) for what a cluster proves.
 A row a custom trigger changed reaches its owner on whichever node holds it,
 as described in [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).

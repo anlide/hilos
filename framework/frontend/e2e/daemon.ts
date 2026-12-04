@@ -1504,7 +1504,7 @@ export async function expectDaemonWorkerAgent(
       if (id !== null) await shownByTestId(page, id).click()
     }
     return shownByTestId(page, /^hilos-daemon-worker-agents-/)
-      .filter({ hasText: agentId })
+      .filter({ has: page.getByText(agentId, { exact: true }) })
       .isVisible()
   }
   if (host === undefined) {

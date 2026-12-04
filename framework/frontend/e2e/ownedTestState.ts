@@ -52,11 +52,14 @@ export async function borrowSetting(cleanup: TestCleanup, key: string) {
  *
  * @param cleanup Scenario's test-scoped cleanup fixture.
  * @param expect The demo runner's own assertion instance.
+ * @param options Where to send the fixture's node-specific commands.
+ * @param options.host Command host of the archiver's node. Defaults to COMMAND_HOST.
  * @returns The archived month, its entries' month, and the receipt's identity and size.
  */
 export async function leaveMonthInArchive(
   cleanup: TestCleanup,
   expect: Expect,
+  { host }: { host?: string } = {},
 ): Promise<{
   month: string
   changesMonth: string
@@ -65,7 +68,9 @@ export async function leaveMonthInArchive(
 }> {
   // The daemon may already be in the next UTC month when it handles aging.
   const latestFixtureMonth = offsetUtcMonth(new Date(), 1 - MONTHS_AGO)
-  const { batches: initialBatches, liveMonths } = await readArchiveState()
+  const { batches: initialBatches, liveMonths } = await readArchiveState({
+    host,
+  })
   if (initialBatches.length > 0) {
     throw new Error(
       `The journal archive must be empty before the archived-month fixture; it holds ${initialBatches.map(({ month }) => month).join(', ')}`,
@@ -80,8 +85,8 @@ export async function leaveMonthInArchive(
     )
   }
 
-  const { pauseId } = await pauseCronRule(CHANGE_LOG_TRANSFER_RULE)
-  cleanup.defer(() => cancelCronPause(pauseId))
+  const { pauseId } = await pauseCronRule(CHANGE_LOG_TRANSFER_RULE, { host })
+  cleanup.defer(() => cancelCronPause(pauseId, { host }))
 
   const text = await borrowSetting(cleanup, 'example_string')
   const integer = await borrowSetting(cleanup, 'example_integer')
@@ -91,16 +96,19 @@ export async function leaveMonthInArchive(
     textValue = textValue.slice(0, -1) + (textValue.endsWith('0') ? '1' : '0')
   }
   const integerValue = Number(integer.rawValue) === 1 ? '2' : '1'
-  const { receiptId } = await writeSettingsUnderReceipt([
-    { key: text.key, value: textValue },
-    { key: integer.key, value: integerValue },
-  ])
+  const { receiptId } = await writeSettingsUnderReceipt(
+    [
+      { key: text.key, value: textValue },
+      { key: integer.key, value: integerValue },
+    ],
+    { host },
+  )
   if (receiptId === null) {
     throw new Error('The journal is not enabled on this stand')
   }
 
   const age = () =>
-    ageReceipts([receiptId], { monthsAgo: MONTHS_AGO, split: true })
+    ageReceipts([receiptId], { monthsAgo: MONTHS_AGO, split: true }, { host })
   const stillOpen = `test:change-log:age failed: Journal receipt ${receiptId} is still open`
   let pendingAge: ReturnType<typeof ageReceipts> | undefined
   let pendingTransferRetry: ReturnType<typeof fireCronRule> | undefined
@@ -125,8 +133,8 @@ export async function leaveMonthInArchive(
     }
 
     const { month: ownedMonth } = result
-    await forgetArchiveMonth(ownedMonth)
-    const remaining = await readArchiveState()
+    await forgetArchiveMonth(ownedMonth, { host })
+    const remaining = await readArchiveState({ host })
     if (remaining.batches.some(({ month }) => month === ownedMonth)) {
       throw new Error(
         `The archived-month fixture left ${ownedMonth} in the archive`,
@@ -177,19 +185,21 @@ export async function leaveMonthInArchive(
     rawValue: String(RETENTION_MONTHS),
     valueSource: 'override',
   })
-  await fireCronRule(CHANGE_LOG_TRANSFER_RULE)
+  await fireCronRule(CHANGE_LOG_TRANSFER_RULE, { host })
   let batches: Awaited<ReturnType<typeof readArchiveState>>['batches'] = []
   try {
     await expect
       .poll(
         async () => {
           if (!canRetryTransfer) return false
-          const { batches: reportedBatches } = await readArchiveState()
+          const { batches: reportedBatches } = await readArchiveState({ host })
           // A report can arrive after the poll has stopped waiting for it.
           if (!canRetryTransfer) return false
           batches = reportedBatches
           if (batches.length === 0) {
-            pendingTransferRetry = fireCronRule(CHANGE_LOG_TRANSFER_RULE)
+            pendingTransferRetry = fireCronRule(CHANGE_LOG_TRANSFER_RULE, {
+              host,
+            })
             await pendingTransferRetry
           }
           return batches.some(

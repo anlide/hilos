@@ -2,30 +2,46 @@ import type { Page } from '@playwright/test'
 import { expect, test } from '../../test.js'
 
 import {
+  advanceTableToRow,
+  CHANGE_LOG_ARCHIVE_PATH,
   createTestUser,
   CHANGE_LOG_BLOCK_ACTION,
   CHANGE_LOG_FEED_PATH,
   DAEMON_ROOT_PATH,
   chooseChangeLogFeedTable,
+  cleanupFixtures,
   deliveryObject,
   dismissToasts,
+  expectChangeLogArchive,
+  expectChangeLogFeed,
   expectChangeLogFeedRow,
+  expectChangeLogReceiptOpen,
   expectChangeLogReceiptWriter,
   expectChangeLogValues,
   expectClusterDaemonNodePage,
   expectDaemonWorkerAgent,
+  expectDocumentUnchanged,
   expectFreshChangeLogReceiptWriter,
+  leaveMonthInArchive,
+  markDocument,
   readMonopolisticWorker,
   reportDaemonNode,
+  watchOpenedSockets,
   watchSocketFrames,
   type MonopolisticWorker,
   type SocketFrame,
+  type TestCleanup,
   clickSubmit,
   typeInto,
   gotoPage,
   createTestAdmin,
 } from '../../../../../../framework/frontend/e2e/index.js'
 import { setAdmin } from '../../../../../../framework/frontend/scripts/adminGrant.mjs'
+import {
+  CHANGE_LOG_TRANSFER_RULE,
+  readArchiveState,
+} from '../../../../../../framework/frontend/scripts/changeLogArchive.mjs'
+import { fireCronRule } from '../../../../../../framework/frontend/scripts/daemonMoments.mjs'
 import {
   CLUSTER_FOLLOWER,
   CLUSTER_NODE_NAMES,
@@ -40,6 +56,10 @@ import {
   placementNode,
   type ClusterView,
 } from '../../helpers/cluster.js'
+
+const archiveTest = test.extend<{ cleanup: TestCleanup }>({
+  cleanup: cleanupFixtures,
+})
 
 interface ReceiptRead {
   master: string
@@ -288,6 +308,120 @@ test(
           await expectLeaderUnmoved(before)
         }
       }
+    }
+  },
+)
+
+archiveTest(
+  'cluster change log: a month moves to the archive once, and its return through one master is seen through every master',
+  async ({ browser, cleanup }) => {
+    // The nightly transfer, return and fresh reads through all masters share one budget.
+    archiveTest.slow()
+    const before = await clusterInspect(CLUSTER_FOLLOWER)
+    await expectLeaderUnmoved(before)
+    const { month, receiptId } = await leaveMonthInArchive(cleanup, expect, {
+      host: nodeHost(CLUSTER_LEADER),
+    })
+    const nodes = [...CLUSTER_MASTERS, ...CLUSTER_SLAVES]
+    const file = `${month}.v1.jsonl.gz`
+    for (const node of nodes) {
+      const host = nodeHost(node)
+      const { batches, liveMonths } = await readArchiveState({ host })
+      expect(batches, node).toEqual([
+        { month, state: 'archived', protectedFromNight: false, file },
+      ])
+      expect(liveMonths, node).not.toContain(month)
+      if (node !== CLUSTER_LEADER) {
+        await expect(
+          fireCronRule(CHANGE_LOG_TRANSFER_RULE, { host }),
+          node,
+        ).rejects.toThrow(
+          new Error(
+            'test:cron:fire failed: No agent hilos_change_log_archiver runs on this node.',
+          ),
+        )
+      }
+    }
+
+    const observerMaster = CLUSTER_MASTERS.find(
+      (node) => node !== CLUSTER_LEADER && node !== CLUSTER_FOLLOWER,
+    )
+    if (!observerMaster)
+      throw new Error('The archive test needs two follower masters')
+    const adminPage = await newMasterPage(browser, observerMaster)
+    try {
+      const table = (page: Page) =>
+        page.getByRole('table', { name: 'Change Log', exact: true })
+      const batch = (page: Page) =>
+        table(page).getByTestId(`hilos-table-row-${month}`)
+      await createTestAdmin(expect, adminPage)
+      const observerSockets = watchOpenedSockets(adminPage)
+      await gotoPage(expect, adminPage, CHANGE_LOG_ARCHIVE_PATH)
+      await expectChangeLogArchive(expect, adminPage)
+      await expect(batch(adminPage)).toContainText('In the archive')
+      await markDocument(adminPage)
+      const socketCount = observerSockets.length
+      expect(socketCount).toBeGreaterThan(0)
+
+      await onMaster(adminPage, CLUSTER_FOLLOWER)
+      const actorPage = await adminPage.context().newPage()
+      await gotoPage(expect, actorPage, CHANGE_LOG_ARCHIVE_PATH)
+      await batch(actorPage)
+        .getByTestId(`hilos-change-log-batch-return-${month}`)
+        .click()
+      const dialog = actorPage.getByRole('dialog').filter({
+        has: actorPage.getByTestId('hilos-change-log-batch-return'),
+      })
+      await expect(dialog).toBeVisible()
+      await clickSubmit(
+        expect,
+        dialog.getByTestId('hilos-change-log-batch-return-confirm'),
+      )
+      await expect(dialog).toBeHidden()
+      await expect(
+        actorPage
+          .getByTestId('hilos-toast-success')
+          .getByText(`Month ${month} is returning to the database`, {
+            exact: true,
+          }),
+      ).toBeVisible()
+      await expect(batch(actorPage)).toContainText('Returned to the database')
+      await expect(batch(adminPage)).toContainText('Returned to the database')
+      expect(observerSockets).toHaveLength(socketCount)
+      await expectDocumentUnchanged(expect, adminPage)
+
+      await onMaster(actorPage, CLUSTER_LEADER)
+      await gotoPage(expect, actorPage, CHANGE_LOG_ARCHIVE_PATH)
+      await expectChangeLogArchive(expect, actorPage)
+      await expect(batch(actorPage)).toContainText('Returned to the database')
+
+      const rowKey = `receipt:${receiptId}`
+      for (const master of CLUSTER_MASTERS) {
+        await onMaster(actorPage, master)
+        await gotoPage(expect, actorPage, CHANGE_LOG_FEED_PATH)
+        await expectChangeLogFeed(expect, actorPage)
+        await advanceTableToRow(expect, actorPage, rowKey)
+        const receipt = table(actorPage).getByTestId(
+          `hilos-table-row-${rowKey}`,
+        )
+        await expect(receipt).toBeVisible()
+        if (master === CLUSTER_LEADER) {
+          await receipt.getByTestId(`hilos-change-log-open-${rowKey}`).click()
+          await expectChangeLogReceiptOpen(expect, actorPage, String(receiptId))
+        }
+      }
+      for (const node of nodes) {
+        const { batches, liveMonths } = await readArchiveState({
+          host: nodeHost(node),
+        })
+        expect(batches, node).toEqual([
+          { month, state: 'returned', protectedFromNight: true, file },
+        ])
+        expect(liveMonths, node).toContain(month)
+      }
+      await expectLeaderUnmoved(before)
+    } finally {
+      await adminPage.context().close()
     }
   },
 )

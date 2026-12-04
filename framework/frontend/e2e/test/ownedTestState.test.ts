@@ -2,14 +2,22 @@ import { setImmediate } from 'node:timers/promises'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Expect, Page } from '@playwright/test'
 
-const { send } = vi.hoisted(() => ({ send: vi.fn() }))
+const { send, commandRoutes } = vi.hoisted(() => ({
+  send: vi.fn(),
+  commandRoutes: vi.fn(),
+}))
 vi.mock('node:crypto', async (original) => {
   const crypto = await original<typeof import('node:crypto')>()
   return { ...crypto, randomBytes: vi.fn(crypto.randomBytes) }
 })
 vi.mock('../../scripts/standCommand.mjs', async (original) => ({
   ...(await original<typeof import('../../scripts/standCommand.mjs')>()),
-  createStandCommandChannel: () => send,
+  createStandCommandChannel:
+    ({ host }: { host?: string } = {}) =>
+    (command: string, payload: unknown) => {
+      commandRoutes(command, host)
+      return send(command, payload)
+    },
 }))
 import { randomBytes } from 'node:crypto'
 import { cleanupFixtures, type TestCleanup } from '../cleanupFixtures.js'
@@ -60,6 +68,7 @@ function traceCleanup(cleanup: TestCleanup, events: string[]): TestCleanup {
 
 afterEach(() => {
   send.mockReset()
+  commandRoutes.mockClear()
   vi.useRealTimers()
 })
 
@@ -412,6 +421,15 @@ const cronRequest = {
 }
 const cronReply = { firedAt: 1_777_000_000_000 }
 const cronPause = { pauseId: 'archive-pause' }
+const archiveHost = 'archive-node'
+const archiveCleanupRoutes = [
+  ['test:change-log:forget', archiveHost],
+  ['test:change-log:batches', archiveHost],
+  ['test:settings:restore', undefined],
+  ['test:settings:restore', undefined],
+  ['test:settings:restore', undefined],
+  ['test:cron:cancel-pause', archiveHost],
+]
 const archiveRestorations = [
   ...[retention, archiveInteger, exampleText].map((snapshot) => [
     'test:settings:restore',
@@ -603,6 +621,38 @@ it('archives one split receipt, repeating only an open receipt or an empty trans
   ])
 })
 
+it('routes archive setup and cleanup through the selected node', async () => {
+  mockArchiveSetup()
+  send
+    .mockResolvedValueOnce(archiveAge)
+    .mockResolvedValueOnce({ restored: true })
+    .mockResolvedValueOnce(cronReply)
+    .mockResolvedValueOnce({ batches: [], liveMonths: [archiveAge.month] })
+    .mockResolvedValueOnce(cronReply)
+    .mockResolvedValueOnce({ batches: [archivedBatch], liveMonths: [] })
+  mockArchiveCleanup(archivedBatch.month)
+
+  await cleanupFixtures({ page }, async (cleanup) => {
+    await leaveMonthInArchive(cleanup, pollExpect, { host: archiveHost })
+  })
+
+  expect(commandRoutes.mock.calls).toEqual([
+    ['test:change-log:batches', archiveHost],
+    ['test:cron:pause', archiveHost],
+    ['test:settings:snapshot', undefined],
+    ['test:settings:snapshot', undefined],
+    ['test:settings:snapshot', undefined],
+    ['test:settings:write', archiveHost],
+    ['test:change-log:age', archiveHost],
+    ['test:settings:restore', undefined],
+    ['test:cron:fire', archiveHost],
+    ['test:change-log:batches', archiveHost],
+    ['test:cron:fire', archiveHost],
+    ['test:change-log:batches', archiveHost],
+    ...archiveCleanupRoutes,
+  ])
+})
+
 it.each([
   { receiptId: null, message: 'The journal is not enabled on this stand' },
   { receiptId: 0, message: 'Invalid test:settings:write receiptId' },
@@ -636,7 +686,7 @@ it.each([
 
     await expect(
       cleanupFixtures({ page }, async (cleanup) => {
-        await leaveMonthInArchive(cleanup, pollExpect)
+        await leaveMonthInArchive(cleanup, pollExpect, { host: archiveHost })
       }),
     ).rejects.toBe(refusal)
     expect(send.mock.calls.slice(6)).toEqual([
@@ -645,6 +695,11 @@ it.each([
       ['test:change-log:forget', { month: '2025-12' }],
       ['test:change-log:batches', {}],
       ...archiveRestorations,
+    ])
+    expect(commandRoutes.mock.calls.slice(6)).toEqual([
+      ['test:change-log:age', archiveHost],
+      ['test:change-log:age', archiveHost],
+      ...archiveCleanupRoutes,
     ])
   },
 )
@@ -682,6 +737,7 @@ it('waits for the pending age reply before forgetting the month after a poll tim
         },
       },
       timedOutPoll,
+      { host: archiveHost },
     )
   })
   const outcome = expect(run).rejects.toBe(timeout)
@@ -699,6 +755,10 @@ it('waits for the pending age reply before forgetting the month after a poll tim
     ['test:change-log:forget', { month: archiveAge.month }],
     ['test:change-log:batches', {}],
     ...archiveRestorations,
+  ])
+  expect(commandRoutes.mock.calls.slice(6)).toEqual([
+    ['test:change-log:age', archiveHost],
+    ...archiveCleanupRoutes,
   ])
 })
 
