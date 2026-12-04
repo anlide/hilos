@@ -11,6 +11,7 @@ use Generator;
 use WeakMap;
 use WeakReference;
 use Closure;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
@@ -4167,6 +4168,9 @@ abstract class WorkerServer extends AbstractServer implements
         ?AgentStartSink $immediateStartSink = null,
     ): void
     {
+        if ($messageDto->peerReply?->withdrawSignalIfDue()) {
+            return;
+        }
         // Use agentId from messageDto (it already contains the correct agentId)
         $agentId = $messageDto->agentId;
 
@@ -4249,8 +4253,22 @@ abstract class WorkerServer extends AbstractServer implements
                 deadlineAtMs: $this->agentSignalTimeMs() + self::AGENT_DELIVERY_TIMEOUT_MS,
                 senderAgentId: $messageDto->senderAgentId,
                 holdSlot: $messageDto->holdSlot ?? $holds->reserveSlot($agentId),
+                peerReply: $messageDto->peerReply,
             );
             $messageDto->holdSlot?->retain();
+            $message->peerReply?->onSignalWithdrawal(function (PeerRequestReply $reply) use ($agentId, $id): void {
+                $channel = ($this->agentAdmissions[$agentId] ?? null)?->channel($id);
+                $line = $channel?->unwritten($id) ?? ($this->agentRecoveries[$agentId] ?? null)?->get($id);
+                if ($line?->peerReply !== $reply) {
+                    return;
+                }
+                if ($channel !== null) {
+                    $this->withdrawUnwrittenAgentLine($line, $channel);
+                }
+                $this->removeRecoveryLine($line);
+                $line->holdSlot?->finish();
+                $this->wakeAgentRecovery($agentId);
+            });
             $admissions = $this->agentAdmissions[$agentId] ?? null;
             if ($workerClient->isDeparting() || isset($this->agentRecoveries[$agentId])
                 || $admissions?->precedes($id, $workerClient)) {
@@ -4284,6 +4302,10 @@ abstract class WorkerServer extends AbstractServer implements
             return;
         }
 
+        if ($messageDto->peerReply !== null) {
+            $messageDto->peerReply->notDelivered();
+            return;
+        }
         $writePermitted = $messageDto->writePermitted;
         $permitted = ($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::GRANTED
             ? static fn (): bool => $writePermitted?->__invoke() === true
@@ -4348,6 +4370,17 @@ abstract class WorkerServer extends AbstractServer implements
      */
     public function finishAgentDelivery(WorkerAgentDelivery $delivery, DeliveryOutcome $outcome, ?DeliveryRefusal $refusal = null): void
     {
+        $reply = $delivery->peerReply;
+        if ($reply !== null) {
+            match ($outcome) {
+                DeliveryOutcome::Done => $reply->done(),
+                DeliveryOutcome::Refused => $reply->refuse($refusal?->reason ?? DeliveryRefusalReason::HandlerFailed, $refusal?->until),
+                DeliveryOutcome::Expired => $reply->expired(),
+                DeliveryOutcome::Unknown => $reply->unknown(),
+                DeliveryOutcome::NotDelivered => $reply->notDelivered(),
+            };
+            return;
+        }
         if ($outcome === DeliveryOutcome::Unknown) {
             Logger::warning("Worker died with an unknown agent signal outcome [deliveryId={$delivery->deliveryId}]"
                 . " [signal={$delivery->signalName}] [agentId={$delivery->agentId}]");
@@ -4387,6 +4420,7 @@ abstract class WorkerServer extends AbstractServer implements
     /** @param DaemonAgentMessageDTO $message Line whose first transport byte was accepted */
     public function agentLineStarted(DaemonAgentMessageDTO $message): void
     {
+        $message->peerReply?->finishSignalWait();
         $message->holdSlot?->finish();
         $this->releaseAgentLine($message);
         if (isset($this->agentRecoveries[$message->agentId])) {
@@ -4694,7 +4728,13 @@ abstract class WorkerServer extends AbstractServer implements
         $admissions = $this->agentAdmissions[$agentId] ?? null;
         $channel = $admissions?->channel($id);
         $message = $channel?->unwritten($id);
-        if ($message === null || $writer?->ownsAgentDeliveries($channel) !== true) {
+        if ($message === null || $writer?->ownsAgentDeliveries($channel) !== true || $message->peerReply?->withdrawSignalIfDue()) {
+            return false;
+        }
+        $head = ($this->agentRecoveries[$agentId] ?? null)?->head();
+        if ($head?->deliveryId === $id) {
+            // A retry can reuse this writer while the old direct line still follows an earlier prefix.
+            // Only the retry owns the first-byte position for this delivery.
             return false;
         }
         if ($writer->isDeparting()) {
@@ -4703,7 +4743,6 @@ abstract class WorkerServer extends AbstractServer implements
         }
 
         $busy = $writer->busy();
-        $head = ($this->agentRecoveries[$agentId] ?? null)?->head();
         $earlierRecovery = $head !== null && $head->deliveryId < $id;
         $expired = $this->agentSignalTimeMs() >= $message->deadlineAtMs;
         if (!$expired && !$earlierRecovery && $busy === null) {
@@ -4738,7 +4777,7 @@ abstract class WorkerServer extends AbstractServer implements
         $message = $recovery?->head();
         $channel = ($this->agentAdmissions[$agentId] ?? null)?->channel($id);
         if ($message?->deliveryId !== $id || $slot !== $recovery->writeSlot
-            || $channel === null || $writer?->ownsAgentDeliveries($channel) !== true) {
+            || $channel === null || $writer?->ownsAgentDeliveries($channel) !== true || $message->peerReply?->withdrawSignalIfDue()) {
             return false;
         }
         if ($writer->isDeparting()) {
@@ -4962,7 +5001,7 @@ abstract class WorkerServer extends AbstractServer implements
     {
         $message->holdSlot?->finish();
         $delivery = new WorkerAgentDelivery(
-            $message->deliveryId, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId,
+            $message->deliveryId, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId, $message->peerReply,
         );
         $this->finishAgentDelivery($delivery, DeliveryOutcome::NotDelivered);
     }
@@ -4975,6 +5014,10 @@ abstract class WorkerServer extends AbstractServer implements
      */
     private function reportAgentSignalRefusal(DaemonAgentMessageDTO $message, DeliveryRefusalReason $reason, ?int $until = null): void
     {
+        if ($message->peerReply !== null) {
+            $message->peerReply->refuse($reason, $until);
+            return;
+        }
         $signal = $message->signal;
         $refusal = new DeliveryRefusal($reason, $until);
         $signalName = $signal->signalName->getName();

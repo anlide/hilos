@@ -54,6 +54,9 @@ use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -255,6 +258,7 @@ use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
@@ -1275,15 +1279,22 @@ abstract class DaemonManager extends BaseManager implements
         ?SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome, string $agentId, bool $localOnly,
     ): void
     {
+        if ($dispatch?->peerReply !== null
+            && ($outcome === AgentDeliveryOutcome::RemoteUnreachable || $outcome === AgentDeliveryOutcome::ShutdownSkipped)) {
+            $dispatch->peerReply->notDelivered();
+            return;
+        }
         if ($outcome === AgentDeliveryOutcome::RemoteUnreachable) {
             $this->answerUnreachableSubscription($signal);
             $this->refuseUndeliveredCommand($signal, self::COMMAND_NODE_UNREACHABLE_MESSAGE);
         } elseif ($outcome === AgentDeliveryOutcome::StartRefused) {
             $this->refuseSignalSender(
                 $signal, $agentId, $localOnly, new DeliveryRefusal(DeliveryRefusalReason::StartRefused), self::COMMAND_START_REFUSED_MESSAGE,
+                $dispatch?->peerReply,
             );
         } elseif ($outcome === AgentDeliveryOutcome::HoldFull) {
-            $this->refuseSignalSender($signal, $agentId, $localOnly, new DeliveryRefusal(DeliveryRefusalReason::HoldFull));
+            $this->refuseSignalSender($signal, $agentId, $localOnly, new DeliveryRefusal(DeliveryRefusalReason::HoldFull),
+                peerReply: $dispatch?->peerReply);
         }
     }
 
@@ -1300,7 +1311,7 @@ abstract class DaemonManager extends BaseManager implements
             && $this->findWorkerServer()?->signalPlacementAskWaits($this->agentManagerDaemon->buildAgentId($agentType, $agentIndex))) {
             return;
         }
-        $this->requireOnDemandPlacement($agentType, $agentIndex, $origin === null ? null : $this->signalLifecycleSink($origin));
+        $this->requireOnDemandPlacement($agentType, $agentIndex, $this->signalLifecycleSink($origin));
     }
 
     /**
@@ -4021,6 +4032,8 @@ abstract class DaemonManager extends BaseManager implements
         $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
         $signalCurrent = null;
         if ($current !== null && ($placement = Hilos::$cluster?->placement()) !== null) {
+            // A peer admission can receive its answer before the first dispatch on this placement binding.
+            $this->bindParkedSignalOwners();
             $signalCurrent = $placement->signalRecoveryVerdict($current);
             $basis = $current;
             $owner = WeakReference::create($placement);
@@ -4034,23 +4047,23 @@ abstract class DaemonManager extends BaseManager implements
         if ($ipcCurrent === null || $ipcCurrent()) {
             $this->findWorkerServer()?->refuseAgentRecovery($agentId, $ipcCurrent, $origin);
         }
-        $candidates = $this->agentSignalHolds()->agentCandidates($agentId);
+        $candidates = $this->signalDispatcher()->placementRefusalCandidates($agentId, $current, $signalCurrent, $coverage);
         $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
-            $agentId, $reason, $candidates, $recovery, $current, $signalCurrent,
+            $agentId, $reason, $candidates, $recovery, $current, $signalCurrent, $coverage,
         ): Generator {
             yield from $this->refuseHeldSignalCandidates($dispatch, $candidates,
                 " agent {$agentId} was not placed - {$reason}", self::COMMAND_UNPLACED_MESSAGE,
                 new DeliveryRefusal(DeliveryRefusalReason::NoAgent),
-                preservePlacementRecovery: true, recovery: $recovery, current: $current, signalCurrent: $signalCurrent);
+                preservePlacementRecovery: true, recovery: $recovery, current: $current, signalCurrent: $signalCurrent, coverage: $coverage);
             yield from $this->agentsGoneAnnouncement([$agentId], AgentsGoneSignalData::REASON_NOT_PLACED, $current);
         }, $origin, workerLifecycle: true);
     }
 
     /**
-     * @param SignalDispatch $origin Synchronous operation whose notifications inherit its debt
-     * @return AgentStartSink&PlacementVerdictSink Per-call ports, never registered or retained by a waiter
+     * @param ?SignalDispatch $origin Synchronous operation whose notifications inherit its debt, absent for independent discovery
+     * @return SignalLifecycleSink Per-call ports, never registered or retained by a waiter
      */
-    private function signalLifecycleSink(SignalDispatch $origin): AgentStartSink&PlacementVerdictSink
+    private function signalLifecycleSink(?SignalDispatch $origin): SignalLifecycleSink
     {
         $owner = WeakReference::create($this);
         return new SignalLifecycleSink(
@@ -4060,6 +4073,7 @@ abstract class DaemonManager extends BaseManager implements
                 $owner->get()?->onAgentStartFailedInDispatch($origin, $id, $reason, $recovery),
             static fn(string $type, ?string $index, string $reason, ?PlacementRecovery $recovery, ?Closure $current) =>
                 $owner->get()?->onAgentNotPlacedInDispatch($origin, $type, $index, $reason, $recovery, $current),
+            $origin,
         );
     }
 
@@ -4371,12 +4385,45 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param string $agentId Address whose retry deadline could not be registered
+     * @param Generator<int, int> $candidates Original hold IDs when the retry registration failed
+     * @param Closure(int): bool $eligible Whether the individual wait still needs placement
+     * @param Closure(): bool $unarmed Whether the same failed registration owns settlement
+     */
+    public function refuseUnarmedPlacementSignals(string $agentId, Generator $candidates, Closure $eligible, Closure $unarmed): void
+    {
+        $coverage = $this->signalDispatcher()->placementRefusalCheck($agentId);
+        $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
+            $agentId, $candidates, $eligible, $unarmed, $coverage,
+        ): Generator {
+            foreach ($candidates as $id) {
+                if (!$unarmed()) {
+                    return;
+                }
+                $current = fn (): bool => $eligible($id) && $this->agentSignalHolds()->get($id)?->parked?->peerReply === null;
+                if ($id !== null && $current()) {
+                    $refusal = $this->refuseHeldSignalCandidates($dispatch, [$id],
+                        " placement retry for agent {$agentId} could not be scheduled", self::COMMAND_UNPLACED_MESSAGE,
+                        new DeliveryRefusal(DeliveryRefusalReason::NoAgent), current: $current, settlingPause: $unarmed, coverage: $coverage);
+                    foreach ($refusal as $_) {
+                        yield;
+                        if (!$unarmed()) {
+                            return;
+                        }
+                    }
+                }
+                yield;
+            }
+        }, null, workerLifecycle: true);
+    }
+
+    /**
      * A refusal keeps the payload in the existing indexed hold until its answer is queued.
      * Across physical lookup yields only scalar identities survive, so cancellation can free
      * the original payload without waiting for this cursor to resume.
      *
      * @param SignalDispatch $dispatch Original delivery lifetime
-     * @param Generator<int, int> $candidates Original finite held cohort
+     * @param iterable<int, ?int> $candidates Original finite held cohort
      * @param string $diagnostic Existing diagnostic suffix after the signal name
      * @param string $commandReason Existing command/HTTP refusal text
      * @param DeliveryRefusal $refusal Terminal reason for the original sender
@@ -4384,6 +4431,8 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?PlacementRecovery $recovery Live replay obligation that outlasts this refusal
      * @param ?Closure(): bool $current Whether the admitted verdict still applies
      * @param ?Closure(): bool $signalCurrent Exact recovery verdict for held agent signals
+     * @param ?Closure(): bool $settlingPause Exact failed registration already servicing this settlement
+     * @param ?PlacementRefusalCheck $coverage Earlier accepted receipts to recheck after resolving a predecessor or client
      * @return Generator<int, void> Bounded visits, client lookups and once-only refusals
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws InvalidFormatException When a page completion address is malformed
@@ -4391,7 +4440,7 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function refuseHeldSignalCandidates(
         SignalDispatch $dispatch,
-        Generator $candidates,
+        iterable $candidates,
         string $diagnostic,
         string $commandReason,
         DeliveryRefusal $refusal,
@@ -4399,21 +4448,34 @@ abstract class DaemonManager extends BaseManager implements
         ?PlacementRecovery $recovery = null,
         ?Closure $current = null,
         ?Closure $signalCurrent = null,
+        ?Closure $settlingPause = null,
+        ?PlacementRefusalCheck $coverage = null,
     ): Generator {
         yield;
         foreach ($candidates as $holdId) {
-            $hold = $this->agentSignalHolds()->get($holdId);
-            $decision = $hold?->presence->direct;
+            if ($holdId === null) {
+                yield;
+                continue;
+            }
+            $decision = $this->agentSignalHolds()->get($holdId)?->presence->direct;
             if ($decision !== null) {
-                unset($hold);
                 yield from $decision->resolve();
+            }
+            if ($coverage !== null && !(yield from $coverage->permits($holdId))) {
+                yield;
+                continue;
+            }
+            if ($decision !== null) {
+                if ($settlingPause !== null && !$current()) {
+                    return;
+                }
                 if ($decision->held === false) {
-                    $this->agentSignalHolds()->settle($holdId);
+                    $this->agentSignalHolds()->settle($holdId, $settlingPause);
                     yield;
                     continue;
                 }
-                $hold = $this->agentSignalHolds()->get($holdId);
             }
+            $hold = $this->agentSignalHolds()->get($holdId);
             $guard = $current;
             if ($signalCurrent !== null && $hold?->getSignal()?->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
                 $guard = $signalCurrent;
@@ -4429,7 +4491,7 @@ abstract class DaemonManager extends BaseManager implements
             }
             $this->signalDispatcher()->captureSignalEffectHold($dispatch, $hold);
             if ($this->agentSignalHolds()->isCanceled($hold)) {
-                $this->agentSignalHolds()->settle($holdId);
+                $this->agentSignalHolds()->settle($holdId, $settlingPause);
                 unset($hold);
                 yield;
                 continue;
@@ -4442,6 +4504,10 @@ abstract class DaemonManager extends BaseManager implements
             $acceptKey = $hold->acceptKey;
             unset($hold);
             yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
+            if ($coverage !== null && !(yield from $coverage->permits($holdId))) {
+                yield;
+                continue;
+            }
             if ($guard !== null && !$guard()) {
                 if ($signalCurrent === null) {
                     return;
@@ -4451,7 +4517,7 @@ abstract class DaemonManager extends BaseManager implements
             }
             $hold = $this->agentSignalHolds()->get($holdId);
             if ($hold !== null && $this->agentSignalHolds()->isCanceled($hold)) {
-                $this->agentSignalHolds()->settle($holdId);
+                $this->agentSignalHolds()->settle($holdId, $settlingPause);
                 $signal = null;
             } else {
                 $preserved = $hold !== null && $preservePlacementRecovery && $this->retainHeldPlacementRecovery($hold, $recovery) !== null;
@@ -4459,16 +4525,19 @@ abstract class DaemonManager extends BaseManager implements
             }
             $parked = $hold?->parked ?? $hold?->dispatch?->release;
             $localOnly = $parked?->localOnly ?? true;
+            $peerReply = $parked?->peerReply;
             $addressee = $hold?->agentId;
             unset($parked);
             unset($hold);
             if ($signal !== null) {
                 try {
-                    Logger::warning("Signal {$signal->signalType->getType()}/{$signal->signalName->getName()} dropped:"
-                        . " {$refusal->reason->value}" . $diagnostic);
-                    $this->refuseSignalSender($signal, $addressee, $localOnly, $refusal, $commandReason);
+                    if ($peerReply === null) {
+                        Logger::warning("Signal {$signal->signalType->getType()}/{$signal->signalName->getName()} dropped:"
+                            . " {$refusal->reason->value}" . $diagnostic);
+                    }
+                    $this->refuseSignalSender($signal, $addressee, $localOnly, $refusal, $commandReason, $peerReply);
                 } finally {
-                    $this->agentSignalHolds()->settle($holdId);
+                    $this->agentSignalHolds()->settle($holdId, $settlingPause);
                     unset($signal);
                 }
             }
@@ -4794,6 +4863,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalDTO $signal Signal to deliver
      * @param bool $placementRecoveryRelay Whether a previous receiver relayed the frame
      * @param bool $linkBoundUpload Whether its upload reservation belongs to the inbound link
+     * @param ?PeerRequestReply $peerReply Session-bound answer carried until local delivery ends
      * @throws InvalidArgumentException When a tracked subscription refusal cannot be named
      * @throws InvalidFormatException When the tracked delivery has an invalid completion address
      */
@@ -4803,6 +4873,7 @@ abstract class DaemonManager extends BaseManager implements
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
+        ?PeerRequestReply $peerReply = null,
     ): void {
         $request = $signal->data;
         $deliveryId = $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
@@ -4822,12 +4893,13 @@ abstract class DaemonManager extends BaseManager implements
                 $dispatch->linkBoundUpload = $linkBoundUpload;
                 $owner->get()?->deliverSignalToAgentInDispatch($dispatch, $agentType, $agentIndex, $signal);
                 yield;
-            }, null, peerApplyContext: "signal to agent '{$agentType}'");
+            }, null, peerApplyContext: "signal to agent '{$agentType}'", peerReply: $peerReply);
             return;
         }
         $dispatch = $this->directSignalDispatch($signal);
         $dispatch->placementRecoveryRelay = $placementRecoveryRelay;
         $dispatch->linkBoundUpload = $linkBoundUpload;
+        $dispatch->peerReply = $peerReply;
         $this->deliverSignalToAgentInDispatch($dispatch, $agentType, $agentIndex, $signal);
     }
 
@@ -4879,6 +4951,10 @@ abstract class DaemonManager extends BaseManager implements
 
         $workerServer = $this->findWorkerServer();
         if ($workerServer === null) {
+            if ($dispatch->peerReply !== null) {
+                $dispatch->peerReply->refuse(DeliveryRefusalReason::NoAgent);
+                return;
+            }
             Logger::warning("Peer signal dropped: {$signalType}/{$signalName}"
                 . " -> agent {$agentLabel} - no worker server");
             $this->answerStartRefusedSubscription($signal);
@@ -4940,6 +5016,10 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
+        if ($dispatch->peerReply !== null) {
+            $this->answerSignalAgentOutcome($dispatch, $signal, $outcome, $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex), true);
+            return;
+        }
         $this->answerStartRefusedSubscription($signal);
 
         // What went wrong is on the line the door itself just wrote - a start it refused, or a
@@ -6319,14 +6399,20 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $peerApplyContext Original peer warning context
      * @param ?RtReplicaConfirmation $rtConfirmation Original receipt interval
      * @param bool $workerLifecycle Whether a live master queues this worker or placement fact for dispatch
+     * @param ?PeerRequestReply $peerReply Original answer owned by this addressed delivery effect
      */
     private function queueSignalEffectInDispatch(
         Closure $work, ?SignalDispatch $origin, ?string $peerApplyContext = null, ?RtReplicaConfirmation $rtConfirmation = null,
-        bool $workerLifecycle = false,
+        bool $workerLifecycle = false, ?PeerRequestReply $peerReply = null,
     ): void {
         $effect = $this->signalDispatcher()->queueSignalEffect(
             $work, $origin, $peerApplyContext, $rtConfirmation, $workerLifecycle,
         );
+        $effect->peerReply = $peerReply;
+        if ($peerReply !== null) {
+            $cursor = WeakReference::create($effect);
+            $peerReply->onSignalWithdrawal(static fn () => $cursor->get()?->cancel());
+        }
         if (($origin === null || $origin->isDirect()) && (!$workerLifecycle || !$this->signalDispatcher()->isAttached())) {
             $this->signalDispatcher()->advanceInitialSignalEffect($effect);
         }
@@ -10650,10 +10736,16 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
+        $signal = $immediateVerdict instanceof SignalLifecycleSink ? $immediateVerdict : null;
+        if ($signal !== null && $signal->origin === null) {
+            // Independent discovery uses the registered start and verdict sinks.
+            $immediateVerdict = null;
+        }
         Hilos::$cluster?->placement()?->requirePlacement(
             $agentType, $agentIndex, $immediateVerdict, $immediateVerdict instanceof AgentStartSink ? $immediateVerdict : null,
+            onAttemptFailure: $signal === null ? null : $signal->onPlacementAttemptFailure(...),
         );
-        $this->signalDispatcher?->rearmPlacementSignalTimer($agentId);
+        $this->signalDispatcher?->rearmPlacementSignalTimer($agentId, reportOrdinaryFailure: $signal === null);
     }
 
     /**
@@ -11065,12 +11157,18 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $localOnly Whether the signal came already addressed from a peer or its origin is unknown
      * @param DeliveryRefusal $refusal Terminal reason for this delivery
      * @param ?string $commandReason Place-specific command reply, absent when there was no route
+     * @param ?PeerRequestReply $peerReply Answer of the peer request whose delivery was refused
      * @throws InvalidArgumentException When a reply signal cannot be named
      * @throws InvalidFormatException When a refusal or a tracked completion address is inconsistent
      */
     private function refuseSignalSender(
         SignalDTO $signal, ?string $addressee, bool $localOnly, DeliveryRefusal $refusal, ?string $commandReason = null,
+        ?PeerRequestReply $peerReply = null,
     ): void {
+        if ($peerReply !== null) {
+            $peerReply->refuse($refusal->reason, $refusal->until);
+            return;
+        }
         $this->refuseSender(
             $refusal, $addressee, $signal->signalName->getName(), $this->localSignalSender($signal, $localOnly), $signal, $commandReason,
         );
@@ -14238,16 +14336,21 @@ abstract class DaemonManager extends BaseManager implements
                     PageHandoffIdentity::META_RELAY_TERM => $relayOrder->term,
                     PageHandoffIdentity::META_RELAY_SEQUENCE => $relayOrder->sequence,
                 ]);
+            if ($dispatch->peerReply?->withdrawSignalIfDue()) {
+                return AgentDeliveryOutcome::Delivered;
+            }
+            $onOutcome = !$dispatch->linkBoundUpload && PeerRequestWire::confirmsSignal($outbound)
+                ? $this->peerSignalOutcome($dispatch, $destination, $outbound) : null;
             if ($mesh instanceof PeerServer) {
                 $delivered = $mesh->sendSignalToNode(
                     $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                    placementRecoveryRelay: $relay,
+                    placementRecoveryRelay: $relay, onOutcome: $onOutcome,
                     mayAdmit: $this->integrationsWatchPermission($destination->agentType, $signal),
                 );
             } else {
                 $delivered = $mesh->sendSignalToNode(
                     $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                    placementRecoveryRelay: $relay,
+                    placementRecoveryRelay: $relay, onOutcome: $onOutcome,
                 );
             }
             if (!$delivered) {
@@ -14257,6 +14360,7 @@ abstract class DaemonManager extends BaseManager implements
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
+            $dispatch->peerReply?->finishSignalWait();
             $this->rememberIntegrationsServingAgent($prepared, $destination);
             if ($relay && $pending !== null && $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) === $pending) {
                 // The peer accepted the relay. Both the serving node and an unwritten position answer the socket owner.
@@ -14280,6 +14384,31 @@ abstract class DaemonManager extends BaseManager implements
         // callee's parameter type is what holds that reasoning to account, loudly, if a fourth
         // addressed destination is ever added without this method being told about it.
         return $this->sendSignalToAgentDestination($dispatch, $workerServer, $destination, $signal);
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Origin of the signal or its retained recovery hold
+     * @param RemoteAgentDestination $destination Node and agent selected for this hop
+     * @param SignalDTO $signal Outgoing confirmed signal
+     * @return Closure(PeerRequestOutcome): void Terminal action after the peer request settles
+     */
+    private function peerSignalOutcome(SignalDispatch $dispatch, RemoteAgentDestination $destination, SignalDTO $signal): Closure
+    {
+        if ($dispatch->peerReply !== null) {
+            return $dispatch->peerReply->relay(...);
+        }
+        $sender = $this->localSignalSender($signal, $dispatch->release?->localOnly ?? false);
+        $source = $sender ?? SignalSource::describe($signal->signalSource);
+        $name = $signal->signalName->getName();
+        $agent = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
+        $node = $destination->nodeId;
+        return function (PeerRequestOutcome $result) use ($sender, $source, $name, $agent, $node): void {
+            if ($result->outcome === DeliveryOutcome::Refused) {
+                $this->refuseSender(new DeliveryRefusal($result->reason, $result->until), $agent, $name, $sender);
+            } elseif ($result->outcome !== DeliveryOutcome::Done) {
+                Logger::warning("Peer signal {$name} from {$source} to {$agent} on node {$node}: {$result->outcome->value}");
+            }
+        };
     }
 
     /**
@@ -14388,6 +14517,9 @@ abstract class DaemonManager extends BaseManager implements
     ): AgentDeliveryOutcome {
         $agentType = $destination->agentType;
         $agentIndex = $destination->agentIndex;
+        if ($dispatch->peerReply?->withdrawSignalIfDue()) {
+            return AgentDeliveryOutcome::Delivered;
+        }
         // An agent destination names its agent type, so the id is always
         // built; there is nothing here for a fallback to stand in for.
         $agentId = $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex);
@@ -14437,12 +14569,12 @@ abstract class DaemonManager extends BaseManager implements
                 }
 
                 if ($wait === LocalSignalWait::Placement && !$this->isAgentStartUnderWay($workerServer, $agentId)) {
-                    $outcome = $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, $localOnly);
-                    if ($outcome === AgentDeliveryOutcome::Held
-                        && ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId))) {
-                        $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
-                    }
-                    return $outcome;
+                    return $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workerServer, true, $localOnly,
+                        requestPlacement: function () use ($dispatch, $agentType, $agentIndex, $signalType, $workerServer, $agentId): void {
+                            if ($signalType !== SignalTypeConstants::AGENT_SIGNAL || !$workerServer->signalPlacementAskWaits($agentId)) {
+                                $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
+                            }
+                        });
                 }
                 $workerServer->ensureAgentUp($agentType, $agentIndex, $this->signalLifecycleSink($dispatch));
                 if ($this->isAgentStartUnderWay($workerServer, $agentId)) {
@@ -14460,11 +14592,8 @@ abstract class DaemonManager extends BaseManager implements
                     if ($placed instanceof UnknownAgentDestination && $localOnly) {
                         Logger::info("Signal {$signalType}/{$signalName} held for agent {$agentLabel}"
                             . ' until the leader names its node');
-                        $outcome = $this->parkUntilAgentUp($dispatch, $signal, $agentId, true, true);
-                        if ($outcome === AgentDeliveryOutcome::Held) {
-                            $this->requireSignalPlacement($dispatch, $agentType, $agentIndex);
-                        }
-                        return $outcome;
+                        return $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workerServer, true, true,
+                            requestPlacement: fn () => $this->requireSignalPlacement($dispatch, $agentType, $agentIndex));
                     }
 
                     if ($placed instanceof RemoteAgentDestination && $localOnly) {
@@ -14497,6 +14626,7 @@ abstract class DaemonManager extends BaseManager implements
                 writePermitted: $this->integrationsWritePermission($agentId, $signal, $pending),
                 senderAgentId: $this->localSignalSender($signal, $localOnly),
                 holdSlot: $hold?->agentId === $agentId ? $hold->slot : null,
+                peerReply: $dispatch->peerReply,
             );
             $workerServer->sendSignalToAgent($agentType, $agentIndex, $message, $this->signalLifecycleSink($dispatch));
         } catch (HilosException $failure) {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\GroupOperationAuthority;
@@ -53,6 +54,7 @@ final readonly class ParkedAgentSignal
      * @param bool $placementRecoveryRelay Whether the frame already used its recovery hop
      * @param bool $linkBoundUpload Whether the bytes belong to an existing upload reservation
      * @param ?BrowserDeliveryTarget $actionClientTarget Original local socket for a proof-bearing action
+     * @param ?PeerRequestReply $peerReply Original session-bound reply across placement and start waits
      */
     public function __construct(
         public SignalDTO $signal,
@@ -67,6 +69,7 @@ final readonly class ParkedAgentSignal
         public bool $placementRecoveryRelay = false,
         public bool $linkBoundUpload = false,
         public ?BrowserDeliveryTarget $actionClientTarget = null,
+        public ?PeerRequestReply $peerReply = null,
     ) {
     }
 
@@ -89,6 +92,7 @@ final readonly class ParkedAgentSignal
             $this->placementRecoveryRelay,
             $this->linkBoundUpload,
             $this->actionClientTarget,
+            $this->peerReply,
         );
     }
 
@@ -110,6 +114,7 @@ final readonly class ParkedAgentSignal
             $this->placementRecoveryRelay,
             $this->linkBoundUpload,
             $this->actionClientTarget,
+            $this->peerReply,
         );
     }
 
@@ -131,6 +136,7 @@ final readonly class ParkedAgentSignal
             $this->placementRecoveryRelay,
             $this->linkBoundUpload,
             $this->actionClientTarget,
+            $this->peerReply,
         );
     }
 
@@ -152,6 +158,7 @@ final readonly class ParkedAgentSignal
             $this->placementRecoveryRelay,
             $this->linkBoundUpload,
             $this->actionClientTarget,
+            $this->peerReply,
         );
     }
 }

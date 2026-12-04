@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Generator;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
@@ -1015,6 +1016,7 @@ final class DeliveryFairnessPeerSink implements AgentSignalSink
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
+        ?PeerRequestReply $peerReply = null,
     ): void
     {
         TestCase::assertSame(DeliveryFairnessAgentDaemon::AGENT_TYPE, $agentType);

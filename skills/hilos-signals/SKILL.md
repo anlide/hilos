@@ -40,6 +40,8 @@ Use this skill for every change that affects signal shape, route, subscription, 
   `docs/agents/architecture/time-zones.md#database-moment-storage`
 - Payload DTOs, agent-to-agent signals, and declaring an action payload's
   secret fields: `docs/agents/signals/dto-convention.md`
+- The 4 MiB worker agent-signal limit and growing sets sent by reference:
+  `docs/agents/signals/dto-convention.md#receiving-agent-to-agent-signal`
 - You just wrote a fact and someone is looking at a screen it devalues right
   now — whether the server owes that screen a move, and which frame moves it:
   `docs/agents/signals/screen-invalidation.md`

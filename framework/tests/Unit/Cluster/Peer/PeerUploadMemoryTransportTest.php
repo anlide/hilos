@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
@@ -1056,6 +1057,7 @@ final class UploadPoolSignalSink implements AgentSignalSink
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
+        ?PeerRequestReply $peerReply = null,
     ): void
     {
         $this->signals[] = $signal;

@@ -1,0 +1,191 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Hilos;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+
+final class PeerSignalOutcomeTest extends TestCase
+{
+    use PeerResendWindowScenario;
+
+    private ScriptedPeerNetwork $network;
+    private ScriptedPeerPipe $pipe;
+    private int $receiverMs = 100_000;
+    /** @var list<PeerRequestOutcome> Outcomes observed by the sender */
+    private array $outcomes = [];
+
+    protected function setUp(): void
+    {
+        $this->network = new ScriptedPeerNetwork();
+        $this->network->addNode('a', requestNowMs: static fn (): int => 100_000);
+        $this->network->addNode('b', requestNowMs: fn (): int => $this->receiverMs);
+        $this->pipe = $this->network->link('a', 'b');
+        $this->network->run();
+    }
+
+    protected function tearDown(): void
+    {
+        $this->network->close();
+    }
+
+    /** @param ?Closure(): bool $mayAdmit Permission at the RT turn */
+    private function send(?Closure $mayAdmit = null): void
+    {
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new SignalData());
+        self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendSignalToNode(
+            'b', 'reader', '5', $signal, mayAdmit: $mayAdmit,
+            onOutcome: function (PeerRequestOutcome $outcome): void {
+                $this->outcomes[] = $outcome;
+            },
+        )));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheOriginReceivesTheRemoteHandlerOutcome(bool $busy): void
+    {
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+            static function (string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $reply) use ($busy): void {
+                if ($busy) {
+                    $reply->refuse(DeliveryRefusalReason::Busy, 140_000);
+                } else {
+                    $reply->done();
+                }
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $this->send();
+        self::assertSame([], $this->outcomes);
+        $this->network->run();
+        self::assertEquals([$busy ? new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::Busy, until: 140_000)
+            : new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+    }
+
+    public function testReceiverWithoutASinkRefusesAndExpiresTheNextSignalAtItsDeadline(): void
+    {
+        $this->send();
+        $this->network->run();
+        $this->pipe->hold('a');
+        $this->send();
+        $this->network->run();
+        $this->receiverMs = 130_000;
+        $this->pipe->release('a');
+        $this->network->run();
+        self::assertEquals([
+            new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent),
+            new PeerRequestOutcome(DeliveryOutcome::Expired),
+        ], $this->outcomes);
+    }
+
+    public function testSessionEndDistinguishesTheWrittenSignalFromTheUnwrittenOne(): void
+    {
+        $this->pipe->hold('a');
+        $this->send();
+        $this->network->run();
+        $this->pipe->cut();
+        $this->network->run();
+        $this->send();
+        self::assertSame([], $this->outcomes);
+        $this->network->outlast('a', 'b');
+        $this->network->run();
+        self::assertEquals([
+            new PeerRequestOutcome(DeliveryOutcome::Unknown),
+            new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
+        ], $this->outcomes);
+    }
+
+    public function testSessionRefusesAPermittedTurnWhenItsReconnectWindowHasElapsed(): void
+    {
+        $held = $this->session('a', 'b');
+        $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
+        $stream = $held->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $checks = 0;
+        $this->send(static function () use (&$checks): bool {
+            ++$checks;
+            return true;
+        });
+        $this->pipe->cut();
+        $this->network->run();
+        self::assertSame(0, $checks);
+        self::assertNull($held->session->endReason());
+        $held->disconnectDeadline = 0.0;
+        $this->network->within('a', $stream->releaseWaiting(...));
+        self::assertSame(1, $checks);
+        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testPermissionIsCheckedOnceAtAdmissionWithOrWithoutAWriter(bool $deferred, bool $disconnected): void
+    {
+        $held = $this->session('a', 'b');
+        $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
+        $stream = $held->rtSyncStream();
+        if ($deferred) {
+            $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        }
+        if ($disconnected && !$deferred) {
+            $this->pipe->cut();
+            $this->network->run();
+        }
+        $checks = 0;
+        $permitted = $deferred;
+        $sent = $held->session->counters()->sent;
+        $this->send(static function () use (&$checks, &$permitted): bool {
+            ++$checks;
+            return $permitted;
+        });
+        if ($deferred) {
+            self::assertSame(0, $checks);
+            if ($disconnected) {
+                $this->pipe->cut();
+                $this->network->run();
+            }
+            $permitted = false;
+            $this->network->within('a', $stream->releaseWaiting(...));
+        }
+        self::assertSame(1, $checks);
+        self::assertSame($sent, $held->session->counters()->sent);
+        self::assertSame([], $this->outcomes);
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
+        if ($disconnected) {
+            $this->network->link('a', 'b');
+        }
+        $this->network->run();
+        $this->send();
+        $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
+        $this->network->run();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertEquals([
+            new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
+            new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent),
+        ], $this->outcomes);
+    }
+}

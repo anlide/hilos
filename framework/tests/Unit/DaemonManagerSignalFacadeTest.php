@@ -113,18 +113,25 @@ final class DaemonManagerSignalFacadeTest extends TestCase
     public function testAnAgentPlacedOnAnotherNodeIsNotDeliveredToLocally(): void
     {
         $manager = new DaemonManagerSignalFacadeTestManager();
-        $manager->addWorkerServer();
-        $manager->addPeerServer();
+        $worker = $manager->addWorkerServer();
+        $peer = $manager->addPeerServer();
         $this->installPlacement([self::AGENT_TYPE . ':7' => AgentLocation::onNode('node-b')]);
 
         $manager->sendToAgent(self::AGENT_TYPE, '7', self::SIGNAL_NAME, new SignalData([]));
 
-        $this->assertSame([], $manager->workerServer?->delivered);
-        // Two lines now, since the facade shares the routed walk's door: the door names the node
-        // and what failed about it, the facade names the signal it could not deliver.
-        $this->assertStringContainsString('peer send refused', $this->written());
-        $this->assertStringContainsString('node node-b', $this->written());
-        $this->assertStringContainsString(self::SIGNAL_NAME, $this->written());
+        $this->assertSame([], $worker->delivered);
+        $this->assertSame('', $this->written());
+
+        $peer->onTick();
+
+        $lines = file($this->logFile, FILE_IGNORE_NEW_LINES);
+        $this->assertCount(1, $lines);
+        $this->assertMatchesRegularExpression(
+            '/^\[[^\]]+\] (?:WARNING:|\[WARNING\]) '
+            . 'Peer signal project_master_reaction from daemon to facade_test_agent:7 on node node-b: not_delivered$/D',
+            $lines[0],
+        );
+        $this->assertSame([], $worker->delivered);
     }
 
     /**
@@ -300,17 +307,22 @@ final class DaemonManagerSignalFacadeTestManager extends DaemonManager
     /**
      * Registers a real peer server with no live links - the shape a forward finds when the
      * hosting node is unreachable. The class is final, so there is no stand-in to put here.
+     *
+     * @return PeerServer The registered server whose tick publishes pending outcomes
      */
-    public function addPeerServer(): void
+    public function addPeerServer(): PeerServer
     {
-        $this->registerServer(new PeerServer(
+        $peer = new PeerServer(
             '127.0.0.1',
             0,
             NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []),
             [],
             PeerTestTls::unread(),
             PeerTestMarkers::shared(),
-        ));
+        );
+        $this->registerServer($peer);
+
+        return $peer;
     }
 
     /**

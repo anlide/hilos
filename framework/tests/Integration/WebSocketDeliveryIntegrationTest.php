@@ -6440,6 +6440,7 @@ final class DeliveryFlowMesh implements AgentSignalMesh
         ?string $agentIndex,
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
+        ?Closure $onOutcome = null,
     ): bool
     {
         $restored = PeerDTO::fromWire(new PeerSignalDTO('socket', $targetNodeId, $agentType, $agentIndex, $signal)->toJson());

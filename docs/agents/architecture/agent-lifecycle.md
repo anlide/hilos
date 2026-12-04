@@ -128,7 +128,9 @@ order; it waits for that order (HIL-2121). Once a start is under way here, the
 frame joins the ordinary start-report wait and is delivered on `agent_started`;
 if the agent is already up, it goes straight to the agent. The hold has no timer.
 If the view names another node, a local frame returns through the delivery door
-to that node, while an already-forwarded frame is dropped with a warning. A
+to that node. An ordinary local-only hold for a confirmed peer signal answers
+`not_delivered`. A placement recovery hold can relay the signal once to a
+worker confirmed at the new placement and return that worker's outcome. A
 forwarded frame whose view is unknown waits for the placement verdict; if the
 view becomes empty while a frame is waiting for the order, it returns through
 the delivery door. A start the worker refuses before it holds the agent
@@ -169,9 +171,9 @@ new frame that finds the address full is refused with `hold_full`, as
 [The Master-Worker Channel](transport.md#the-master-worker-channel) specifies.
 A connection close held for protected-mode resume (HIL-1208) stays outside
 that capacity through release and IPC delivery to its first byte.
-What the sender is told when the node holding its frame goes away is one outcome
-of [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
-(not in the code yet — HIL-2363).
+When the session to the node holding a confirmed signal ends, the sender's
+master reports the outcome according to the writer handoff recorded in
+[The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed).
 
 Having answered the held frames, the master reports the original loss cohort
 and reason on each declared gone channel. `hilos_agents_gone` is declared by the

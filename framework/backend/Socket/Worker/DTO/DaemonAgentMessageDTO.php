@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Socket\Worker\DTO;
 
 use Closure;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Daemon\AgentSignalHoldSlot;
@@ -42,6 +43,7 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param ?int $deadlineAtMs Original delivery deadline in Unix epoch milliseconds
      * @param ?string $senderAgentId Originating agent on this node, kept by the master and omitted from the wire
      * @param ?AgentSignalHoldSlot $holdSlot Master-local place carried through unwritten IPC attempts
+     * @param ?PeerRequestReply $peerReply Session-bound answer retained only on the master
      * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
@@ -53,6 +55,7 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?int $deadlineAtMs = null,
         public readonly ?string $senderAgentId = null,
         public readonly ?AgentSignalHoldSlot $holdSlot = null,
+        public readonly ?PeerRequestReply $peerReply = null,
     ) {
         if ($deliveryId === null && $deadlineAtMs === null) {
             return;

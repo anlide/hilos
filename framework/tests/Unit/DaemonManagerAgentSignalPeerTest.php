@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -132,22 +135,23 @@ final class DaemonManagerAgentSignalPeerTest extends TestCase
      * and only then found nobody to carry it. Standing a real peer server with no links in the
      * port's place would show the absence of a delivery and nothing about the frame.
      */
-    public function testADeadLinkIsReportedUnreachableWithTheFrameStillBuilt(): void
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testADeadLinkReturnsAnOutcomeForAConfirmedSignal(bool $confirmed): void
     {
         $manager = $this->clusteredManager();
         $manager->mesh->linkIsDead = true;
         $this->placeTheAgent(AgentLocation::onNode(self::REMOTE_NODE));
 
-        $this->queueSignalForTheAgent();
+        $this->queueSignalForTheAgent($confirmed ? SignalTypeConstants::AGENT_SIGNAL : self::SIGNAL_NAME);
         $manager->drainQueue();
 
-        $this->assertSame([AgentDeliveryOutcome::RemoteUnreachable], $manager->outcomes);
+        $this->assertSame([$confirmed ? AgentDeliveryOutcome::Delivered : AgentDeliveryOutcome::RemoteUnreachable], $manager->outcomes);
         $this->assertCount(1, $manager->mesh->frames);
     }
 
     /**
-     * Cluster mode off, or a master that has not registered a peer server: the same verdict as a
-     * dead link, and this time nothing is built at all.
+     * Without a registered peer server the dispatch itself reports the unreachable destination.
      */
     public function testAnUnregisteredPeerServerIsReportedUnreachableWithNoFrameBuilt(): void
     {
@@ -266,14 +270,15 @@ final class DaemonManagerAgentSignalPeerTest extends TestCase
     /**
      * Queues the one signal every case dispatches, and hands back the payload it was queued with.
      *
+     * @param string $type Signal type selecting ordinary or confirmed forwarding
      * @return SignalData Payload the frame is expected to carry out of this node
      */
-    private function queueSignalForTheAgent(): SignalData
+    private function queueSignalForTheAgent(string $type = self::SIGNAL_NAME): SignalData
     {
         $payload = new SignalData([]);
         Hilos::$sr->queueSignal(
             new SignalSource(SignalSource::AGENT),
-            new SignalType(self::SIGNAL_NAME),
+            new SignalType($type),
             new SignalName(self::SIGNAL_NAME),
             $payload,
         );
@@ -379,7 +384,9 @@ final class DaemonManagerAgentSignalPeerTestMesh implements AgentSignalMesh
      * @param string $agentType Resolved target agent type
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver on the target node
-     * @return bool True unless this case declared the link dead
+     * @param bool $placementRecoveryRelay Whether this send follows a change of placement
+     * @param ?Closure(PeerRequestOutcome): void $onOutcome Final result of a confirmed send
+     * @return bool Whether the port takes responsibility for the send
      */
     public function sendSignalToNode(
         string $targetNodeId,
@@ -387,6 +394,7 @@ final class DaemonManagerAgentSignalPeerTestMesh implements AgentSignalMesh
         ?string $agentIndex,
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
+        ?Closure $onOutcome = null,
     ): bool
     {
         $this->frames[] = [
@@ -396,6 +404,10 @@ final class DaemonManagerAgentSignalPeerTestMesh implements AgentSignalMesh
             'signal' => $signal,
         ];
 
+        if ($this->linkIsDead && $onOutcome !== null) {
+            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            return true;
+        }
         return !$this->linkIsDead;
     }
 }

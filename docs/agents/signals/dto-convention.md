@@ -277,6 +277,21 @@ payload-provided accept key, action name, and action DTO data. Keep contract or
 stale-signal failures under `AgentException`; those are logged, not sent to the
 client.
 
+A worker limits every outgoing agent signal to
+`SocketConstants::MAX_AGENT_SIGNAL_BYTES` (4 MiB), counting the complete IPC
+line including its envelope and terminating LF. This applies to signals sent
+from a worker by an agent or page, regardless of where the recipient is placed;
+exactly 4 MiB is allowed, and a larger line is refused before queueing or
+routing. A signal sent directly by the master is outside this worker check.
+
+When a signal carries a set that can grow, send a stable transfer reference
+instead of the rows, then have the receiving agent read the rows in bounded
+portions. For example,
+[`GuestCartTransferOfferSignalData`](../../../demo/ecommerce-shop/backend/Core/Router/DTO/GuestCartTransferOfferSignalData.php#L22)
+carries the transfer and user IDs, while
+[`GuestCartsLibraryAgent::RECEIVED_ROWS_PER_ATTEMPT`](../../../demo/ecommerce-shop/backend/Agents/GuestCartsLibraryAgent.php#L155)
+sets the number of rows read per attempt.
+
 ## Indexed agent signal DTOs
 
 When a signal DTO is used as the inner payload for an indexed agent signal,

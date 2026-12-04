@@ -6,6 +6,10 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
+use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
+use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
 use Closure;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -30,10 +34,16 @@ use Hilos\Cluster\Placement\PlacementTimer;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\Attributes\TestWith;
+use Hilos\Tests\Fixtures\TimerRegistrationFixture;
+use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
+use Hilos\Cluster\Placement\PlacementObserver;
+use RuntimeException;
 use ReflectionProperty;
 use WeakReference;
 
@@ -44,6 +54,25 @@ final class ClusterPlacementEventLoopTest extends TestCase
 
     /** @var list<ClusterPlacement> Owners detached before native base cleanup */
     private array $owners = [];
+
+    /** @var list<EventLoop> Registration fixtures closed after their placement owners detach */
+    private array $registrationLoops = [];
+
+    /**
+     * @param int $failures Number of native registrations to refuse
+     * @param int $attempts Observed native base acquisitions
+     * @return EventLoop Native loop that accepts subsequent registrations
+     */
+    private function registrationLoop(int $failures, int &$attempts): EventLoop
+    {
+        $loop = TimerRegistrationFixture::loop(static function () use ($failures, &$attempts): void {
+            if (++$attempts <= $failures) {
+                throw new RuntimeException('Placement timer unavailable');
+            }
+        });
+        $this->registrationLoops[] = $loop;
+        return $loop;
+    }
 
     /** @return iterable<string, array{PlacementState}> Both acknowledgements share the two-stage policy */
     public static function acknowledgementStates(): iterable
@@ -225,6 +254,317 @@ final class ClusterPlacementEventLoopTest extends TestCase
         }
         $this->assertSame(3, $policy->attempts);
         $this->assertFalse($placement->hasReadyWork());
+    }
+
+    /** @param string $source First native registration, already fired Retry, or transfer to a new loop */
+    #[TestWith(['dirty'])]
+    #[TestWith(['due'])]
+    #[TestWith(['rebind'])]
+    public function testTwoFailedRegistrationsKeepTheExactRetryAndItsNeighbor(string $source): void
+    {
+        [$placement, , $executor] = $this->leader();
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->attachEventLoop($this->loop);
+        foreach (['first', 'second'] as $index) {
+            $placement->registry()->put(new PlacementRecord('render', $index, null, PlacementState::Failed));
+        }
+        $attempts = 0;
+        $loop = $this->registrationLoop(2, $attempts);
+        $escaped = null;
+        if ($source !== 'dirty') {
+            $placement->dispatchReady();
+            $first = $this->timer($placement, PlacementDuty::Retry, 'render:first');
+            self::assertSame(15.0, $first->handle->getDeadline());
+            $escaped = new ReflectionProperty(EventLoopTimer::class, 'callback')->getValue($first->handle);
+        }
+        if ($source === 'due') {
+            $clock->setValue($placement, 15.0);
+            $this->loop->tick();
+        }
+        if ($source === 'rebind') {
+            $placement->attachEventLoop($loop);
+            $escaped();
+        } else {
+            new ReflectionProperty($placement, 'eventLoop')->setValue($placement, $loop);
+            $placement->dispatchReady();
+        }
+        $retry = $this->timer($placement, PlacementDuty::Retry, 'render:first');
+        self::assertNull($retry->handle);
+        $placement->dispatchReady();
+        $at = $source === 'due' ? 20.0 : 15.0;
+        self::assertSame($at, $retry->handle->getDeadline());
+        self::assertSame(3, $attempts);
+        if ($source === 'due') {
+            self::assertSame([['render', 'second']], $executor->executed);
+        } else {
+            self::assertSame([], $executor->executed);
+            self::assertSame(15.0, $this->timer($placement, PlacementDuty::Retry, 'render:second')->handle->getDeadline());
+        }
+        $clock->setValue($placement, $at);
+        $loop->tick();
+        $placement->dispatchReady();
+        $placement->dispatchReady();
+        self::assertEqualsCanonicalizing([['render', 'first'], ['render', 'second']], $executor->executed);
+        self::assertNull($this->timer($placement, PlacementDuty::Retry, 'render:first'));
+    }
+
+    /** @param string $ending Fact that retires or takes over the deferred registration */
+    #[TestWith(['exhausted'])]
+    #[TestWith(['stop'])]
+    #[TestWith(['authority'])]
+    #[TestWith(['rebind'])]
+    public function testDeferredRegistrationEndsWithItsOriginalOwner(string $ending): void
+    {
+        [$placement, , $executor] = $this->leader();
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $attempts = 0;
+        $loop = $this->registrationLoop(3, $attempts);
+        $placement->attachEventLoop($loop);
+        $placement->registry()->put(new PlacementRecord('render', 'first', null, PlacementState::Failed));
+        $placement->dispatchReady();
+        self::assertSame(2, $attempts);
+        if ($ending === 'stop') {
+            $placement->stopAgentOnNode('render', 'first', null);
+        } elseif ($ending === 'authority') {
+            $placement->onLostLeadership();
+            $placement->onBecameLeader(11.0, 2);
+            $placement->stopAgentOnNode('render', 'first', null);
+        } elseif ($ending === 'rebind') {
+            $placement->attachEventLoop($this->loop);
+        }
+        $placement->dispatchReady();
+        $placement->dispatchReady();
+        self::assertSame($ending === 'exhausted' ? 3 : 2, $attempts);
+        self::assertFalse($placement->hasReadyWork());
+        $timer = $this->timer($placement, PlacementDuty::Retry, 'render:first');
+        if ($ending === 'rebind') {
+            self::assertSame(15.0, $timer->handle->getDeadline());
+            $clock->setValue($placement, 15.0);
+            $this->loop->tick();
+            $placement->dispatchReady();
+            self::assertSame([['render', 'first']], $executor->executed);
+        } else {
+            self::assertNull($timer);
+            self::assertSame([], $executor->executed);
+            if ($ending === 'exhausted') {
+                $placement->requirePlacement('render', 'first');
+                self::assertSame(15.0, $this->timer($placement, PlacementDuty::Retry, 'render:first')->handle->getDeadline());
+                $clock->setValue($placement, 15.0);
+                $loop->tick();
+                $placement->dispatchReady();
+                self::assertSame([['render', 'first']], $executor->executed);
+            }
+        }
+    }
+
+    /** @param bool $named Whether the first Retry comes from a named order held until import */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testRebuildCompletesBothAcceptedRequestsWhenOneRegistrationFails(bool $named): void
+    {
+        $mesh = new FakePlacementMesh(['leader' => ['slots=10'], 'missing' => ['slots=10']], online: ['leader', 'reporter']);
+        $executor = new NativePlacementExecutor();
+        $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->onBecameLeader(10.0, 2);
+        if ($named) {
+            $placement->placeAgentOnNode('render', 'first', 'missing');
+        }
+        foreach (['first', 'second'] as $index) {
+            $mesh->receivePlacementRequest($placement, $index, new PeerPlacementRequestDTO('render', $index, 2));
+        }
+        $records = $named ? [] : [new PlacementRecord('render', 'first', null, PlacementState::Failed, 'worker unavailable')];
+        $donor = new PlacementSnapshot('old', 1, 4, $records);
+        $attempts = 0;
+        $loop = $this->registrationLoop(2, $attempts);
+        $placement->attachEventLoop($loop);
+        FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([], $donor));
+        $placement->dispatchReady();
+        self::assertCount(2, $mesh->outcomes);
+        self::assertSame(['first', 'second'], array_column($mesh->outcomes, 0));
+        self::assertSame(PlacementState::Failed, $mesh->outcomes[0][1]->reply->state);
+        self::assertSame($named ? "peer send refused for node 'missing'" : 'worker unavailable', $mesh->outcomes[0][1]->reply->reason);
+        self::assertSame(PlacementState::Started, $mesh->outcomes[1][1]->reply->state);
+        self::assertSame([['render', 'second']], $executor->executed);
+        $placement->dispatchReady();
+        self::assertSame(3, $attempts);
+        self::assertSame(15.0, $this->timer($placement, PlacementDuty::Retry, 'render:first')->handle->getDeadline());
+        $clock->setValue($placement, 15.0);
+        $loop->tick();
+        $placement->dispatchReady();
+        self::assertSame([['render', 'second'], ['render', 'first']], $executor->executed);
+        self::assertCount(2, $mesh->outcomes);
+    }
+
+    /** @param bool $unarmed Whether the capacity fact first finds an unregistered periodic Retry */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCapacityKeepsTheOriginalFactAndTheFollowupAfterRegistrationFailure(bool $unarmed): void
+    {
+        [$placement, , $executor] = $this->leader();
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->attachEventLoop($this->loop);
+        $placement->registry()->put(new PlacementRecord('render', 'failed', null, PlacementState::Failed));
+        $placement->dispatchReady();
+        $attempts = 0;
+        $loop = $this->registrationLoop(2, $attempts);
+        $binding = new ReflectionProperty($placement, 'eventLoop');
+        $placement->registry()->put(new PlacementRecord('render', 'first', null, PlacementState::Unplaced));
+        $placement->registry()->put(new PlacementRecord('render', 'second', null, PlacementState::Unplaced));
+        if (!$unarmed) {
+            $placement->dispatchReady();
+        }
+        $binding->setValue($placement, $loop);
+        $placement->noteNodeOnline('host', 11.0);
+        $placement->noteNodeOnline('host', 12.0);
+        $placement->dispatchReady();
+        $placement->registry()->put(new PlacementRecord('render', 'later', null, PlacementState::Unplaced));
+        $placement->dispatchReady();
+        foreach (['first' => 11.0, 'second' => 11.0, 'later' => 12.0, 'failed' => 15.0] as $index => $at) {
+            self::assertSame($at, $this->timer($placement, PlacementDuty::Retry, 'render:' . $index)->handle->getDeadline());
+        }
+        self::assertSame(3, $attempts);
+        $clock->setValue($placement, 12.0);
+        $loop->tick();
+        for ($pass = 0; $pass < 3; ++$pass) {
+            $placement->dispatchReady();
+        }
+        self::assertEqualsCanonicalizing([['render', 'first'], ['render', 'second'], ['render', 'later']], $executor->executed);
+        self::assertSame(15.0, $this->timer($placement, PlacementDuty::Retry, 'render:failed')->handle->getDeadline());
+    }
+
+    /** @param bool $report Whether a single correlated report or the shared failover grace establishes the loss */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testBothLostAgentsAreReconciledWhenTheFirstRetryCannotRegister(bool $report): void
+    {
+        $mesh = new FakePlacementMesh(['leader' => []], online: ['leader']);
+        $losses = [];
+        $observer = $this->createStub(PlacementObserver::class);
+        $observer->method('onPlacementDegraded')->willReturnCallback(static function (string $type, string $index) use (&$losses): void {
+            $losses[] = $index;
+        });
+        $executor = new NativePlacementExecutor();
+        $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor, $observer));
+        $placement->onBecameLeader(10.0, 1);
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->attachEventLoop($this->loop);
+        foreach (['first', 'second'] as $index) {
+            $placement->registry()->put(new PlacementRecord('render', $index, 'lost', PlacementState::Started));
+        }
+        $placement->dispatchReady();
+        if ($report) {
+            $placement->onPeerHandshaked('lost');
+        } else {
+            $placement->noteNodeOffline('lost', 2.0);
+            $this->loop->tick();
+        }
+        $attempts = 0;
+        $loop = $this->registrationLoop(1, $attempts);
+        new ReflectionProperty($placement, 'eventLoop')->setValue($placement, $loop);
+        if ($report) {
+            FakePlacementMesh::reply($placement, 'lost', new PeerPlacementReportDTO([]));
+        } else {
+            $placement->dispatchReady();
+        }
+        self::assertSame(['first', 'second'], $losses);
+        self::assertSame(2, $attempts);
+        $mesh->capabilities['leader'] = ['slots=10'];
+        $clock->setValue($placement, 15.0);
+        $placement->dispatchReady();
+        $loop->tick();
+        $placement->dispatchReady();
+        $placement->dispatchReady();
+        self::assertEqualsCanonicalizing([['render', 'first'], ['render', 'second']], $executor->executed);
+    }
+
+    /**
+     * @param int $failures Native registrations refused while recording the failed attempt
+     * @param int $profileRead Profile read to fail, or zero to fail the actual start
+     */
+    #[TestWith([0, 0])]
+    #[TestWith([1, 0])]
+    #[TestWith([0, 1])]
+    #[TestWith([1, 1])]
+    #[TestWith([0, 2])]
+    #[TestWith([1, 2])]
+    public function testReportDegradesTheOriginalLossWhenTheSelectedExecutorCannotStart(int $failures, int $profileRead): void
+    {
+        $mesh = new FakePlacementMesh(['leader' => ['slots=10']], online: ['leader']);
+        $executor = new NativePlacementExecutor();
+        $losses = [];
+        $observer = $this->createStub(PlacementObserver::class);
+        $observer->method('onPlacementDegraded')->willReturnCallback(static function (string $type, string $index) use (&$losses, $mesh): void {
+            self::assertSame([], $mesh->outcomes);
+            $losses[] = [$type, $index];
+        });
+        $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor, $observer));
+        $placement->onBecameLeader(10.0, 2);
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $placement->attachEventLoop($this->loop);
+        $firstOrder = new PlacementId('former', 1, 21);
+        $secondOrder = new PlacementId('former', 1, 22);
+        foreach (['first' => $firstOrder, 'second' => $secondOrder] as $index => $order) {
+            $placing = new PlacementRecord('render', $index, 'lost', PlacementState::Placing, placementId: $order);
+            if ($profileRead !== 0) {
+                $placement->registry()->put($placing);
+                $mesh->receivePlacementRequest($placement, $index, new PeerPlacementRequestDTO('render', $index, 2));
+            }
+            $placement->registry()->put($placing->withState(PlacementState::Started));
+        }
+        $placement->dispatchReady();
+        $placement->onPeerHandshaked('lost');
+        $query = $mesh->takeFixtureQuery('lost');
+        self::assertInstanceOf(PeerPlacementQueryDTO::class, $query);
+        $cause = $profileRead === 0 ? new NoSuitableWorkerException('regular', false) : new AgentDaemonCreationFailedException('render', 'first');
+        $reads = 0;
+        $executor->readingProfile = static function (string $index) use ($profileRead, &$reads, $cause): void {
+            if ($index === 'first' && ++$reads === $profileRead) {
+                throw $cause;
+            }
+        };
+        $executor->executing = static function (string $type, string $index) use ($profileRead, $cause, $mesh, $placement): void {
+            if ($profileRead === 0) {
+                $mesh->receivePlacementRequest($placement, $index, new PeerPlacementRequestDTO($type, $index, 2));
+                if ($index === 'first') {
+                    throw $cause;
+                }
+            }
+        };
+        $attempts = 0;
+        $loop = $this->registrationLoop($failures, $attempts);
+        new ReflectionProperty($placement, 'eventLoop')->setValue($placement, $loop);
+        $placement->onPlacementReport('lost', new PeerPlacementReportDTO([], queryId: $query->queryId));
+
+        self::assertSame($failures + 1, $attempts);
+        $executions = $profileRead === 0 ? [['render', 'first'], ['render', 'second']] : [['render', 'second']];
+        self::assertSame($executions, $executor->executed);
+        self::assertSame([['render', 'first']], $losses);
+        $lost = $placement->registry()->get('render:first');
+        self::assertSame(PlacementState::Unplaced, $lost->state);
+        self::assertSame('lost', $lost->nodeId);
+        self::assertSame($firstOrder, $lost->placementId);
+        self::assertSame($cause->getMessage(), $lost->reason);
+        $unplaced = PeerPlacementVerdictDTO::notPlaced('render', 'first', PlacementState::Unplaced, $cause->getMessage())->withAuthorityTerm(2);
+        $started = PeerPlacementVerdictDTO::placed('render', 'second', 'leader')->withAuthorityTerm(2);
+        self::assertEquals([['first', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $unplaced)],
+            ['second', new PeerRequestOutcome(DeliveryOutcome::Done, reply: $started)]], $mesh->outcomes);
+        self::assertSame(15.0, $this->timer($placement, PlacementDuty::Retry, 'render:first')->handle->getDeadline());
+        $executor->executing = null;
+        $clock->setValue($placement, 11.0);
+        $placement->noteNodeOnline('leader', 11.0);
+        $placement->dispatchReady();
+        $loop->tick();
+        $placement->dispatchReady();
+        self::assertSame(PlacementState::Started, $placement->registry()->get('render:first')->state);
+        self::assertSame([...$executions, ['render', 'first']], $executor->executed);
+        self::assertCount(2, $mesh->outcomes);
     }
 
     public function testCapacityAdvancesOnlyUnplacedAndKeepsTheOriginalFailedDeadline(): void
@@ -719,6 +1059,9 @@ final class ClusterPlacementEventLoopTest extends TestCase
         foreach ($this->owners as $owner) {
             $owner->detachEventLoop();
         }
+        foreach ($this->registrationLoops as $loop) {
+            $loop->close();
+        }
         $this->loop->cleanup();
         Logger::resetLogFile();
         parent::tearDown();
@@ -843,6 +1186,8 @@ final class NativePlacementExecutor implements PlacementExecutor
 
     public ?Closure $executing = null;
 
+    public ?Closure $readingProfile = null;
+
     public function requiredCapabilities(string $agentType, ?string $agentIndex): array
     {
         return [];
@@ -850,6 +1195,7 @@ final class NativePlacementExecutor implements PlacementExecutor
 
     public function placementProfile(string $agentType, ?string $agentIndex): ResourceProfile
     {
+        $this->readingProfile?->__invoke($agentIndex);
         return ResourceProfile::none();
     }
 

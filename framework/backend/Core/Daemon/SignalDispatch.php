@@ -6,6 +6,7 @@ namespace Hilos\Core\Daemon;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\Destination;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -23,7 +24,8 @@ final class SignalDispatch
 {
     /** Fixed ownership slots; clearing one must not skip another slot after a throwing finalizer. */
     private const array PAYLOAD_FIELDS = [
-        'work', 'signal', 'frame', 'release', 'destinations', 'physical', 'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation',
+        'work', 'signal', 'frame', 'release', 'destinations', 'physical', 'reparkPlacementAsk',
+        'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation',
     ];
 
     private const array PAYLOAD_MAPS = ['agentsDelivered', 'predecessorsChecked'];
@@ -61,6 +63,8 @@ final class SignalDispatch
 
     public bool $linkBoundUpload = false;
 
+    public ?PeerRequestReply $peerReply = null;
+
     public ?RtReplicaConfirmation $rtConfirmation = null;
 
     public ?GroupOperationAuthority $groupOperation = null;
@@ -91,6 +95,9 @@ final class SignalDispatch
     /** @var ?Generator<int, void> Current destination's physical continuation */
     public ?Generator $physical = null;
 
+    /** @var ?Generator<int, void> Receipt checks before the release repeats placement for its original hold */
+    public ?Generator $reparkPlacementAsk = null;
+
     /** @var list<AgentAddressedDestination> Agents already addressed, including refused attempts */
     public array $agentsDelivered = [];
 
@@ -116,6 +123,7 @@ final class SignalDispatch
         $this->groupOperation = $release?->groupOperation;
         $this->placementRecoveryRelay = $release?->placementRecoveryRelay ?? false;
         $this->linkBoundUpload = $release?->linkBoundUpload ?? false;
+        $this->peerReply = $release?->peerReply;
         $this->work = $workFactory($this);
     }
 

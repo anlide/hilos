@@ -650,7 +650,7 @@ final class PeerLink extends AbstractClient
     private function queueSent(PeerPackedTurn $turn, bool $budgeted, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
         if ($mayAdmit !== null && !$mayAdmit()) {
-            return PeerSendAdmission::Accepted;
+            return $turn->request === null ? PeerSendAdmission::Accepted : PeerSendAdmission::Refused;
         }
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
@@ -809,6 +809,9 @@ final class PeerLink extends AbstractClient
                 $admission = $writer !== null
                     ? $writer->queueSent($turn, false, $positionAssigned, $mayAdmit)
                     : $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit);
+                if ($admission === PeerSendAdmission::Refused && $turn->request !== null) {
+                    $server->refuseRequestAdmission($held, $turn->request);
+                }
             },
             self::agentIdOf($frame),
             $frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerPlacementReleaseDTO,
@@ -1591,7 +1594,7 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequest($frame, $request),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestart($frame),
             $frame instanceof PeerRequestOutcomeDTO => $this->onRequestOutcome($frame),
-            $frame instanceof PeerSignalDTO => $this->onSignal($frame),
+            $frame instanceof PeerSignalDTO => $this->onSignal($frame, $request),
             $frame instanceof PeerUploadReserveDTO, $frame instanceof PeerUploadGrantedDTO,
             $frame instanceof PeerUploadAcceptedDTO, $frame instanceof PeerUploadReleaseDTO => $this->onUploadControl($frame),
             $frame instanceof PeerRtSyncStreamDTO => $this->onRtSyncStream($frame),
@@ -1996,11 +1999,19 @@ final class PeerLink extends AbstractClient
      * Hands a received cross-node signal to the server for local delivery.
      *
      * @param PeerSignalDTO $frame Incoming signal-forward frame
+     * @param ?PeerRequestWire $request Coordinates of a confirmed agent signal on this session
      * @throws PeerTransportException When the frame arrives before the handshake
      */
-    private function onSignal(PeerSignalDTO $frame): void
+    private function onSignal(PeerSignalDTO $frame, ?PeerRequestWire $request): void
     {
         $this->requireHandshaked('signal');
+        if ($request !== null && $frame->uploadReservation === null && PeerRequestWire::confirmsSignal($frame->signal)) {
+            $this->server->receiveRequest(
+                $this->nodeSession, $request,
+                fn (PeerRequestReply $reply) => $this->server->onSignalReceived($this, $frame, $reply), signal: true,
+            );
+            return;
+        }
         $this->server->onSignalReceived($this, $frame);
     }
 

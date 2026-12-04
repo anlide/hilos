@@ -12,6 +12,8 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
+use Hilos\Utils\Logger;
+use Throwable;
 
 /** Synchronous lifecycle ports owned by one dispatch call, never by a deferred start or placement. */
 final readonly class SignalLifecycleSink implements AgentStartSink, PlacementVerdictSink
@@ -21,13 +23,28 @@ final readonly class SignalLifecycleSink implements AgentStartSink, PlacementVer
      * @param Closure(string): void $stopped Stop notification
      * @param Closure(string, string, ?PlacementRecovery): void $failed Failed-start notification
      * @param Closure(string, ?string, string, ?PlacementRecovery, ?Closure): void $notPlaced Negative placement notification
+     * @param ?SignalDispatch $origin Original delivery, absent for a bounded independent discovery
      */
     public function __construct(
         private Closure $started,
         private Closure $stopped,
         private Closure $failed,
         private Closure $notPlaced,
+        public ?SignalDispatch $origin = null,
     ) {
+    }
+
+    /**
+     * @param Throwable $failure Failure of this ask or order's send
+     * @param bool $consumed Whether placement already handed off the exact attempt
+     * @throws Throwable The original delivery failure when its caller still owns it
+     */
+    public function onPlacementAttemptFailure(Throwable $failure, bool $consumed): void
+    {
+        if ($this->origin !== null && (!$consumed || $this->origin->peerReply === null)) {
+            throw $failure;
+        }
+        Logger::warning('Placement attempt failed: ' . $failure->getMessage());
     }
 
     /**

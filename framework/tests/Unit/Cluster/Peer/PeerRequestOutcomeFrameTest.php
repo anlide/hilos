@@ -10,10 +10,12 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
@@ -27,11 +29,12 @@ use PHPUnit\Framework\TestCase;
 
 final class PeerRequestOutcomeFrameTest extends TestCase
 {
-    /** @param array<string, string> $fields Expected fields specific to this outcome */
+    /** @param array<string, string|int> $fields Expected fields specific to this outcome */
     #[DataProvider('outcomesWithoutReply')]
-    public function testOutcomeWithoutReplyRoundTrips(DeliveryOutcome $outcome, ?DeliveryRefusalReason $reason, array $fields): void
-    {
-        $frame = new PeerRequestOutcomeDTO(17, $outcome, $reason);
+    public function testOutcomeWithoutReplyRoundTrips(
+        DeliveryOutcome $outcome, ?DeliveryRefusalReason $reason, array $fields, ?int $until = null,
+    ): void {
+        $frame = new PeerRequestOutcomeDTO(17, $outcome, $reason, until: $until);
         $this->assertSame(
             ['type' => 'peer_request_outcome', 'requestId' => 17] + $fields,
             json_decode($frame->toJson(), true),
@@ -41,24 +44,75 @@ final class PeerRequestOutcomeFrameTest extends TestCase
         $this->assertEquals(new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, false, []), $parsed->frameDelivery());
     }
 
-    /** @return iterable<string, array{DeliveryOutcome, ?DeliveryRefusalReason, array<string, string>}> */
+    /** @return iterable<string, array{DeliveryOutcome, ?DeliveryRefusalReason, array<string, string|int>, 3?: int}> */
     public static function outcomesWithoutReply(): iterable
     {
         yield 'done' => [DeliveryOutcome::Done, null, ['outcome' => 'done']];
-        yield 'leader changed' => [DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader, ['outcome' => 'refused', 'reason' => 'not_leader']];
-        yield 'handler failed' => [
-            DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed, ['outcome' => 'refused', 'reason' => 'handler_failed'],
-        ];
         yield 'expired' => [DeliveryOutcome::Expired, null, ['outcome' => 'expired']];
+        yield 'not delivered' => [DeliveryOutcome::NotDelivered, null, ['outcome' => 'not_delivered']];
+        yield 'unknown' => [DeliveryOutcome::Unknown, null, ['outcome' => 'unknown']];
+        foreach ([
+            'handler_failed' => DeliveryRefusalReason::HandlerFailed,
+            'not_leader' => DeliveryRefusalReason::NotLeader,
+            'no_agent' => DeliveryRefusalReason::NoAgent,
+            'agent_stopped' => DeliveryRefusalReason::AgentStopped,
+            'start_refused' => DeliveryRefusalReason::StartRefused,
+            'hold_full' => DeliveryRefusalReason::HoldFull,
+            'page_connection_closed' => DeliveryRefusalReason::PageConnectionClosed,
+            'too_large' => DeliveryRefusalReason::TooLarge,
+        ] as $wire => $reason) {
+            yield $wire => [DeliveryOutcome::Refused, $reason, ['outcome' => 'refused', 'reason' => $wire]];
+        }
+        yield 'busy' => [
+            DeliveryOutcome::Refused, DeliveryRefusalReason::Busy, ['outcome' => 'refused', 'reason' => 'busy', 'until' => 1_764_600_030_000],
+            1_764_600_030_000,
+        ];
     }
 
-    /** @param DeliveryRefusalReason $reason Common refusal reason outside this frame's contract */
-    #[TestWith([DeliveryRefusalReason::Busy])]
-    #[TestWith([DeliveryRefusalReason::NoAgent])]
-    public function testSenderCannotBuildAnOutcomeWithAnUnsupportedReason(DeliveryRefusalReason $reason): void
+    #[TestWith([DeliveryRefusalReason::Busy, null])]
+    #[TestWith([DeliveryRefusalReason::NoAgent, 1_764_600_030_000])]
+    public function testSenderRequiresUntilExactlyForBusy(DeliveryRefusalReason $reason, ?int $until): void
     {
         $this->expectException(PeerTransportException::class);
-        new PeerRequestOutcomeDTO(17, DeliveryOutcome::Refused, $reason);
+        new PeerRequestOutcomeDTO(17, DeliveryOutcome::Refused, $reason, until: $until);
+    }
+
+    #[TestWith([DeliveryOutcome::Done])]
+    #[TestWith([DeliveryOutcome::NotDelivered])]
+    #[TestWith([DeliveryOutcome::Unknown])]
+    #[TestWith([DeliveryOutcome::Expired])]
+    #[TestWith([DeliveryOutcome::Refused])]
+    public function testDeferredHandlePublishesTheSignalOutcomeOnce(DeliveryOutcome $outcome): void
+    {
+        $received = [];
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $answer) use (&$received): void {
+            $received[] = $answer;
+        });
+        $reply->defer();
+        $reply->returned();
+        match ($outcome) {
+            DeliveryOutcome::Done => $reply->done(),
+            DeliveryOutcome::NotDelivered => $reply->notDelivered(),
+            DeliveryOutcome::Unknown => $reply->unknown(),
+            DeliveryOutcome::Expired => $reply->expired(),
+            DeliveryOutcome::Refused => $reply->refuse(DeliveryRefusalReason::Busy, 1_764_600_030_000),
+        };
+        $reply->done();
+        $busy = $outcome === DeliveryOutcome::Refused;
+        $this->assertEquals([new PeerRequestOutcome(
+            $outcome, $busy ? DeliveryRefusalReason::Busy : null, until: $busy ? 1_764_600_030_000 : null,
+        )], $received);
+    }
+
+    public function testHandlerOmittingTheBusyEndReturnsHandlerFailed(): void
+    {
+        $received = [];
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $answer) use (&$received): void {
+            $received[] = $answer;
+        });
+        $reply->refuse(DeliveryRefusalReason::Busy);
+        $reply->returned();
+        $this->assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $received);
     }
 
     public function testDoneRoundTripsWithThePlacementVerdictAsItsReply(): void
@@ -122,15 +176,15 @@ final class PeerRequestOutcomeFrameTest extends TestCase
         yield 'null reason on expired' => [['outcome' => 'expired', 'reason' => null]];
         yield 'refused without reason' => [['outcome' => 'refused']];
         yield 'unknown reason' => [['outcome' => 'refused', 'reason' => 'unavailable']];
-        yield 'busy reason outside this frame' => [['outcome' => 'refused', 'reason' => 'busy']];
-        yield 'no agent reason outside this frame' => [['outcome' => 'refused', 'reason' => 'no_agent']];
+        yield 'busy without until' => [['outcome' => 'refused', 'reason' => 'busy']];
+        yield 'busy with text until' => [['outcome' => 'refused', 'reason' => 'busy', 'until' => '123']];
+        yield 'until on another refusal' => [['outcome' => 'refused', 'reason' => 'no_agent', 'until' => 123]];
+        yield 'null until on done' => [['outcome' => 'done', 'until' => null]];
         yield 'refused with reply' => [['outcome' => 'refused', 'reason' => 'handler_failed', 'reply' => $reply]];
         yield 'expired with reply' => [['outcome' => 'expired', 'reply' => $reply]];
         yield 'missing nested type' => [['outcome' => 'done', 'reply' => []]];
         yield 'null reply' => [['outcome' => 'done', 'reply' => null]];
         yield 'unknown outcome' => [['outcome' => 'pending']];
-        yield 'sender reports not delivered' => [['outcome' => 'not_delivered']];
-        yield 'sender reports unknown' => [['outcome' => 'unknown']];
         yield 'zero id' => [['requestId' => 0, 'outcome' => 'done']];
         yield 'negative id' => [['requestId' => -1, 'outcome' => 'done']];
         yield 'text id' => [['requestId' => '17', 'outcome' => 'done']];
@@ -161,6 +215,17 @@ final class PeerRequestOutcomeFrameTest extends TestCase
     {
         $this->expectException(PeerTransportException::class);
         PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlaceAgentDTO::MESSAGE_TYPE, 'requestId' => 17, 'deadlineAtMs' => 123]);
+    }
+
+    /** @param array<string, mixed> $fields Partial request coordinates */
+    #[TestWith([['requestId' => 17]])]
+    #[TestWith([['deadlineAtMs' => 123]])]
+    #[TestWith([['requestId' => null]])]
+    #[TestWith([['deadlineAtMs' => null]])]
+    public function testSignalRejectsAnIncompleteEnvelope(array $fields): void
+    {
+        $this->expectException(PeerTransportException::class);
+        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerSignalDTO::MESSAGE_TYPE] + $fields);
     }
 
     /** @param array<string, mixed> $fields Request coordinates as received */

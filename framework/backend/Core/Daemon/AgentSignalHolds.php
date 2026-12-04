@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Generator;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\SignalTypeConstants;
@@ -20,6 +21,11 @@ use WeakMap;
 final class AgentSignalHolds
 {
     public const int MAX_HELD_PER_AGENT = 1000;
+
+    /** Pending placement buckets share the original address index and its worker-loss watermark. */
+    private const int OTHER_DELIVERY = 0;
+    private const int AGENT_SIGNAL = 1;
+    private const int CONFIRMED_PEER_SIGNAL = 2;
 
     private int $sequence = 0;
 
@@ -93,10 +99,10 @@ final class AgentSignalHolds
 
     private SignalHoldIndex $resume;
 
-    /** @var array<int, bool> Parked placement identities and whether they carry an AGENT_SIGNAL */
+    /** @var array<int, int> Parked placement identities and their delivery buckets */
     private array $placementWaits = [];
 
-    /** @var array<string, array<int, SignalHoldIndex>> Placement waits by address and AGENT_SIGNAL flag */
+    /** @var array<string, array<int, SignalHoldIndex>> Placement waits by address and delivery bucket */
     private array $placementByAgent = [];
 
     /** @var array<string, int> Original holds owed the worker-loss refusal at each affected address */
@@ -105,7 +111,7 @@ final class AgentSignalHolds
     /** @var array<int, true> Parked protected-resume identities */
     private array $resumeWaits = [];
 
-    /** @param ?Closure(AgentSignalHold, ?int): void $changed Obligation mutation and successor of a settled recovery head */
+    /** @param ?Closure(AgentSignalHold, ?int, ?Closure): void $changed Obligation mutation, recovery successor and optional failed-pause guard */
     public function __construct(private readonly ?Closure $changed = null)
     {
         $this->cancellations = new WeakMap();
@@ -191,12 +197,13 @@ final class AgentSignalHolds
      * @param ?int $browserPrefixId Captured originating browser prefix
      * @param ?DirectSignalDecision $direct Predecessor decision for a conditionally held direct send
      * @param bool $protectedClose Whether this close entered through the protected-resume branch
+     * @param ?int $admittedId Receives the indexed hold's identity before its change notification can run
      * @return AgentSignalHold Exact pending obligation
      * @throws LogicException When the caller tries to add an obligation at a full address
      */
     public function add(
         ParkedAgentSignal $parked, ?int $stopPrefixId = null, ?int $browserPrefixId = null, ?DirectSignalDecision $direct = null,
-        bool $protectedClose = false,
+        bool $protectedClose = false, ?int &$admittedId = null,
     ): AgentSignalHold {
         $hold = new AgentSignalHold(++$this->sequence, $parked, $direct);
         if (!$protectedClose && $this->isFull($hold->agentId)) {
@@ -245,6 +252,13 @@ final class AgentSignalHolds
             $this->byPageDelivery[$hold->acceptKey][$hold->deliveryId][$hold->agentId] = $hold->id;
         }
         $this->parkedCount++;
+        $admittedId = $hold->id;
+        $parked->peerReply?->onSignalWithdrawal(function (PeerRequestReply $reply) use ($admittedId): void {
+            $current = $this->get($admittedId);
+            if (($current?->parked?->peerReply ?? $current?->dispatch?->peerReply) === $reply) {
+                $this->settle($admittedId);
+            }
+        });
         $this->notifyChanged($hold);
 
         return $hold;
@@ -448,6 +462,10 @@ final class AgentSignalHolds
             $this->parkedCount++;
         }
         unset($this->released[$id]);
+        if ($hold->dispatch !== null) {
+            $hold->reparkedReleases ??= new WeakMap();
+            $hold->reparkedReleases[$hold->dispatch] = true;
+        }
         $hold->parked = $parked;
         $hold->released = false;
         $hold->dispatch = null;
@@ -484,9 +502,10 @@ final class AgentSignalHolds
 
     /**
      * @param int $id Obligation delivered, refused or canceled
+     * @param ?Closure(): bool $unarmed Whether the same failed registration still owns this settlement
      * @throws Throwable First disposal or change-hook failure, after the original indexes have settled
      */
-    public function settle(int $id): void
+    public function settle(int $id, ?Closure $unarmed = null): void
     {
         $hold = $this->entries[$id] ?? null;
         if ($hold === null) {
@@ -568,7 +587,7 @@ final class AgentSignalHolds
             }
         }
         try {
-            $this->notifyChanged($hold, $nextRecoveryId);
+            $this->notifyChanged($hold, $nextRecoveryId, $unarmed);
         } catch (Throwable $changeFailure) {
             $failure ??= $changeFailure;
         }
@@ -709,10 +728,21 @@ final class AgentSignalHolds
         $through = $this->workerLossThrough[$agentId] ?? 0;
         $waits = $this->placementByAgent[$agentId] ?? [];
         if ($through === 0) {
-            return isset($waits[false]) || ($includeAgentSignals && isset($waits[true]));
+            return $includeAgentSignals ? $waits !== [] : isset($waits[self::OTHER_DELIVERY]);
         }
-        return ($waits[false] ?? null)?->lastIdentity() > $through
-            || ($includeAgentSignals && ($waits[true] ?? null)?->lastIdentity() > $through);
+        return ($waits[self::OTHER_DELIVERY] ?? null)?->lastIdentity() > $through
+            || ($includeAgentSignals && (($waits[self::AGENT_SIGNAL] ?? null)?->lastIdentity() > $through
+                || $this->awaitsPeerPlacement($agentId)));
+    }
+
+    /**
+     * @param string $agentId Address whose placement send failed
+     * @return bool Whether a confirmed peer wait survives its last worker loss
+     */
+    public function awaitsPeerPlacement(string $agentId): bool
+    {
+        return ($this->placementByAgent[$agentId][self::CONFIRMED_PEER_SIGNAL] ?? null)?->lastIdentity()
+            > ($this->workerLossThrough[$agentId] ?? 0);
     }
 
     /**
@@ -822,22 +852,24 @@ final class AgentSignalHolds
     /**
      * @param AgentSignalHold $hold Obligation after an actual state transition
      * @param ?int $nextRecoveryId Successor of a settled recovery head
+     * @param ?Closure(): bool $unarmed Guard of the failed placement pause being settled
      */
-    private function notifyChanged(AgentSignalHold $hold, ?int $nextRecoveryId = null): void
+    private function notifyChanged(AgentSignalHold $hold, ?int $nextRecoveryId = null, ?Closure $unarmed = null): void
     {
         $placement = $hold->isParked() && $hold->parked->awaitingPlacement;
         if ($placement && !isset($this->placementWaits[$hold->id])) {
-            $agentSignal = $hold->parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
-            $this->placementWaits[$hold->id] = $agentSignal;
-            ($this->placementByAgent[$hold->agentId][$agentSignal] ??= new SignalHoldIndex())->add($hold->id);
+            $bucket = $hold->parked->peerReply !== null ? self::CONFIRMED_PEER_SIGNAL
+                : ($hold->agentSignal ? self::AGENT_SIGNAL : self::OTHER_DELIVERY);
+            $this->placementWaits[$hold->id] = $bucket;
+            ($this->placementByAgent[$hold->agentId][$bucket] ??= new SignalHoldIndex())->add($hold->id);
             $this->placement->add($hold->id);
         } elseif (!$placement && isset($this->placementWaits[$hold->id])) {
-            $agentSignal = $this->placementWaits[$hold->id];
+            $bucket = $this->placementWaits[$hold->id];
             unset($this->placementWaits[$hold->id]);
-            $index = $this->placementByAgent[$hold->agentId][$agentSignal];
+            $index = $this->placementByAgent[$hold->agentId][$bucket];
             $index->remove($hold->id);
             if ($index->isEmpty()) {
-                unset($this->placementByAgent[$hold->agentId][$agentSignal]);
+                unset($this->placementByAgent[$hold->agentId][$bucket]);
                 if ($this->placementByAgent[$hold->agentId] === []) {
                     unset($this->placementByAgent[$hold->agentId]);
                 }
@@ -852,7 +884,7 @@ final class AgentSignalHolds
             unset($this->resumeWaits[$hold->id]);
             $this->resume->remove($hold->id);
         }
-        ($this->changed)?->__invoke($hold, $nextRecoveryId);
+        ($this->changed)?->__invoke($hold, $nextRecoveryId, $unarmed);
     }
 
     /**

@@ -374,4 +374,9 @@ final class IdleWaitTestClient extends WorkerDaemonClient
     {
         $this->sent[] = $data;
     }
+
+    public function sendEncodedLine(string $line): void
+    {
+        $this->sent[] = WorkerDTO::factoryWorkerDTO($line);
+    }
 }

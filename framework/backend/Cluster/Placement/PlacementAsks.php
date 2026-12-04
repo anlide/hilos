@@ -9,11 +9,13 @@ use SplPriorityQueue;
 /** Open requests and retry pauses owned by one node's placement coordinator. */
 final class PlacementAsks
 {
-    /** @var array<string, PlacementAsk|array{float, int}> Open request or retry deadline and latest fact when the pause began */
+    /** @var array<string, PlacementAsk|PlacementPause> Open request or retry deadline and latest fact when the pause began */
     private array $pending = [];
 
-    /** @var SplPriorityQueue<float, array{string, float}> Pauses ordered by earliest deadline */
+    /** @var SplPriorityQueue<array{float, int}, array{string, PlacementPause}> Earliest deadline, then oldest deferred visit */
     private readonly SplPriorityQueue $expirations;
+
+    private int $deferredPriority = 0;
 
     public function __construct()
     {
@@ -26,8 +28,17 @@ final class PlacementAsks
      */
     public function deadlineOf(string $agentId): ?float
     {
+        return $this->pauseOf($agentId)?->at;
+    }
+
+    /**
+     * @param string $agentId Unresolved address
+     * @return ?PlacementPause Exact suppression interval for this address
+     */
+    public function pauseOf(string $agentId): ?PlacementPause
+    {
         $pending = $this->pending[$agentId] ?? null;
-        return is_array($pending) ? $pending[0] : null;
+        return $pending instanceof PlacementPause ? $pending : null;
     }
 
     /**
@@ -38,7 +49,7 @@ final class PlacementAsks
     public function pausedSinceFact(string $agentId, int $fact): bool
     {
         $pending = $this->pending[$agentId] ?? null;
-        return is_array($pending) && $pending[1] >= $fact;
+        return $pending instanceof PlacementPause && $pending->lastFact >= $fact;
     }
 
     /**
@@ -48,8 +59,9 @@ final class PlacementAsks
      */
     public function pauseUntil(string $agentId, float $deadline, int $lastFact = 0): void
     {
-        $this->pending[$agentId] = [$deadline, $lastFact];
-        $this->expirations->insert([$agentId, $deadline], -$deadline);
+        $pause = new PlacementPause($deadline, $lastFact);
+        $this->pending[$agentId] = $pause;
+        $this->expirations->insert([$agentId, $pause], [-$deadline, 0]);
     }
 
     /**
@@ -97,18 +109,31 @@ final class PlacementAsks
      *
      * @param float $now Coordinator's current monotonic time
      * @param int $steps Maximum expired entries to release in this call
+     * @return list<string> Addresses whose current pause ended in this portion
      */
-    public function expire(float $now, int $steps): void
+    public function expire(float $now, int $steps): array
     {
+        $expired = [];
+        $deferred = [];
         for ($step = 0; $step < $steps && !$this->expirations->isEmpty(); $step++) {
-            [$agentId, $deadline] = $this->expirations->top();
-            if ($now < $deadline) {
-                return;
+            [$agentId, $pause] = $this->expirations->top();
+            if ($now < $pause->at) {
+                break;
             }
             $this->expirations->extract();
-            if ($this->deadlineOf($agentId) === $deadline) {
-                unset($this->pending[$agentId]);
+            if ($this->pauseOf($agentId) === $pause) {
+                if ($pause->awaitsPeerRefusals()) {
+                    $deferred[] = [$agentId, $pause];
+                } else {
+                    unset($this->pending[$agentId]);
+                    $expired[] = $agentId;
+                }
             }
         }
+        // A protected pause spends one visit and goes behind the other entries already due.
+        foreach ($deferred as $entry) {
+            $this->expirations->insert($entry, [-$now, --$this->deferredPriority]);
+        }
+        return $expired;
     }
 }

@@ -7,16 +7,26 @@ namespace Hilos\Cluster\Peer\Request;
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Logger;
+use Throwable;
 use WeakMap;
 
 /** Recipient's single answer on the generation that admitted this request. */
 final class PeerRequestReply
 {
+    /** Absolute deadline on a confirmed incoming signal, before it crosses its next transport. */
+    public private(set) ?int $signalDeadlineAtMs = null;
+
     /** @var ?Closure(PeerRequestOutcome): void Alive until the first answer */
     private ?Closure $send;
+    private ?PeerSignalDeadlines $signalDeadlines = null;
+    /** @var ?Closure(self): void Withdrawal at the current hold, dispatch or IPC owner */
+    private ?Closure $withdrawSignal = null;
+    private bool $signalWithdrawn = false;
     private bool $deferred = false;
     private bool $handling = true;
     private ?PeerRequestOutcome $prepared = null;
@@ -31,6 +41,46 @@ final class PeerRequestReply
     }
 
     /**
+     * @param PeerSignalDeadlines $deadlines This receiving master's pre-write waits
+     * @param int $at UTC deadline from this request's signal envelope
+     */
+    public function watchSignal(PeerSignalDeadlines $deadlines, int $at): void
+    {
+        $this->signalDeadlineAtMs = $at;
+        $this->signalDeadlines = $deadlines;
+        $deadlines->add($this);
+    }
+
+    /** @param Closure(self): void $withdraw Removes only this request's unwritten delivery at its current owner */
+    public function onSignalWithdrawal(Closure $withdraw): void
+    {
+        if ($this->signalDeadlines !== null) {
+            $this->withdrawSignal = $withdraw;
+        }
+    }
+
+    /** The worker's first transport byte or an accepted relay transfers the outcome to the next handler. */
+    public function finishSignalWait(): void
+    {
+        $deadlines = $this->signalDeadlines;
+        $this->signalDeadlines = null;
+        $this->withdrawSignal = null;
+        $deadlines?->remove($this);
+    }
+
+    /** @return bool Whether the recipient revoked this signal before handoff */
+    public function withdrawSignalIfDue(): bool
+    {
+        $terminal = $this->signalDeadlines?->terminal($this);
+        if ($terminal === null) {
+            return $this->signalWithdrawn;
+        }
+        $reason = $terminal === DeliveryOutcome::Refused ? DeliveryRefusalReason::HandlerFailed : null;
+        $this->withdrawUnwrittenSignal(new PeerRequestOutcome($terminal, $reason));
+        return true;
+    }
+
+    /**
      * @param ?PeerDTO $reply Typed answer, if the handler produces one
      * @throws PeerTransportException When the reply declares the data lane
      */
@@ -40,10 +90,45 @@ final class PeerRequestReply
         $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply));
     }
 
-    /** @param DeliveryRefusalReason $reason Why the handler could not serve the request */
-    public function refuse(DeliveryRefusalReason $reason): void
+    /**
+     * @param DeliveryRefusalReason $reason Why the handler could not serve the request
+     * @param ?int $until End of the busy declaration in UTC epoch milliseconds, required only for busy
+     */
+    public function refuse(DeliveryRefusalReason $reason, ?int $until = null): void
     {
-        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Refused, $reason));
+        try {
+            $refusal = new DeliveryRefusal($reason, $until);
+        } catch (InvalidFormatException $failure) {
+            Logger::warning("Peer request handler failed: {$failure->getMessage()}");
+            $this->answer(new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed));
+            return;
+        }
+        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Refused, $refusal->reason, until: $refusal->until));
+    }
+
+    /** @param PeerRequestOutcome $outcome Outcome of the next hop of this addressed signal */
+    public function relay(PeerRequestOutcome $outcome): void
+    {
+        $this->finishSignalWait();
+        $this->answer($outcome);
+    }
+
+    /** The request reached its deadline before the handler started. */
+    public function expired(): void
+    {
+        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Expired));
+    }
+
+    /** Delivery ended before the request was handed off. */
+    public function notDelivered(): void
+    {
+        $this->answer(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+    }
+
+    /** The request was handed off but its outcome could not be established. */
+    public function unknown(): void
+    {
+        $this->answer(new PeerRequestOutcome(DeliveryOutcome::Unknown));
     }
 
     /** @param ?Closure(): void $withdraw Releases the handler's demand if its session ends first */
@@ -55,6 +140,12 @@ final class PeerRequestReply
         }
     }
 
+    /** @return ?PeerDTO Typed result ready to publish when the current handler returns */
+    public function preparedReply(): ?PeerDTO
+    {
+        return $this->prepared?->reply;
+    }
+
     /** A successful synchronous handler may leave its empty answer to the transport. */
     public function returned(): void
     {
@@ -62,7 +153,7 @@ final class PeerRequestReply
         if ($this->prepared !== null) {
             $this->publish($this->prepared);
         } elseif (!$this->deferred && $this->send !== null) {
-            $this->publish(new PeerRequestOutcome(DeliveryOutcome::Done));
+            $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done));
         }
     }
 
@@ -70,11 +161,45 @@ final class PeerRequestReply
     public function handlerFailed(): void
     {
         $this->handling = false;
-        $this->publish(new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed));
+        if ($this->signalWithdrawn) {
+            $this->returned();
+            return;
+        }
+        $failure = new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed);
+        if ($this->signalDeadlines !== null) {
+            if (!$this->withdrawSignalIfDue()) {
+                $this->withdrawUnwrittenSignal($failure);
+            }
+        } else {
+            $this->publish($failure);
+        }
+    }
+
+    /** @param PeerRequestOutcome $outcome Terminal reason that revoked local write authority */
+    private function withdrawUnwrittenSignal(PeerRequestOutcome $outcome): void
+    {
+        $this->signalWithdrawn = true;
+        $withdraw = $this->withdrawSignal;
+        $this->finishSignalWait();
+        try {
+            $withdraw?->__invoke($this);
+        } catch (Throwable $failure) {
+            Logger::warning("Failed to clean up an unwritten peer signal: {$failure->getMessage()}");
+        }
+        $this->complete($outcome);
     }
 
     /** @param PeerRequestOutcome $outcome First answer wins even if sending it ends the generation */
     private function answer(PeerRequestOutcome $outcome): void
+    {
+        if (!$this->withdrawSignalIfDue()) {
+            $this->finishSignalWait();
+            $this->complete($outcome);
+        }
+    }
+
+    /** @param PeerRequestOutcome $outcome Terminal outcome of this request */
+    private function complete(PeerRequestOutcome $outcome): void
     {
         if ($this->send === null || $this->prepared !== null) {
             Logger::warning('Ignoring a second answer to a peer request');

@@ -420,12 +420,22 @@ class WorkerDaemonClient extends AbstractSocket
      */
     public function send(WorkerDTO|array $data): void
     {
-        if ($data instanceof WorkerDTO) {
-            $json = $data->toJson();
-        } else {
-            $json = json_encode($data);
-        }
-        $this->writeBuffer .= $json . "\n";
+        $this->sendEncodedLine(self::encodeLine($data));
+    }
+
+    /**
+     * @param WorkerDTO|array<string, mixed> $data Message to encode for the daemon
+     * @return string Complete IPC line, including its terminating LF
+     */
+    public static function encodeLine(WorkerDTO|array $data): string
+    {
+        return ($data instanceof WorkerDTO ? $data->toJson() : json_encode($data)) . "\n";
+    }
+
+    /** @param string $line Complete IPC line produced by {@see self::encodeLine()} */
+    public function sendEncodedLine(string $line): void
+    {
+        $this->writeBuffer .= $line;
     }
 
     /**

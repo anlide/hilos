@@ -147,6 +147,33 @@ final class AgentSignalHoldsTest extends TestCase
         self::assertFalse($holds->hasReleased());
     }
 
+    public function testSettlementCancelsEveryReleaseOfTheSameHoldAfterAFinalizerFails(): void
+    {
+        $holds = new AgentSignalHolds();
+        $hold = $this->hold($holds, 'original');
+        $neighbor = $this->hold($holds, 'neighbor');
+        $payload = WeakReference::create($hold->getSignal()->data);
+        $failure = new RuntimeException('canceled release finalizer');
+        $first = new SignalDispatch($hold->getSignal(), fn (): Generator => $this->throwingHoldWork($hold->getSignal(), $failure));
+        $first->runPortion(1);
+        $second = new SignalDispatch($hold->getSignal(), static function (): Generator { yield; });
+        foreach ([$first, $second] as $cursor) {
+            $holds->release($hold->id);
+            $holds->begin($hold->id, $cursor);
+            $holds->park($hold->id, new ParkedAgentSignal($cursor->getSignal(), 'owner', 0.0, true));
+        }
+        try {
+            $holds->settle($hold->id);
+            self::fail('Settlement must propagate the finalizer failure');
+        } catch (RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+        self::assertNull($payload->get());
+        self::assertSame(SignalDispatchPhase::Canceled, $first->phase);
+        self::assertSame(SignalDispatchPhase::Canceled, $second->phase);
+        self::assertSame([$neighbor->id], iterator_to_array($holds->agentCandidates('owner'), false));
+    }
+
     public function testCorrelationInvalidationIsImmediateAndItsFiniteCleanupCannotPinSettledEnvelopes(): void
     {
         $holds = new AgentSignalHolds();

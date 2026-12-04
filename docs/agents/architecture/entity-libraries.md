@@ -353,13 +353,10 @@ one agent that owns that set. The signal is chosen because an agent signal alrea
 has a cross-node path: `SignalRouter::applyPlacement()` rewrites a destination that
 resolves to another node into a remote one, and `PeerServer::sendSignalToNode()`
 carries it. A numbered library announcement can wait across a link cut in the
-original node session. An immediate send refusal is logged. If the session
-ends, its unacknowledged positions receive transport outcomes. The class of
-that signal is listed in
-[Delivery Class Of Every Message](transport.md#delivery-class-of-every-message). Its
-sender is owed one outcome across nodes, by the table in
-[The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
-(not in the code yet — HIL-2363).
+original node session. The sender's master receives the handler's outcome.
+If the session ends before the answer, the master reports `not_delivered` for
+a request that never reached a writer and `unknown` after handoff.
+See [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed).
 
 **Cross-node database sync exists as of HIL-670**, and it is a different mechanism
 answering a different question: the four DB sync facts a worker raises after a write
@@ -696,17 +693,12 @@ invisible until a second node exists. Three are now closed; the third is not.
    (`peer_client_fanout`) and each expands it against its own. The public API is
    untouched: application code still names an accept key and nothing else.
 
-   **What this did not close.** A signal that cannot be carried is dropped and
-   logged, exactly as a write to a socket that has already gone is. The one
-   exception is a page subscription, where somebody is waiting on an answer: the
-   client's node raises the ordinary `subscription_page_error` so the tab stops
-   spinning.
-
-   - A sender whose signal could not be carried is told one outcome of
-     [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed)
-     (not in the code yet — HIL-2363).
-   - The framework does not hold or retry what was in flight to a node that fell
-     over, and does not plan to: sending again is the sender's decision.
+   **When a delivery fails.** A browser push that cannot be carried is dropped
+   and logged. For a pending subscription that could not reach its serving node,
+   the client's node raises `subscription_page_error` so the tab stops spinning.
+   A confirmed signal to an agent returns one outcome to the originating master.
+   After its session ends, sending again is the sender's decision.
+   See [The Outcome A Sender Is Owed](transport.md#the-outcome-a-sender-is-owed).
 
 All four are landed: HIL-667 for the first, HIL-668 for the second and the fourth,
 HIL-670 for the third. The third surfaced while this page was being written and had

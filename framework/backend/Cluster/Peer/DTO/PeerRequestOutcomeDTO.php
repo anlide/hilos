@@ -20,6 +20,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
     public const string FIELD_REQUEST_ID = PeerRequestWire::FIELD_REQUEST_ID;
     public const string FIELD_OUTCOME = 'outcome';
     public const string FIELD_REASON = 'reason';
+    public const string FIELD_UNTIL = 'until';
     public const string FIELD_REPLY = 'reply';
 
     /**
@@ -27,6 +28,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
      * @param DeliveryOutcome $outcome Outcome reported by the recipient
      * @param ?DeliveryRefusalReason $reason Reason for a refused request
      * @param ?PeerDTO $reply Frame returned by a completed request
+     * @param ?int $until End of a busy declaration in UTC epoch milliseconds
      * @throws PeerTransportException When the number or the combination of outcome fields is invalid
      */
     public function __construct(
@@ -34,18 +36,16 @@ final class PeerRequestOutcomeDTO extends PeerDTO
         public readonly DeliveryOutcome $outcome,
         public readonly ?DeliveryRefusalReason $reason = null,
         public readonly ?PeerDTO $reply = null,
+        public readonly ?int $until = null,
     ) {
         if ($requestId < 1) {
             throw new PeerTransportException('Peer request outcome requires a positive requestId');
         }
-        if (!in_array($outcome, [DeliveryOutcome::Done, DeliveryOutcome::Refused, DeliveryOutcome::Expired], true)) {
-            throw new PeerTransportException('Only a recipient outcome can be sent in a peer frame');
-        }
         if (($outcome === DeliveryOutcome::Refused) !== ($reason !== null)) {
             throw new PeerTransportException('A refusal reason belongs to every refused peer request and only to a refusal');
         }
-        if ($reason !== null && !in_array($reason, [DeliveryRefusalReason::HandlerFailed, DeliveryRefusalReason::NotLeader], true)) {
-            throw new PeerTransportException('The peer request outcome does not support this refusal reason');
+        if (($reason === DeliveryRefusalReason::Busy) !== ($until !== null)) {
+            throw new PeerTransportException('A busy peer refusal requires until and every other outcome omits it');
         }
         if ($reply !== null && $outcome !== DeliveryOutcome::Done) {
             throw new PeerTransportException('Only a completed peer request can carry a reply');
@@ -86,6 +86,9 @@ final class PeerRequestOutcomeDTO extends PeerDTO
         if ($this->reason !== null) {
             $data[self::FIELD_REASON] = $this->reason->value;
         }
+        if ($this->until !== null) {
+            $data[self::FIELD_UNTIL] = $this->until;
+        }
         if ($this->reply !== null) {
             $data[self::FIELD_REPLY] = $this->reply->toArray();
         }
@@ -109,6 +112,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
                 $reason = DeliveryRefusalReason::tryFrom(self::requireString($data, self::FIELD_REASON))
                     ?? throw new PeerTransportException('Unknown peer request refusal reason');
             }
+            $until = array_key_exists(self::FIELD_UNTIL, $data) ? self::requireInt($data, self::FIELD_UNTIL) : null;
             $reply = null;
             if (array_key_exists(self::FIELD_REPLY, $data)) {
                 $fields = self::requireArray($data, self::FIELD_REPLY);
@@ -122,7 +126,7 @@ final class PeerRequestOutcomeDTO extends PeerDTO
         } catch (InvalidFormatException $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
         }
-        return new static($requestId, $outcome, $reason, $reply);
+        return new static($requestId, $outcome, $reason, $reply, $until);
     }
 
     /** @return bool Whether the reply distinguishes whole floats from integers */

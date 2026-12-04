@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
 use Generator;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
@@ -72,7 +73,7 @@ final class SignalDispatchState
     /** @var array<string, CommandSignalCancellation> Current caller invalidations until their finite debt settles */
     public array $abandonedCommands = [];
 
-    /** @var array<string, Generator<int, void>> Actual address, resume and retry facts awaiting bounded discovery */
+    /** @var array<string, Closure(): Generator<int, void>> Actual address, resume and retry facts awaiting bounded discovery */
     public array $agentDiscoveries = [];
 
     /** @var ?Generator<int, void> Finite discovery currently spending its guarded service share */

@@ -65,11 +65,21 @@ final class WorkerAgentRecovery
         return $id === null ? null : $this->messages[$id];
     }
 
+    /**
+     * @param int $id Original delivery identity, including positions behind the head
+     * @return ?DaemonAgentMessageDTO Exact unwritten obligation still in this FIFO
+     */
+    public function get(int $id): ?DaemonAgentMessageDTO
+    {
+        return $this->messages[$id] ?? null;
+    }
+
     /** @param int $id Admission whose ownership has ended here */
     public function remove(int $id): void
     {
         unset($this->messages[$id], $this->directDecisions[$id]);
         $this->order->remove($id);
+        $this->releaseRefusal($id);
         if ($this->messages === []) {
             $this->placementWakeSeen = null;
             $this->addressedPlacementFact = null;

@@ -108,7 +108,7 @@ final class WorkerAgentDeliveries
         while (($id = key($this->offsets)) !== null && $this->offsets[$id] < $end) {
             $message = $this->unwritten[$id];
             $this->started[$id] = new WorkerAgentDelivery(
-                $id, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId,
+                $id, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId, $message->peerReply,
             );
             $this->removeUnwritten($message);
             $this->server->agentLineStarted($message);

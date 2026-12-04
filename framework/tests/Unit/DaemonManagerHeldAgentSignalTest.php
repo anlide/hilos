@@ -101,6 +101,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
@@ -2731,6 +2732,12 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($peer, $link);
         new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($peer, $link);
         new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($peer, [self::OTHER_NODE => $link]);
+        $sessions = new ReflectionProperty(PeerServer::class, 'sessions');
+        $held = $sessions->getValue($peer)[self::OTHER_NODE] ?? new PeerNodeSession(
+            $peer, self::OTHER_NODE, '0000000000000001', 'start', static function (): void {},
+        );
+        self::assertTrue($held->attachTo($link, $held->session->writtenThrough()));
+        $sessions->setValue($peer, [self::OTHER_NODE => $held]);
         return [$link, $sockets[1]];
     }
 

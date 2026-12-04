@@ -1836,6 +1836,11 @@ final class WorkerRtSyncStreamHoldTestClient extends WorkerDaemonClient
         $this->frames[] = $frame;
     }
 
+    public function sendEncodedLine(string $line): void
+    {
+        $this->sent[] = WorkerDTO::factoryWorkerDTO($line);
+    }
+
     /**
      * @param WorkerDTO|array<string, mixed> $data Message the worker sent
      */

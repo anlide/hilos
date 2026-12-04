@@ -13,6 +13,7 @@ use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Throwable;
+use WeakMap;
 use WeakReference;
 
 /** One master-owned pending obligation, including its released and active portions. */
@@ -27,6 +28,9 @@ final class AgentSignalHold
     public ?AgentSignalHoldSlot $slot = null;
 
     public ?SignalDispatch $dispatch = null;
+
+    /** @var ?WeakMap<SignalDispatch, true> Releases still completing a repark of this ID */
+    public ?WeakMap $reparkedReleases = null;
 
     public bool $released = false;
 
@@ -98,14 +102,31 @@ final class AgentSignalHold
      */
     public function cancel(): void
     {
+        $failure = null;
         try {
             $this->dispatch?->cancel();
-        } finally {
+        } catch (Throwable $disposalFailure) {
+            $failure = $disposalFailure;
+        }
+        foreach ($this->reparkedReleases ?? [] as $release => $_) {
+            try {
+                $release->cancel();
+            } catch (Throwable $disposalFailure) {
+                $failure ??= $disposalFailure;
+            }
+        }
+        $this->reparkedReleases = null;
+        $this->dispatch = null;
+        $this->parked = null;
+        $this->released = false;
+        try {
             $this->slot?->release();
-            $this->slot = null;
-            $this->dispatch = null;
-            $this->parked = null;
-            $this->released = false;
+        } catch (Throwable $disposalFailure) {
+            $failure ??= $disposalFailure;
+        }
+        $this->slot = null;
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 }

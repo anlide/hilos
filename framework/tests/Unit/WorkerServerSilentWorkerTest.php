@@ -15,6 +15,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\PlacementId;
@@ -69,11 +70,14 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
+use Hilos\Socket\Client\WorkerAgentDeliveries;
 use Hilos\Socket\Client\WorkerAgentDelivery;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Server\WorkerAgentAdmissions;
+use Hilos\Socket\Server\WorkerAgentRecovery;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
@@ -1309,7 +1313,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     #[TestWith(['head expires before verdict'])]
     #[TestWith(['replaced expiry'])]
     #[TestWith(['superseded ask'])]
-    #[TestWith(['superseded verdict'])]
+    #[TestWith(['accepted verdict'])]
     #[TestWith(['new authority'])]
     #[TestWith(['new local order'])]
     #[TestWith(['new worker before verdict'])]
@@ -1574,48 +1578,56 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertTrue($this->server->hasPendingAgentOutcomes());
             return;
         }
-        if ($ending === 'superseded ask' || $ending === 'superseded verdict') {
-            if ($ending === 'superseded verdict') {
+        if ($ending === 'superseded ask' || $ending === 'accepted verdict') {
+            $accepted = $ending === 'accepted verdict';
+            if ($accepted) {
                 $mesh->answerRequest($asks()[1], $refusal);
             } else {
                 $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 8));
                 $older = new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 6, 1), workerStarted: true);
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
-                    new PlacementSnapshot('leader', 8, 1, [$older])));
+                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+                    ['other' => [new PeerPlacedAgentEntry('policy', null)]], new PlacementSnapshot('leader', 8, 1, [$older])));
             }
             $placement->requirePlacement('policy', null);
             self::assertCount(3, $asks());
-            if ($ending === 'superseded ask') {
+            if (!$accepted) {
                 $mesh->answerRequest($asks()[1], $refusal);
             }
-            // The IPC head cannot lend its order to the ordinary request already on the wire.
+            $decision = new DirectSignalDecision(null);
+            $decision->finish(false);
+            $later = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('C'), new AgentSignalData(new SystemSignalDTO('C')));
+            if ($accepted) {
+                $this->server->reserveDirectSignal('policy', $later, $decision);
+            }
             $this->server->wakeAgentRecovery('policy');
             $master->dispatch();
             self::assertCount(3, $asks());
+            $firstOutcome = [[1, 'A', 'policy', 'not_delivered', null]];
+            self::assertSame($accepted ? $firstOutcome : [], $this->server->outcomes);
             $mesh->answerRequest($asks()[2], $refusal);
-            self::assertSame([], $this->server->outcomes);
+            self::assertSame($accepted ? $firstOutcome : [], $this->server->outcomes);
             $master->dispatch();
-            self::assertSame([], $this->server->outcomes);
-            self::assertSame(1, $master->agentSignalHolds()->getParkedCount());
+            self::assertSame($accepted ? $firstOutcome : [], $this->server->outcomes);
+            self::assertSame($accepted ? 0 : 1, $master->agentSignalHolds()->getParkedCount());
             self::assertTrue($this->server->hasPendingAgentOutcomes());
             self::assertCount(4, $asks());
             $master->dispatch();
             self::assertCount(4, $asks());
             $mesh->answerRequest($asks()[3], $refusal);
-            $decision = new DirectSignalDecision(null);
-            $decision->finish(false);
-            $this->server->reserveDirectSignal('policy', new SignalDTO(new SignalSource(SignalSource::DAEMON),
-                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('C'), new AgentSignalData(new SystemSignalDTO('C'))), $decision);
+            if (!$accepted) {
+                $this->server->reserveDirectSignal('policy', $later, $decision);
+                $master->dispatch();
+                self::assertSame($firstOutcome, $this->server->outcomes);
+                self::assertTrue($this->server->hasPendingAgentOutcomes());
+                self::assertCount(5, $asks());
+                $mesh->answerRequest($asks()[4], $refusal);
+            }
             $master->dispatch();
-            self::assertSame([[1, 'A', 'policy', 'not_delivered', null]], $this->server->outcomes);
-            self::assertTrue($this->server->hasPendingAgentOutcomes());
-            self::assertCount(5, $asks());
-            $mesh->answerRequest($asks()[4], $refusal);
-            $master->dispatch();
-            self::assertSame([[1, 'A', 'policy', 'not_delivered', null], [2, 'C', 'policy', 'not_delivered', null]], $this->server->outcomes);
+            self::assertSame([...$firstOutcome, [2, 'C', 'policy', 'not_delivered', null]], $this->server->outcomes);
             self::assertFalse($this->server->hasPendingAgentOutcomes());
-            self::assertCount(5, $asks());
+            self::assertCount($accepted ? 4 : 5, $asks());
             return;
         }
         if ($ending === 'new authority') {
@@ -1956,7 +1968,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertFalse($this->server->hasPendingAgentOutcomes());
             $state = $dispatcher->signalDispatchState();
             $key = $firstVisit === 'global' ? 'placement:all' : 'progress:agent:policy:room';
-            $probe = $state->agentDiscoveries[$key];
+            $probe = $state->agentDiscoveries[$key]();
             unset($state->agentDiscoveries[$key]);
             foreach ($probe as $_) {
             }
@@ -2122,7 +2134,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($afterSelection === 'new local order') {
                 $state = $dispatcher->signalDispatchState();
                 $key = 'progress:agent:policy:room';
-                $state->agentProbe = $state->agentDiscoveries[$key];
+                $state->agentProbe = $state->agentDiscoveries[$key]();
                 unset($state->agentDiscoveries[$key]);
                 $state->agentProbe->next();
                 $newOrder = new PlacementId('leader', 7, 3);
@@ -2190,7 +2202,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
 
         $state = $dispatcher->signalDispatchState();
         $key = $outcomeFirst ? 'placement:agent:policy:room' : 'progress:agent:policy:room';
-        $state->agentProbe = $state->agentDiscoveries[$key];
+        $state->agentProbe = $state->agentDiscoveries[$key]();
         unset($state->agentDiscoveries[$key]);
         $state->agentProbe->next();
         if ($outcomeFirst) {
@@ -2462,9 +2474,10 @@ final class WorkerServerSilentWorkerTest extends TestCase
     }
 
     /**
+     * @param bool $ordinaryFirst Whether an ordinary request is already open when the IPC FIFO gets its turn
      * @return array{SilentWorkerDeliveryMaster, ClusterPlacement, FakePlacementMesh, SilentWorkerClient, Socket, Closure(): array}
      */
-    private function openRoomPlacementForIpc(): array
+    private function openRoomPlacementForIpc(bool $ordinaryFirst = false): array
     {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
         $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
@@ -2487,6 +2500,9 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $asks = static fn (): array => array_values(array_filter($mesh->sent,
                 static fn ($sent) => $sent[1] instanceof PeerPlacementRequestDTO && $sent[1]->agentIndex === 'room'));
             self::assertSame([], $asks());
+            if ($ordinaryFirst) {
+                $placement->requirePlacement('policy', 'room');
+            }
             $master->dispatch();
             self::assertCount(1, $asks());
             self::assertSame('next', $asks()[0][0]);
@@ -2496,6 +2512,410 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $replacement->close();
             socket_close($peer);
             throw $failure;
+        }
+    }
+
+    /**
+     * @param bool $placed Whether the original unwritten head reaches a worker after the retry
+     * @param bool $recoverWhileProtected Whether IPC recovery gets its due turn while the peer refusal still owns the pause
+     * @param ?string $headEnds Terminal event for the head as the peer refusal is published
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    #[TestWith([true, true])]
+    #[TestWith([false, true, 'deadline'])]
+    #[TestWith([false, true, 'revoked'])]
+    public function testFailedHoldTimerRegistrationStillWakesTheIpcHeadForItsOwnDeadline(
+        bool $placed, bool $recoverWhileProtected = false, ?string $headEnds = null,
+    ): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
+        try {
+            $retryDelay = 5.0;
+            $now = hrtime(true) / 1e9 - ($recoverWhileProtected ? $retryDelay : 0.0);
+            $clock = new ReflectionProperty($placement, 'tickNow');
+            $clock->setValue($placement, $now);
+            $outcomes = [];
+            $observeRefusal = null;
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes, &$observeRefusal): void {
+                $outcomes[] = $outcome;
+                $observeRefusal?->__invoke();
+            });
+            $reply->defer();
+            $master->deliverSignalToAgent('policy', 'room', new SignalDTO(new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('note'), new AgentSignalData(new SystemSignalDTO('note'))),
+                peerReply: $reply);
+            $reply->returned();
+            $master->dispatch();
+            self::assertTrue($master->agentSignalHolds()->awaitsPeerPlacement('policy:room'));
+            $timer = $this->loop->createTimer(static function (): void {});
+            $timer->close();
+            new ReflectionProperty(SignalDispatcher::class, 'placementSignalTimers')
+                ->setValue(SignalDispatcherFixture::owner($master), ['policy:room' => $timer]);
+            $recovery = new ReflectionProperty(WorkerServer::class, 'agentRecoveries')->getValue($this->server)['policy:room'];
+            $head = $recovery->head();
+            self::assertSame(1, $head->deliveryId);
+            self::assertSame(130000, $head->deadlineAtMs);
+            self::assertFalse($recovery->scheduled);
+            $mesh->completeRequest($asks()[0][1], new PeerRequestOutcome(DeliveryOutcome::Unknown));
+            self::assertTrue($recovery->scheduled);
+            $pause = $placement->onDemandPause('policy:room');
+            self::assertNotNull($pause);
+            self::assertSame($now + $retryDelay, $pause->at);
+            $beforeRetry = [];
+            if ($recoverWhileProtected) {
+                self::assertTrue($pause->awaitsPeerRefusals());
+                self::assertSame(1, $master->agentSignalHolds()->getParkedCount());
+                $observeRefusal = function () use (&$beforeRetry, $recovery, $pause, $asks, $head, $headEnds): void {
+                    $beforeRetry = [$recovery->scheduled, $recovery->head(), $recovery->timer->getDeadline(),
+                        $pause->awaitsPeerRefusals(), count($asks())];
+                    if ($headEnds === 'deadline') {
+                        $this->server->signalTimeMs = $head->deadlineAtMs;
+                    } elseif ($headEnds === 'revoked') {
+                        $this->server->refuseAgentRecovery('policy:room');
+                    }
+                };
+            } else {
+                $master->dispatch();
+                self::assertFalse($recovery->scheduled);
+                self::assertSame($head, $recovery->head());
+                self::assertSame($pause->at, $recovery->timer->getDeadline());
+                self::assertSame([], $this->server->outcomes);
+            }
+            $clock->setValue($placement, $pause->at);
+            $recovery->timer->armAt(0.0);
+            $this->loop->tick();
+            $master->dispatch();
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $outcomes);
+            if ($recoverWhileProtected) {
+                self::assertCount(5, $beforeRetry);
+                [$scheduled, $waitingHead, $armedAt, $protected, $askCount] = $beforeRetry;
+                self::assertFalse($scheduled);
+                self::assertSame($head, $waitingHead);
+                self::assertGreaterThan($pause->at, $armedAt);
+                self::assertTrue($protected);
+                self::assertSame(1, $askCount);
+                self::assertSame(0, $master->agentSignalHolds()->getParkedCount());
+            }
+            if ($headEnds !== null) {
+                self::assertCount(1, $asks());
+                self::assertSame([[1, 'A', 'policy:room', 'not_delivered', null]], $this->server->outcomes);
+                self::assertFalse($this->server->hasPendingAgentOutcomes());
+                return;
+            }
+            self::assertCount(2, $asks());
+            if (!$placed) {
+                $mesh->answerRequest($asks()[1][1], PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'no host'));
+                $master->dispatch();
+                self::assertSame([[1, 'A', 'policy:room', 'not_delivered', null]], $this->server->outcomes);
+                return;
+            }
+            [$leader, $ask] = $asks()[1];
+            $placement->onPlaceAgent($leader, new PeerPlaceAgentDTO('policy', 'room', new PlacementId($leader, $ask->authorityTerm, 1)));
+            $replacement->write();
+            socket_read($peer, 8192);
+            socket_write($peer, (new WorkerAgentStartedDTO('policy:room', 'policy', 'room'))->toJson() . "\n");
+            $replacement->read();
+            $master->dispatch();
+            $replacement->writeLimit = 1;
+            $replacement->write();
+            $firstByte = socket_read($peer, 8192);
+            self::assertSame('{', $firstByte);
+            $this->server->signalTimeMs = $head->deadlineAtMs;
+            $this->server->refuseAgentRecovery('policy:room');
+            $replacement->writeLimit = null;
+            $replacement->write();
+            $frame = WorkerDTO::factoryWorkerDTO($firstByte . trim(socket_read($peer, 8192)));
+            self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
+            self::assertSame('policy:room', $frame->agentId);
+            self::assertSame('A', $frame->signal->signalName->getName());
+            self::assertSame(1, $frame->deliveryId);
+            self::assertSame(130000, $frame->deadlineAtMs);
+            self::assertSame([], $this->server->outcomes);
+            socket_write($peer, (new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Done))->toJson() . "\n");
+            $replacement->read();
+            $master->dispatch();
+            self::assertSame([[1, 'A', 'policy:room', 'done', null]], $this->server->outcomes);
+            self::assertCount(2, $asks());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    /**
+     * @param bool $release Whether the placement decision comes from reparking the released peer hold
+     * @param bool $overlap Whether a second refusal covers the same original hold before a later peer arrives
+     */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    #[TestWith([false, true])]
+    public function testTheReturningIpcRefusalCoversTheOriginalWait(bool $release, bool $overlap = false): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
+        try {
+            $outcomes = [];
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome;
+            });
+            $reply->defer();
+            $master->deliverSignalToAgent('policy', 'room', new SignalDTO(new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('note'), new AgentSignalData(new SystemSignalDTO('note'))),
+                peerReply: $reply);
+            $reply->returned();
+            $master->dispatch();
+            $dispatcher = SignalDispatcherFixture::owner($master);
+            $holds = $master->agentSignalHolds();
+            $id = $holds->getWatermark();
+            self::assertTrue($holds->get($id)->isParked());
+            $dispatcher->queueSignalEffect(static function (): Generator { yield; }, null);
+            $refused = PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'no host');
+            $mesh->answerRequest($asks()[0][1], $refused);
+            if ($overlap) {
+                $placement->requirePlacement('policy', 'room');
+                $mesh->answerRequest($asks()[1][1], $refused);
+            }
+            $requests = $overlap ? 3 : 2;
+            $placement->requirePlacement('policy', 'room');
+            $mesh->answerRequest($asks()[$requests - 1][1], PeerPlacementVerdictDTO::placed('policy', 'room', 'other'));
+            $state = $dispatcher->signalDispatchState();
+            if ($release) {
+                $holds->release($id);
+                new ReflectionMethod(SignalDispatcher::class, 'advanceReleasedSignal')->invoke($dispatcher, $this->server, null);
+                $cursor = $state->released;
+                for ($step = 0; $step < 64 && $cursor->hasWork() && !$holds->get($id)->isParked(); ++$step) {
+                    $dispatcher->runSignalPortion($cursor, 1);
+                }
+                self::assertNotNull($cursor->reparkPlacementAsk);
+            } else {
+                $probe = $state->agentDiscoveries['placement:agent:policy:room']();
+                unset($state->agentDiscoveries['placement:agent:policy:room']);
+                $probe->rewind();
+                $probe->next(); // Select the original hold.
+                $probe->next(); // The IPC guard cannot use the unconfirmed remote hint.
+                if ($overlap) {
+                    $probe->next(); // The second accepted refusal also yields its own portion.
+                }
+                self::assertTrue($probe->valid());
+            }
+            self::assertCount($requests, $asks());
+            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            if ($release) {
+                $dispatcher->runSignalPortion($cursor, 64);
+            } else {
+                while ($probe->valid()) {
+                    $probe->next();
+                }
+            }
+            self::assertCount($requests, $asks(), 'The IPC verdict owns this hold again before the ask');
+            self::assertSame([], $outcomes);
+            $later = [];
+            if ($overlap) {
+                $neighbor = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$later): void {
+                    $later[] = $outcome;
+                });
+                $neighbor->defer();
+                $master->deliverSignalToAgent('policy', 'room', new SignalDTO(new SignalSource(SignalSource::AGENT),
+                    new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('later'), new AgentSignalData(new SystemSignalDTO('later'))),
+                    peerReply: $neighbor);
+                $neighbor->returned();
+                $dispatcher->runSignalPortion($state->effects[array_key_last($state->effects)], 64);
+                self::assertTrue($holds->get($holds->getWatermark())->isParked());
+                self::assertGreaterThan($id, $holds->getWatermark());
+                ++$requests;
+            }
+            $master->dispatch();
+            $noAgent = new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent);
+            self::assertEquals([$noAgent], $outcomes);
+            self::assertSame([], $later);
+            if ($overlap) {
+                self::assertSame(1, $holds->getParkedCount());
+                $mesh->answerRequest($asks()[$requests - 1][1], $refused);
+                $master->dispatch();
+                self::assertEquals([$noAgent], $later);
+                self::assertEquals([$noAgent], $outcomes);
+            }
+            self::assertFalse($holds->hasAgentCandidates('policy:room'));
+            self::assertCount($requests, $asks());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param int $ordinaryRefusals How many consecutive earlier effects finish while discovery is suspended */
+    #[TestWith([1])]
+    #[TestWith([3])]
+    public function testDiscoveryKeepsTheIpcRefusalAfterEarlierEffectsFinish(int $ordinaryRefusals): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc(ordinaryFirst: true);
+        try {
+            $dispatcher = SignalDispatcherFixture::owner($master);
+            $state = $dispatcher->signalDispatchState();
+            $holds = $master->agentSignalHolds();
+            $signal = new SignalDTO(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('note'), new AgentSignalData(new SystemSignalDTO('note')));
+            $master->parkSignalAgent(null, $signal, 'policy:room', awaitingPlacement: true);
+            $oldId = $holds->getWatermark();
+            $work = [];
+            $this->server->setDeliveryCleanup(new DeliveryCleanup(static function (Generator $effect) use (&$work): void {
+                $work[] = $effect;
+            }));
+            $refused = PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'no host');
+            $older = [];
+            for ($i = 0; $i < $ordinaryRefusals; ++$i) {
+                $placement->requirePlacement('policy', 'room');
+                $mesh->answerRequest($asks()[$i][1], $refused);
+                $older[] = $state->effects[array_key_last($state->effects)];
+            }
+            // Supersede the ordinary verdicts. The FIFO can now request placement on its own worker order.
+            $placed = PeerPlacementVerdictDTO::placed('policy', 'room', 'other');
+            $placement->requirePlacement('policy', 'room');
+            $mesh->answerRequest($asks()[$ordinaryRefusals][1], $placed);
+            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            $this->drainDeliveryCleanup($work);
+            self::assertCount($ordinaryRefusals + 2, $asks());
+
+            $outcomes = [];
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome;
+            });
+            $reply->defer();
+            $master->deliverSignalToAgent('policy', 'room', $signal, peerReply: $reply);
+            $reply->returned();
+            $dispatcher->runSignalPortion($state->effects[array_key_last($state->effects)], 64);
+            $id = $holds->getWatermark();
+            self::assertGreaterThan($oldId, $id);
+            $holds->settle($oldId);
+            $mesh->answerRequest($asks()[$ordinaryRefusals + 1][1], $refused);
+            $placement->requirePlacement('policy', 'room');
+            $mesh->answerRequest($asks()[$ordinaryRefusals + 2][1], $placed);
+            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 2, [])));
+
+            $probe = $state->agentDiscoveries['placement:agent:policy:room']();
+            unset($state->agentDiscoveries['placement:agent:policy:room']);
+            $probe->rewind();
+            $probe->next(); // Select the remaining hold.
+            $probe->next(); // Its ID exceeds the first ordinary receipt's cutoff.
+            self::assertTrue($probe->valid());
+            $basis = $placement->placementRefusalBasis('policy:room');
+            foreach ($older as $effect) {
+                $dispatcher->runSignalPortion($effect, 64);
+                self::assertFalse($effect->hasWork());
+            }
+            self::assertSame($basis, $placement->placementRefusalBasis('policy:room'));
+            self::assertCount($ordinaryRefusals + 3, $asks());
+            self::assertTrue($holds->get($id)->isParked());
+            while ($probe->valid()) {
+                $probe->next();
+            }
+            self::assertCount($ordinaryRefusals + 3, $asks(), 'The IPC refusal still owns the original hold');
+            self::assertSame([], $outcomes);
+            $this->drainDeliveryCleanup($work);
+            $master->dispatch();
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)], $outcomes);
+            self::assertFalse($holds->hasAgentCandidates('policy:room'));
+            self::assertCount($ordinaryRefusals + 3, $asks());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param bool $secondAnswered Whether the later ordinary verdict is accepted before the FIFO runs */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAnIpcHeadKeepsItsAcceptedPlacementRefusal(bool $secondAnswered): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
+        try {
+            $refusal = PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'no host');
+            $mesh->answerRequest($asks()[0][1], $refusal);
+            $decision = new DirectSignalDecision(null);
+            $decision->finish(false);
+            $this->server->reserveDirectSignal('policy:room', new SignalDTO(new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('later'),
+                new AgentSignalData(new SystemSignalDTO('later'))), $decision);
+            $neighbor = new DirectSignalDecision(null);
+            $neighbor->finish(false);
+            $this->server->reserveDirectSignal('policy:next-room', new SignalDTO(new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('neighbor'),
+                new AgentSignalData(new SystemSignalDTO('hello'))), $neighbor);
+            $placement->requirePlacement('policy', 'room');
+            self::assertCount(2, $asks());
+            if ($secondAnswered) {
+                $mesh->answerRequest($asks()[1][1], $refusal);
+            }
+            // Only the IPC request can judge the original admission ahead of this worker view.
+            $older = new PlacementRecord('policy', 'room', 'other', PlacementState::Started,
+                placementId: new PlacementId('leader', 6, 1), workerStarted: true);
+            foreach ([1, 2] as $revision) {
+                $placement->onPlacementView('next', new PeerPlacementViewDTO('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
+                    new PlacementSnapshot('next', 9, $revision, [$older])));
+            }
+            $master->dispatch();
+            self::assertSame([[1, 'A', 'policy:room', 'not_delivered', null]], $this->server->outcomes);
+            self::assertTrue($this->server->hasPendingAgentOutcomes());
+            if (!$secondAnswered) {
+                $mesh->answerRequest($asks()[1][1], $refusal);
+                $master->dispatch();
+            }
+            self::assertCount(3, $asks());
+            $neighbors = array_values(array_filter(array_column($mesh->sent, 1),
+                static fn ($frame) => $frame instanceof PeerPlacementRequestDTO && $frame->agentIndex === 'next-room'));
+            self::assertCount(1, $neighbors);
+            $mesh->answerRequest($neighbors[0], PeerPlacementVerdictDTO::notPlaced('policy', 'next-room', PlacementState::Unplaced, 'no host'));
+            $master->dispatch();
+            $settled = [[1, 'A', 'policy:room', 'not_delivered', null], [3, 'neighbor', 'policy:next-room', 'not_delivered', null]];
+            self::assertSame($settled, $this->server->outcomes);
+            $mesh->answerRequest($asks()[2][1], $refusal);
+            $master->dispatch();
+            self::assertSame([...$settled, [2, 'later', 'policy:room', 'not_delivered', null]], $this->server->outcomes);
+            self::assertFalse($this->server->hasPendingAgentOutcomes());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    public function testAnUnsentIpcPlacementRequestLeavesTheStartupPeerWaitDue(): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
+        try {
+            $clock = new ReflectionProperty($placement, 'tickNow');
+            $clock->setValue($placement, 10.0);
+            $mesh->completeRequest($asks()[0][1], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            $outcomes = [];
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome;
+            });
+            $reply->defer();
+            $master->deliverSignalToAgent('policy', 'room', new SignalDTO(new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('note'), new AgentSignalData(new SystemSignalDTO('note'))),
+                peerReply: $reply);
+            $reply->returned();
+            $master->dispatch();
+            self::assertSame(1, $master->agentSignalHolds()->getParkedCount());
+            $clock->setValue($placement, 15.0);
+            $mesh->failNextRequest = true;
+            $this->server->wakeAgentRecovery('policy:room');
+            $master->dispatch();
+            self::assertFalse($mesh->failNextRequest);
+            self::assertSame([[1, 'A', 'policy:room', 'not_delivered', null]], $this->server->outcomes);
+            self::assertSame([], $outcomes);
+            self::assertSame(20.0, $placement->onDemandRetryAt('policy:room'));
+
+            $clock->setValue($placement, 20.0);
+            $this->loop->tick();
+            $master->dispatch();
+            self::assertCount(2, $asks());
+            $mesh->answerRequest($asks()[1][1], PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'no host'));
+            $master->dispatch();
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)], $outcomes);
+            self::assertFalse($master->agentSignalHolds()->hasAgentCandidates('policy:room'));
+        } finally {
+            $replacement->close();
+            socket_close($peer);
         }
     }
 
@@ -2871,6 +3291,44 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $master->atVerdict = null;
             $replacement->close();
             socket_close($peer);
+        }
+    }
+
+    /** @param bool $recovering Whether the address is held by the recovery FIFO or by the IPC admission index */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testATerminalPredecessorReleasesTheLaterPlacementGuard(bool $recovering): void
+    {
+        if ($recovering) {
+            $queue = new WorkerAgentRecovery();
+            $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('note'), new AgentSignalData(new SystemSignalDTO('hello')));
+            $add = static fn (int $id) => $queue->add(new DaemonAgentMessageDTO('hosted', $signal, deliveryId: $id, deadlineAtMs: 130_000));
+        } else {
+            $queue = new WorkerAgentAdmissions();
+            $channel = new WorkerAgentDeliveries($this->server);
+            $add = static fn (int $id) => $queue->add($id, $channel);
+        }
+        $add(1);
+        $queue->refuseThrough(1, null);
+        $add(2);
+        $guard = $this->client->isRegistered(...);
+        $observed = WeakReference::create($guard);
+        $queue->refuseThrough(2, $guard);
+        unset($guard);
+        $add(3);
+        self::assertNotNull($observed->get());
+        self::assertTrue($queue->refuses(2));
+        $queue->remove(2);
+        self::assertNull($observed->get());
+        self::assertTrue($queue->refuses(1));
+        self::assertFalse($queue->refuses(3));
+        $queue->remove(1);
+        if ($recovering) {
+            self::assertSame(3, $queue->head()->deliveryId);
+        } else {
+            self::assertFalse($queue->precedes(3));
+            self::assertSame($channel, $queue->channel(3));
         }
     }
 
@@ -4105,6 +4563,12 @@ final class SilentWorkerDeliveryMaster extends DaemonManager
     /** @var list<string> Original signals receiving the master's placement refusal */
     public array $unreachable = [];
 
+    /** @var list<string> Connections whose subscriptions received a placement refusal */
+    public array $unreachableTabs = [];
+
+    /** @var ?Closure(): void Runs after predecessor discovery and before the addressed delivery */
+    public ?Closure $beforeAgentDelivery = null;
+
     public ?AgentSignalMesh $mesh = null;
 
     /**
@@ -4142,12 +4606,16 @@ final class SilentWorkerDeliveryMaster extends DaemonManager
         AgentAddressedDestination $destination, SignalDTO $signal,
     ): AgentDeliveryOutcome
     {
+        $this->beforeAgentDelivery?->__invoke();
         return parent::deliverSignalAgent($dispatch, $workers, $this->mesh ?? $mesh, $destination, $signal);
     }
 
     protected function answerUnreachableSubscription(SignalDTO $signal): void
     {
         $this->unreachable[] = $signal->signalName->getName();
+        if ($signal->data instanceof WebSocketPageSubscribeSignalDTO) {
+            $this->unreachableTabs[] = $signal->data->acceptKey;
+        }
         parent::answerUnreachableSubscription($signal);
     }
 

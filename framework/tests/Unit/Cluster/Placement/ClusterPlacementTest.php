@@ -4184,6 +4184,8 @@ final class FakePlacementMesh implements PlacementMesh
 
     public ?string $refusedReport = null;
 
+    public bool $failNextRequest = false;
+
     /**
      * @param array<string, list<string>> $capabilities Advertised capabilities keyed by node id
      * @param list<string> $linked Node ids a link exists to (sendToNode succeeds)
@@ -4198,6 +4200,10 @@ final class FakePlacementMesh implements PlacementMesh
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
+        if ($frame instanceof PeerPlacementRequestDTO && $this->failNextRequest) {
+            $this->failNextRequest = false;
+            throw new EventLoopException('Placement request could not be scheduled');
+        }
         if ($frame instanceof PeerPlacementReportDTO && $this->refusedReport !== null && $frame->queryId === $this->refusedReport) {
             $this->refusedReport = null;
             throw new EventLoopException('report queue refused');

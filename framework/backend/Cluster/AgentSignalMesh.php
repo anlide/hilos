@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Closure;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Core\Router\DTO\SignalDTO;
 
 /**
@@ -32,7 +34,8 @@ interface AgentSignalMesh
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver on the target node
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
-     * @return bool True when the peer transport accepted the frame or queued its RT turn
+     * @param ?Closure(PeerRequestOutcome): void $onOutcome Receives the confirmed agent signal's outcome on a later turn
+     * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
      */
     public function sendSignalToNode(
         string $targetNodeId,
@@ -40,5 +43,6 @@ interface AgentSignalMesh
         ?string $agentIndex,
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
+        ?Closure $onOutcome = null,
     ): bool;
 }

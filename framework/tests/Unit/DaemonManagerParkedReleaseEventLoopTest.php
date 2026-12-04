@@ -395,7 +395,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     private function selectPlacementCandidate(string $key = 'placement:all'): Generator
     {
         $state = SignalDispatcherFixture::owner($this->manager)->signalDispatchState();
-        $state->agentProbe = $state->agentDiscoveries[$key];
+        $state->agentProbe = $state->agentDiscoveries[$key]();
         unset($state->agentDiscoveries[$key]);
         $state->agentProbe->next();
         self::assertTrue($state->agentProbe->valid());

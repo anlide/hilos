@@ -8,6 +8,10 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Router\DTO\SignalDTO;
 
 /** Transport fields carried beside the payload of a peer request. */
 final readonly class PeerRequestWire
@@ -28,18 +32,27 @@ final readonly class PeerRequestWire
     }
 
     /**
-     * @param PeerPlacementRequestDTO $request Request to encode before session numbering
+     * @param SignalDTO $signal Application signal before wrapping or after unwrapping the peer frame
+     * @return bool Whether ordinary agent delivery owes an outcome, outside a link-bound upload
+     */
+    public static function confirmsSignal(SignalDTO $signal): bool
+    {
+        return $signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && !isset($signal->meta[PageHandoffIdentity::META_PROOF]);
+    }
+
+    /**
+     * @param PeerPlacementRequestDTO|PeerSignalDTO $request Request to encode before session numbering
      * @return string Request line with its transport coordinates
      * @throws PeerTransportException If the request payload cannot be encoded
      */
-    public function line(PeerPlacementRequestDTO $request): string
+    public function line(PeerPlacementRequestDTO|PeerSignalDTO $request): string
     {
         $fields = [
             PeerDTO::TYPE => $request->getType(),
             self::FIELD_REQUEST_ID => $this->requestId,
             self::FIELD_DEADLINE_AT_MS => $this->deadlineAtMs,
         ] + $request->toArray();
-        $json = json_encode($fields, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        $json = json_encode($fields, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PRESERVE_ZERO_FRACTION);
         if ($json === false) {
             throw new PeerTransportException('Cannot encode peer request');
         }
@@ -48,16 +61,20 @@ final readonly class PeerRequestWire
 
     /**
      * @param array<string, mixed> $data Decoded peer frame
-     * @return ?self Coordinates for a placement request, or null for a type without a request deadline
+     * @return ?self Request coordinates, or null for a frame sent without a request envelope
      * @throws PeerTransportException When the required pair is malformed or a frame carries unexpected coordinates
      */
     public static function envelopeOf(array $data): ?self
     {
         $type = $data[PeerDTO::TYPE] ?? null;
-        if ($type !== PeerPlacementRequestDTO::MESSAGE_TYPE) {
+        $hasId = array_key_exists(self::FIELD_REQUEST_ID, $data);
+        $hasDeadline = array_key_exists(self::FIELD_DEADLINE_AT_MS, $data);
+        if ($type === PeerSignalDTO::MESSAGE_TYPE && !$hasId && !$hasDeadline) {
+            return null;
+        }
+        if ($type !== PeerPlacementRequestDTO::MESSAGE_TYPE && $type !== PeerSignalDTO::MESSAGE_TYPE) {
             // The outcome reader validates the number it answers.
-            if (array_key_exists(self::FIELD_DEADLINE_AT_MS, $data)
-                || ($type !== PeerRequestOutcomeDTO::MESSAGE_TYPE && array_key_exists(self::FIELD_REQUEST_ID, $data))) {
+            if ($hasDeadline || ($hasId && $type !== PeerRequestOutcomeDTO::MESSAGE_TYPE)) {
                 throw new PeerTransportException('Unexpected request coordinates on a peer frame');
             }
             return null;

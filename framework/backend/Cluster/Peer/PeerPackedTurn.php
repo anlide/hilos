@@ -26,7 +26,7 @@ final readonly class PeerPackedTurn
         public string $json,
         public string|PeerFrameReply|null $slot,
         public PeerPlacementPrefix|PeerMixedTurn|null $batch,
-        private ?PeerPendingRequest $request = null,
+        public ?PeerPendingRequest $request = null,
     ) {
     }
 

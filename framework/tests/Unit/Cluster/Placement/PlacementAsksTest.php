@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Placement\PlacementAsk;
+use Hilos\Cluster\Placement\PlacementPause;
 use Hilos\Cluster\Placement\PlacementAsks;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use WeakReference;
 
 /** Scalar deadline inputs; no clock is replaced or waited out. */
 final class PlacementAsksTest extends TestCase
@@ -56,6 +58,46 @@ final class PlacementAsksTest extends TestCase
         self::assertSame(15.0, $asks->deadlineOf('replaced'));
     }
 
+    public function testAnExpiredHeapEntryCannotRetireAnotherPauseAtTheSameTime(): void
+    {
+        $asks = new PlacementAsks();
+        $asks->pauseUntil('room', 15.0);
+        $original = $asks->pauseOf('room');
+        $asks->pauseUntil('room', 15.0);
+        $replacement = $asks->pauseOf('room');
+        self::assertNotSame($original, $replacement);
+        self::assertSame([], $asks->expire(15.0, 1));
+        self::assertSame($replacement, $asks->pauseOf('room'));
+        self::assertSame(['room'], $asks->expire(15.0, 1));
+    }
+
+    public function testDuePeerRefusalsSpendOneVisitAndLetOtherDueAddressesAdvance(): void
+    {
+        $asks = new PlacementAsks();
+        $unarmed = true;
+        $walk = static function () use (&$unarmed): bool {
+            return $unarmed;
+        };
+        $asks->pauseUntil('first', 10.0);
+        $asks->pauseUntil('second', 11.0);
+        $asks->pauseUntil('ready', 12.0);
+        $first = $asks->pauseOf('first');
+        $second = $asks->pauseOf('second');
+        $first->peerRefusals = WeakReference::create($walk);
+        $second->peerRefusals = WeakReference::create($walk);
+
+        self::assertSame([], $asks->expire(12.0, 1));
+        self::assertSame([], $asks->expire(12.0, 1));
+        self::assertSame(['ready'], $asks->expire(12.0, 1));
+        self::assertSame($first, $asks->pauseOf('first'));
+        self::assertSame($second, $asks->pauseOf('second'));
+
+        $unarmed = false;
+        self::assertSame(['first'], $asks->expire(12.0, 1));
+        self::assertSame(['second'], $asks->expire(12.0, 1));
+        self::assertSame([], $this->pending($asks));
+    }
+
     public function testDeadlineOrderIsIndependentOfInsertionOrderAndTimeMovingBackwards(): void
     {
         $asks = new PlacementAsks();
@@ -74,7 +116,7 @@ final class PlacementAsksTest extends TestCase
 
     /**
      * @param PlacementAsks $asks Process-private index under test
-     * @return array<string, PlacementAsk|array{float, int}> Physically retained address metadata, including entries not yet visited
+     * @return array<string, PlacementAsk|PlacementPause> Physically retained address metadata, including entries not yet visited
      */
     private function pending(PlacementAsks $asks): array
     {

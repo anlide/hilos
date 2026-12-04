@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -30,13 +31,14 @@ interface AgentSignalSink
      *
      * Returning does not mean the frame is already in a worker. A start under way holds the
      * frame until it ends. An undelivered tracked page request is answered through the ordinary
-     * addressed browser route; other refusals remain log entries.
+     * addressed browser route. A confirmed peer signal returns its terminal outcome to its sender.
      *
      * @param string $agentType Target agent type
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param SignalDTO $signal Signal to deliver
      * @param bool $placementRecoveryRelay Whether a previous receiver relayed the frame
      * @param bool $linkBoundUpload Whether its upload reservation belongs to the inbound link
+     * @param ?PeerRequestReply $peerReply Session-bound answer carried until local delivery ends
      * @throws InvalidArgumentException When a tracked subscription refusal cannot be named
      * @throws InvalidFormatException When the tracked delivery has an invalid completion address
      */
@@ -46,5 +48,6 @@ interface AgentSignalSink
         SignalDTO $signal,
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
+        ?PeerRequestReply $peerReply = null,
     ): void;
 }

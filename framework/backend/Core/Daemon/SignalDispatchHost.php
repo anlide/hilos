@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\Peer\PeerServer;
@@ -178,6 +179,14 @@ interface SignalDispatchHost
      * @throws EventLoopException When the placement retry deadline cannot be armed
      */
     public function requireSignalPlacement(?SignalDispatch $origin, string $agentType, ?string $agentIndex): void;
+
+    /**
+     * @param string $agentId Address whose retry deadline could not be registered
+     * @param Generator<int, int> $candidates Original hold IDs when the retry registration failed
+     * @param Closure(int): bool $eligible Whether the individual wait still needs placement
+     * @param Closure(): bool $unarmed Whether the same failed registration owns settlement
+     */
+    public function refuseUnarmedPlacementSignals(string $agentId, Generator $candidates, Closure $eligible, Closure $unarmed): void;
 
     /** Cues independent leader-page recovery when its router basis changes. */
     public function noteSignalRouterChanged(): void;

@@ -92,19 +92,19 @@ here.
 - **Lane** — `control` or `data` (`PeerLane`), declared on a peer frame type
   alongside its delivery class.
 - **Outcome** — what a sender is told, exactly once: `done`, `refused`,
-  `not_delivered`, `unknown`, `expired`. For a peer request, the recipient
-  reports `done`, `refused` or `expired`; the sender reports `not_delivered`
-  or `unknown` when no destination session exists or the captured session ends
-  before a reply.
+  `not_delivered`, `unknown`, `expired`. A placement recipient reports `done`, `refused`
+  or `expired`. A confirmed signal returns the local delivery outcome from the
+  receiving node, including an outcome relayed after a change of placement.
+  A sending master can determine `not_delivered` or `unknown` on its own hop.
 - **Refusal reason** — what comes with `refused`. The shared
   `DeliveryRefusalReason` vocabulary includes `no_agent`, `agent_stopped`,
   `start_refused`, `hold_full`, `not_leader`, `handler_failed`,
-  `page_connection_closed`, and `busy`. A `DeliveryRefusal` pairs the reason
+  `page_connection_closed`, `too_large`, and `busy`. A `DeliveryRefusal` pairs the reason
   with `until` in UTC epoch milliseconds for `busy` only. The master uses
   these reasons when it returns worker refusals to the local sender or
   refuses a signal early.
-- **Peer refusal reasons** — `handler_failed` and `not_leader` are the two
-  reasons accepted in the current `peer_request_outcome` frame.
+- **Peer refusal reasons** — `peer_request_outcome` carries any
+  `DeliveryRefusalReason`. Only `busy` carries `until`.
 - **Worker refusal reasons** — `handler_failed` when the handler threw or the
   signal arrived without its required agent-signal wrapper,
   `agent_stopped` when the worker no longer hosts the addressee, and
@@ -143,9 +143,11 @@ The local master consumes the worker's report. For a refusal it sends the
 reason to the local sender's worker behind preceding RT writes. The worker
 writes the refusal to the sender's log, or to the general worker log if the
 agent has already gone. If the sender has no live local link, the master
-writes the reason to its own log. Returning reports across nodes
-(not in the code yet — HIL-2363) and notifying the sending agent's code
-(not in the code yet — HIL-2364) are separate steps.
+writes the reason to its own log. For a confirmed cross-node signal, the
+originating master handles `refused` through this same path. It logs one warning
+for `unknown`, `not_delivered` or `expired` with the sender, signal name,
+addressed agent and node. A successful delivery is silent. The sending agent's
+code will receive a notification (not in the code yet — HIL-2364).
 
 ## Four Delivery Classes
 
@@ -701,17 +703,27 @@ lets it conclude something different:
 | `unknown` | the recipient may have carried out the request | today on the peer channel |
 | `expired` | the recipient did not carry it out before its deadline and will not | today on the peer channel |
 
-On the peer channel, the request carries `requestId` and `deadlineAtMs`. The
-recipient returns `done`, `refused` or `expired` in `peer_request_outcome` with
-the same `requestId`. A refusal includes `reason`; the completed placement
-request carries its typed `peer_placement_verdict` in `reply`; `expired`
-carries neither. The sender assigns `not_delivered` or `unknown` locally when
-no destination session exists or the captured session ends. It matches the id
-in its inventory for that exact `PeerNodeSession`, so a later session cannot
-answer an earlier request.
+On the peer channel, the request carries `requestId` and `deadlineAtMs`.
+The recipient sends `peer_request_outcome` with the same `requestId`. A
+placement handler returns `done` with its typed `peer_placement_verdict` in
+`reply`, or the request ends as `refused` or `expired`. A confirmed agent
+signal can return all five outcomes. Its refusal carries `reason` and, for
+`busy`, the worker's `until` in UTC epoch milliseconds. Other signal outcomes
+carry only the request ID and outcome.
+
+A master that relays a held signal to its new placement opens a request to
+that node and returns its outcome to the original session, preserving the
+refusal reason and the `until` of a busy worker. Delivery continues if the
+original session ends.
+The sender matches each outcome to its request in the exact `PeerNodeSession`.
+Missing session or refused admission means `not_delivered`. If the session ends
+before the answer, handoff to a writer distinguishes `unknown` from
+`not_delivered` as shown below.
 
 Only a control-lane reply may be nested. The outcome travels as reliable
 control and inherits the reply's after-write declaration and order groups.
+An agent signal outcome has no nested reply and can leave ahead of queued RT
+writes on the return hop.
 The handler prepares its answer while running. Successful return publishes
 that answer, including one prepared with a deferred handle before return.
 An exception from the peer handler is logged and publishes one `refused`
@@ -725,13 +737,22 @@ decides whether to send again.
 
 **The deadline.**
 
-- `expired` is declared only by the recipient, before it calls the handler;
-  the sender has no request timer that can declare expiry.
-- `deadlineAtMs` travels with the request and is checked when the recipient is
-  ready to handle it. The sender sets this absolute UTC moment from its clock;
-  the recipient compares it with its own UTC clock. A request past its
-  deadline is not carried out, even if the frame waited to be written again or
-  behind its ordering mark.
+- The recipient checks `deadlineAtMs` when it is ready to handle the request.
+  The sender sets this absolute UTC moment from its clock. If the recipient's
+  UTC clock has reached it, the recipient answers `expired`. This includes
+  time the frame spent waiting for a write or for its ordering mark.
+- For a confirmed `peer_signal`, the receiving master keeps one timer for the
+  earliest pending peer deadline. If the deadline arrives during dispatch, in
+  a hold, or in unwritten worker IPC including recovery, it withdraws that
+  exact signal and answers `expired`. Removing a reparked hold also releases
+  its payload from the previous release and from suspended discovery. The
+  next dispatch portion can then continue with the other holds. The first
+  accepted byte of local IPC ends this wait and the worker delivery supplies
+  the outcome. An accepted
+  relay also ends the wait and passes the next node's outcome back to the
+  original peer session.
+- In the current implementation the sender has no request-expiry timer.
+  P-1642 covers the sender's timer and deadline extension.
 - On the peer channel, an unanswered request ends when its captured session
   ends. A dead recipient therefore ends the wait through the session's
   five-second silence limit; a live recipient answers through the request
@@ -761,9 +782,8 @@ again is in the second row.
 - The request mechanism turns the end of a session into the outcome of every
   request still open in it. The request id is matched in the inventory for
   that exact session; a later session cannot settle an earlier request.
-- A signal to an agent on another node ends in one outcome at its sender by the
-  same table
-  (not in the code yet — HIL-2363).
+- A confirmed signal to an agent on another node ends in one outcome at its
+  sender by the same table, including when a relay loses its onward session.
 - The outcomes of a past session are not reconciled in the next one, even when
   the start number is the same.
 
@@ -789,14 +809,15 @@ application wait open.
 
 | Reason | When | Status |
 |---|---|---|
-| `no_agent` | there is no agent to hand the message to: no route leads to it, or it was not placed | returned to the local sender's worker today |
-| `agent_stopped` | the agent has stopped | worker report returned to the local sender's worker today |
-| `start_refused` | the agent had to be started for the message, and its start was refused, failed or was lost with its worker | returned to the local sender's worker today |
-| `hold_full` | the master already holds 1,000 frames for this address before their first worker byte | returned to the local sender's worker today |
-| `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline | returned to the local sender's worker today |
+| `no_agent` | there is no agent to hand the message to: no route leads to it, or it was not placed | returned through local and peer delivery |
+| `agent_stopped` | the agent has stopped | returned through local and peer delivery |
+| `start_refused` | the agent had to be started for the message, and its start was refused, failed or was lost with its worker | returned through local and peer delivery |
+| `hold_full` | the master already holds 1,000 frames for this address before their first worker byte | returned through local and peer delivery |
+| `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline | returned through local and peer delivery |
 | `not_leader` | the recipient does not lead placement in the term named by the request | today |
-| `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | peer and worker reports today, returned locally from a worker report |
-| `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | worker report returned to the local sender's worker today |
+| `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
+| `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
+| `too_large` | the signal to an agent exceeds the allowed size | supported by the peer outcome frame |
 
 - When a handler throws, the outcome is `refused` with `handler_failed`, and
   what the handler wrote before the exception stays written.
@@ -968,10 +989,19 @@ An exact `Unplaced` reply can settle unwritten admissions and the agent
 signals held at that point while the view still names a strictly older
 confirmed remote worker. Placement checks the request, its leader and term,
 and the addressed order at receipt and at each guarded refusal. Republishing
-the older worker or changing another agent preserves the request. A new
-request, a current local order, a superseding assignment or a change of
-authority retires the old decision. If an ordinary request was already open,
-the FIFO revisits its head after the answer and can ask with its own local order.
+the older worker or changing another agent preserves the request. A later
+request preserves an accepted refusal for its original admissions. A current
+local order, a superseding assignment or a change of authority retires that
+decision. If an ordinary request was already open, the FIFO revisits its head
+after the answer and can ask with its own local order.
+
+A master checks accepted refusals in order, one receipt per dispatch step.
+Before a placement retry or a refusal takes effect, the original hold must
+still be live. If the authority, effective host (including a start hint),
+worker order, local placement or applicable receipts change between steps,
+the master checks that hold again. A later hold above the accepted cutoff
+can make its own request.
+
 A current request that closes without a verdict starts a five-second pause.
 A later placement fact lifts it even for a FIFO with no startup holds. A change
 of authority wakes those FIFOs in dispatch portions.
@@ -1092,10 +1122,7 @@ Do not build on any of the following; no leaf of the two epics builds it.
   out" in the tab.
 - **The order of writes to one database row from two nodes** is outside both
   epics.
-- **A frame has no ceiling below its receiver's 1 GiB read buffer.** A heavy
-  control frame — an HTTP reply, a fan-out to clients, a snapshot of
-  connections, a DB sync — delays the frames behind it in its lane, as it does
-  today; [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) keeps it open.
+- **A worker limits each outgoing agent signal to `SocketConstants::MAX_AGENT_SIGNAL_BYTES` (4 MiB).** The limit covers the complete encoded IPC line, including its envelope and terminating LF; exactly 4 MiB is allowed. A larger line is logged as `too_large` and refused before it enters the RT queue or routing, regardless of where its recipient is placed. A signal sent directly by the master is outside this worker check. Other frame-size boundaries are separate; see [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet).
 
 ## Delivery Class Of Every Message
 
@@ -1177,7 +1204,7 @@ placement reply. A stop also follows the queries and releases that still wait.
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
-| `peer_signal` | an unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | the outcome across nodes (not in the code yet — HIL-2363); the signal's delivery (not in the code yet — HIL-2364) |
+| `peer_signal` | a confirmed agent signal returns its delivery outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | agent outcomes today, signal type declaration (not in the code yet — HIL-2364) |
 | `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | `peer_client_signal` | the browser never gets it: the answer to an action shows as a timeout though the action ran, a push is gone | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
 | `peer_client_fanout` | the browsers on that node miss the broadcast for good | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
@@ -1376,12 +1403,16 @@ this section and marks it.
   reply was lost stands until the next thing that starts one — a leader's
   election, a node joining, the daily run. It is a diagnostic, so nothing
   breaks; the reading is simply missing until then.
-- **A heavy control frame holds back its lane.** A link queues a frame of any
-  size: what does not fit its 8 MiB write buffer
-  (`PeerLink::MAX_WRITE_BUFFER_BYTES`) waits and is handed over in portions.
-  The only ceiling is on the receiving side: a frame that grows the read buffer
-  past `SocketConstants::MAX_READ_BUFFER_SIZE` (1 GiB) closes the link
-  (`AbstractSocket::extractCompleteJsonMessage()`).
+- **Large control payloads occupy the lane and the session window.** A single
+  numbered payload that fits within the 64 MiB session window but exceeds the
+  8 MiB write buffer (`PeerLink::MAX_WRITE_BUFFER_BYTES`) is staged and sent in
+  portions by `PeerLink::stageRange()` and `fillOutboundBuffer()`. A single
+  numbered payload larger than the 64 MiB window ends the session with
+  `ResendBufferFull`, even when the window is empty. `PeerServer::onSessionEnded()`
+  removes the active link, and `PeerServer::departNode()` marks the node offline.
+  Separately, the peer's inbound unread-buffer guard is 1 GiB in
+  `JsonFrameCursor::complete()`. The behavior of heavy HTTP replies, client
+  fan-out, connection snapshots, and DB sync remains open here.
 - **One exchange keeps its own request mechanism**, with its own deadline:
   `peer_db_rehydrate` with `peer_db_rehydrated`. It is a candidate for the
   simplification pass of HIL-2371, which proposes and does not promise.

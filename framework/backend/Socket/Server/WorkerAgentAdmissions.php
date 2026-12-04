@@ -41,6 +41,7 @@ final class WorkerAgentAdmissions
     {
         unset($this->channels[$id]);
         $this->order->remove($id);
+        $this->releaseRefusal($id);
         return $this->channels === [];
     }
 

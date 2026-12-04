@@ -15,4 +15,5 @@ enum DeliveryRefusalReason: string
     case HoldFull = 'hold_full';
     case Busy = 'busy';
     case PageConnectionClosed = 'page_connection_closed';
+    case TooLarge = 'too_large';
 }

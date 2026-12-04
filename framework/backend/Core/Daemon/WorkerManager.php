@@ -14,6 +14,7 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\SocketConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\AgentIdleTracker;
 use Hilos\Core\Agent\AgentId;
@@ -114,6 +115,7 @@ use Hilos\HilosException;
 use LogicException as NativeLogicException;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
@@ -552,6 +554,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * stops this worker's agents along the way.
      *
      * @throws MissingRequiredParameterException When required signal functions are unavailable
+     * @throws InvalidFormatException Never for the worker's size refusal, which always omits the busy deadline
      */
     public function run(): void
     {
@@ -1748,13 +1751,21 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** @param DaemonAgentSignalOutcomeDTO $data Refusal for an agent that sent a signal from this worker */
     private function handleAgentSignalOutcome(DaemonAgentSignalOutcomeDTO $data): void
     {
-        $message = $data->refusal->describe($data->signalName, $data->addressee);
-        if ($this->agentManager->getAgent($data->agentId) === null) {
+        $this->logAgentSignalRefusal($data->agentId, $data->refusal->describe($data->signalName, $data->addressee));
+    }
+
+    /**
+     * @param ?string $senderId Sending agent whose journal receives the warning while it is present
+     * @param string $message Refusal described at the point of delivery or admission
+     */
+    private function logAgentSignalRefusal(?string $senderId, string $message): void
+    {
+        if ($senderId === null || $this->agentManager->getAgent($senderId) === null) {
             Logger::warning($message);
             return;
         }
 
-        Logger::logAgentWarning($data->agentId, $message);
+        Logger::logAgentWarning($senderId, $message);
     }
 
     /**
@@ -2270,13 +2281,25 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * ({@see self::cleanup()}). Only handler outcomes require the preceding writes to have actually left.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
+     * @throws InvalidFormatException Never: the fixed TooLarge refusal carries no busy deadline
      */
     private function sendToDaemon(WorkerDTO|array $message): void
     {
+        if ($message instanceof WorkerAgentMessageDTO && $message->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
+            $line = WorkerDaemonClient::encodeLine($message);
+            if (strlen($line) > SocketConstants::MAX_AGENT_SIGNAL_BYTES) {
+                $refusal = new DeliveryRefusal(DeliveryRefusalReason::TooLarge);
+                $this->logAgentSignalRefusal($message->agentId, $refusal->describe($message->signal->signalName->getName(), null));
+                return;
+            }
+            $write = static fn (WorkerDaemonClient $client) => $client->sendEncodedLine($line);
+        } else {
+            $write = static fn (WorkerDaemonClient $client) => $client->send($message);
+        }
         $orderKey = self::orderKeyOf($message);
         $inTurn = self::readsBehindRtWrites($message) || ($orderKey !== null && isset($this->waitingInTurn[$orderKey]));
         if ($this->rtSyncStream === null || !$inTurn) {
-            $this->daemonClient->send($message);
+            $write($this->daemonClient);
 
             return;
         }
@@ -2284,14 +2307,17 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->waitingInTurn[$orderKey] = ($this->waitingInTurn[$orderKey] ?? 0) + 1;
         }
         $client = $this->daemonClient;
-        $this->rtSyncStream->writeInTurn(function () use ($client, $message, $orderKey): void {
-            if ($message instanceof WorkerAgentSignalOutcomeDTO && $this->rtSyncStream === null) {
+        $requiresStream = $message instanceof WorkerAgentSignalOutcomeDTO;
+        $this->rtSyncStream->writeInTurn(function () use ($client, $write, $requiresStream, $orderKey): void {
+            if ($requiresStream && $this->rtSyncStream === null) {
                 return; // Cleanup detached the stream with unwritten parts ahead of this report.
             }
             if ($orderKey !== null && isset($this->waitingInTurn[$orderKey]) && --$this->waitingInTurn[$orderKey] === 0) {
                 unset($this->waitingInTurn[$orderKey]);
             }
-            $client?->send($message);
+            if ($client !== null) {
+                $write($client);
+            }
         });
     }
 
@@ -5442,6 +5468,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * orphan. A failed send is contained like the tick's, and a master that went
      * first costs one warning line. Pump POSIX events at cleanup boundaries: the
      * native read wait no longer runs here, including after daemon EOF.
+     *
+     * @throws InvalidFormatException Never for the worker's size refusal, which always omits the busy deadline
      */
     protected function cleanup(): void
     {

@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -15,6 +16,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -26,7 +28,9 @@ use PHPUnit\Framework\TestCase;
  */
 final class PeerSignalDTOTest extends TestCase
 {
-    public function testRoundTripsThroughTheWire(): void
+    #[TestWith([false], 'signal without a request')]
+    #[TestWith([true], 'signal with a request')]
+    public function testRoundTripsThroughTheWire(bool $withRequest): void
     {
         $frame = new PeerSignalDTO(
             originNodeId: 'node-A',
@@ -36,7 +40,11 @@ final class PeerSignalDTOTest extends TestCase
             signal: $this->signal(),
         );
 
-        $parsed = PeerDTO::fromWire($frame->toJson());
+        $coordinates = $withRequest ? new PeerRequestWire(17, 1_764_600_030_000) : null;
+        $line = $coordinates?->line($frame) ?? $frame->toJson();
+        $fields = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
+        $parsed = PeerDTO::fromWireData($fields, $line);
 
         $this->assertInstanceOf(PeerSignalDTO::class, $parsed);
         $this->assertSame(PeerSignalDTO::MESSAGE_TYPE, $parsed->getType());

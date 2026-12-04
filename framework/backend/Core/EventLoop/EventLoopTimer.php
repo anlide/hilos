@@ -67,17 +67,16 @@ final class EventLoopTimer
 
         $this->cancel();
         $generation = $this->generation;
-        $this->event = Event::timer($this->loop->getEventBase(), function () use ($generation): void {
-            if ($generation !== $this->generation || $this->callback === null) {
-                return;
-            }
-
-            $this->deadline = null;
-            $this->dueGeneration = $generation;
-            $this->loop->markNativeReady($this->ready);
-        });
-        $this->deadline = $monotonicAt;
         try {
+            $this->event = Event::timer($this->loop->getEventBase(), function () use ($generation): void {
+                if ($generation !== $this->generation || $this->callback === null) {
+                    return;
+                }
+
+                $this->deadline = null;
+                $this->dueGeneration = $generation;
+                $this->loop->markNativeReady($this->ready);
+            });
             // warning-suppressed: false becomes an EventLoopException without invoking a PHP lifecycle hook
             if (!@$this->event->add(max(
                 0.0,
@@ -85,6 +84,7 @@ final class EventLoopTimer
             ))) {
                 throw new EventLoopException('The native timer could not be armed.');
             }
+            $this->deadline = $monotonicAt;
         } catch (Throwable $failure) {
             $this->cancel();
             throw new EventLoopException('The native timer could not be armed.', previous: $failure);
