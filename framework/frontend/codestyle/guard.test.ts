@@ -172,11 +172,13 @@ const EXPLANATION =
  *
  * A seven-lane full run on the test box (run 3188, e4b058a91) measured the
  * optimized guard at 271,122 ms, with 90,208.357 ms in the shared modal check.
- * The peak in a sample of 26 full runs was 358,776 ms before the optimization
- * (run 3174). The 390-second ceiling leaves 118,878 ms above the optimized
- * measurement and 31,224 ms above the historical peak.
+ * Under peak load (one-minute load average 74 to 85) the same guard ran
+ * 395,514 ms (run 3356), 397,023 ms (run 3361) and 415,444 ms (run 3365),
+ * with no rule reporting a violation, and timed out against the former
+ * 390-second ceiling. The 480-second ceiling leaves 64,556 ms above the
+ * slowest of them.
  */
-const GUARD_TIMEOUT_MS = 390_000
+const GUARD_TIMEOUT_MS = 480_000
 
 it(
   'carries no code-style violation the baseline does not already own',
