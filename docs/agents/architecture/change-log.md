@@ -811,8 +811,8 @@ the rule's last and next runs. Transfer failures appear in the node log, availab
 in the Logs section.
 
 Entries committed after the snapshot stay in the database at their own moment.
-Vue's Feed, table history and entry detail identify a later change whose receipt
-is in the archive.
+In Vue and React, Feed, table history and entry detail identify a later change
+whose receipt is in the archive.
 
 ### The Nightly Transfer
 
@@ -945,10 +945,11 @@ is in the archive.
   calendar month. Feed includes that change at its own time and excludes it
   from person and channel filters. A fresh request sees the committed facts
   without waiting for DB sync.
-- In Vue's Feed and table history, show a later change under an archived receipt
-  at the change's own time, omit the receipt control, and label the change with
-  the archived receipt's month. In the entry detail modal, give the bare change
-  an archived-receipt title and explain which month left for the archive.
+- In Vue and React, show a later change under an archived receipt in Feed and
+  table history at the change's own time. Omit the receipt control and label
+  the change with the archived receipt's month. In the entry detail modal,
+  give the bare change an archived-receipt title and explain which month left
+  for the archive.
 - Use a standard Hilos table for the batches. Place it on the section's Archive
   tab. In an unfiltered window, show the empty-archive message only when there
   are no batches, including when retention is forever. Search or the returned-
@@ -970,8 +971,7 @@ is in the archive.
   for viewers in admin view mode. Refuse a viewer's retention change.
   Refuse a viewer's request to return a batch.
   Refuse a viewer's request to send a batch back.
-- Give React the same behavior as Vue (not in the code yet — HIL-2407).
-  Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
+- Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
 
 ### In A Backup
 

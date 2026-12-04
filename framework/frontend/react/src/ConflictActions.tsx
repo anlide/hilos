@@ -29,6 +29,8 @@ export interface ConflictActionsProps {
   conflict?: boolean
   /** Disable save independently (e.g. an invalid draft). */
   disableSave?: boolean
+  /** Disable the resolution choices while the editor is busy. */
+  disableChoices?: boolean
   /** Save button label. */
   saveLabel?: string
   /**
@@ -69,6 +71,7 @@ const CHOICE_CLASS = 'btn btn-outline-secondary flex-fill'
 export function ConflictActions({
   conflict = false,
   disableSave = false,
+  disableChoices = false,
   saveLabel = 'Save',
   mergeable = false,
   onSave,
@@ -124,6 +127,7 @@ export function ConflictActions({
           <button
             type="button"
             className={CHOICE_CLASS}
+            disabled={disableChoices}
             data-id="conflict-accept-mine"
             onClick={() => onAcceptMine?.()}
           >
@@ -132,6 +136,7 @@ export function ConflictActions({
           <button
             type="button"
             className={CHOICE_CLASS}
+            disabled={disableChoices}
             data-id="conflict-accept-theirs"
             onClick={() => onAcceptTheirs?.()}
           >
@@ -141,6 +146,7 @@ export function ConflictActions({
             <button
               type="button"
               className={CHOICE_CLASS}
+              disabled={disableChoices}
               data-id="conflict-merge"
               onClick={() => onMerge?.()}
             >

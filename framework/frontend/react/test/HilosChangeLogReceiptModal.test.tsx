@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   act,
   cleanup,
+  fireEvent,
   isInaccessible,
   render,
+  screen,
   within,
 } from '@testing-library/react'
 import { StrictMode } from 'react'
@@ -162,21 +164,25 @@ function mountModal(
     close: vi.fn(),
     dispose: vi.fn(),
   }
-  const modal = <HilosChangeLogReceiptModal dialog={value} reader={reader} />
-  render(
-    navigator ? (
+  function tree(snapshot: HilosChangeLogReceiptDialog) {
+    const modal = (
+      <HilosChangeLogReceiptModal dialog={snapshot} reader={reader} />
+    )
+    return navigator ? (
       <HilosRouterContext.Provider value={navigator}>
         {modal}
       </HilosRouterContext.Provider>
     ) : (
       modal
-    ),
-  )
+    )
+  }
+  const { rerender } = render(tree(value))
   return {
     detail: document.querySelector(
       '[data-id="hilos-change-log-detail"]',
     ) as HTMLElement,
     reader,
+    update: (snapshot: HilosChangeLogReceiptDialog) => rerender(tree(snapshot)),
   }
 }
 
@@ -186,6 +192,71 @@ describe('HilosChangeLogReceiptModal', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  it.each([
+    {
+      month: '2026-08',
+      title: 'Change #11 — receipt in the archive',
+      explanation:
+        'Its receipt left with August 2026 for the archive. Return that month to see the whole operation.',
+    },
+    {
+      month: null,
+      title: 'Change #11 past the application',
+      explanation:
+        'No receipt: this change was made past the application, for example directly in the database.',
+    },
+  ])('shows a confirmed change as $title', ({ month, title, explanation }) => {
+    mountModal({
+      ...dialog([entry({ receiptId: null, archivedReceiptMonth: month })]),
+      kind: 'entry',
+      entryId: 11,
+      header: null,
+    })
+    const modal = screen.getByRole('dialog', { name: title })
+    expect(within(modal).getByRole('heading', { name: title })).toBeDefined()
+    expect(within(modal).getByText('Unknown')).toBeDefined()
+    expect(within(modal).getByText(explanation)).toBeDefined()
+  })
+
+  it('keeps the entry title neutral while loading, on refusal, and during retry', () => {
+    const pending = {
+      ...dialog([]),
+      kind: 'entry' as const,
+      entryId: 11,
+      header: null,
+      busyInitial: true,
+    }
+    const { update, reader } = mountModal(pending)
+    const modal = screen.getByRole('dialog', { name: 'Change #11' })
+    update({
+      ...pending,
+      busyInitial: false,
+      outcome: 'fail',
+      refusal: 'Could not read the journal',
+    })
+    expect(screen.getByRole('dialog', { name: 'Change #11' })).toBe(modal)
+    expect(modal.textContent).toContain('Could not read the journal')
+
+    fireEvent.click(within(modal).getByRole('button', { name: 'Retry' }))
+    expect(reader.retry).toHaveBeenCalledOnce()
+    update(pending)
+    expect(screen.getByRole('dialog', { name: 'Change #11' })).toBe(modal)
+    update({
+      ...pending,
+      busyInitial: false,
+      entries: [entry({ receiptId: null, archivedReceiptMonth: '2026-08' })],
+    })
+    expect(
+      screen.getByRole('dialog', {
+        name: 'Change #11 — receipt in the archive',
+      }),
+    ).toBe(modal)
+
+    update(dialog())
+    expect(screen.getByRole('dialog', { name: 'Receipt #7' })).toBe(modal)
+    expect(modal.textContent).not.toContain('Its receipt left')
   })
 
   it('updates the open receipt across UTC, Kyiv and Automatic without replacing it', () => {

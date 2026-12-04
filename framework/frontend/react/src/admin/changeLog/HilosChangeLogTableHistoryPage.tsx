@@ -17,6 +17,7 @@ import {
   changeLogRecordRouteParam,
   createHilosChangeLogHistoryTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogOnBehalfOf,
   formatChangeLogRecordKey,
   formatChangeLogTime,
@@ -311,6 +312,10 @@ export function HilosChangeLogTableHistoryPage({
                 const who = formatChangeLogWho(row)
                 const onBehalfOf = formatChangeLogOnBehalfOf(row)
                 const channel = changeLogChannelBadge(row.channel)
+                const archivedReceipt =
+                  row.archivedReceiptMonth === null
+                    ? null
+                    : formatChangeLogArchivedReceipt(row.archivedReceiptMonth)
                 return (
                   <>
                     <span
@@ -329,7 +334,7 @@ export function HilosChangeLogTableHistoryPage({
                     </span>
                     {row.receiptId === null && (
                       <div className="small text-body-secondary">
-                        {copy.pastApplication}
+                        {archivedReceipt ?? copy.pastApplication}
                       </div>
                     )}
                     {row.subjectId !== null && (
@@ -370,7 +375,11 @@ export function HilosChangeLogTableHistoryPage({
                   </button>
                 ) : (
                   <span className="small text-body-secondary text-nowrap">
-                    {copy.noReceipt}
+                    {row.archivedReceiptMonth === null
+                      ? copy.noReceipt
+                      : formatChangeLogArchivedReceipt(
+                          row.archivedReceiptMonth,
+                        )}
                   </span>
                 ),
             }}

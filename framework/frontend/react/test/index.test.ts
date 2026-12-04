@@ -54,6 +54,7 @@ import {
   HilosI18nCountryNamesPage,
 } from '@hilos/react/admin/i18n'
 import {
+  HilosChangeLogArchivePage,
   HilosChangeLogPage,
   HilosChangeLogTablesPage,
   HilosChangeLogTablePage,
@@ -91,6 +92,7 @@ import type {
   HilosI18nCountryNamesPageProps,
 } from '@hilos/react/admin/i18n'
 import type {
+  HilosChangeLogArchivePageProps,
   HilosChangeLogPageProps,
   HilosChangeLogTablesPageProps,
   HilosChangeLogTablePageProps,
@@ -177,6 +179,15 @@ it('exports the props of all eight context-bound i18n pages', () => {
   expectTypeOf<
     Parameters<typeof HilosI18nCountryNamesPage>[0]
   >().toEqualTypeOf<HilosI18nCountryNamesPageProps>()
+})
+
+it('exports the Change Log Archive only through its thematic entry', () => {
+  expect(HilosChangeLogArchivePage).toBeTypeOf('function')
+  expectTypeOf<
+    Parameters<typeof HilosChangeLogArchivePage>[0]
+  >().toEqualTypeOf<HilosChangeLogArchivePageProps>()
+  expect(base).not.toHaveProperty('HilosChangeLogArchivePage')
+  expect(hilosAdminViews()).not.toHaveProperty(HilosPages.CHANGE_LOG_ARCHIVE)
 })
 
 it('exports the three Change Log pages and leaves them out of the default map', () => {

@@ -17,6 +17,7 @@ import {
   changeLogReceiptAttribution,
   changeLogReceiptPagination,
   changeLogRecordRouteParam,
+  formatCalendarMonth,
   formatChangeLogReceiptTitle,
   formatChangeLogTime,
 } from '@hilos/core/admin/change-log'
@@ -99,6 +100,15 @@ export function HilosChangeLogReceiptModal({
   const attribution = dialog?.header
     ? changeLogReceiptAttribution(dialog.header)
     : null
+  const entry = dialog?.kind === 'entry' ? dialog.entries[0] : undefined
+  const archivedMonth = entry?.archivedReceiptMonth ?? null
+  const entryReceiptExplanation =
+    archivedMonth === null
+      ? copy.noReceipt
+      : copy.archivedReceipt.replace(
+          '{month}',
+          formatCalendarMonth(archivedMonth) ?? archivedMonth,
+        )
   const entries = (dialog?.entries ?? []).map((entry) => ({
     entryId: entry.entryId,
     details: changeLogEntryDetails(entry),
@@ -127,7 +137,7 @@ export function HilosChangeLogReceiptModal({
   return (
     <HilosModal
       open={dialog !== null}
-      title={formatChangeLogReceiptTitle(dialog)}
+      title={formatChangeLogReceiptTitle(dialog, true)}
       size="wide"
       initialFocus="dialog"
       onClose={() => reader.close()}
@@ -230,18 +240,17 @@ export function HilosChangeLogReceiptModal({
             </dd>
           </dl>
         ) : (
-          dialog?.kind === 'entry' &&
-          dialog.entries.length > 0 && (
+          entry && (
             <dl className="row mb-2">
               <dt className="col-sm-4">{copy.when}</dt>
               <dd className="col-sm-8">
-                {formatChangeLogTime(dialog.entries[0]!.createdAt)}
+                {formatChangeLogTime(entry.createdAt)}
               </dd>
               <dt className="col-sm-4">{copy.who}</dt>
               <dd className="col-sm-8">
                 {copy.unknownPerson}
                 <div className="small text-body-secondary">
-                  {copy.noReceipt}
+                  {entryReceiptExplanation}
                 </div>
               </dd>
             </dl>

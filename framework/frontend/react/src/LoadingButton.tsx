@@ -16,7 +16,7 @@
 // its color, nor its size, nor its words. A button marked opensWindow stays
 // live for both.
 import { useEffect, useMemo } from 'react'
-import type { ButtonHTMLAttributes } from 'react'
+import type { ComponentPropsWithoutRef } from 'react'
 import {
   DEFAULT_SPINNER_DELAY_MS,
   createLoadingButtonState,
@@ -26,7 +26,16 @@ import { joinDescribedBy, useLookOnly } from './hilosLookOnly.js'
 import { useSignal } from './useSignal.js'
 
 /** Props for {@link LoadingButton}; unknown attributes fall through to the button. */
-export interface LoadingButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+export interface LoadingButtonProps extends ComponentPropsWithoutRef<'button'> {
+  /**
+   * Ref to the native button. Keep it structural because SDK and application
+   * React declarations can give callback cleanup distinct symbols.
+   */
+  ref?:
+    | { current: HTMLButtonElement | null }
+    | ((button: HTMLButtonElement | null) => void | (() => void))
+    | null
+    | undefined
   /**
    * Whether the button's own action is in flight — the immediate flag, raised
    * on the press and lowered by the reply, never a deferred one: the delay is
@@ -67,6 +76,7 @@ export function LoadingButton({
   className,
   children,
   onClick,
+  ref,
   'aria-busy': ariaBusy,
   'aria-disabled': ariaDisabled,
   'aria-describedby': ariaDescribedby,
@@ -101,6 +111,7 @@ export function LoadingButton({
   return (
     <button
       {...rest}
+      ref={ref}
       type={type}
       disabled={nativeDisabled}
       aria-busy={loading ? true : ariaBusy}

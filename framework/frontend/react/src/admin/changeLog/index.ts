@@ -1,4 +1,8 @@
 export {
+  type HilosChangeLogArchivePageProps,
+  HilosChangeLogArchivePage,
+} from './HilosChangeLogArchivePage.js'
+export {
   type HilosChangeLogPageProps,
   HilosChangeLogPage,
 } from './HilosChangeLogPage.js'

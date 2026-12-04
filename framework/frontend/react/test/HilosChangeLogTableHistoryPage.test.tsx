@@ -309,6 +309,35 @@ describe('HilosChangeLogTableHistoryPage', () => {
     ).toBeNull()
   })
 
+  it('labels the archived receipt in both history cells', () => {
+    const h = harness()
+    const { container } = mountPage(h, router(h), false)
+    act(() =>
+      h.pushWindow([
+        {
+          rowKey: '301',
+          slots: {
+            history: historySlot({
+              archivedReceiptMonth: '2026-08',
+              receiptId: null,
+              actorId: null,
+              actorLabel: null,
+              channel: null,
+            }),
+          },
+        },
+      ]),
+    )
+    const row = get(container, 'table [data-id="hilos-table-row-301"]')
+    expect(
+      within(row).getAllByText('Receipt in the archive: August 2026'),
+    ).toHaveLength(2)
+    expect(within(row).getByText('Unknown')).toBeDefined()
+    expect(row.textContent).not.toContain(copy.pastApplication)
+    expect(row.textContent).not.toContain(copy.noReceipt)
+    expect(within(row).queryByRole('button', { name: /receipt/i })).toBeNull()
+  })
+
   it('identifies the recorded custom trigger beside the field it changed', () => {
     const h = harness()
     const { container } = mountPage(h, router(h), false)

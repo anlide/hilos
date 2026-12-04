@@ -12,6 +12,7 @@ import {
   changeLogFeedEmpty,
   createHilosChangeLogFeedTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogFeedOpenLabel,
   formatChangeLogOnBehalfOf,
   formatChangeLogTime,
@@ -180,7 +181,9 @@ export function HilosChangeLogFeedPage({
               <code>{row.action ?? '—'}</code>
             ) : (
               <span className="text-body-secondary small">
-                {CHANGE_LOG_NO_RECEIPT_TEXT}
+                {row.archivedReceiptMonth === null
+                  ? CHANGE_LOG_NO_RECEIPT_TEXT
+                  : formatChangeLogArchivedReceipt(row.archivedReceiptMonth)}
               </span>
             ),
           [CHANGE_LOG_FEED_TOUCHED_FIELD]: (row) => (

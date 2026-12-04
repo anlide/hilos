@@ -541,6 +541,38 @@ describe('HilosChangeLogFeedPage', () => {
     expect(unattributed.querySelector('.badge:not([inert] *)')).toBeNull()
   })
 
+  it('labels a bare change whose receipt is in the archive', () => {
+    mountPage(
+      harness(OVERVIEW, [
+        {
+          rowKey: 'entry:11',
+          slots: {
+            feed: receipt({
+              kind: 'entry',
+              receiptId: null,
+              entryId: 11,
+              archivedReceiptMonth: '2026-08',
+              actorId: null,
+              actorLabel: null,
+              subjectId: null,
+              subjectLabel: null,
+              channel: null,
+              action: null,
+            }),
+          },
+        },
+      ]),
+    )
+    const row = element(
+      'hilos-table-row-entry:11',
+      document.querySelector('table')!,
+    )
+    expect(row.textContent).toContain('Receipt in the archive: August 2026')
+    expect(row.textContent).not.toContain(
+      'Changed past the application — no receipt',
+    )
+  })
+
   it('keeps viewer figures and marks hidden people beside their numbers', () => {
     mountPage(
       harness(OVERVIEW, [

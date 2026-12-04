@@ -227,6 +227,12 @@ it('opens delete confirmation with the category name and sends category_delete o
     { id: emptyCategory.id },
     expect.any(String),
   )
+
+  const [action, , requestId] = wire.connection.sendAction.mock.calls.at(-1)!
+  await act(async () => {
+    wire.emit('actionSuccess', { action, requestId })
+  })
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
 })
 
 it('disables confirmation and moves focus to Cancel when products arrive while the modal is open', async () => {
