@@ -1083,9 +1083,24 @@ history, as do copy time, restore time, and temporary space.
 
 ### An Installation From Before The Archive
 
-- On update, keep retention at forever and leave every month in the database (not in the code yet — HIL-2413).
-  Once a term is chosen, let the nightly rule move old months by their receipts
-  so operations already split across months leave whole (not in the code yet — HIL-2413).
+At Chat migration #178, the upgrade test places several logical months in the
+first physical partition. A closed receipt falls on the last millisecond of an
+expired UTC month. Its entry, change and values fall on the first millisecond
+of the retained month, in the next partition.
+
+- Updating an installation whose journal predates archive storage preserves its
+  historical rows and partitions. Retention defaults to forever, so the nightly
+  rule leaves every month in the database until a finite retention is chosen.
+- With a three-month retention, the nightly rule archives expired receipt months
+  as separate batches. An operation spanning the partition boundary moves and
+  returns as a whole, without duplicate rows; a returned batch is protected from
+  later nightly transfers.
+- A FULL backup made before archive storage contains both database dumps and the
+  old metadata format, with journal partitions and history but no archive state
+  or batch files. Restoring it upgrades to the current schema, restores its
+  history, defaults retention to forever, and leaves the batch and return-chunk
+  tables empty. A later archived batch is moved to `superseded` with its file
+  intact.
   For a copy made before the archive, see [In A Backup](#in-a-backup).
 
 ### What The Archive Leaves Out

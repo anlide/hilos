@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Fixtures;
 
 use Closure;
+use DateTimeImmutable;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Hilos;
 use Hilos\Constants\EnvConstants;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\ChangeLogPartitions;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionConfig;
@@ -150,15 +152,22 @@ final class ChatDatabasePair
         Hilos::$db = null;
     }
 
-    /** @param bool $seed Whether to load the project's standard test data */
-    public function migrateProject(bool $seed = false): void
+    /**
+     * @param bool $seed Whether to load the project's standard test data on the current schema
+     * @param ?int $targetIndex Historical schema level to leave open for direct fixture writes
+     * @param ?DateTimeImmutable $at First partition month for a historical installation
+     */
+    public function migrateProject(bool $seed = false, ?int $targetIndex = null, ?DateTimeImmutable $at = null): void
     {
         $path = dirname(__DIR__, 2) . '/backend/Database/Migration';
         Migration::setMigrationListPath($path);
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath($path . '/Triggers');
-        Migration::migrateUp();
-        ChangeLogPartitions::ensure();
+        Migration::migrateUp($targetIndex);
+        ChangeLogPartitions::ensure($at);
+        if ($targetIndex !== null) {
+            return;
+        }
         if ($seed) {
             $property = new ReflectionProperty(Seed::class, 'seedPath');
             $oldPath = $property->getValue();
@@ -170,9 +179,17 @@ final class ChatDatabasePair
                 static fn () => $property->setValue(null, $oldPath),
             );
         }
-        Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
-        Hilos::$db = new ChatDbContext();
-        Hilos::$db->configure();
+        $this->mountProject();
+    }
+
+    /** Completes a historical rollout in Chat startup order under its migration claim. */
+    public function upgradeProject(): void
+    {
+        Migration::migrateUp(afterRollout: function (): void {
+            ChangeLogPartitions::ensureUnderClaim();
+            $this->mountProject();
+            JournalTriggerInstaller::apply();
+        });
     }
 
     /**
@@ -237,6 +254,14 @@ final class ChatDatabasePair
         }
         $this->scope = null;
         FixtureCleanup::run(...$steps);
+    }
+
+    /** Mounts the current schema and its readers on the disposable pair. */
+    private function mountProject(): void
+    {
+        Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        Hilos::$db = new ChatDbContext();
+        Hilos::$db->configure();
     }
 
     /** @return mysqli Control session to the same test server, including on a later close */
