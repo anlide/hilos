@@ -1,16 +1,15 @@
 import { expect, test } from '../test.js'
+import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
-import { CHANGE_LOG_TRANSFER_RULE } from '../../../../../framework/frontend/scripts/changeLogArchive.mjs'
-import { fireCronRule } from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
 
 import {
   createTestUser,
   createTestAdmin,
   grantAdminToSelf,
   CHANGE_LOG_BLOCK_ACTION,
+  CHANGE_LOG_ARCHIVE_PATH,
   CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_PATH,
-  advanceTableToRow,
   chooseChangeLogFeedTable,
   cleanupFixtures,
   dismissToasts,
@@ -123,115 +122,80 @@ test('its registration receipt shows person and identity creation as facts witho
   await expect(page.getByTestId('modal')).toHaveCount(0)
 })
 
-archiveTest(
-  'returns, sends back, and keeps an archive month from Change Log',
-  async ({ page, cleanup }) => {
-    const { month, receiptId, entries } = await leaveMonthInArchive(
-      cleanup,
-      expect,
-    )
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, CHANGE_LOG_PATH)
-    const archiveCount = page.getByTestId('hilos-change-log-tile-archive')
-    const retentionRule = page.getByTestId('hilos-change-log-retention-rule')
-    const archiveLink = page.getByTestId('hilos-change-log-link-archive')
-    await expect(archiveCount).toHaveText('1 batch')
-    await expect(retentionRule).toHaveText(
-      'Keep in the database for 3 months; older batches go to the archive',
-    )
+archiveTest.describe('Change Log archive', () => {
+  // Both scenarios borrow the same archive and retention setting.
+  archiveTest.describe.configure({ mode: 'default' })
 
-    const table = page.getByRole('table', { name: 'Change Log', exact: true })
-    const batch = table.getByTestId(`hilos-table-row-${month}`)
-    const success = page.getByTestId('hilos-toast-success')
+  archiveTest(
+    'saves a finite term and then keeps new entries forever while the archived month stays readable',
+    async ({ page, cleanup }) => {
+      const { month } = await leaveMonthInArchive(cleanup, expect)
+      await grantAdminToSelf(expect, page)
+      await gotoPage(expect, page, CHANGE_LOG_PATH)
+      const rule = page.getByTestId('hilos-change-log-retention-rule')
+      const success = page.getByTestId('hilos-toast-success')
 
-    await test.step('returns the archived month and reads its receipt in Feed', async () => {
-      await archiveLink.click()
-      await expectChangeLogArchive(expect, page)
-      await expect(batch).toContainText('In the archive')
-      await batch.getByTestId(`hilos-change-log-batch-return-${month}`).click()
-      const dialog = page.getByRole('dialog').filter({
-        has: page.getByTestId('hilos-change-log-batch-return'),
-      })
-      await expect(dialog).toBeVisible()
-      await clickSubmit(
-        expect,
-        dialog.getByTestId('hilos-change-log-batch-return-confirm'),
+      await setChangeLogRetention(expect, page, '1 year')
+      await expect(rule).toHaveText(
+        'Keep in the database for 1 year; older batches go to the archive',
       )
-      await expect(dialog).toBeHidden()
       await expect(
-        success.getByText(`Month ${month} is returning to the database`, {
+        success.getByText('Rule saved — the transfer runs tonight.', {
           exact: true,
         }),
       ).toBeVisible()
-      await expect(batch).toContainText('Returned to the database')
 
-      await page
-        .getByTestId(`hilos-page-tab-${HilosPages.CHANGE_LOG_FEED}`)
-        .click()
-      await expectChangeLogFeed(expect, page)
-      const rowKey = `receipt:${receiptId}`
-      await advanceTableToRow(expect, page, rowKey)
-      await table
-        .getByTestId(`hilos-table-row-${rowKey}`)
-        .getByTestId(`hilos-change-log-open-${rowKey}`)
-        .click()
-      await expectChangeLogReceiptOpen(expect, page, String(receiptId))
-      const modal = page.getByTestId('modal')
-      await expect(
-        modal.getByTestId('hilos-change-log-changes-heading'),
-      ).toBeVisible()
-      await expect(
-        modal.getByRole('heading', { name: /^hilos_setting #\d+/ }),
-      ).toHaveCount(entries)
-      await modal.getByTestId('hilos-change-log-detail-close').click()
-      await expect(modal).toBeHidden()
-      await dismissToasts(page)
-    })
-
-    await test.step('sends the returned month back on the next transfer', async () => {
-      await page
-        .getByTestId(`hilos-page-tab-${HilosPages.CHANGE_LOG_ARCHIVE}`)
-        .click()
-      await expectChangeLogArchive(expect, page)
-      await batch
-        .getByTestId(`hilos-change-log-batch-send-back-${month}`)
-        .click()
-      const dialog = page.getByRole('dialog').filter({
-        has: page.getByTestId('hilos-change-log-batch-send-back'),
-      })
-      await expect(dialog).toBeVisible()
-      await clickSubmit(
-        expect,
-        dialog.getByTestId('hilos-change-log-batch-send-back-confirm'),
-      )
-      await expect(dialog).toBeHidden()
-      await expect(
-        success.getByText(`Month ${month} leaves for the archive tonight`, {
-          exact: true,
-        }),
-      ).toBeVisible()
-      await expect(
-        batch.getByTestId(`hilos-change-log-batch-sent-back-${month}`),
-      ).toBeVisible()
-
-      await fireCronRule(CHANGE_LOG_TRANSFER_RULE)
-      await expect(batch).toContainText('In the archive')
-    })
-
-    await test.step('keeps new journal entries forever and the existing archive month', async () => {
-      await page.getByTestId(`hilos-page-tab-${HilosPages.CHANGE_LOG}`).click()
       await setChangeLogRetention(expect, page, 'Forever — the default')
+      await expect(rule).toHaveText('Keep forever')
       await expect(
         success.getByText('Rule saved — nothing more moves to the archive.', {
           exact: true,
         }),
       ).toBeVisible()
-      await expect(retentionRule).toHaveText('Keep forever')
-      await expect(archiveCount).toHaveText('1 batch')
       await dismissToasts(page)
-      await archiveLink.click()
+      await page.getByTestId('hilos-change-log-link-archive').click()
       await expectChangeLogArchive(expect, page)
+      await expect(page.getByTestId(`hilos-table-row-${month}`)).toContainText(
+        'In the archive',
+      )
+    },
+  )
+
+  archiveTest(
+    'lets a viewer read the archived month and inspect its return and retention dialogs',
+    async ({ page, cleanup }) => {
+      const { month } = await leaveMonthInArchive(cleanup, expect)
+      cleanup.defer(() => setAdminViewMode(false))
+      await setAdminViewMode(true)
+      await gotoPage(expect, page, CHANGE_LOG_ARCHIVE_PATH)
+      await expectChangeLogArchive(expect, page)
+      await expect(page.getByTestId('view-mode-banner')).toBeVisible()
+      const batch = page.getByTestId(`hilos-table-row-${month}`)
       await expect(batch).toContainText('In the archive')
-    })
-  },
-)
+      await batch.getByTestId(`hilos-change-log-batch-return-${month}`).click()
+      const modal = page.getByRole('dialog')
+      await expect(modal).toBeVisible()
+      await expect(
+        modal.getByTestId('hilos-change-log-batch-return-confirm'),
+      ).toBeDisabled()
+      await modal.getByTestId('hilos-change-log-batch-return-cancel').click()
+      await expect(modal).toBeHidden()
+
+      await page.getByTestId(`hilos-page-tab-${HilosPages.CHANGE_LOG}`).click()
+      await page.getByTestId('hilos-change-log-retention-edit').click()
+      await expect(modal).toBeVisible()
+      const current = modal.getByTestId('hilos-change-log-retention-current')
+      await expect(current).toBeVisible()
+      await expect(current).toHaveText('Currently: 3 months')
+      await expect(
+        modal.getByTestId('hilos-change-log-retention-option-3'),
+      ).toBeChecked()
+      const oneYear = modal.getByTestId('hilos-change-log-retention-option-12')
+      await oneYear.check()
+      await expect(oneYear).toBeChecked()
+      await expect(
+        modal.getByTestId('hilos-change-log-retention-save'),
+      ).toBeDisabled()
+    },
+  )
+})

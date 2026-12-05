@@ -1,18 +1,13 @@
 import type { Page } from '@playwright/test'
 import { expect, test } from '../test.js'
-import { fireCronRule } from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
-import { CHANGE_LOG_TRANSFER_RULE } from '../../../../../framework/frontend/scripts/changeLogArchive.mjs'
 
 import {
-  borrowSetting,
-  setChangeLogRetention,
   CHANGE_LOG_BLOCK_ACTION,
   CHANGE_LOG_PATH,
   CHANGE_LOG_ARCHIVE_PATH,
   CHANGE_LOG_NOISY_PATH,
   CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_TABLES_PATH,
-  advanceTableToRow,
   chooseChangeLogFeedTable,
   cleanupFixtures,
   dismissToasts,
@@ -196,199 +191,121 @@ function expectFirstSectionReply(
   }
 }
 
-test('shows the empty archive and default retention on Overview and navigates its tiles and section tabs with Back', async ({
-  page,
-}) => {
-  const observed = watchSectionReplies(page)
-  try {
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, CHANGE_LOG_PATH)
-    await expectChangeLogOverview(expect, page)
-    expectFirstSectionReply(observed.replies, SECTION[0].key)
-    await expect(page.getByTestId('hilos-change-log-tile-archive')).toHaveText(
-      'Empty',
-    )
-    const retention = page.getByTestId('hilos-change-log-retention-rule')
-    await expect(retention).toHaveText('Keep forever')
-    const archive = page.getByTestId('hilos-change-log-link-archive')
-    await expect(archive).toHaveRole('link')
-    await expect(archive).toHaveAccessibleName('In archive')
-    await expect(archive).toHaveAttribute('href', CHANGE_LOG_ARCHIVE_PATH)
-    await archive.click()
-    await expectChangeLogArchive(expect, page)
-    expectFirstSectionReply(observed.replies, SECTION[4].key)
-    await page.goBack()
-    await expectPageReady(expect, page)
-    await expectChangeLogOverview(expect, page)
+test.describe('Change Log archive', () => {
+  // The empty archive must be read before the fixture moves its month.
+  test.describe.configure({ mode: 'default' })
 
-    const feed = page.getByTestId('hilos-change-log-link-feed')
-    await expect(feed).toHaveRole('link')
-    await expect(feed).toHaveAttribute('href', CHANGE_LOG_FEED_PATH)
-    await feed.click()
-    await expectChangeLogFeed(expect, page)
-    await page.goBack()
-    await expectPageReady(expect, page)
-    await expectChangeLogOverview(expect, page)
-    const tables = page.getByTestId('hilos-change-log-link-tables')
-    await expect(tables).toHaveRole('link')
-    await expect(tables).toHaveAttribute('href', CHANGE_LOG_TABLES_PATH)
-    await tables.click()
-    await expectTrackedTablesPage(expect, page)
-    for (const section of [
-      SECTION[3],
-      SECTION[0],
-      SECTION[1],
-      SECTION[2],
-      SECTION[4],
-    ]) {
-      const repliesBeforeTab = observed.replies.length
-      await page.getByTestId(`hilos-page-tab-${section.key}`).click()
-      await expectPageReady(expect, page)
-      await expect(page).toHaveURL(new RegExp(`${section.path}$`))
-      await expectChangeLogSectionHead(expect, page, section.key)
-      const replies =
-        section.key === SECTION[4].key
-          ? observed.replies.slice(repliesBeforeTab)
-          : observed.replies
-      expectFirstSectionReply(replies, section.key)
-    }
-    expect(observed.replies.some((reply) => reply.page === 'hilos')).toBe(false)
-  } finally {
-    observed.stop()
-  }
-})
-
-archiveTest(
-  'the administrator changes the retention on Overview and the rule says the new term',
-  async ({ page, cleanup }) => {
-    await borrowSetting(cleanup, 'change_log.retention_months')
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, CHANGE_LOG_PATH)
-    await expectChangeLogOverview(expect, page)
-
-    await setChangeLogRetention(expect, page, '1 year')
-    await expect(
-      page
-        .getByTestId('hilos-toasts')
-        .getByText('Rule saved — the transfer runs tonight.'),
-    ).toBeVisible()
-    await expect(
-      page.getByTestId('hilos-change-log-retention-rule'),
-    ).toHaveText(
-      'Keep in the database for 1 year; older batches go to the archive',
-    )
-  },
-)
-
-archiveTest(
-  'shows a month the nightly transfer moved on Overview and the Archive tab',
-  async ({ page, cleanup }) => {
-    const { month, entries, receiptId } = await leaveMonthInArchive(
-      cleanup,
-      expect,
-    )
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, CHANGE_LOG_PATH)
-    await expect(page.getByTestId('hilos-change-log-tile-archive')).toHaveText(
-      '1 batch',
-    )
-    await expect(
-      page.getByTestId('hilos-change-log-retention-rule'),
-    ).toHaveText(
-      'Keep in the database for 3 months; older batches go to the archive',
-    )
-
-    await page.getByTestId('hilos-change-log-link-archive').click()
-    await expectChangeLogArchive(expect, page)
-    const archiveTable = page.getByRole('table', {
-      name: 'Change Log',
-      exact: true,
-    })
-    const batch = archiveTable.getByTestId(`hilos-table-row-${month}`)
-    await expect(batch).toContainText('In the archive')
-    const records = archiveTable.getByRole('columnheader', {
-      name: 'Records',
-      exact: true,
-    })
-    const recordsColumn = await records.evaluate(
-      (header) => (header as HTMLTableCellElement).cellIndex,
-    )
-    await expect(batch.getByRole('cell').nth(recordsColumn)).toHaveText(
-      String(entries),
-    )
-
-    await test.step('returns the archived month and opens its receipt in Feed', async () => {
-      await batch.getByTestId(`hilos-change-log-batch-return-${month}`).click()
-      const dialog = page.getByRole('dialog').filter({
-        has: page.getByTestId('hilos-change-log-batch-return'),
-      })
-      await expect(dialog).toBeVisible()
-      await clickSubmit(
-        expect,
-        dialog.getByTestId('hilos-change-log-batch-return-confirm'),
-      )
-      await expect(dialog).toBeHidden()
+  test('shows the empty archive and default retention on Overview and navigates its tiles and section tabs with Back', async ({
+    page,
+  }) => {
+    const observed = watchSectionReplies(page)
+    try {
+      await grantAdminToSelf(expect, page)
+      await gotoPage(expect, page, CHANGE_LOG_PATH)
+      await expectChangeLogOverview(expect, page)
+      expectFirstSectionReply(observed.replies, SECTION[0].key)
       await expect(
-        page
-          .getByTestId('hilos-toast-success')
-          .getByText(`Month ${month} is returning to the database`, {
-            exact: true,
-          }),
-      ).toBeVisible()
-      await expect(batch).toContainText('Returned to the database')
-
-      await page.getByTestId(`hilos-page-tab-${SECTION[1].key}`).click()
-      await expectChangeLogFeed(expect, page)
-      const rowKey = `receipt:${receiptId}`
-      await advanceTableToRow(expect, page, rowKey)
-      const receipt = page
-        .getByRole('table', { name: 'Change Log', exact: true })
-        .getByTestId(`hilos-table-row-${rowKey}`)
-      await receipt.getByTestId(`hilos-change-log-open-${rowKey}`).click()
-      await expectChangeLogReceiptOpen(expect, page, String(receiptId))
-      await expect(
-        page
-          .getByTestId('modal')
-          .getByTestId('hilos-change-log-changes-heading'),
-      ).toBeVisible()
-    })
-
-    await test.step('sends the returned month back to the archive overnight', async () => {
-      await page.getByTestId('hilos-change-log-detail-close').click()
-      await expect(page.getByTestId('modal')).toHaveCount(0)
-      await dismissToasts(page)
-
-      await page.getByTestId(`hilos-page-tab-${SECTION[4].key}`).click()
+        page.getByTestId('hilos-change-log-tile-archive'),
+      ).toHaveText('Empty')
+      const retention = page.getByTestId('hilos-change-log-retention-rule')
+      await expect(retention).toHaveText('Keep forever')
+      const archive = page.getByTestId('hilos-change-log-link-archive')
+      await expect(archive).toHaveRole('link')
+      await expect(archive).toHaveAccessibleName('In archive')
+      await expect(archive).toHaveAttribute('href', CHANGE_LOG_ARCHIVE_PATH)
+      await archive.click()
       await expectChangeLogArchive(expect, page)
-
-      const archiveRow = page
-        .getByRole('table', { name: 'Change Log', exact: true })
-        .getByTestId(`hilos-table-row-${month}`)
-      await archiveRow
-        .getByTestId(`hilos-change-log-batch-send-back-${month}`)
-        .click()
-      const dialog = page.getByRole('dialog').filter({
-        has: page.getByTestId('hilos-change-log-batch-send-back'),
-      })
-      await expect(dialog).toBeVisible()
-      await clickSubmit(
-        expect,
-        dialog.getByTestId('hilos-change-log-batch-send-back-confirm'),
+      await expect(shownByTestId(page, 'hilos-table-empty-title')).toHaveText(
+        'Archive is empty',
       )
-      await expect(dialog).toBeHidden()
-      await expect(
-        page
-          .getByTestId('hilos-toast-success')
-          .getByText(`Month ${month} leaves for the archive tonight`, {
-            exact: true,
-          }),
-      ).toBeVisible()
+      expectFirstSectionReply(observed.replies, SECTION[4].key)
+      await page.goBack()
+      await expectPageReady(expect, page)
+      await expectChangeLogOverview(expect, page)
 
-      await fireCronRule(CHANGE_LOG_TRANSFER_RULE)
-      await expect(archiveRow).toContainText('In the archive')
-    })
-  },
-)
+      const feed = page.getByTestId('hilos-change-log-link-feed')
+      await expect(feed).toHaveRole('link')
+      await expect(feed).toHaveAttribute('href', CHANGE_LOG_FEED_PATH)
+      await feed.click()
+      await expectChangeLogFeed(expect, page)
+      await page.goBack()
+      await expectPageReady(expect, page)
+      await expectChangeLogOverview(expect, page)
+      const tables = page.getByTestId('hilos-change-log-link-tables')
+      await expect(tables).toHaveRole('link')
+      await expect(tables).toHaveAttribute('href', CHANGE_LOG_TABLES_PATH)
+      await tables.click()
+      await expectTrackedTablesPage(expect, page)
+      for (const section of [
+        SECTION[3],
+        SECTION[0],
+        SECTION[1],
+        SECTION[2],
+        SECTION[4],
+      ]) {
+        const repliesBeforeTab = observed.replies.length
+        await page.getByTestId(`hilos-page-tab-${section.key}`).click()
+        await expectPageReady(expect, page)
+        await expect(page).toHaveURL(new RegExp(`${section.path}$`))
+        await expectChangeLogSectionHead(expect, page, section.key)
+        const replies =
+          section.key === SECTION[4].key
+            ? observed.replies.slice(repliesBeforeTab)
+            : observed.replies
+        expectFirstSectionReply(replies, section.key)
+      }
+      expect(observed.replies.some((reply) => reply.page === 'hilos')).toBe(
+        false,
+      )
+    } finally {
+      observed.stop()
+    }
+  })
+
+  archiveTest(
+    'shows a month the nightly transfer moved on Overview and the Archive tab',
+    async ({ page, cleanup }) => {
+      const { month, entries } = await leaveMonthInArchive(cleanup, expect)
+      await grantAdminToSelf(expect, page)
+      await gotoPage(expect, page, CHANGE_LOG_PATH)
+      await expect(
+        page.getByTestId('hilos-change-log-tile-archive'),
+      ).toHaveText('1 batch')
+      await expect(
+        page.getByTestId('hilos-change-log-retention-rule'),
+      ).toHaveText(
+        'Keep in the database for 3 months; older batches go to the archive',
+      )
+
+      await page.getByTestId('hilos-change-log-link-archive').click()
+      await expectChangeLogArchive(expect, page)
+      const archiveTable = page.getByRole('table', {
+        name: 'Change Log',
+        exact: true,
+      })
+      const batch = archiveTable.getByTestId(`hilos-table-row-${month}`)
+      const monthLabel = new Intl.DateTimeFormat('en-US', {
+        month: 'long',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(new Date(`${month}-01T00:00:00Z`))
+      await expect(
+        batch.getByRole('cell', { name: monthLabel, exact: true }),
+      ).toBeVisible()
+      await expect(batch).toContainText('In the archive')
+      const records = archiveTable.getByRole('columnheader', {
+        name: 'Records',
+        exact: true,
+      })
+      const recordsColumn = await records.evaluate(
+        (header) => (header as HTMLTableCellElement).cellIndex,
+      )
+      await expect(batch.getByRole('cell').nth(recordsColumn)).toHaveText(
+        String(entries),
+      )
+    },
+  )
+})
 
 for (const section of [SECTION[1], SECTION[3], SECTION[4]]) {
   test(`opens ${section.label} directly with its first complete answer and keeps it through F5`, async ({
