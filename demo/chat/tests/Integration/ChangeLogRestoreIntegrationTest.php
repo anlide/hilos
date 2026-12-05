@@ -53,6 +53,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Closure;
 use Error;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use JsonException;
 use mysqli;
 use ReflectionProperty;
@@ -290,14 +291,14 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     {
         $this->assertOrdinaryVisibilityBoundary(onProbe: true);
         $pair = $this->historicalPair = new ChatDatabasePair();
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($pair): void {
                 $pair->open($this->rootPassword(), applicationUser: true);
                 $pair->migrateProject();
                 JournalTriggerInstaller::apply();
                 $this->assertOrdinaryVisibilityBoundary();
                 $lease = $this->acquireVisibility();
-                TriggerFixtureState::cleanUp(
+                FixtureCleanup::run(
                     $this->restoreHistoricalArchive(...),
                     fn () => $this->releaseVisibility($lease),
                 );
@@ -315,7 +316,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertSame(74, Migration::migrateDown(109));
         Schema::reset();
         // The current bot INSERT trigger writes epoch milliseconds to the pre-152 DATETIME journal.
-        TriggerFixtureState::replaceCatalog([], ['hilos_cl_bot_after_insert']);
+        TriggerCatalog::replace([], ['hilos_cl_bot_after_insert']);
         Database::sql('INSERT INTO `moderator_prompt_piece` (`section`, `prompt_piece`) VALUES (?, ?)',
             ['message_rule', 'Historical non-personal moderation rule']);
         Database::sql('INSERT INTO `hilos_user` (`name`) VALUES (?)', ['Historical archive person']);
@@ -411,7 +412,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $lease = $this->acquireVisibility();
         $failure = new RuntimeException('Expected failure inside the visibility lease');
         try {
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 static fn () => throw $failure,
                 fn () => $this->releaseVisibility($lease),
                 $this->releaseVisibilityLeases(...),
@@ -477,12 +478,12 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     {
         $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 $this->ordinaryJournal = Database::getConnectionConfig(ChangeLogDatabase::CONNECTION_INDEX);
                 Database::close(ChangeLogDatabase::CONNECTION_INDEX);
                 $lease = $this->acquireVisibility();
-                TriggerFixtureState::cleanUp(
+                FixtureCleanup::run(
                     fn () => $this->assertTrue(Database::isConnected(ChangeLogDatabase::CONNECTION_INDEX)),
                     fn () => $this->releaseVisibility($lease),
                 );
@@ -500,10 +501,10 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->prepareStandBaseline();
         $this->assertOrdinaryVisibilityBoundary();
         $outer = $this->acquireVisibility(['SELECT']);
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($outer): void {
                 $inner = $this->acquireVisibility();
-                TriggerFixtureState::cleanUp(
+                FixtureCleanup::run(
                     function () use ($inner): void {
                         $this->assertSame(['SELECT'], $this->visibilityLeases[$inner]['prior']['privileges']);
                         $this->assertSame(['EVENT', 'SHOW VIEW', 'TRIGGER'], $this->visibilityLeases[$inner]['added']);
@@ -597,7 +598,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** Acquires the stand baseline only for cases whose body uses that pair. */
     private function prepareStandBaseline(): void
     {
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $this->originalContents = $this->databaseContents();
         $this->originalDefinitions = $this->databaseDefinitions();
         $this->baseline = new BackupCreator()->create(self::BASELINE_ID, BackupScope::FULL);
@@ -622,12 +623,12 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 if ($this->baseline === null || $this->visibilityLeases !== [] || $this->ordinaryJournal !== null) {
                     return;
                 }
-                TriggerFixtureState::cleanUp(
+                FixtureCleanup::run(
                     function (): void {
                         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
                         new BackupRestorer()->restore($this->baseline->id, BackupScope::FULL, RestoreEnvDecision::ALLOW);
                     },
-                    fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers),
+                    fn () => TriggerCatalog::replace($this->originalTriggers),
                     static function (): void {
                         Schema::reset(DatabaseConnectionDefaults::PRIMARY_INDEX);
                         Schema::initialize(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -724,7 +725,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
             $this->assertVisibilityGranted($leaseId);
             return $leaseId;
         } catch (Throwable $failure) {
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 static fn () => throw $failure,
                 fn () => $this->releaseVisibility($leaseId),
             );

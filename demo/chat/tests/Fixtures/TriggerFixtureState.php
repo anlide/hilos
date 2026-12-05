@@ -6,13 +6,12 @@ namespace Demo\Chat\Tests\Fixtures;
 
 use Closure;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
-use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Tests\Fixtures\FixtureCleanup;
-use Hilos\Tests\Fixtures\TriggerCatalog;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use ReflectionProperty;
 use Throwable;
 
@@ -25,28 +24,22 @@ final class TriggerFixtureState
     /** @var list<array{ReflectionProperty, mixed}> */
     private array $properties = [];
 
+    private TriggerSourceState $source;
+
+    /** Whether the saved source names a trigger directory; without one the chat directory is the fallback. */
+    private bool $hadPath;
+
     public function __construct()
     {
         $this->connectionIndex = Database::getCurrentIndex();
         foreach ([
             new ReflectionProperty(Migration::class, 'migrationListPath'),
             new ReflectionProperty(Migration::class, 'migrationName'),
-            new ReflectionProperty(JournalTriggerFiles::class, 'path'),
-            new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'snapshot'),
-            new ReflectionProperty(CustomTriggerWriteColumnSource::class, 'offlinePreparationAllowed'),
         ] as $property) {
             $this->properties[] = [$property, $property->getValue()];
         }
-    }
-
-    /**
-     * Runs each independent cleanup step and propagates the first failure.
-     *
-     * @param callable(): mixed ...$steps Cleanup steps in execution order
-     */
-    public static function cleanUp(callable ...$steps): void
-    {
-        FixtureCleanup::run(...$steps);
+        $this->source = new TriggerSourceState();
+        $this->hadPath = JournalTriggerFiles::hasPath();
     }
 
     /**
@@ -61,7 +54,7 @@ final class TriggerFixtureState
             ...$rows,
             static fn () => self::removeJournalRows($baseline),
         ];
-        self::cleanUp(...$steps);
+        FixtureCleanup::run(...$steps);
     }
 
     /** @return array<string, int> Journal high water marks in child-before-parent cleanup order */
@@ -90,24 +83,7 @@ final class TriggerFixtureState
             $steps[] = static fn () => Database::sqlRun("DELETE FROM {$journal}.`{$table}` WHERE `id` > ?", [$id],
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX);
         }
-        self::cleanUp(...$steps);
-    }
-
-    /** @return list<array<string, mixed>> Executable primary trigger definitions in execution order */
-    public static function catalog(): array
-    {
-        return TriggerCatalog::read();
-    }
-
-    /**
-     * Replaces the live test catalog, or only the names changed by a scoped fixture.
-     *
-     * @param list<array<string, mixed>> $original Executable trigger definitions in execution order
-     * @param ?list<string> $names Changed trigger names, or null to restore the full catalog
-     */
-    public static function replaceCatalog(array $original, ?array $names = null): void
-    {
-        TriggerCatalog::replace($original, $names);
+        FixtureCleanup::run(...$steps);
     }
 
     /**
@@ -118,7 +94,7 @@ final class TriggerFixtureState
     public function restoreAfter(?Closure $restoreCatalog = null): void
     {
         $catalogRestored = false;
-        self::cleanUp(
+        FixtureCleanup::run(
             static function () use ($restoreCatalog, &$catalogRestored): void {
                 $restoreCatalog?->__invoke();
                 $catalogRestored = true;
@@ -142,15 +118,11 @@ final class TriggerFixtureState
             $catalogRestored = false;
         }
         foreach ($this->properties as [$property, $value]) {
-            if ($catalogRestored || $property->getDeclaringClass()->getName() !== CustomTriggerWriteColumnSource::class) {
-                $property->setValue(null, $value);
-            }
+            $property->setValue(null, $value);
         }
-        if (!$catalogRestored) {
-            if (!JournalTriggerFiles::hasPath()) {
-                JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-            }
-            CustomTriggerWriteColumnSource::invalidate();
+        $this->source->restore($catalogRestored);
+        if (!$catalogRestored && !$this->hadPath) {
+            JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
         }
         if (isset($failure)) {
             throw $failure;

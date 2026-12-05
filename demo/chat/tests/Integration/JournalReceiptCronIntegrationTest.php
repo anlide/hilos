@@ -68,6 +68,8 @@ use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Utils\Helpers\TimeHelper;
 use LogicException;
 use mysqli;
@@ -122,7 +124,7 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -135,7 +137,7 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
     /** Removes only this case's fixtures and restores the original trigger catalog. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if ($this->triggerFixture !== null) {
                     new ReflectionProperty(SourceChangeBus::class, 'reactions')->setValue(null, $this->previousReactions);
@@ -165,7 +167,7 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
         );

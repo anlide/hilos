@@ -7,7 +7,6 @@ namespace Demo\Chat\Tests\Integration;
 use DateTimeImmutable;
 use DateTimeZone;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Backup\BackupCreator;
 use Hilos\Backup\BackupScope;
@@ -30,6 +29,7 @@ use Hilos\Database\Schema\EntitySchemaAudit;
 use Hilos\Database\Schema\EntitySchemaMismatch;
 use Hilos\Database\Schema\Schema;
 use Demo\Chat\Hilos;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 
 /**
  * The chat migration and startup contract against both live test databases.
@@ -214,7 +214,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
     public function testJournalSchemaMismatchRefusesAndFixtureIsRestored(): void
     {
         $pair = new ChatDatabasePair();
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($pair): void {
                 $pair->open($this->rootPassword());
                 $pair->migrateProject();
@@ -240,7 +240,7 @@ final class ChangeLogDatabaseIntegrationTest extends IntegrationTestCase
             $restore = str_starts_with($alter, 'CHANGE')
                 ? 'CHANGE `fixture_handovers` `open_handovers` INT NOT NULL DEFAULT 0'
                 : 'MODIFY `open_handovers` INT NOT NULL DEFAULT 0';
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 function () use ($alter): void {
                     Schema::reset(ChangeLogDatabase::CONNECTION_INDEX);
                     $mismatches = EntitySchemaAudit::audit([ChangeLogReceipt::class], ChangeLogDatabase::CONNECTION_INDEX);

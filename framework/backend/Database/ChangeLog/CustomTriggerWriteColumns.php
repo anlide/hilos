@@ -59,8 +59,7 @@ final readonly class CustomTriggerWriteColumns
             }
 
             if ($file->table !== null && $file->event !== null) {
-                $targets = [...array_keys($file->header->writes), ...$file->header->inserts, ...$file->header->deletes];
-                foreach ($targets as $target) {
+                foreach ($file->header->targets() as $target) {
                     $touchedTables[$file->table][$file->event][$target][$file->name] = $file->name;
                 }
             }
@@ -86,7 +85,7 @@ final readonly class CustomTriggerWriteColumns
      */
     public function forTable(DatabaseBinding $binding, string $table): array
     {
-        if ($binding->getIdentity() !== $this->primaryIdentity) {
+        if (!$this->matchesDatabase($binding)) {
             return [];
         }
 
@@ -102,7 +101,7 @@ final readonly class CustomTriggerWriteColumns
      */
     public function forBeforeEvent(DatabaseBinding $binding, string $table, string $event): array
     {
-        if ($binding->getIdentity() !== $this->primaryIdentity) {
+        if (!$this->matchesDatabase($binding)) {
             return [];
         }
 
@@ -118,7 +117,7 @@ final readonly class CustomTriggerWriteColumns
      */
     public function touchedBy(DatabaseBinding $binding, string $table, string $event): array
     {
-        if ($binding->getIdentity() !== $this->primaryIdentity) {
+        if (!$this->matchesDatabase($binding)) {
             return [];
         }
 
@@ -174,7 +173,7 @@ final readonly class CustomTriggerWriteColumns
      */
     public function writesByTrigger(DatabaseBinding $binding, string $trigger, string $table): array
     {
-        if ($binding->getIdentity() !== $this->primaryIdentity) {
+        if (!$this->matchesDatabase($binding)) {
             return [];
         }
 

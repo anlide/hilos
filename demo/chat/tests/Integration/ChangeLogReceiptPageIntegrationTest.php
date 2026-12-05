@@ -42,6 +42,8 @@ use Hilos\Moderation\ModerationKindKey;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -93,7 +95,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -108,13 +110,13 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
                 }
                 $rows = [];
-                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                $rows[] = static fn () => TriggerCatalog::replace([]);
                 $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
                 foreach ($this->sessionIds as $id) {
                     $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
@@ -128,7 +130,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
             fn () => $this->runtime?->close(),
@@ -344,7 +346,7 @@ final class ChangeLogReceiptPageIntegrationTest extends IntegrationTestCase
     {
         $library = new ModerationRulesLibraryAgent();
         $ruleId = null;
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($library, &$ruleId): void {
                 $this->startAgent($library);
                 $ruleId = $this->underAgent($library, static fn (): int =>

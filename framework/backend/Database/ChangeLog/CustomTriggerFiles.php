@@ -159,19 +159,20 @@ final class CustomTriggerFiles
             $problems[] = "{$entry}: " . $e->getMessage();
             return null;
         }
-        if (str_contains($content, "\r") || str_ends_with($content, "\n\n")
-            || preg_match('/\A-- valid from migration #(0|[1-9][0-9]*)\n(.*)\n\z/sD', $content, $migration) !== 1
-        ) {
+        $header = str_contains($content, "\r") || str_ends_with($content, "\n\n")
+            ? null
+            : JournalTriggerFiles::parseMigrationHeader($content);
+        if ($header === null) {
             $problems[] = "{$entry}: invalid migration header or file format";
             return null;
         }
-        $validFrom = filter_var($migration[1], FILTER_VALIDATE_INT);
-        if ($validFrom === false || $validFrom > $migrationIndex) {
-            $problems[] = "{$entry}: valid-from migration {$migration[1]} exceeds applied level {$migrationIndex}";
+        [$writtenFrom, $validFrom, $body] = $header;
+        if ($validFrom === null || $validFrom > $migrationIndex) {
+            $problems[] = "{$entry}: valid-from migration {$writtenFrom} exceeds applied level {$migrationIndex}";
             return null;
         }
 
-        $lines = explode("\n", $migration[2]);
+        $lines = explode("\n", $body);
         $declarations = [];
         foreach ($lines as $line) {
             if (!str_starts_with($line, '--')) {

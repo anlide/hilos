@@ -44,11 +44,11 @@ final class JournalTriggerRenderer
         }
 
         $files = [];
-        foreach (['insert', 'update', 'delete'] as $event) {
+        foreach (JournalTriggerFiles::SERVICE_EVENTS as $event) {
             $name = self::name($schema->table, $event);
             $files[] = new JournalTriggerFile(
                 $name,
-                self::body($name, $event, $schema, $kinds),
+                self::body($name, strtolower($event), $schema, $kinds),
                 $migrationIndex,
                 false,
             );
@@ -66,7 +66,7 @@ final class JournalTriggerRenderer
     public static function tombstones(string $table, int $migrationIndex): array
     {
         $files = [];
-        foreach (['insert', 'update', 'delete'] as $event) {
+        foreach (JournalTriggerFiles::SERVICE_EVENTS as $event) {
             $name = self::name($table, $event);
             $files[] = new JournalTriggerFile($name, "DROP TRIGGER IF EXISTS `{$name}`;", $migrationIndex, true);
         }
@@ -75,14 +75,14 @@ final class JournalTriggerRenderer
 
     /**
      * @param string $table Live or formerly journaled table
-     * @param string $event insert, update, or delete
+     * @param string $event INSERT, UPDATE, or DELETE
      * @return string SQL trigger name
      * @throws UnplacedJournalColumnException When the name exceeds MariaDB's limit
      */
     private static function name(string $table, string $event): string
     {
         self::identifier($table);
-        $name = "hilos_cl_{$table}_after_{$event}";
+        $name = JournalTriggerFiles::serviceTriggerName($table, $event);
         if (strlen($name) > self::MAX_TRIGGER_NAME_LENGTH) {
             throw new UnplacedJournalColumnException(["{$table}: trigger name exceeds 64 characters"]);
         }

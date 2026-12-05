@@ -42,6 +42,8 @@ use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Throwable;
 
 /** The chat migration schema satisfies the Entity declarations the daemon judges. */
@@ -195,7 +197,7 @@ final class JournalCoverageTest extends IntegrationTestCase
         } catch (Throwable $caught) {
             $failure = $caught;
         }
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static function () use ($failure): void {
                 if ($failure !== null) {
                     throw $failure;
@@ -203,7 +205,7 @@ final class JournalCoverageTest extends IntegrationTestCase
             },
             function () use ($scratch, $botId, $ruleId, $library, $installationStarted): void {
                 $this->closeJournalScratch($scratch, function () use ($botId, $ruleId, $library): void {
-                    TriggerFixtureState::cleanUp(
+                    FixtureCleanup::run(
                         static function () use ($botId): void {
                             if ($botId !== null && isset(Hilos::$db->bots[$botId])) {
                                 Hilos::$db->bots[$botId]->actions->delete();
@@ -347,7 +349,7 @@ final class JournalCoverageTest extends IntegrationTestCase
     private function openJournalScratch(): array
     {
         $source = new TriggerFixtureState();
-        $triggers = TriggerFixtureState::catalog();
+        $triggers = TriggerCatalog::read();
         $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         $baseline = [];
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
@@ -371,18 +373,18 @@ final class JournalCoverageTest extends IntegrationTestCase
      */
     private function closeJournalScratch(array $scratch, callable $removeRows, bool $installationStarted = true): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static function () use ($scratch, $removeRows, $installationStarted): void {
                 if ($installationStarted) {
                     TriggerFixtureState::cleanUpJournal(
                         $scratch['baseline'],
-                        static fn () => TriggerFixtureState::replaceCatalog([]),
+                        static fn () => TriggerCatalog::replace([]),
                         $removeRows,
                     );
                 }
             },
             static fn () => $scratch['source']->restoreAfter($installationStarted
-                ? static fn () => TriggerFixtureState::replaceCatalog($scratch['triggers'])
+                ? static fn () => TriggerCatalog::replace($scratch['triggers'])
                 : null),
         );
     }

@@ -7,7 +7,6 @@ import {
   formatChangeLogColumnCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
-  changeLogTableTriggerCounts,
   formatChangeLogTriggerCounts,
   changeLogIncomingTriggers,
   type HilosChangeLogReceiptContext,
@@ -126,11 +125,7 @@ const pagePath = (page: string): string | undefined =>
               </h2>
               <div class="fs-4 lh-1 mb-1">{{ table.triggers.length }}</div>
               <div class="small text-body-secondary">
-                {{
-                  formatChangeLogTriggerCounts(
-                    changeLogTableTriggerCounts(table),
-                  )
-                }}
+                {{ formatChangeLogTriggerCounts(table) }}
               </div>
             </div>
           </HilosLink>
@@ -151,18 +146,9 @@ const pagePath = (page: string): string | undefined =>
           class="mb-1"
           data-id="hilos-change-log-table-custom-writer"
         >
-          <code>{{ writer.name }}</code> on <code>{{ writer.source }}</code>
-          <template v-for="(column, index) in writer.columns" :key="index">
-            {{ index === 0 ? ' writes ' : ', ' }}<code>{{ column }}</code>
-          </template>
-          <template v-if="writer.inserts">
-            {{ (writer.columns.length ? '; ' : ' ') + 'inserts rows' }}
-          </template>
-          <template v-if="writer.deletes">
-            {{
-              (writer.columns.length || writer.inserts ? '; ' : ' ') +
-              'deletes rows'
-            }}
+          <template v-for="(part, index) in writer.parts" :key="index">
+            <code v-if="part.code">{{ part.text }}</code>
+            <template v-else>{{ part.text }}</template>
           </template>
         </p>
         <p class="mb-0">

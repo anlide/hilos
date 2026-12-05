@@ -180,6 +180,21 @@ export function formatChangeLogTableOwner(
 }
 
 /**
+ * Join labeled counts in their given order, skipping zeros; nothing left to
+ * show is drawn as a dash.
+ *
+ * @param counts Labels with their counts.
+ */
+export function formatChangeLogCounts(
+  counts: readonly (readonly [label: string, count: number])[],
+): string {
+  const parts = counts
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${label} ${count}`)
+  return parts.length === 0 ? '—' : parts.join(' · ')
+}
+
+/**
  * Summarize column modes, combining personal and binary columns as facts.
  *
  * @param columns Declared counts, or null for an untracked table.
@@ -189,14 +204,12 @@ export function formatChangeLogColumnCounts(
 ): string {
   if (columns === null) return '—'
 
-  const parts: string[] = []
-  const withValue = columns.value + columns.trig
-  if (withValue > 0) parts.push(`with value ${withValue}`)
-  const facts = columns.personal + columns.binary
-  if (facts > 0) parts.push(`as fact ${facts}`)
-  if (columns.noise > 0) parts.push(`noisy ${columns.noise}`)
-  if (columns.secret > 0) parts.push(`secret ${columns.secret}`)
-  return parts.length === 0 ? '—' : parts.join(' · ')
+  return formatChangeLogCounts([
+    ['with value', columns.value + columns.trig],
+    ['as fact', columns.personal + columns.binary],
+    ['noisy', columns.noise],
+    ['secret', columns.secret],
+  ])
 }
 
 /**
@@ -207,10 +220,10 @@ export function formatChangeLogColumnCounts(
 export function formatChangeLogCustomTriggers(
   row: Pick<HilosChangeLogTablesRow, 'customTriggersOn' | 'customTriggersInto'>,
 ): string {
-  const parts: string[] = []
-  if (row.customTriggersOn > 0) parts.push(`on ${row.customTriggersOn}`)
-  if (row.customTriggersInto > 0) parts.push(`into ${row.customTriggersInto}`)
-  return parts.length === 0 ? '—' : parts.join(' · ')
+  return formatChangeLogCounts([
+    ['on', row.customTriggersOn],
+    ['into', row.customTriggersInto],
+  ])
 }
 
 /**

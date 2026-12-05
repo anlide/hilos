@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Database\ChangeLog\JournalTriggerAttribution;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 
 /** Runs destructive migration ranges on a fresh pair at the current project level. */
 abstract class ChatMigrationTestCase extends IntegrationTestCase
@@ -55,7 +55,7 @@ abstract class ChatMigrationTestCase extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             fn () => $this->pair?->close(),
             fn () => $this->pair?->close(),
             fn () => parent::tearDown(),

@@ -8,6 +8,7 @@ import {
   CHANGE_LOG_RECEIPT_COPY as copy,
   CHANGE_LOG_RECORD_ROUTE_PARAM,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  changeLogCustomTriggerBadge,
   changeLogEntryDetails,
   changeLogMutationBadge,
   changeLogReceiptAttribution,
@@ -312,11 +313,20 @@ async function hide(): Promise<void> {
               </template>
               <span
                 v-if="field.customTriggerName !== null"
-                class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                class="badge ms-1 text-wrap text-start"
+                :class="
+                  changeLogCustomTriggerBadge(field.customTriggerName).tone
+                "
                 :data-id="`hilos-change-log-custom-trigger-${entry.entryId}-${field.field}`"
               >
-                <i class="bi bi-lightning-charge me-1" aria-hidden="true"></i>
-                {{ copy.customTrigger }} {{ field.customTriggerName }}
+                <i
+                  class="bi me-1"
+                  :class="
+                    changeLogCustomTriggerBadge(field.customTriggerName).icon
+                  "
+                  aria-hidden="true"
+                ></i>
+                {{ changeLogCustomTriggerBadge(field.customTriggerName).label }}
               </span>
               <div v-if="field.kind === 'long'" class="row g-2 mt-1 p-2">
                 <div :class="field.newValue ? 'col-sm-6' : 'col-12'">

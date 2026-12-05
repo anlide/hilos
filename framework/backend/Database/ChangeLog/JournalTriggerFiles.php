@@ -21,11 +21,15 @@ final class JournalTriggerFiles
     /** @internal */
     public const string SERVICE_FILE_PATTERN = '/\Ahilos_cl_([A-Za-z_][A-Za-z0-9_]*)_after_(insert|update|delete)\.sql\z/D';
 
+    /** @internal Service trigger events in the order every journaled table carries them */
+    public const array SERVICE_EVENTS = ['INSERT', 'UPDATE', 'DELETE'];
+
     /** @internal */
     public const string RESERVED_PREFIX_PROBLEM = 'a custom trigger name must not start with hilos, in any letter case; '
         . "the prefix is the framework's";
 
     private const string FILE_SUFFIX = '.sql';
+    private const string MIGRATION_HEADER_PATTERN = '/\A-- valid from migration #(0|[1-9][0-9]*)\n(.*)\n\z/sD';
     private static ?string $path = null;
 
     /**
@@ -111,6 +115,36 @@ final class JournalTriggerFiles
     }
 
     /**
+     * Names a service trigger without checking the name against the MariaDB length limit.
+     *
+     * @internal
+     * @param string $table Journaled table
+     * @param string $event INSERT, UPDATE, or DELETE, in any letter case
+     * @return string Service trigger name without the .sql suffix
+     */
+    public static function serviceTriggerName(string $table, string $event): string
+    {
+        return 'hilos_cl_' . $table . '_after_' . strtolower($event);
+    }
+
+    /**
+     * Splits a trigger file into the migration that first supplied its body and the body itself.
+     *
+     * @internal
+     * @param string $content Whole trigger file
+     * @return array{string, ?int, string}|null The migration number as written, its value or null when it overflows an int,
+     *     and the body; null when the migration header or the file format is invalid
+     */
+    public static function parseMigrationHeader(string $content): ?array
+    {
+        if (preg_match(self::MIGRATION_HEADER_PATTERN, $content, $matches) !== 1) {
+            return null;
+        }
+        $validFrom = filter_var($matches[1], FILTER_VALIDATE_INT);
+        return [$matches[1], $validFrom === false ? null : $validFrom, $matches[2]];
+    }
+
+    /**
      * Reads the migration number printed by one already validated service trigger file.
      *
      * @param string $triggerName Service trigger name without the .sql suffix
@@ -128,12 +162,13 @@ final class JournalTriggerFiles
         } catch (FsException $e) {
             throw new DatabaseException("Journal trigger {$name}: " . $e->getMessage(), previous: $e);
         }
-        if (preg_match('/\A-- valid from migration #(0|[1-9][0-9]*)\n(.*)\n\z/sD', $content, $matches) !== 1) {
+        $header = self::parseMigrationHeader($content);
+        if ($header === null) {
             throw new DatabaseException("Journal trigger {$name}: invalid migration header or file format");
         }
-        $validFrom = filter_var($matches[1], FILTER_VALIDATE_INT);
-        if ($validFrom === false) {
-            throw new DatabaseException("Journal trigger {$name}: invalid migration number {$matches[1]}");
+        [$writtenFrom, $validFrom] = $header;
+        if ($validFrom === null) {
+            throw new DatabaseException("Journal trigger {$name}: invalid migration number {$writtenFrom}");
         }
         return $validFrom;
     }
@@ -175,19 +210,20 @@ final class JournalTriggerFiles
             } catch (FsException $e) {
                 throw new DatabaseException("Journal trigger {$entry}: " . $e->getMessage(), previous: $e);
             }
-            if (preg_match('/\A-- valid from migration #(0|[1-9][0-9]*)\n(.*)\n\z/sD', $content, $matches) !== 1) {
+            $header = self::parseMigrationHeader($content);
+            if ($header === null) {
                 $problems[] = "{$entry}: invalid migration header or file format";
                 continue;
             }
-            $validFrom = filter_var($matches[1], FILTER_VALIDATE_INT);
-            if ($validFrom === false || $validFrom > $migrationIndex) {
-                $problems[] = "{$entry}: valid-from migration {$matches[1]} exceeds applied level {$migrationIndex}";
+            [$writtenFrom, $validFrom, $body] = $header;
+            if ($validFrom === null || $validFrom > $migrationIndex) {
+                $problems[] = "{$entry}: valid-from migration {$writtenFrom} exceeds applied level {$migrationIndex}";
                 continue;
             }
             $canonical = $expected[$entry];
             // Exact equality also proves there is one expected CREATE/DROP statement; splitting
             // SQL on semicolons would break the generated BEGIN...END compound statement.
-            if ($matches[2] !== $canonical->body) {
+            if ($body !== $canonical->body) {
                 $problems[] = "{$entry}: body differs from the journal trigger generator; regenerate the file";
                 continue;
             }

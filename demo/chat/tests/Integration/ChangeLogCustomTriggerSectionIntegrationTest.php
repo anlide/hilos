@@ -18,7 +18,6 @@ use Demo\Chat\Pages\Hilos\ChangeLog\ChangeLogTablesPage;
 use Demo\Chat\Tables\ChatTableContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\ChatPageRuntime;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\HttpConstants;
@@ -53,6 +52,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTableRow;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTableRow;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 
 /** Reads custom trigger declarations and saved field attribution through the Chat Change Log section. */
 final class ChangeLogCustomTriggerSectionIntegrationTest extends IntegrationTestCase
@@ -96,7 +96,7 @@ final class ChangeLogCustomTriggerSectionIntegrationTest extends IntegrationTest
     /** Releases the isolated schemas and sessions and removes the temporary trigger directory. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             fn () => $this->pair?->close(),
             function (): void {
                 if ($this->triggerPath !== null) {
@@ -280,7 +280,7 @@ final class ChangeLogCustomTriggerSectionIntegrationTest extends IntegrationTest
         FsPath::write($this->triggerPath . '/' . self::MESSAGE_TRIGGER . '.sql',
             "-- valid from migration #1\nDROP TRIGGER IF EXISTS `ChangeLogMessageAuthor`;\n");
         JournalTriggerInstaller::apply();
-        self::assertNotContains(self::MESSAGE_TRIGGER, array_column(TriggerFixtureState::catalog(), 'TRIGGER_NAME'));
+        self::assertNotContains(self::MESSAGE_TRIGGER, array_column(TriggerCatalog::read(), 'TRIGGER_NAME'));
         self::assertSame($receipt, $this->readDetail(self::VIEWER, $receiptRequest));
     }
 

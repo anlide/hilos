@@ -8,7 +8,6 @@ use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Browser\ChatBrowserContext;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\Hilos\PrivacyPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
@@ -42,6 +41,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -93,7 +93,7 @@ abstract class PrivacyPageIntegrationEnvironment extends RollbackIntegrationTest
             $this->databaseReader?->restore();
             return;
         }
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 Hilos::$db = $this->previousDb;
                 Hilos::$rt = $this->previousRt;

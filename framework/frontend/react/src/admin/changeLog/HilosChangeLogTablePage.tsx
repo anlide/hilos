@@ -4,7 +4,6 @@ import {
   CHANGE_LOG_TABLE_SECTION,
   changeLogIncomingTriggers,
   changeLogTableColumnCounts,
-  changeLogTableTriggerCounts,
   formatChangeLogColumnCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
@@ -135,9 +134,7 @@ export function HilosChangeLogTablePage({
                       {table.triggers.length}
                     </div>
                     <div className="small text-body-secondary">
-                      {formatChangeLogTriggerCounts(
-                        changeLogTableTriggerCounts(table),
-                      )}
+                      {formatChangeLogTriggerCounts(table)}
                     </div>
                   </div>
                 </HilosLink>
@@ -159,21 +156,13 @@ export function HilosChangeLogTablePage({
                   className="mb-1"
                   data-id="hilos-change-log-table-custom-writer"
                 >
-                  <code>{writer.name}</code> on <code>{writer.source}</code>
-                  {writer.columns.map((column, index) => (
-                    <Fragment key={`${column}-${index}`}>
-                      {index === 0 ? ' writes ' : ', '}
-                      <code>{column}</code>
-                    </Fragment>
-                  ))}
-                  {writer.inserts &&
-                    (writer.columns.length > 0
-                      ? '; inserts rows'
-                      : ' inserts rows')}
-                  {writer.deletes &&
-                    (writer.columns.length > 0 || writer.inserts
-                      ? '; deletes rows'
-                      : ' deletes rows')}
+                  {writer.parts.map((part, index) =>
+                    part.code ? (
+                      <code key={index}>{part.text}</code>
+                    ) : (
+                      <Fragment key={index}>{part.text}</Fragment>
+                    ),
+                  )}
                 </p>
               ))}
               <p className="mb-0">

@@ -37,7 +37,6 @@ final readonly class JournalTriggerColumnTypes
 
     private const array JSON_CAPABLE_TEXT_TYPES = ['char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext'];
     private const array TEMPORAL_KEY_TYPES = ['date', 'datetime', 'timestamp', 'time'];
-    private const array SERVICE_EVENTS = ['INSERT', 'UPDATE', 'DELETE'];
     private const array LOSSLESS_SOURCE_CHARSETS = [
         'ascii' => ['ascii'],
         'latin1' => ['ascii', 'latin1'],
@@ -328,9 +327,8 @@ final readonly class JournalTriggerColumnTypes
     private static function tableServices(string $table, array $installed): array
     {
         $services = [];
-        foreach (self::SERVICE_EVENTS as $event) {
-            $name = 'hilos_cl_' . $table . '_after_' . strtolower($event);
-            $row = $installed[$name] ?? null;
+        foreach (JournalTriggerFiles::SERVICE_EVENTS as $event) {
+            $row = $installed[JournalTriggerFiles::serviceTriggerName($table, $event)] ?? null;
             if (($row['EVENT_OBJECT_TABLE'] ?? null) === $table && ($row['EVENT_MANIPULATION'] ?? null) === $event) {
                 $services[$event] = $row;
             }
@@ -346,7 +344,7 @@ final readonly class JournalTriggerColumnTypes
      */
     private function journalCharsetsPreserve(string $charset, array $services): bool
     {
-        if (count($services) !== count(self::SERVICE_EVENTS)
+        if (count($services) !== count(JournalTriggerFiles::SERVICE_EVENTS)
             || $this->journalCharset === null
             || !in_array($charset, self::LOSSLESS_SOURCE_CHARSETS[$this->journalCharset] ?? [], true)) {
             return false;

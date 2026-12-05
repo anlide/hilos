@@ -50,6 +50,8 @@ use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\DTO\TableSortDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTableRow;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 
 /** One live table's section answers admin and viewer alike, follows an address change, and refuses an unknown name. */
 final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
@@ -102,7 +104,7 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -116,13 +118,13 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
     /** Removes fixture people, sessions, bots, and journal rows, restoring the original triggers. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
                 }
                 $rows = [];
-                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                $rows[] = static fn () => TriggerCatalog::replace([]);
                 foreach ($this->botIds as $id) {
                     $rows[] = static fn () => Database::sqlRun('DELETE FROM `bot` WHERE `id` = ?', [$id]);
                 }
@@ -135,7 +137,7 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
             fn () => $this->runtime?->close(),

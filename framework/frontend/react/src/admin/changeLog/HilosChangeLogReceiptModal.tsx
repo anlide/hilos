@@ -12,6 +12,7 @@ import {
   CHANGE_LOG_RECEIPT_COPY as copy,
   CHANGE_LOG_RECORD_ROUTE_PARAM,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  changeLogCustomTriggerBadge,
   changeLogEntryDetails,
   changeLogMutationBadge,
   changeLogReceiptAttribution,
@@ -350,14 +351,18 @@ export function HilosChangeLogReceiptModal({
                         <>
                           {' '}
                           <span
-                            className="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                            className={`badge ${changeLogCustomTriggerBadge(field.customTriggerName).tone} ms-1 text-wrap text-start`}
                             data-id={`hilos-change-log-custom-trigger-${entry.entryId}-${field.field}`}
                           >
                             <i
-                              className="bi bi-lightning-charge me-1"
+                              className={`bi ${changeLogCustomTriggerBadge(field.customTriggerName).icon} me-1`}
                               aria-hidden="true"
                             />
-                            {copy.customTrigger} {field.customTriggerName}
+                            {
+                              changeLogCustomTriggerBadge(
+                                field.customTriggerName,
+                              ).label
+                            }
                           </span>
                         </>
                       )}

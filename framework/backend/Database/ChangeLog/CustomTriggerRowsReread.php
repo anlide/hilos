@@ -4,15 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
-use Hilos\Constants\SignalConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
-use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
-use Hilos\Core\Source\SourceChange;
-use Hilos\Core\Source\SourceChangeBus;
-use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -123,7 +118,7 @@ final class CustomTriggerRowsReread
                 $object->announceStoredCreation();
                 if ($recreated) {
                     // A reader may still hold the old incarnation. An ordinary create leaves it in place.
-                    self::announceUpdate($binding, $key, $idString, $stored->toArray(), $previous);
+                    $objectClass::announceStoredUpdate($idString, $stored->toArray(), $previous);
                 }
             } elseif (isset($updated[$recordKey])) {
                 if ($held !== null) {
@@ -131,7 +126,7 @@ final class CustomTriggerRowsReread
                     continue;
                 }
                 $columns ??= self::triggerColumns($catalog, $binding, $entityClass::_table, $rows->triggers);
-                self::announceUpdate($binding, $key, $idString, array_intersect_key($stored->toArray(), $columns));
+                $objectClass::announceStoredUpdate($idString, array_intersect_key($stored->toArray(), $columns));
             }
         }
     }
@@ -289,44 +284,5 @@ final class CustomTriggerRowsReread
         }
 
         return $columns;
-    }
-
-    /**
-     * @param DatabaseBinding $binding Connection that owns the transaction boundary
-     * @param string $collectionKey Key of the affected collection
-     * @param string $idString Key of the stored row
-     * @param array<string, mixed> $row Fresh mapped values to send to readers
-     * @param array<string, mixed> $previous Previous mapped values known by this owner
-     * @throws InvalidArgumentException When the sync signal cannot be named
-     * @throws SourceChangeSubscriberException When a local mirror or reaction fails
-     */
-    private static function announceUpdate(
-        DatabaseBinding $binding,
-        string $collectionKey,
-        string $idString,
-        array $row,
-        array $previous = [],
-    ): void {
-        if ($row === []) {
-            return;
-        }
-
-        $update = new DbSyncUpdatedSignalData(
-            $collectionKey,
-            $idString,
-            $row,
-            ExecutionContext::currentAcceptKey(),
-            ExecutionContext::currentRequestId(),
-            previous: $previous,
-        );
-        Hilos::$sr?->queueDbSyncSignal(SignalConstants::DB_SYNC_UPDATED, $update, connectionIndex: $binding->connectionIndex);
-        SourceChangeBus::publish(SourceChange::dbUpdated(
-            $collectionKey,
-            $idString,
-            $row,
-            $update->origin,
-            $update->originRequestId,
-            previous: $previous,
-        ), connectionIndex: $binding->connectionIndex);
     }
 }

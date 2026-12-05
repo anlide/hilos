@@ -171,7 +171,7 @@ final class ChatDatabasePair
         if ($seed) {
             $property = new ReflectionProperty(Seed::class, 'seedPath');
             $oldPath = $property->getValue();
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 static function () use ($path): void {
                     Seed::setSeedPath($path . '/Seed');
                     Seed::apply();

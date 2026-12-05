@@ -15,6 +15,7 @@ use Hilos\Database\Schema\Schema;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use ReflectionProperty;
 use Throwable;
 
@@ -63,7 +64,7 @@ final class ChatDatabaseReader
                 Hilos::init();
             }
         } catch (Throwable $failure) {
-            TriggerFixtureState::cleanUp(static fn () => throw $failure, $this->restore(...));
+            FixtureCleanup::run(static fn () => throw $failure, $this->restore(...));
         }
         // A successful cold bootstrap becomes the shared installation. A replacement of live slots stays private.
         if ($indices === []) {
@@ -77,7 +78,7 @@ final class ChatDatabaseReader
     {
         $scope = $this->scope;
         $this->scope = null;
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 foreach ($this->context as [$property, $owner, $value]) {
                     $property->setValue($owner, $value);

@@ -61,6 +61,7 @@ use Hilos\Database\Schema\JournalColumnPlacement;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Tests\Fixtures\DatabaseFixtureScope;
 use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -141,14 +142,14 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         }
         $this->originalHistory = Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $this->originalSession = $this->sessionState();
-        $this->original = TriggerFixtureState::catalog();
+        $this->original = TriggerCatalog::read();
         self::dropTriggers();
     }
 
     /** Restores the original catalog so another integration class sees the same stand. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             $this->restorePreparedStatementLimit(...),
             $this->restorePreparedStatementLimit(...),
             static function (): void {
@@ -172,7 +173,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                     foreach (array_reverse(array_keys($this->probeDrops)) as $name) {
                         $drops[] = fn () => $this->dropProbe($name);
                     }
-                    TriggerFixtureState::cleanUp(
+                    FixtureCleanup::run(
                         ...[
                             ...$drops,
                             $this->restoreHistoryTable(...),
@@ -184,7 +185,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                                 $this->assertEquals($this->originalHistory, Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX));
                             },
                             $this->restoreSession(...),
-                            fn () => TriggerFixtureState::replaceCatalog($this->original),
+                            fn () => TriggerCatalog::replace($this->original),
                             fn () => $this->assertNull($this->originalPreparedStatementLimit),
                         ],
                     );
@@ -222,7 +223,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
     private function restoreHistoryTable(): void
     {
         if ($this->historyRenamed) {
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 static fn () => Database::sql('DROP TABLE IF EXISTS `migration`', index: DatabaseConnectionDefaults::PRIMARY_INDEX),
                 function (): void {
                     Database::sql('RENAME TABLE `migration_startup_baseline` TO `migration`', index: DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -408,7 +409,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         Database::sql("DELETE FROM `{$source}` WHERE id = 1");
         Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 20)");
         $primary = ChangeLogDatabase::identifier(Database::sql('SELECT DATABASE() AS schema_name')->field('schema_name'));
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static function () use ($primary, $table): void {
                 Database::sql('USE information_schema');
                 Database::sql("UPDATE {$primary}.`{$table}` SET value = 31, note = NULL WHERE id = 1");
@@ -967,7 +968,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $body = "BEGIN\n    DO 1;\nEND";
         $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
 
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 Database::sql("SET SESSION sql_mode = '', character_set_client = 'utf8mb4'");
                 JournalTriggerInstaller::apply();
@@ -1057,7 +1058,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             "-- valid from migration #0\n{$statement}\n",
         );
 
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($sqlMode, $statement, $table, $name, $body): void {
                 Database::sql('SET SESSION sql_mode = ?', [$sqlMode]);
                 [$file] = CustomTriggerFiles::readAll(Migration::getCurrentIndex());
@@ -1287,7 +1288,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $originalCharset = Database::sql('SELECT @@SESSION.character_set_client AS charset')->field('charset');
         $originalMode = Database::sql('SELECT @@SESSION.sql_mode AS mode')->field('mode');
 
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($clientCharset, $sqlMode, $filename, $reason, $checkPlan): void {
                 try {
                     if ($clientCharset !== null) {
@@ -1551,7 +1552,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         JournalTriggerFiles::setPath($this->path . '/missing/Triggers');
         Database::sql('RENAME TABLE `migration` TO `migration_startup_baseline`');
         $this->historyRenamed = true;
-        TriggerFixtureState::cleanUp(function (): void {
+        FixtureCleanup::run(function (): void {
             $before = self::ddlCounts();
             $this->assertSame([], JournalTriggerInstaller::verifyWithDeliveryKeys()[0]);
             $this->assertSame($before, self::ddlCounts());
@@ -1684,7 +1685,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             "-- valid from migration #0\nCREATE TRIGGER `custom_probe` AFTER INSERT ON `{$view}`\nFOR EACH ROW BEGIN\n    DO 1;\nEND;\n",
         );
 
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($view): void {
                 try {
                     JournalTriggerInstaller::apply();
@@ -1708,7 +1709,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $before = self::ddlCounts();
         $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $control = self::openPreparedStatementControl($config);
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($config, $control): void {
                 $this->changePreparedStatementLimit($config, $control, 0);
                 try {
@@ -1894,7 +1895,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
                 . $database . '.`hilos_change_log_receipt` FOR EACH ROW SET @journal_database_probe = 1',
             'DROP TRIGGER ' . $database . '.`journal_database_probe`',
         );
-        TriggerFixtureState::cleanUp(function (): void {
+        FixtureCleanup::run(function (): void {
             JournalTriggerInstaller::apply();
             $this->assertCanonical();
             Database::sql('SELECT COUNT(*) AS `count` FROM INFORMATION_SCHEMA.TRIGGERS'
@@ -1928,7 +1929,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $catalogVerified = false;
         $connectionId = null;
         $catalog = null;
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($primary, &$blocker, &$observer, &$asyncStarted, &$connectionId, &$catalog): void {
                 Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
                 $connectionId = (int)Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
@@ -2003,7 +2004,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $timeout = (int)Database::sql('SELECT @@SESSION.lock_wait_timeout AS timeout')->field('timeout');
         $blocker = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port, $primary->socket);
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($blocker): void {
                 // Earlier tables finish their DDL before the later table's metadata lock times out.
                 Database::sql('SET SESSION lock_wait_timeout = 1');

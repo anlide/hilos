@@ -15,7 +15,11 @@ import * as changeLogBatchReturn from '../../src/admin/changeLog/hilosChangeLogB
 import * as changeLogBatchSendBack from '../../src/admin/changeLog/hilosChangeLogBatchSendBack.js'
 import * as changeLogBatches from '../../src/admin/changeLog/hilosChangeLogBatches.js'
 import { changeLogMutationBadge } from '../../src/admin/changeLog/hilosChangeLog.js'
-import { changeLogHistoryChangeLines } from '../../src/admin/changeLog/hilosChangeLogTable.js'
+import {
+  changeLogCustomTriggerBadge,
+  changeLogHistoryChangeLines,
+  changeLogTriggerOwnerBadge,
+} from '../../src/admin/changeLog/hilosChangeLogTable.js'
 import { CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE } from '../../src/admin/changeLog/hilosChangeLogTablePolicies.js'
 import {
   changeLogTableOpens,
@@ -865,6 +869,8 @@ const changeLogPresentationValues = [
   'HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY',
   'createHilosChangeLogBatchSendBack',
   'formatChangeLogCustomTriggers',
+  'changeLogCustomTriggerBadge',
+  'changeLogTriggerOwnerBadge',
   'changeLogTableOpens',
   'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD',
   'CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE',
@@ -886,6 +892,8 @@ const changeLogPresentation = {
   ...changeLogBatchReturn,
   ...changeLogBatchSendBack,
   formatChangeLogCustomTriggers,
+  changeLogCustomTriggerBadge,
+  changeLogTriggerOwnerBadge,
   changeLogTableOpens,
   CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_ON_FIELD,
   CHANGE_LOG_TABLES_CUSTOM_TRIGGERS_NOTE,

@@ -79,6 +79,8 @@ use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\WithoutErrorHandler;
@@ -161,7 +163,7 @@ PHP);
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_TABLES as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -174,7 +176,7 @@ PHP);
     /** Stops children and watches before removing fixtures and restoring process globals. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (isset($this->environment, $this->router)) {
                     $this->environment->onRead = null;
@@ -215,7 +217,7 @@ PHP);
                 );
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             function (): void {
                 if ($this->triggerFixture !== null) {

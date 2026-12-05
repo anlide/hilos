@@ -7,7 +7,6 @@ namespace Hilos\Database\ChangeLog;
 use Closure;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Backup\Anonymization\LiveTableSchema;
-use Hilos\Backup\Anonymization\PiiRegistry;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
@@ -15,7 +14,6 @@ use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Migration;
 use Hilos\Database\Schema\EntityDatabaseStartupGuard;
 use Hilos\Database\Schema\EntitySchemaAudit;
-use Hilos\Database\Schema\JournalColumnPolicy;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\HilosException;
 
@@ -67,7 +65,6 @@ final class JournalTriggerGenerator
             $schemas = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
             $liveTables = array_fill_keys(EntitySchemaAudit::liveTables(DatabaseConnectionDefaults::PRIMARY_INDEX), true);
             $types = JournalTriggerColumnTypes::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
-            $pii = PiiRegistry::collect();
 
             $entities = [];
             foreach ($mounted as $entityClass) {
@@ -78,12 +75,8 @@ final class JournalTriggerGenerator
             ksort($entities);
             self::assertEntitySchema(array_values($entities));
 
-            $placements = [];
-            foreach ($entities as $table => $entityClass) {
-                $placements[$table] = JournalColumnPolicy::forTable($entityClass, $schemas[$table], $pii);
-            }
             $customFiles = $readCustomFiles($migrationIndex, $liveTables, $schemas);
-            $placements = CustomTriggerJournal::place($customFiles, $placements, $liveTables, $entities);
+            $placements = CustomTriggerJournal::livePlacements($liveTables, $schemas, $customFiles);
 
             $files = [];
             foreach (array_keys($entities) as $table) {
@@ -125,7 +118,7 @@ final class JournalTriggerGenerator
             if ($file->tombstone) {
                 continue;
             }
-            foreach ([...array_keys($file->header->writes), ...$file->header->inserts, ...$file->header->deletes] as $table) {
+            foreach ($file->header->targets() as $table) {
                 $keys[$table] ??= isset($schemas[$table])
                     ? $types->deliveryKey($schemas[$table], $installed)
                     : 'physical target table is unconfirmed';

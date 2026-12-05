@@ -9,6 +9,7 @@ import {
   type HilosChangeLogContext,
 } from './hilosChangeLog.js'
 import { type HilosChangeLogTableColumn } from './hilosChangeLogTable.js'
+import { changeLogColumnModeSchema } from './hilosChangeLogTablePolicies.js'
 
 const CHANGE_LOG_TABLE_COLUMNS_TABLE = 'hilosChangeLogTableColumns'
 const CHANGE_LOG_TABLE_COLUMNS_SLOT = 'column'
@@ -49,22 +50,15 @@ export function resolveHilosChangeLogTableColumnsRow(
     typeof raw === 'object' && raw !== null && !Array.isArray(raw)
       ? (raw as Record<string, unknown>)
       : {}
-  const mode = readStringOrNull(slot, CHANGE_LOG_TABLE_COLUMNS_MODE_FIELD)
+  const mode = changeLogColumnModeSchema.safeParse(
+    slot[CHANGE_LOG_TABLE_COLUMNS_MODE_FIELD],
+  )
   const storage = readStringOrNull(slot, CHANGE_LOG_TABLE_COLUMNS_STORAGE_FIELD)
   return {
     rowKey: String(row.rowKey),
     name: readString(slot, CHANGE_LOG_TABLE_COLUMNS_NAME_FIELD),
     sqlType: readString(slot, CHANGE_LOG_TABLE_COLUMNS_SQL_TYPE_FIELD),
-    mode:
-      mode === 'value' ||
-      mode === 'personal' ||
-      mode === 'secret' ||
-      mode === 'noise' ||
-      mode === 'binary' ||
-      mode === 'trig' ||
-      mode === 'record_key'
-        ? mode
-        : null,
+    mode: mode.success ? mode.data : null,
     storage:
       storage === 'inline' ||
       storage === 'long' ||

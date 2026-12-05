@@ -4,16 +4,60 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Backup\Anonymization\LiveTableSchema;
+use Hilos\Backup\Anonymization\PiiRegistry;
+use Hilos\Backup\Exception\AnonymizationConfigException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\Entity;
+use Hilos\Database\Exception\InvalidMountedCollectionException;
+use Hilos\Database\Exception\NamedDatabaseException;
+use Hilos\Database\Exception\UnplacedJournalColumnException;
 use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
+use Hilos\Database\Schema\JournalColumnPolicy;
+use Hilos\Database\Schema\JournaledTables;
 use Hilos\Database\Schema\SetTree;
 
 /** Places the columns custom triggers write and refuses a write the change log would not see. */
 final class CustomTriggerJournal
 {
+    /**
+     * Places every mounted journaled live table and then the columns its custom triggers write.
+     *
+     * @param array<string, true> $liveTables Primary-schema base tables
+     * @param iterable<string, LiveTableSchema> $schemas Live schemas keyed by table name
+     * @param list<CustomTriggerFile> $files Custom trigger files in filename order
+     * @return array<string, array<string, JournalColumnPlacement>> Placed columns by journaled live table
+     * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity or class chain
+     * @throws AnonymizationConfigException When a personal-data verdict is malformed
+     * @throws NamedDatabaseException When a mounted database name or configured binding cannot be resolved
+     * @throws UnplacedJournalColumnException When a column or declaration cannot be placed safely
+     * @throws InvalidArgumentException When a placement cannot carry its reason or storage mode
+     * @throws DatabaseException When a custom trigger writes outside the change log, naming every problem at once
+     */
+    public static function livePlacements(array $liveTables, iterable $schemas, array $files): array
+    {
+        $entities = [];
+        foreach (JournaledTables::mounted() as $entityClass) {
+            if (isset($liveTables[$entityClass::_table])) {
+                $entities[$entityClass::_table] = $entityClass;
+            }
+        }
+
+        $placements = [];
+        if ($entities !== []) {
+            $pii = PiiRegistry::collect();
+            foreach ($schemas as $table => $schema) {
+                if (isset($entities[$table])) {
+                    $placements[$table] = JournalColumnPolicy::forTable($entities[$table], $schema, $pii);
+                }
+            }
+        }
+
+        return self::place($files, $placements, $liveTables, $entities);
+    }
+
     /**
      * @param list<CustomTriggerFile> $files Custom trigger files in filename order
      * @param array<string, array<string, JournalColumnPlacement>> $placements Entity placements by journaled live table

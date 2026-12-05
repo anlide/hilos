@@ -8,6 +8,7 @@ import {
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
+  changeLogTriggerOwnerBadge,
   createHilosChangeLogTableTriggersTable,
   readHilosChangeLogTable,
   formatChangeLogTrigger,
@@ -95,13 +96,10 @@ onUnmounted(() => viewport.value?.dispose())
         </template>
         <template #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD}`]="{ row }">
           <span
-            v-if="row.owner === 'custom'"
-            class="badge bg-info-subtle text-info-emphasis border border-info-subtle"
-            >{{ copy.custom }}</span
+            class="badge"
+            :class="changeLogTriggerOwnerBadge(row.owner).tone"
+            >{{ changeLogTriggerOwnerBadge(row.owner).label }}</span
           >
-          <span v-else class="badge bg-body-secondary text-body border">{{
-            copy.service
-          }}</span>
         </template>
         <template #[`cell-${CHANGE_LOG_TABLE_TRIGGERS_EVENT_FIELD}`]="{ row }">
           <span class="small text-nowrap">{{

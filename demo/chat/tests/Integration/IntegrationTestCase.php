@@ -66,6 +66,8 @@ use Hilos\Database\View\Item\File;
 use Hilos\Database\View\Item\Session;
 use Hilos\Files\FileVisibility;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
@@ -218,11 +220,11 @@ abstract class IntegrationTestCase extends TestCase
     protected function installProjectTriggers(): void
     {
         $state = new TriggerFixtureState();
-        $original = TriggerFixtureState::catalog();
+        $original = TriggerCatalog::read();
         $baseline = TriggerFixtureState::journalBaseline();
-        $this->releaseProjectTriggers = static fn () => TriggerFixtureState::cleanUp(
+        $this->releaseProjectTriggers = static fn () => FixtureCleanup::run(
             static fn () => TriggerFixtureState::removeJournalRows($baseline),
-            static fn () => $state->restoreAfter(static fn () => TriggerFixtureState::replaceCatalog($original)),
+            static fn () => $state->restoreAfter(static fn () => TriggerCatalog::replace($original)),
         );
         $path = dirname(__DIR__, 2) . '/backend/Database/Migration';
         Migration::setMigrationListPath($path);
@@ -937,7 +939,7 @@ abstract class IntegrationTestCase extends TestCase
      */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             $this->releaseProfileNameFixtures(...),
             function (): void {
                 $stops = [];
@@ -946,7 +948,7 @@ abstract class IntegrationTestCase extends TestCase
                         $stops[] = fn () => $this->stopFixtureAgent($agent);
                     }
                 }
-                TriggerFixtureState::cleanUp(...$stops);
+                FixtureCleanup::run(...$stops);
             },
             static function (): void {
                 $owed = Database::handlerEnd();
@@ -985,7 +987,7 @@ abstract class IntegrationTestCase extends TestCase
     /** @param AbstractAgent $agent Fixture agent whose start may have acquired claims before failing */
     protected function stopFixtureAgent(AbstractAgent $agent): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             fn () => $this->underAgent($agent, $agent->onStop(...)),
             static fn () => self::releaseFixtureClaims($agent->getId()),
         );
@@ -994,7 +996,7 @@ abstract class IntegrationTestCase extends TestCase
     /** @param string $id Owner id used by the fixture when it acquired its claims */
     protected static function releaseFixtureClaims(string $id): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static fn () => TruthSourceRegistry::unregisterAgent($id),
             static fn () => RtTruthSourceRegistry::unregisterAgent($id),
             static fn () => SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($id)),

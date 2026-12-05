@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use ReflectionProperty;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -204,7 +204,7 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
     /** Stops the library before discarding every rule and journal write with the pair. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (isset($this->library)) {
                     $this->stopFixtureAgent($this->library);
@@ -224,7 +224,7 @@ final class FrameworkModerationRulesSeedTest extends IntegrationTestCase
     /** The raw seed replaces row ids; discard loaded rows locally, outside any transaction, even on failure. */
     private function applySeed(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static fn () => Seed::applyOne(self::SEED),
             static fn () => Hilos::$db->forgetLoadedDataForTest(),
         );

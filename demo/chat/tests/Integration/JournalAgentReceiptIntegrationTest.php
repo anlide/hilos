@@ -62,6 +62,8 @@ use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\HilosException;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
@@ -501,7 +503,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
         $this->previousRouter = Hilos::$sr;
         $this->previousAgentId = ExecutionContext::currentAgentId();
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $this->baseline = TriggerFixtureState::journalBaseline();
         $this->triggerInstallationStarted = true;
         JournalTriggerInstaller::apply();
@@ -524,7 +526,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
      */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
@@ -581,7 +583,7 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                 }
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
         );

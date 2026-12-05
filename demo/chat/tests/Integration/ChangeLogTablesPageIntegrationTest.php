@@ -32,6 +32,8 @@ use Hilos\Database\Migration;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogTablesTableRow;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 
 /** Admin and viewer subscriptions carry each page's metadata and first window together. */
 final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
@@ -72,7 +74,7 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -85,13 +87,13 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
     /** Removes fixture people, sessions, and journal rows, restoring the original triggers. */
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
                 }
                 $rows = [];
-                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                $rows[] = static fn () => TriggerCatalog::replace([]);
                 foreach ($this->sessionIds as $id) {
                     $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
                 }
@@ -101,7 +103,7 @@ final class ChangeLogTablesPageIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
             fn () => $this->runtime?->close(),

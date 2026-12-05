@@ -2,6 +2,7 @@
 import {
   CHANGE_LOG_ON_BEHALF_OF_TEXT,
   CHANGE_LOG_RECEIPT_COPY,
+  changeLogCustomTriggerBadge,
   CHANGE_LOG_RECORD_ROUTE_PARAM,
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
@@ -255,12 +256,22 @@ onUnmounted(() => {
                 <span v-else class="text-body-secondary">{{ line.text }}</span>
                 <span
                   v-if="line.customTriggerName !== null"
-                  class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                  class="badge ms-1 text-wrap text-start"
+                  :class="
+                    changeLogCustomTriggerBadge(line.customTriggerName).tone
+                  "
                   :data-id="`hilos-change-log-history-custom-trigger-${row.rowKey}-${line.field}`"
                 >
-                  <i class="bi bi-lightning-charge me-1" aria-hidden="true"></i>
-                  {{ CHANGE_LOG_RECEIPT_COPY.customTrigger }}
-                  {{ line.customTriggerName }}
+                  <i
+                    class="bi me-1"
+                    :class="
+                      changeLogCustomTriggerBadge(line.customTriggerName).icon
+                    "
+                    aria-hidden="true"
+                  ></i>
+                  {{
+                    changeLogCustomTriggerBadge(line.customTriggerName).label
+                  }}
                 </span>
               </template>
             </div>

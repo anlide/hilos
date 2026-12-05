@@ -64,6 +64,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
 use mysqli;
@@ -122,7 +123,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -134,7 +135,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
@@ -158,7 +159,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             function (): void {
                 if ($this->migrationRoot !== null) {
@@ -1025,7 +1026,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
             Database::sql("RENAME TABLE {$database}.`hilos_change_log_receipt` "
                 . "TO {$database}.`hilos_change_log_receipt_hil1449_hold`");
-            TriggerFixtureState::cleanUp(
+            FixtureCleanup::run(
                 function () use ($index, $current): void {
                     $this->assertSame(1, Migration::migrateUp($index));
                     $this->assertSame(1, Migration::migrateDown($current));
@@ -1081,7 +1082,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             'SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME IN (?, ?) ORDER BY SCHEMA_NAME',
             [$primary, $journal],
         )->fetch_all();
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use (
                 $first, $second, $control, $config, $journal, $journalIdentifier, $result, $partial, $findSchemas, &$journalCreated,
             ): void {
@@ -1757,7 +1758,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             Hilos::$env[EnvConstants::DB_DATABASE]->string(),
             Hilos::$env[EnvConstants::DB_PORT]->int(),
         );
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static fn () => $killer->query("KILL {$connectionId}"),
             $killer->close(...),
         );
@@ -1780,7 +1781,7 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         $previousRouter = Hilos::$sr;
         $router = new SignalRouter();
         Hilos::$sr = $router;
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($pair, $case, $migrated): void {
                 $pair->open($this->rootPassword());
                 if ($migrated) {

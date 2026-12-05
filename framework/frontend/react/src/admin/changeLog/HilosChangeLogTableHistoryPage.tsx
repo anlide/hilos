@@ -12,6 +12,7 @@ import {
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
   changeLogChannelBadge,
+  changeLogCustomTriggerBadge,
   changeLogHistoryChangeLines,
   changeLogMutationBadge,
   changeLogRecordRouteParam,
@@ -292,15 +293,18 @@ export function HilosChangeLogTableHistoryPage({
                           <>
                             {' '}
                             <span
-                              className="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                              className={`badge ${changeLogCustomTriggerBadge(line.customTriggerName).tone} ms-1 text-wrap text-start`}
                               data-id={`hilos-change-log-history-custom-trigger-${row.rowKey}-${line.field}`}
                             >
                               <i
-                                className="bi bi-lightning-charge me-1"
+                                className={`bi ${changeLogCustomTriggerBadge(line.customTriggerName).icon} me-1`}
                                 aria-hidden="true"
                               />
-                              {CHANGE_LOG_RECEIPT_COPY.customTrigger}{' '}
-                              {line.customTriggerName}
+                              {
+                                changeLogCustomTriggerBadge(
+                                  line.customTriggerName,
+                                ).label
+                              }
                             </span>
                           </>
                         )}

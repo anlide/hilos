@@ -13,7 +13,6 @@ use Demo\Chat\Hilos;
 use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Tests\Fixtures\ChatDatabasePair;
 use Demo\Chat\Tests\Fixtures\ChatDatabaseReader;
-use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\Backup\Anonymization\LiveSchemaReader;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\SignalTypeConstants;
@@ -78,6 +77,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Testing\BreaksOrmState;
 use Hilos\Testing\IntegrationTest;
 use Hilos\Testing\RollbackIntegrationTestCase;
+use Hilos\Tests\Fixtures\FixtureCleanup;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use RuntimeException;
@@ -116,7 +116,7 @@ abstract class ChangeLogCollectionsEnvironment extends RollbackIntegrationTestCa
     /** Releases claims and the disposable pair after managed rollback and ORM reset. */
     protected function releaseIntegrationEnvironment(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             static fn () => TruthSourceRegistry::unregisterAgent('change-log-collections-test'),
             static fn () => SourceInterestRegistry::releaseConsumer('change-log-collections-test'),
             fn () => $this->previousDeliveryMode ? SourceInterestRegistry::readsWhatIsDelivered() : SourceInterestRegistry::readsWhatItMounts(),
@@ -162,8 +162,8 @@ abstract class ChangeLogCollectionsMetadataEnvironment extends ChangeLogCollecti
         foreach ($this->metadataTables as $name => $index) {
             $drops[] = static fn () => Database::sql('DROP TABLE `' . $name . '`', index: $index);
         }
-        TriggerFixtureState::cleanUp(
-            static fn () => TriggerFixtureState::cleanUp(...$drops),
+        FixtureCleanup::run(
+            static fn () => FixtureCleanup::run(...$drops),
             fn () => parent::releaseIntegrationEnvironment(),
         );
     }

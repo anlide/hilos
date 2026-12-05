@@ -44,6 +44,8 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\TruthSource\TruthSourceKeys;
@@ -119,7 +121,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
         $this->previousRouter = Hilos::$sr;
         Hilos::$sr = new JournalReceiptSyncRouter();
         $this->previousAgentId = ExecutionContext::currentAgentId();
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -131,7 +133,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if ($this->triggerFixture !== null) {
                     Hilos::$browser = $this->previousBrowser;
@@ -170,7 +172,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
                 };
                 $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` LIKE ?', [self::KEY_PREFIX . '%']);
                 if ($this->renameUserIds !== []) {
-                    $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                    $rows[] = static fn () => TriggerCatalog::replace([]);
                 }
                 foreach ($this->renameUserIds as $id) {
                     $rows[] = static fn () => Database::sqlRun('DELETE FROM `event` WHERE `id` IN '
@@ -185,7 +187,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
         );
@@ -519,7 +521,7 @@ final class JournalReceiptHandoverIntegrationTest extends IntegrationTestCase
     public function testMigrationCanRemoveAndRestoreTheHandoverColumn(): void
     {
         $pair = new ChatDatabasePair();
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function () use ($pair): void {
                 $pair->open($this->rootPassword());
                 $pair->migrateProject();

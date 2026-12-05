@@ -447,6 +447,43 @@ abstract class Object_
     }
 
     /**
+     * Queues a stored update the owner read back, without a receipt or a writer, and publishes it locally.
+     *
+     * @param string $idString Key of the stored row
+     * @param array<string, mixed> $row Fresh mapped values to send to readers; an empty row announces nothing
+     * @param array<string, mixed> $previous Previous mapped values known by this owner
+     * @throws DatabaseException When the Entity's logical database cannot be resolved
+     * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
+     * @throws SourceChangeSubscriberException When a local mirror or reaction fails
+     */
+    public static function announceStoredUpdate(string $idString, array $row, array $previous = []): void
+    {
+        $collectionKey = static::getCollectionKey();
+        if ($collectionKey === '' || $row === []) {
+            return;
+        }
+
+        $connectionIndex = (static::ENTITY_CLASS)::getDatabase()->connectionIndex;
+        $update = new DbSyncUpdatedSignalData(
+            $collectionKey,
+            $idString,
+            $row,
+            ExecutionContext::currentAcceptKey(),
+            ExecutionContext::currentRequestId(),
+            previous: $previous,
+        );
+        Hilos::$sr?->queueDbSyncSignal(SignalConstants::DB_SYNC_UPDATED, $update, connectionIndex: $connectionIndex);
+        SourceChangeBus::publish(SourceChange::dbUpdated(
+            $collectionKey,
+            $idString,
+            $row,
+            $update->origin,
+            $update->originRequestId,
+            previous: $previous,
+        ), connectionIndex: $connectionIndex);
+    }
+
+    /**
      * Collection key for DB sync, read from the row's declared object collection.
      *
      * Empty when the row declares no collection (OBJECT_COLLECTION_CLASS is ''): such a row is not
@@ -997,7 +1034,7 @@ abstract class Object_
     private function queueCustomTriggerFired(string $event): void
     {
         $receiptId = JournalReceiptScope::currentId();
-        if ($receiptId === null || Hilos::$sr === null) {
+        if ($receiptId === null || Hilos::$sr === null || static::getCollectionKey() === '') {
             return;
         }
 
@@ -1069,7 +1106,7 @@ abstract class Object_
         // Outside the failure path on purpose: the row stands in the table by now, and an
         // announcement that fails does not take the object back from it.
         $admission = $result === [] ? null : AccountMergeRowWrite::complete($this, $fence, transfer: $transfer);
-        if ($didWrite && JournalReceiptScope::currentId() !== null && Hilos::$sr !== null && static::getCollectionKey() !== '') {
+        if ($didWrite) {
             $this->queueCustomTriggerFired($isCreate ? CustomTriggerFiredSignalData::INSERT : CustomTriggerFiredSignalData::UPDATE);
         }
         $this->broadcastDbSyncAfterSync($isCreate, $result, $previous, $admission);

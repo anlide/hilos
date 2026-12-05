@@ -21,8 +21,9 @@ import {
 import { formatChangeLogColumnCounts } from '../../../src/admin/changeLog/hilosChangeLogTables.js'
 import {
   changeLogHistoryChangeLines,
+  changeLogCustomTriggerBadge,
   changeLogIncomingTriggers,
-  changeLogTableTriggerCounts,
+  changeLogTriggerOwnerBadge,
   formatChangeLogTriggerCounts,
   type HilosChangeLogHistoryChangeLine,
   type HilosChangeLogTriggerTarget,
@@ -458,43 +459,33 @@ describe('change-log trigger formatting', () => {
     })
   })
 
-  it('counts service and custom triggers in the snapshot', () => {
-    expect(
-      changeLogTableTriggerCounts({
-        ...journaled,
-        triggers: [
-          insertTrigger,
-          {
-            ...insertTrigger,
-            name: 'hilos_cl_bot_after_update',
-            event: 'UPDATE',
-          },
-          {
-            ...insertTrigger,
-            name: 'hilos_cl_bot_after_delete',
-            event: 'DELETE',
-          },
-          customTrigger,
-        ],
-      }),
-    ).toEqual({ service: 3, custom: 1 })
-    expect(changeLogTableTriggerCounts(untracked)).toEqual({
-      service: 0,
-      custom: 0,
-    })
-  })
-
   it('summarizes the trigger owners with nonzero counts', () => {
-    expect(formatChangeLogTriggerCounts({ service: 3, custom: 1 })).toBe(
-      'Service 3 · Custom 1',
-    )
-    expect(formatChangeLogTriggerCounts({ service: 3, custom: 0 })).toBe(
-      'Service 3',
-    )
-    expect(formatChangeLogTriggerCounts({ service: 0, custom: 1 })).toBe(
-      'Custom 1',
-    )
-    expect(formatChangeLogTriggerCounts({ service: 0, custom: 0 })).toBe('—')
+    const serviceTriggers = [
+      insertTrigger,
+      {
+        ...insertTrigger,
+        name: 'hilos_cl_bot_after_update',
+        event: 'UPDATE' as const,
+      },
+      {
+        ...insertTrigger,
+        name: 'hilos_cl_bot_after_delete',
+        event: 'DELETE' as const,
+      },
+    ]
+    expect(
+      formatChangeLogTriggerCounts({
+        ...journaled,
+        triggers: [...serviceTriggers, customTrigger],
+      }),
+    ).toBe('Service 3 · Custom 1')
+    expect(
+      formatChangeLogTriggerCounts({ ...journaled, triggers: serviceTriggers }),
+    ).toBe('Service 3')
+    expect(
+      formatChangeLogTriggerCounts({ ...untracked, triggers: [customTrigger] }),
+    ).toBe('Custom 1')
+    expect(formatChangeLogTriggerCounts(untracked)).toBe('—')
   })
 })
 
@@ -539,17 +530,49 @@ describe('incoming change-log triggers', () => {
         name: 'update_counter',
         source: 'event_message',
         columns: ['message_count', 'last_activity'],
-        inserts: true,
-        deletes: false,
+        parts: [
+          { text: 'update_counter', code: true },
+          { text: ' on ', code: false },
+          { text: 'event_message', code: true },
+          { text: ' writes ', code: false },
+          { text: 'message_count', code: true },
+          { text: ', ', code: false },
+          { text: 'last_activity', code: true },
+          { text: '; inserts rows', code: false },
+        ],
       },
       {
         name: 'delete_bot',
         source: 'queue',
         columns: [],
-        inserts: false,
-        deletes: true,
+        parts: [
+          { text: 'delete_bot', code: true },
+          { text: ' on ', code: false },
+          { text: 'queue', code: true },
+          { text: ' deletes rows', code: false },
+        ],
       },
     ])
+  })
+})
+
+describe('change-log trigger badges', () => {
+  it('names the custom trigger with the look of a trigger-written column', () => {
+    const trig = changeLogColumnModeCard('trig')
+    expect(changeLogCustomTriggerBadge('update_counter')).toEqual({
+      label: 'Custom trigger update_counter',
+      icon: trig?.icon,
+      tone: trig?.tone,
+    })
+  })
+
+  it('names the trigger owner, the custom one in the trigger look', () => {
+    const custom = changeLogTriggerOwnerBadge('custom')
+    const service = changeLogTriggerOwnerBadge('service')
+    expect(custom.label).toBe('Custom')
+    expect(custom.tone).toBe(changeLogColumnModeCard('trig')?.tone)
+    expect(service.label).toBe('Service')
+    expect(service.tone).not.toBe(custom.tone)
   })
 })
 

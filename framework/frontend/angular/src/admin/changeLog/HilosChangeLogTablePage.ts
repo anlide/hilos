@@ -12,14 +12,12 @@ import {
   CHANGE_LOG_TABLE_SECTION,
   changeLogIncomingTriggers,
   changeLogTableColumnCounts,
-  changeLogTableTriggerCounts,
   formatChangeLogColumnCounts,
   formatChangeLogTriggerCounts,
   formatChangeLogTableChanges,
   formatChangeLogTableLastChange,
   readHilosChangeLogTable,
   type HilosChangeLogReceiptContext,
-  type HilosChangeLogTableDetail,
 } from '@hilos/core/admin/change-log'
 import { HilosPages, hilosReaderDisplay, hilosTabLinks } from '@hilos/core/base'
 
@@ -123,7 +121,7 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
                       {{ current.triggers.length }}
                     </div>
                     <div class="small text-body-secondary">
-                      {{ triggerSummary(current) }}
+                      {{ formatChangeLogTriggerCounts(current) }}
                     </div>
                   </div>
                 </a>
@@ -141,22 +139,12 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
               </h2>
               @for (writer of incoming(); track writer.name) {
                 <p class="mb-1" data-id="hilos-change-log-table-custom-writer">
-                  <code class="text-reset">{{ writer.name }}</code> on
-                  <code class="text-reset">{{ writer.source }}</code>
-                  @for (column of writer.columns; track $index) {
-                    <span>{{ $first ? ' writes ' : ', ' }}</span
-                    ><code class="text-reset">{{ column }}</code>
-                  }
-                  @if (writer.inserts) {
-                    <span>{{
-                      (writer.columns.length ? '; ' : ' ') + 'inserts rows'
-                    }}</span>
-                  }
-                  @if (writer.deletes) {
-                    <span>{{
-                      (writer.columns.length || writer.inserts ? '; ' : ' ') +
-                        'deletes rows'
-                    }}</span>
+                  @for (part of writer.parts; track $index) {
+                    @if (part.code) {
+                      <code class="text-reset">{{ part.text }}</code>
+                    } @else {
+                      <span>{{ part.text }}</span>
+                    }
                   }
                 </p>
               }
@@ -178,9 +166,7 @@ export class HilosChangeLogTablePage {
   readonly context = input.required<HilosChangeLogReceiptContext>()
   protected readonly copy = CHANGE_LOG_TABLE_COPY
   protected readonly changeLogTableColumnCounts = changeLogTableColumnCounts
-  protected readonly triggerSummary = (
-    table: HilosChangeLogTableDetail,
-  ): string => formatChangeLogTriggerCounts(changeLogTableTriggerCounts(table))
+  protected readonly formatChangeLogTriggerCounts = formatChangeLogTriggerCounts
   protected readonly formatChangeLogColumnCounts = formatChangeLogColumnCounts
   protected readonly formatChangeLogTableChanges = formatChangeLogTableChanges
   private readonly router = inject(HILOS_ROUTER)

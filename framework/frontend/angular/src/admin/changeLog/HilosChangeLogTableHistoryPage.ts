@@ -20,6 +20,7 @@ import {
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
   changeLogChannelBadge,
+  changeLogCustomTriggerBadge,
   changeLogHistoryChangeLines,
   changeLogMutationBadge,
   changeLogRecordRouteParam,
@@ -193,8 +194,12 @@ function injectRouter(): HilosRouter {
                           }}</span>
                         }
                         @if (line.customTriggerName !== null) {
+                          @let badge =
+                            customTriggerBadge(line.customTriggerName);
                           <span
-                            class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                            [class]="
+                              'badge ms-1 text-wrap text-start ' + badge.tone
+                            "
                             [attr.data-id]="
                               'hilos-change-log-history-custom-trigger-' +
                               row.rowKey +
@@ -203,11 +208,10 @@ function injectRouter(): HilosRouter {
                             "
                           >
                             <i
-                              class="bi bi-lightning-charge me-1"
+                              [class]="'bi me-1 ' + badge.icon"
                               aria-hidden="true"
                             ></i>
-                            {{ receiptCopy.customTrigger }}
-                            {{ line.customTriggerName }}
+                            {{ badge.label }}
                           </span>
                         }
                       }
@@ -295,6 +299,7 @@ export class HilosChangeLogTableHistoryPage {
   protected readonly page = HilosPages.CHANGE_LOG_TABLE_HISTORY
   protected readonly copy = CHANGE_LOG_TABLE_COPY
   protected readonly receiptCopy = CHANGE_LOG_RECEIPT_COPY
+  protected readonly customTriggerBadge = changeLogCustomTriggerBadge
   protected readonly text = {
     onBehalfOf: CHANGE_LOG_ON_BEHALF_OF_TEXT,
   } as const

@@ -454,7 +454,7 @@ abstract class Entity
             throw new DatabaseException("Cannot delete entity that is not related to database");
         }
 
-        self::triggerWriteColumns($binding);
+        CustomTriggerWriteColumnSource::admitWrite($binding);
         $table = $binding->getSqlTableName(static::_table);
         $primaryKeys = is_array(static::_primary) ? static::_primary : [static::_primary];
         $types = static::_types;
@@ -473,17 +473,6 @@ abstract class Entity
 
         $this->_related = false;
         $this->_originalData = [];
-    }
-
-    /**
-     * @param DatabaseBinding $binding Physical row target
-     * @return array<string, true> Columns owned by custom triggers on the verified table
-     * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
-     * @throws NamedDatabaseException When the physical identity cannot be resolved
-     */
-    private static function triggerWriteColumns(DatabaseBinding $binding): array
-    {
-        return CustomTriggerWriteColumnSource::admitWrite($binding)?->forTable($binding, static::_table) ?? [];
     }
 
     /**

@@ -22,6 +22,7 @@ import {
   CHANGE_LOG_RECEIPT_COPY,
   CHANGE_LOG_RECORD_ROUTE_PARAM,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
+  changeLogCustomTriggerBadge,
   changeLogEntryDetails,
   changeLogMutationBadge,
   changeLogReceiptAttribution,
@@ -286,8 +287,12 @@ import {
                         }
                       }
                       @if (field.customTriggerName !== null) {
+                        @let badge =
+                          customTriggerBadge(field.customTriggerName);
                         <span
-                          class="badge bg-info-subtle text-info-emphasis border border-info-subtle ms-1 text-wrap text-start"
+                          [class]="
+                            'badge ms-1 text-wrap text-start ' + badge.tone
+                          "
                           [attr.data-id]="
                             'hilos-change-log-custom-trigger-' +
                             entry.entryId +
@@ -296,10 +301,10 @@ import {
                           "
                         >
                           <i
-                            class="bi bi-lightning-charge me-1"
+                            [class]="'bi me-1 ' + badge.icon"
                             aria-hidden="true"
                           ></i>
-                          {{ copy.customTrigger }} {{ field.customTriggerName }}
+                          {{ badge.label }}
                         </span>
                       }
                       @if (field.kind === 'long') {
@@ -404,6 +409,7 @@ export class HilosChangeLogReceiptModal {
   readonly reader = input.required<HilosChangeLogReceiptReader>()
 
   protected readonly copy = CHANGE_LOG_RECEIPT_COPY
+  protected readonly customTriggerBadge = changeLogCustomTriggerBadge
   protected readonly isHidden = isHiddenValue
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
   protected readonly time = (moment: string): string => {

@@ -7,6 +7,8 @@ namespace Demo\Chat\Tests\Integration;
 use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use DateTimeImmutable;
 use DateTimeZone;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\Utils\Helpers\TimeHelper;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Database\Entity\Item\Bot;
@@ -82,7 +84,7 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -94,7 +96,7 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
@@ -107,7 +109,7 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
         );

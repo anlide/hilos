@@ -43,6 +43,47 @@ export const CHANGE_LOG_TABLES_OPEN_LABEL = 'Open'
 /** Heading of the column-mode reference. */
 export const CHANGE_LOG_COLUMN_MODES_TITLE = 'How a column enters the journal'
 
+/** Journal modes of a column, in reference-card order. */
+const CHANGE_LOG_COLUMN_MODE_KEYS = [
+  'value',
+  'personal',
+  'secret',
+  'noise',
+  'binary',
+  'trig',
+  'record_key',
+] as const
+
+/** Journal mode declared for one column. */
+export const changeLogColumnModeSchema = z.enum(CHANGE_LOG_COLUMN_MODE_KEYS)
+
+/** Validated journal mode of one column. */
+export type HilosChangeLogColumnMode = z.infer<typeof changeLogColumnModeSchema>
+
+/** Reference card of one journal mode. */
+interface ChangeLogColumnModeCard<Mode> {
+  readonly key: Mode
+  readonly label: string
+  readonly icon: string
+  readonly tone: string
+  readonly description: string
+}
+
+/** One reference card per journal mode, in the order of the modes. */
+type ChangeLogColumnModeCards<
+  Modes extends readonly HilosChangeLogColumnMode[],
+> = { readonly [Index in keyof Modes]: ChangeLogColumnModeCard<Modes[Index]> }
+
+/** Reference card of a column written by a custom trigger, the look of every custom-trigger mark. */
+export const CHANGE_LOG_TRIG_MODE_CARD = {
+  key: 'trig',
+  label: 'Written by a custom trigger',
+  icon: 'bi-lightning-charge',
+  tone: 'bg-info-subtle text-info-emphasis border border-info-subtle',
+  description:
+    "The project's custom trigger writes this column. The code only reads it, and it cannot be excluded from the journal, even when it is noisy by nature.",
+} as const
+
 /** Journal modes and their ready-to-render reference cards. */
 export const CHANGE_LOG_COLUMN_MODES = [
   {
@@ -85,14 +126,7 @@ export const CHANGE_LOG_COLUMN_MODES = [
     description:
       'A binary column records only the fact that it changed, never its binary value.',
   },
-  {
-    key: 'trig',
-    label: 'Written by a custom trigger',
-    icon: 'bi-lightning-charge',
-    tone: 'bg-info-subtle text-info-emphasis border border-info-subtle',
-    description:
-      "The project's custom trigger writes this column. The code only reads it, and it cannot be excluded from the journal, even when it is noisy by nature.",
-  },
+  CHANGE_LOG_TRIG_MODE_CARD,
   {
     key: 'record_key',
     label: 'Record key',
@@ -101,7 +135,9 @@ export const CHANGE_LOG_COLUMN_MODES = [
     description:
       'The primary key identifies the record in each journal row; it is not recorded as a separate field change.',
   },
-] as const
+] as const satisfies ChangeLogColumnModeCards<
+  typeof CHANGE_LOG_COLUMN_MODE_KEYS
+>
 
 /**
  * Validate the opening section without changing declared names or reasons.

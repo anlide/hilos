@@ -16,6 +16,7 @@ import {
   CHANGE_LOG_TABLE_COPY,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
+  changeLogTriggerOwnerBadge,
   createHilosChangeLogTableTriggersTable,
   formatChangeLogTrigger,
   readHilosChangeLogTable,
@@ -52,16 +53,8 @@ import { HilosChangeLogTableShell } from './HilosChangeLogTableShell.js'
                   <code class="text-break">{{ row.name }}</code>
                 </ng-template>
                 <ng-template [hilosTableCell]="keys.owner" let-row>
-                  @if (row.owner === 'custom') {
-                    <span
-                      class="badge bg-info-subtle text-info-emphasis border border-info-subtle"
-                      >{{ copy.custom }}</span
-                    >
-                  } @else {
-                    <span class="badge bg-body-secondary text-body border">{{
-                      copy.service
-                    }}</span>
-                  }
+                  @let badge = ownerBadge(row.owner);
+                  <span [class]="'badge ' + badge.tone">{{ badge.label }}</span>
                 </ng-template>
                 <ng-template [hilosTableCell]="keys.event" let-row>
                   <span class="small text-nowrap">{{
@@ -102,6 +95,7 @@ export class HilosChangeLogTableTriggersPage {
   protected readonly page = HilosPages.CHANGE_LOG_TABLE_TRIGGERS
   protected readonly copy = CHANGE_LOG_TABLE_COPY
   protected readonly describeTrigger = formatChangeLogTrigger
+  protected readonly ownerBadge = changeLogTriggerOwnerBadge
   protected readonly keys = {
     name: CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD,
     owner: CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD,

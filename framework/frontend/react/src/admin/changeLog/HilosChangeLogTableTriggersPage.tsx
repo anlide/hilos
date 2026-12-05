@@ -8,6 +8,7 @@ import {
   CHANGE_LOG_TABLE_COPY as copy,
   CHANGE_LOG_TABLE_ROUTE_PARAM,
   CHANGE_LOG_TABLE_SECTION,
+  changeLogTriggerOwnerBadge,
   createHilosChangeLogTableTriggersTable,
   formatChangeLogTrigger,
   readHilosChangeLogTable,
@@ -95,16 +96,13 @@ export function HilosChangeLogTableTriggersPage({
               [CHANGE_LOG_TABLE_TRIGGERS_NAME_FIELD]: (row) => (
                 <code className="text-break">{row.name}</code>
               ),
-              [CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD]: (row) =>
-                row.owner === 'custom' ? (
-                  <span className="badge bg-info-subtle text-info-emphasis border border-info-subtle">
-                    {copy.custom}
-                  </span>
-                ) : (
-                  <span className="badge bg-body-secondary text-body border">
-                    {copy.service}
-                  </span>
-                ),
+              [CHANGE_LOG_TABLE_TRIGGERS_OWNER_FIELD]: (row) => (
+                <span
+                  className={`badge ${changeLogTriggerOwnerBadge(row.owner).tone}`}
+                >
+                  {changeLogTriggerOwnerBadge(row.owner).label}
+                </span>
+              ),
               [CHANGE_LOG_TABLE_TRIGGERS_EVENT_FIELD]: (row) => (
                 <span className="small text-nowrap">
                   {formatChangeLogTrigger(row).fires}

@@ -247,25 +247,7 @@ class ChangeLogTables extends Objects
      */
     private function sectionPlacements(array $live, iterable $schemas, ChangeLogReadCollection $files): array
     {
-        $liveTables = array_fill_keys($live, true);
-        $entities = [];
-        foreach (JournaledTables::mounted() as $entityClass) {
-            if (isset($liveTables[$entityClass::_table])) {
-                $entities[$entityClass::_table] = $entityClass;
-            }
-        }
-
-        $placements = [];
-        if ($entities !== []) {
-            $pii = PiiRegistry::collect();
-            foreach ($schemas as $table => $schema) {
-                if (isset($entities[$table])) {
-                    $placements[$table] = JournalColumnPolicy::forTable($entities[$table], $schema, $pii);
-                }
-            }
-        }
-
-        return CustomTriggerJournal::place($files->toArray(), $placements, $liveTables, $entities);
+        return CustomTriggerJournal::livePlacements(array_fill_keys($live, true), $schemas, $files->toArray());
     }
 
     /**
@@ -318,7 +300,7 @@ class ChangeLogTables extends Objects
         foreach ($files as $file) {
             $source = $sources[$file->name];
             $on[$source] = ($on[$source] ?? 0) + 1;
-            foreach ($this->targetTables($file->header) as $table) {
+            foreach ($file->header->targets() as $table) {
                 if ($table !== $source) {
                     $into[$table] = ($into[$table] ?? 0) + 1;
                 }
@@ -362,8 +344,8 @@ class ChangeLogTables extends Objects
     ): ChangeLogReadCollection {
         $triggers = [];
         if ($summary->journaled) {
-            foreach (['INSERT', 'UPDATE', 'DELETE'] as $event) {
-                $triggerName = 'hilos_cl_' . $summary->name . '_after_' . strtolower($event);
+            foreach (JournalTriggerFiles::SERVICE_EVENTS as $event) {
+                $triggerName = JournalTriggerFiles::serviceTriggerName($summary->name, $event);
                 $triggers[] = new ChangeLogTrigger(
                     $triggerName,
                     ChangeLogTriggerOwner::SERVICE,
@@ -380,7 +362,7 @@ class ChangeLogTables extends Objects
         foreach ($files as $file) {
             $source = $sources[$file->name];
             $onTable = $source === $summary->name;
-            if (!$onTable && !in_array($summary->name, $this->targetTables($file->header), true)) {
+            if (!$onTable && !in_array($summary->name, $file->header->targets(), true)) {
                 continue;
             }
 
@@ -395,15 +377,6 @@ class ChangeLogTables extends Objects
         }
 
         return ChangeLogReadCollection::fromArray(array_merge($triggers, $incoming));
-    }
-
-    /**
-     * @param CustomTriggerHeader $header Declared UPDATE, INSERT, and DELETE targets
-     * @return array<int, string> Distinct tables receiving writes
-     */
-    private function targetTables(CustomTriggerHeader $header): array
-    {
-        return array_unique(array_merge(array_keys($header->writes), $header->inserts, $header->deletes));
     }
 
     /**

@@ -37,6 +37,8 @@ use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogReceipt as EntityChangeLogReceipt;
 use Hilos\Database\Migration;
 use Hilos\Database\View\Item\ChangeLogReceipt;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 use mysqli;
 use ReflectionProperty;
 use Throwable;
@@ -103,7 +105,7 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = $this->journalDatabase();
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -117,7 +119,7 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if ($this->grantHeld) {
                     self::releaseFixtureClaims(self::OWNER_ID);
@@ -142,7 +144,7 @@ final class JournalReceiptActionsIntegrationTest extends IntegrationTestCase
                 }
             },
             fn () => $this->triggerFixture?->restoreAfter($this->installationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
         );

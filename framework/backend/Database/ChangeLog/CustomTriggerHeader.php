@@ -15,4 +15,12 @@ final readonly class CustomTriggerHeader
     public function __construct(public array $writes, public array $inserts, public array $deletes)
     {
     }
+
+    /**
+     * @return list<string> Every table the trigger writes, once each: UPDATE targets, then INSERT, then DELETE
+     */
+    public function targets(): array
+    {
+        return array_values(array_unique([...array_keys($this->writes), ...$this->inserts, ...$this->deletes]));
+    }
 }

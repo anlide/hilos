@@ -26,6 +26,8 @@ use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\Tests\Fixtures\TriggerCatalog;
 
 /** The Change Log page answers the same journal overview to an admin and a view-mode viewer. */
 final class ChangeLogDashboardPageIntegrationTest extends IntegrationTestCase
@@ -66,7 +68,7 @@ final class ChangeLogDashboardPageIntegrationTest extends IntegrationTestCase
         Migration::setMigrationListPath(dirname(__DIR__, 2) . '/backend/Database/Migration');
         Migration::setMigrationName('Schema');
         JournalTriggerFiles::setPath(dirname(__DIR__, 2) . '/backend/Database/Migration/Triggers');
-        $this->originalTriggers = TriggerFixtureState::catalog();
+        $this->originalTriggers = TriggerCatalog::read();
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         foreach (self::JOURNAL_CLEANUP_ORDER as $table) {
             Database::sql("SELECT COALESCE(MAX(`id`), 0) AS `id` FROM {$database}.`{$table}`");
@@ -78,13 +80,13 @@ final class ChangeLogDashboardPageIntegrationTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        TriggerFixtureState::cleanUp(
+        FixtureCleanup::run(
             function (): void {
                 if (!$this->triggerInstallationStarted) {
                     return;
                 }
                 $rows = [];
-                $rows[] = static fn () => TriggerFixtureState::replaceCatalog([]);
+                $rows[] = static fn () => TriggerCatalog::replace([]);
                 $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [self::KEY]);
                 foreach ($this->sessionIds as $id) {
                     $rows[] = static fn () => Database::sqlRun('DELETE FROM `hilos_session` WHERE `id` = ?', [$id]);
@@ -95,7 +97,7 @@ final class ChangeLogDashboardPageIntegrationTest extends IntegrationTestCase
                 TriggerFixtureState::cleanUpJournal($this->baseline, ...$rows);
             },
             fn () => $this->triggerFixture?->restoreAfter($this->triggerInstallationStarted
-                ? fn () => TriggerFixtureState::replaceCatalog($this->originalTriggers)
+                ? fn () => TriggerCatalog::replace($this->originalTriggers)
                 : null),
             fn () => parent::tearDown(),
             fn () => $this->runtime?->close(),

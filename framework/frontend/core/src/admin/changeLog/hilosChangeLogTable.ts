@@ -6,8 +6,15 @@ import {
   changeLogFieldValue,
   type HilosChangeLogValueSide,
 } from './hilosChangeLogReceipt.js'
-import { CHANGE_LOG_COLUMN_MODES } from './hilosChangeLogTablePolicies.js'
-import { type HilosChangeLogColumnCounts } from './hilosChangeLogTables.js'
+import {
+  CHANGE_LOG_COLUMN_MODES,
+  CHANGE_LOG_TRIG_MODE_CARD,
+  changeLogColumnModeSchema,
+} from './hilosChangeLogTablePolicies.js'
+import {
+  formatChangeLogCounts,
+  type HilosChangeLogColumnCounts,
+} from './hilosChangeLogTables.js'
 
 /** Page-data section containing one table's declaration and journal triggers. */
 export const CHANGE_LOG_TABLE_SECTION = 'changeLogTable'
@@ -38,17 +45,7 @@ export const changeLogTableSchema = z.object({
     z.object({
       name: z.string().min(1),
       sqlType: z.string().min(1),
-      mode: z
-        .enum([
-          'value',
-          'personal',
-          'secret',
-          'noise',
-          'binary',
-          'trig',
-          'record_key',
-        ])
-        .nullable(),
+      mode: changeLogColumnModeSchema.nullable(),
       storage: z.enum(['inline', 'long', 'fact', 'ignored']).nullable(),
       noiseReason: z.string().nullable(),
     }),
@@ -78,17 +75,19 @@ export type HilosChangeLogTableTrigger =
 export type HilosChangeLogTriggerTarget =
   HilosChangeLogTableTrigger['writesTo'][number]
 
-/** Writes to the overview table by a custom trigger on another table. */
+/**
+ * Writes to the overview table by a custom trigger on another table, with the
+ * sentence that names them in parts.
+ */
 export interface HilosChangeLogIncomingTrigger {
   readonly name: string
   readonly source: string
   readonly columns: readonly string[]
-  readonly inserts: boolean
-  readonly deletes: boolean
+  readonly parts: readonly ChangeLogTextPart[]
 }
 
-/** Counts of the triggers in a table snapshot by owner. */
-type ChangeLogTableTriggerCounts = { service: number; custom: number }
+/** A piece of a sentence; `code` marks a name drawn as code. */
+type ChangeLogTextPart = { readonly text: string; readonly code: boolean }
 
 /** Texts of one trigger's row, without its body. */
 export interface HilosChangeLogTriggerText {
@@ -128,6 +127,10 @@ export const CHANGE_LOG_TABLE_COPY = {
   showAllRecords: 'Show all records',
   historyNote:
     'A record number narrows the history to that record. A receipt shows the whole action, including what it changed in other tables.',
+  incomingOn: 'on',
+  incomingWrites: 'writes',
+  incomingInserts: 'inserts rows',
+  incomingDeletes: 'deletes rows',
   receipt: 'Receipt',
   noReceipt: 'no receipt',
   pastApplication: 'change past the application',
@@ -310,34 +313,37 @@ export function formatChangeLogTrigger(
 }
 
 /**
- * Count service and custom triggers in the table snapshot.
+ * Summarize the owners with triggers in the table snapshot.
  *
  * @param detail Validated table declaration.
  */
-export function changeLogTableTriggerCounts(
+export function formatChangeLogTriggerCounts(
   detail: HilosChangeLogTableDetail,
-): ChangeLogTableTriggerCounts {
+): string {
   const counts = { service: 0, custom: 0 }
   for (const { owner } of detail.triggers) counts[owner]++
-  return counts
+  return formatChangeLogCounts([
+    [CHANGE_LOG_TABLE_COPY.service, counts.service],
+    [CHANGE_LOG_TABLE_COPY.custom, counts.custom],
+  ])
 }
 
 /**
- * Summarize the owners with triggers in the table snapshot.
+ * Append a part, joining plain text to the plain text before it.
  *
- * @param counts Trigger counts by owner.
+ * @param parts Sentence built so far.
+ * @param part Next part.
  */
-export function formatChangeLogTriggerCounts(
-  counts: ChangeLogTableTriggerCounts,
-): string {
-  const parts: string[] = []
-  if (counts.service > 0) {
-    parts.push(`${CHANGE_LOG_TABLE_COPY.service} ${counts.service}`)
+function pushChangeLogTextPart(
+  parts: ChangeLogTextPart[],
+  part: ChangeLogTextPart,
+): void {
+  const last = parts.at(-1)
+  if (last === undefined || last.code || part.code) {
+    parts.push(part)
+  } else {
+    parts[parts.length - 1] = { text: last.text + part.text, code: false }
   }
-  if (counts.custom > 0) {
-    parts.push(`${CHANGE_LOG_TABLE_COPY.custom} ${counts.custom}`)
-  }
-  return parts.length === 0 ? '—' : parts.join(' · ')
 }
 
 /**
@@ -358,17 +364,81 @@ export function changeLogIncomingTriggers(
     )
     if (targets.length === 0) continue
 
-    incoming.push({
-      name: trigger.name,
-      source: trigger.table,
-      columns: targets.flatMap(({ statement, columns }) =>
-        statement === 'UPDATE' ? columns : [],
-      ),
-      inserts: targets.some(({ statement }) => statement === 'INSERT'),
-      deletes: targets.some(({ statement }) => statement === 'DELETE'),
+    const columns = targets.flatMap(({ statement, columns }) =>
+      statement === 'UPDATE' ? columns : [],
+    )
+    const clauses: ChangeLogTextPart[][] = []
+    if (columns.length > 0) {
+      clauses.push([
+        { text: `${CHANGE_LOG_TABLE_COPY.incomingWrites} `, code: false },
+        ...columns.flatMap((column, index) => [
+          ...(index === 0 ? [] : [{ text: ', ', code: false }]),
+          { text: column, code: true },
+        ]),
+      ])
+    }
+    if (targets.some(({ statement }) => statement === 'INSERT')) {
+      clauses.push([
+        { text: CHANGE_LOG_TABLE_COPY.incomingInserts, code: false },
+      ])
+    }
+    if (targets.some(({ statement }) => statement === 'DELETE')) {
+      clauses.push([
+        { text: CHANGE_LOG_TABLE_COPY.incomingDeletes, code: false },
+      ])
+    }
+
+    const parts: ChangeLogTextPart[] = [
+      { text: trigger.name, code: true },
+      { text: ` ${CHANGE_LOG_TABLE_COPY.incomingOn} `, code: false },
+      { text: trigger.table, code: true },
+    ]
+    clauses.forEach((clause, index) => {
+      pushChangeLogTextPart(parts, {
+        text: index === 0 ? ' ' : '; ',
+        code: false,
+      })
+      for (const part of clause) pushChangeLogTextPart(parts, part)
     })
+    incoming.push({ name: trigger.name, source: trigger.table, columns, parts })
   }
   return incoming
+}
+
+/**
+ * Describe the badge naming the custom trigger that wrote a field.
+ *
+ * @param name Custom trigger name.
+ */
+export function changeLogCustomTriggerBadge(name: string): {
+  readonly label: string
+  readonly icon: string
+  readonly tone: string
+} {
+  return {
+    label: `${CHANGE_LOG_RECEIPT_COPY.customTrigger} ${name}`,
+    icon: CHANGE_LOG_TRIG_MODE_CARD.icon,
+    tone: CHANGE_LOG_TRIG_MODE_CARD.tone,
+  }
+}
+
+/**
+ * Describe the badge naming who owns a trigger.
+ *
+ * @param owner Trigger owner.
+ */
+export function changeLogTriggerOwnerBadge(
+  owner: HilosChangeLogTableTrigger['owner'],
+): { readonly label: string; readonly tone: string } {
+  return owner === 'custom'
+    ? {
+        label: CHANGE_LOG_TABLE_COPY.custom,
+        tone: CHANGE_LOG_TRIG_MODE_CARD.tone,
+      }
+    : {
+        label: CHANGE_LOG_TABLE_COPY.service,
+        tone: 'bg-body-secondary text-body border',
+      }
 }
 
 /**
