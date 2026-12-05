@@ -413,7 +413,7 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
       HilosPages.CHANGE_LOG_ARCHIVE,
       'HILOS_CHANGE_LOG_ARCHIVE',
       '/hilos/change-log/archive',
-      ['angular'],
+      [],
     ],
   ] as const)(
     'declares the Change Log route and view layers for %s',

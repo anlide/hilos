@@ -36,6 +36,7 @@ try {
     import { HilosSettingsPage } from '@hilos/angular/admin/settings'
     import { HilosModerationPage, HilosModerationKindPage, HilosModerationKindRulesPage } from '@hilos/angular/admin/moderation'
     import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/angular/admin/integrations'
+    import { HilosChangeLogArchivePage, HilosChangeLogPage } from '@hilos/angular/admin/change-log'
     import { HilosStatusPage } from '@hilos/angular/admin/status'
     import { HilosStatusPage as PublicStatusPage } from '@hilos/angular/status'
     import { Component, createEnvironmentInjector, Injector, runInInjectionContext, type EnvironmentInjector } from '@angular/core'
@@ -59,6 +60,7 @@ try {
     } from '@hilos/core/base'
     import type { HilosModerationRulesContext } from '@hilos/core/admin/moderation'
     import type { HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
+    import type { HilosChangeLogContext, HilosChangeLogReceiptContext } from '@hilos/core/admin/change-log'
     import type { HilosStatusContext } from '@hilos/core/admin/status'
     import * as coreBase from '@hilos/core/base'
     import * as coreSettings from '@hilos/core/admin/settings'
@@ -88,6 +90,19 @@ try {
     class HilosIntegrationsConsumer {
       readonly overview!: HilosIntegrationsOverviewContext
       readonly serviceKeys!: HilosIntegrationsServiceKeysContext
+    }
+    @Component({
+      selector: 'hilos-change-log-consumer',
+      standalone: true,
+      imports: [HilosChangeLogPage, HilosChangeLogArchivePage],
+      template: \`
+        <hilos-change-log-page [context]="overview" />
+        <hilos-change-log-archive-page [context]="archive" />
+      \`,
+    })
+    class HilosChangeLogConsumer {
+      readonly overview!: HilosChangeLogContext
+      readonly archive!: HilosChangeLogReceiptContext
     }
     @Component({
       selector: 'hilos-status-consumer',
@@ -302,6 +317,8 @@ try {
       moderationHost: HilosModerationConsumer,
       integrationsPages: [HilosIntegrationsPage, HilosIntegrationsSecretsPage],
       integrationsHost: HilosIntegrationsConsumer,
+      changeLogPages: [HilosChangeLogPage, HilosChangeLogArchivePage],
+      changeLogHost: HilosChangeLogConsumer,
       statusPages: [HilosStatusPage, PublicStatusPage],
       statusHost: HilosStatusConsumer,
       statusTypes: statusContext && publicConnection && publicActions,
@@ -338,6 +355,9 @@ try {
           ],
           '@hilos/core/admin/integrations': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/integrations'),
+          ],
+          '@hilos/core/admin/change-log': [
+            join(consumer, 'node_modules/@hilos/core/dist/admin/changeLog'),
           ],
           '@hilos/core/admin/status': [
             join(consumer, 'node_modules/@hilos/core/dist/admin/status'),
@@ -428,6 +448,16 @@ try {
   assert.equal(typeof result.integrationsHost.ɵcmp.template, 'function')
   for (const page of result.integrationsPages) {
     assert.ok(page.ɵcmp, 'Real AOT Integrations page')
+    assert.equal(page.ɵcmp.standalone, true)
+    assert.ok(page.ɵcmp.inputs.context)
+    assert.equal(typeof page.ɵcmp.template, 'function')
+  }
+  assert.equal(result.changeLogPages.length, 2)
+  assert.ok(result.changeLogHost.ɵcmp, 'Real AOT Change Log context host')
+  assert.equal(result.changeLogHost.ɵcmp.standalone, true)
+  assert.equal(typeof result.changeLogHost.ɵcmp.template, 'function')
+  for (const page of result.changeLogPages) {
+    assert.ok(page.ɵcmp, 'Real AOT Change Log page')
     assert.equal(page.ɵcmp.standalone, true)
     assert.ok(page.ɵcmp.inputs.context)
     assert.equal(typeof page.ɵcmp.template, 'function')

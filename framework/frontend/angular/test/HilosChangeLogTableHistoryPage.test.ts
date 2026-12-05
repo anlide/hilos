@@ -594,6 +594,37 @@ describe('HilosChangeLogTableHistoryPage', () => {
     ).toBeNull()
   })
 
+  it('labels the archive month in both cells of the history row', async () => {
+    const h = harness()
+    await mountPage(h)
+    h.pushWindow([
+      {
+        rowKey: '301',
+        slots: {
+          history: historySlot({
+            archivedReceiptMonth: '2026-08',
+            receiptId: null,
+            actorId: null,
+            actorLabel: null,
+            channel: null,
+          }),
+        },
+      },
+    ])
+    await settle()
+
+    const row = get('table [data-id="hilos-table-row-301"]')
+    expect(
+      text(row).match(/Receipt in the archive: August 2026/g),
+    ).toHaveLength(2)
+    expect(text(row)).toContain('Unknown')
+    expect(text(row)).not.toContain(CHANGE_LOG_TABLE_COPY.pastApplication)
+    expect(text(row)).not.toContain(CHANGE_LOG_TABLE_COPY.noReceipt)
+    expect(
+      row.querySelector('[data-id^="hilos-change-log-history-receipt-"]'),
+    ).toBeNull()
+  })
+
   it('renders literal inline values beside Was/Now, facts without personal values and long changes without their bodies', async () => {
     const h = harness()
     await mountPage(h)

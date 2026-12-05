@@ -971,7 +971,7 @@ whose receipt is in the archive.
   for viewers in admin view mode. Refuse a viewer's retention change.
   Refuse a viewer's request to return a batch.
   Refuse a viewer's request to send a batch back.
-- Give Angular the same behavior as Vue (not in the code yet — HIL-2408).
+- Give Angular the same behavior as Vue.
 
 ### In A Backup
 

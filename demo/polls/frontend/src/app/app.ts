@@ -300,6 +300,11 @@ export class App {
         (module) => module.ChangeLogNoisy,
       ),
     ),
+    [HilosPages.CHANGE_LOG_ARCHIVE]: lazyPage(() =>
+      import('./views/hilos/change-log/change-log-archive.js').then(
+        (module) => module.ChangeLogArchive,
+      ),
+    ),
     [HilosPages.CHANGE_LOG_TABLES]: lazyPage(() =>
       import('./views/hilos/change-log/change-log-tables.js').then(
         (module) => module.ChangeLogTables,

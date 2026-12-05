@@ -25,6 +25,7 @@ import {
   changeLogRecordRouteParam,
   createHilosChangeLogHistoryTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogOnBehalfOf,
   formatChangeLogRecordKey,
   formatChangeLogTime,
@@ -226,7 +227,7 @@ function injectRouter(): HilosRouter {
                   </span>
                   @if (row.receiptId === null) {
                     <div class="small text-body-secondary">
-                      {{ copy.pastApplication }}
+                      {{ receiptStatus(row, copy.pastApplication) }}
                     </div>
                   }
                   @if (row.subjectId !== null) {
@@ -268,7 +269,7 @@ function injectRouter(): HilosRouter {
                     </button>
                   } @else {
                     <span class="small text-body-secondary text-nowrap">{{
-                      copy.noReceipt
+                      receiptStatus(row, copy.noReceipt)
                     }}</span>
                   }
                 </ng-template>
@@ -312,6 +313,15 @@ export class HilosChangeLogTableHistoryPage {
   protected readonly time = (moment: string): string => {
     this.readerDisplay()
     return formatChangeLogTime(moment)
+  }
+  protected readonly receiptStatus = (
+    row: HilosChangeLogHistoryRow,
+    fallback: string,
+  ): string => {
+    this.readerDisplay()
+    return row.archivedReceiptMonth === null
+      ? fallback
+      : formatChangeLogArchivedReceipt(row.archivedReceiptMonth)
   }
   protected readonly who = formatChangeLogWho
   protected readonly onBehalfOf = formatChangeLogOnBehalfOf

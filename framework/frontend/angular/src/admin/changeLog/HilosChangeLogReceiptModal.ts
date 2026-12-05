@@ -27,6 +27,7 @@ import {
   changeLogReceiptAttribution,
   changeLogReceiptPagination,
   changeLogRecordRouteParam,
+  formatCalendarMonth,
   formatChangeLogReceiptTitle,
   formatChangeLogTime,
   type HilosChangeLogEntry,
@@ -177,7 +178,9 @@ import {
             <dt class="col-sm-4">{{ copy.who }}</dt>
             <dd class="col-sm-8">
               {{ copy.unknownPerson }}
-              <div class="small text-body-secondary">{{ copy.noReceipt }}</div>
+              <div class="small text-body-secondary">
+                {{ entryReceiptExplanation() }}
+              </div>
             </dd>
           </dl>
         }
@@ -416,8 +419,22 @@ export class HilosChangeLogReceiptModal {
     viewChild<ElementRef<HTMLElement>>('changesHeading')
 
   protected readonly title = computed(() =>
-    formatChangeLogReceiptTitle(this.dialog()),
+    formatChangeLogReceiptTitle(this.dialog(), true),
   )
+  protected readonly entryReceiptExplanation = computed(() => {
+    this.readerDisplay()
+    const dialog = this.dialog()
+    const month =
+      dialog?.kind === 'entry'
+        ? (dialog.entries[0]?.archivedReceiptMonth ?? null)
+        : null
+    return month === null
+      ? this.copy.noReceipt
+      : this.copy.archivedReceipt.replace(
+          '{month}',
+          formatCalendarMonth(month) ?? month,
+        )
+  })
   protected readonly attribution = computed(() => {
     this.readerDisplay()
     const header = this.dialog()?.header

@@ -308,6 +308,12 @@ describe('hilosUnbuiltPages', () => {
     }
   })
 
+  it('opens the Change Log Archive in Angular', () => {
+    expect(
+      hilosUnbuiltPages('angular').has(HilosPages.CHANGE_LOG_ARCHIVE),
+    ).toBe(false)
+  })
+
   it('opens all eight completed Vue i18n pages', () => {
     const unbuilt = hilosUnbuiltPages('vue')
     expect(unbuilt.has(HilosPages.I18N)).toBe(false)

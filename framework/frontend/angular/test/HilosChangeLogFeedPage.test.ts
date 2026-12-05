@@ -633,6 +633,36 @@ describe('HilosChangeLogFeedPage', () => {
     ).toHaveLength(0)
   })
 
+  it('labels a bare change whose receipt is in the archive', async () => {
+    await mountPage(
+      harness(OVERVIEW, [
+        {
+          rowKey: 'entry:11',
+          slots: {
+            feed: receipt({
+              kind: 'entry',
+              receiptId: null,
+              entryId: 11,
+              archivedReceiptMonth: '2026-08',
+              actorId: null,
+              actorLabel: null,
+              subjectId: null,
+              subjectLabel: null,
+              channel: null,
+              action: null,
+            }),
+          },
+        },
+      ]),
+    )
+    const row = element(
+      'hilos-table-row-entry:11',
+      document.querySelector('table')!,
+    )
+    expect(said(row)).toContain('Receipt in the archive: August 2026')
+    expect(said(row)).not.toContain('Changed past the application — no receipt')
+  })
+
   it('keeps viewer figures and marks hidden people beside their numbers', async () => {
     await mountPage(
       harness(OVERVIEW, [

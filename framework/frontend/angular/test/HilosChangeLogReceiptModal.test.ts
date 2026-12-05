@@ -154,6 +154,82 @@ function render(value: HilosChangeLogReceiptDialog, navigator?: HilosRouter) {
 }
 
 describe('HilosChangeLogReceiptModal', () => {
+  it.each([
+    [
+      'archived',
+      '2026-08',
+      'Change #11 — receipt in the archive',
+      'Its receipt left with August 2026 for the archive. Return that month to see the whole operation.',
+    ],
+    [
+      'ordinary',
+      null,
+      'Change #11 past the application',
+      'No receipt: this change was made past the application, for example directly in the database.',
+    ],
+  ] as const)(
+    'shows an %s bare change with its accessible title and explanation',
+    (_kind, archivedReceiptMonth, title, explanation) => {
+      const { detail } = render({
+        ...dialog([entry({ receiptId: null, archivedReceiptMonth })]),
+        kind: 'entry',
+        entryId: 11,
+        header: null,
+      })
+      const modal = detail.closest('[role="dialog"]')
+      expect(modal?.getAttribute('aria-label')).toBe(title)
+      expect(modal?.querySelector('h5')?.textContent?.trim()).toBe(title)
+      const who = detail.querySelectorAll('dd')[1]
+      expect(who?.textContent).toContain('Unknown')
+      expect(who?.textContent).toContain(explanation)
+    },
+  )
+
+  it('keeps the name neutral through refusal and retry until the archive is confirmed', () => {
+    const pending: HilosChangeLogReceiptDialog = {
+      ...dialog([]),
+      kind: 'entry',
+      entryId: 11,
+      header: null,
+      busyInitial: true,
+    }
+    const { detail, fixture, reader } = render(pending)
+    const modal = detail.closest('[role="dialog"]')!
+    function expectTitle(title: string): void {
+      expect(detail.closest('[role="dialog"]')).toBe(modal)
+      expect(modal.getAttribute('aria-label')).toBe(title)
+      expect(modal.querySelector('h5')?.textContent?.trim()).toBe(title)
+    }
+    function answer(snapshot: HilosChangeLogReceiptDialog): void {
+      fixture.componentRef.setInput('dialog', snapshot)
+      fixture.detectChanges()
+    }
+
+    expectTitle('Change #11')
+    answer({
+      ...pending,
+      busyInitial: false,
+      outcome: 'fail',
+      refusal: 'Could not read the journal',
+    })
+    expectTitle('Change #11')
+    expect(detail.textContent).toContain('Could not read the journal')
+
+    const retry = detail.querySelector<HTMLButtonElement>(
+      '[data-id="hilos-change-log-retry"]',
+    )!
+    retry.click()
+    expect(reader.retry).toHaveBeenCalledOnce()
+    answer(pending)
+    expectTitle('Change #11')
+    answer({
+      ...pending,
+      busyInitial: false,
+      entries: [entry({ receiptId: null, archivedReceiptMonth: '2026-08' })],
+    })
+    expectTitle('Change #11 — receipt in the archive')
+  })
+
   it('reformats an open receipt in the live reader zone and keeps the same dialog', () => {
     const value = dialog()
     const receiptHeader = value.header

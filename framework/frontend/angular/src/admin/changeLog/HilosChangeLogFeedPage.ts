@@ -20,6 +20,7 @@ import {
   changeLogFeedEmpty,
   createHilosChangeLogFeedTable,
   createHilosChangeLogReceiptReader,
+  formatChangeLogArchivedReceipt,
   formatChangeLogFeedOpenLabel,
   formatChangeLogOnBehalfOf,
   formatChangeLogTime,
@@ -110,7 +111,9 @@ import { HilosChangeLogReceiptModal } from './HilosChangeLogReceiptModal.js'
           @if (row.receiptId !== null) {
             <code>{{ row.action ?? '—' }}</code>
           } @else {
-            <span class="text-body-secondary small">{{ text.noReceipt }}</span>
+            <span class="text-body-secondary small">{{
+              receiptStatus(row)
+            }}</span>
           }
         </ng-template>
         <ng-template [hilosTableCell]="keys.touched" let-row>
@@ -180,6 +183,12 @@ export class HilosChangeLogFeedPage {
   protected readonly time = (moment: string): string => {
     this.readerDisplay()
     return formatChangeLogTime(moment)
+  }
+  protected readonly receiptStatus = (row: HilosChangeLogFeedRow): string => {
+    this.readerDisplay()
+    return row.archivedReceiptMonth === null
+      ? this.text.noReceipt
+      : formatChangeLogArchivedReceipt(row.archivedReceiptMonth)
   }
   protected readonly who = formatChangeLogWho
   protected readonly onBehalfOf = formatChangeLogOnBehalfOf

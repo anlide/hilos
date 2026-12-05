@@ -52,6 +52,7 @@ const { HilosDashboardPage } = await loadEntry('@hilos/angular/admin/dashboard')
 const { HilosSettingsPage } = await loadEntry('@hilos/angular/admin/settings')
 const moderation = await loadEntry('@hilos/angular/admin/moderation')
 const integrations = await loadEntry('@hilos/angular/admin/integrations')
+const changeLog = await loadEntry('@hilos/angular/admin/change-log')
 const status = await loadEntry('@hilos/angular/admin/status')
 const publicStatus = await loadEntry('@hilos/angular/status')
 assert.deepEqual(Object.keys(status).sort(), [
@@ -109,6 +110,18 @@ for (const [name, component] of Object.entries(integrations)) {
   assert.equal(component.ɵcmp.standalone, true)
   assert.ok(component.ɵcmp.inputs.context, `Required context: ${name}`)
   assert.equal(name in base, false)
+}
+const { HilosChangeLogArchivePage } = changeLog
+assert.ok(HilosChangeLogArchivePage.ɵcmp)
+assert.equal(HilosChangeLogArchivePage.ɵcmp.standalone, true)
+assert.ok(HilosChangeLogArchivePage.ɵcmp.inputs.context)
+for (const name of [
+  'HilosChangeLogArchivePage',
+  'HilosChangeLogBatchReturnModal',
+  'HilosChangeLogBatchSendBackModal',
+]) {
+  assert.equal(name in base, false)
+  assert.equal(name in changeLog, name === 'HilosChangeLogArchivePage')
 }
 assert.equal(typeof base.HilosTableEmptyState, 'function')
 assert.notEqual(base.HilosTableText, undefined, 'HilosTableText')
@@ -445,6 +458,16 @@ for (const name of Object.keys(integrations)) {
   )
 }
 assert.ok(!graph.get(metadataName).dynamicImports.includes(integrationsName))
+const changeLogName = entries.get('@hilos/angular/admin/change-log')
+for (const name of [
+  'HilosChangeLogArchivePage',
+  'HilosChangeLogBatchReturnModal',
+  'HilosChangeLogBatchSendBackModal',
+]) {
+  assert.equal(owners.get(`src/admin/changeLog/${name}.ts`), changeLogName)
+}
+assert.ok(!closure(metadataName).has(changeLogName))
+assert.ok(!closure(baseName).has(changeLogName))
 for (const name of Object.keys(status)) {
   assert.equal(owners.get(`src/admin/status/${name}.ts`), statusName)
 }
