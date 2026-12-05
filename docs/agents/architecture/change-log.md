@@ -17,8 +17,8 @@ Phase 1 is being built by HIL-1445 through HIL-1465. A sentence whose behavior i
 not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
-The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
-same markers. Custom project triggers are in the code, except their delivery
+The archive transfers journal months and lets administrators return batches or
+send them back. Custom project triggers are in the code, except their delivery
 on a cluster, which carries the HIL-2433 marker.
 
 Four shared names are contracts here: the receipt variable, the journal database
@@ -28,9 +28,9 @@ belong to their leaf, not to this page.
 The trigger file format includes a custom trigger's file and header, whose shape
 the owning leaf names in [The File And Its Header](#the-file-and-its-header) in
 the same commit that introduces them.
-[The Archive](#the-archive) and [Custom Project Triggers](#custom-project-triggers)
-are written ahead of their leaves. A leaf whose interview changes one of their
-rules updates its section in the same commit.
+A leaf whose interview changes a rule in [The Archive](#the-archive) or
+[Custom Project Triggers](#custom-project-triggers) updates that section in the
+same commit.
 
 ## Core Rule
 
@@ -811,8 +811,8 @@ the rule's last and next runs. Transfer failures appear in the node log, availab
 in the Logs section.
 
 Entries committed after the snapshot stay in the database at their own moment.
-In Vue and React, Feed, table history and entry detail identify a later change
-whose receipt is in the archive.
+In Vue, React and Angular, Feed, table history and entry detail identify a later
+change whose receipt is in the archive.
 
 ### The Nightly Transfer
 
@@ -945,11 +945,11 @@ whose receipt is in the archive.
   calendar month. Feed includes that change at its own time and excludes it
   from person and channel filters. A fresh request sees the committed facts
   without waiting for DB sync.
-- In Vue and React, show a later change under an archived receipt in Feed and
-  table history at the change's own time. Omit the receipt control and label
-  the change with the archived receipt's month. In the entry detail modal,
-  give the bare change an archived-receipt title and explain which month left
-  for the archive.
+- In Vue, React and Angular, show a later change under an archived receipt in
+  Feed and table history at the change's own time. Omit the receipt control and
+  label the change with the archived receipt's month. In the entry detail
+  modal, give the bare change an archived-receipt title and explain which
+  month left for the archive.
 - Use a standard Hilos table for the batches. Place it on the section's Archive
   tab. In an unfiltered window, show the empty-archive message only when there
   are no batches, including when retention is forever. Search or the returned-
@@ -971,7 +971,6 @@ whose receipt is in the archive.
   for viewers in admin view mode. Refuse a viewer's retention change.
   Refuse a viewer's request to return a batch.
   Refuse a viewer's request to send a batch back.
-- Give Angular the same behavior as Vue.
 
 ### In A Backup
 

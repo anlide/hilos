@@ -78,7 +78,7 @@ async function expectChangeLogCurrentCrumb(
 }
 
 /**
- * The adopted Vue section has one owner head and four native page links.
+ * Check the shared Change Log head and its accessible page links, including Archive.
  *
  * @param expect The spec's expect.
  * @param page The page showing the Change Log section.
@@ -114,39 +114,24 @@ export async function expectChangeLogSectionHead(
   const tabs = page.getByTestId('hilos-page-tabs')
   await expect(tabs).toHaveRole('navigation')
   await expect(tabs).toHaveAccessibleName('Change Log pages')
-  const archiveTab = tabs.getByTestId('hilos-page-tab-hilos_change_log_archive')
-  const archivePresent = (await archiveTab.count()) > 0
-  const tabLabels = ['Overview', 'Feed', 'Tracked tables', 'Noisy columns']
-  if (archivePresent || currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
-    tabLabels.push('Archive')
-  }
-  await expect(tabs.getByRole('link')).toHaveText(tabLabels)
-  await expect(tabs.getByRole('link')).toHaveCount(tabLabels.length)
   await expect(page.getByRole('tablist')).toHaveCount(0)
-  for (const [key, path] of [
-    ['hilos_change_log', CHANGE_LOG_PATH],
-    ['hilos_change_log_feed', CHANGE_LOG_FEED_PATH],
-    ['hilos_change_log_tables', CHANGE_LOG_TABLES_PATH],
-    ['hilos_change_log_noisy', CHANGE_LOG_NOISY_PATH],
-  ]) {
-    const tab = tabs.getByTestId(`hilos-page-tab-${key}`)
-    await expect(tab).toHaveAttribute('href', path!)
+  for (const [key, path, name] of [
+    [HilosPages.CHANGE_LOG, CHANGE_LOG_PATH, 'Overview'],
+    [HilosPages.CHANGE_LOG_FEED, CHANGE_LOG_FEED_PATH, 'Feed'],
+    [HilosPages.CHANGE_LOG_TABLES, CHANGE_LOG_TABLES_PATH, 'Tracked tables'],
+    [HilosPages.CHANGE_LOG_NOISY, CHANGE_LOG_NOISY_PATH, 'Noisy columns'],
+    [HilosPages.CHANGE_LOG_ARCHIVE, CHANGE_LOG_ARCHIVE_PATH, 'Archive'],
+  ] as const) {
+    const tab = tabs
+      .getByTestId(`hilos-page-tab-${key}`)
+      .and(tabs.getByRole('link', { name, exact: true }))
+    await expect(tab).toHaveAttribute('href', path)
     if (key === currentPage) {
       await expect(tab).toHaveAttribute('aria-current', 'page')
       await expect(tab).toHaveClass(/\bactive\b/)
     } else {
       await expect(tab).not.toHaveAttribute('aria-current')
       await expect(tab).not.toHaveClass(/\bactive\b/)
-    }
-  }
-  if (archivePresent || currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
-    await expect(archiveTab).toHaveAttribute('href', CHANGE_LOG_ARCHIVE_PATH)
-    if (currentPage === HilosPages.CHANGE_LOG_ARCHIVE) {
-      await expect(archiveTab).toHaveAttribute('aria-current', 'page')
-      await expect(archiveTab).toHaveClass(/\bactive\b/)
-    } else {
-      await expect(archiveTab).not.toHaveAttribute('aria-current')
-      await expect(archiveTab).not.toHaveClass(/\bactive\b/)
     }
   }
   await expect(tabs.locator('[aria-current]')).toHaveCount(1)
@@ -156,8 +141,7 @@ export async function expectChangeLogSectionHead(
 }
 
 /**
- * Select the shared head on adopted Vue pages, keeping the exact legacy heading
- * on React and Angular until their owner redraws land.
+ * Check the shared head on adopted pages and the exact heading on legacy pages.
  *
  * @param expect The spec's expect.
  * @param page The owner page on screen.

@@ -1909,12 +1909,11 @@ exported checks are re-exported from `framework/frontend/e2e/index.ts`.
 `expectChangeLogArchive` check their own page bodies. `expectChangeLog…`,
 `expectRegistrationReceiptFacts` and `expectTracked…` take the spec's `expect`
 first, then its `Page`.
-`expectChangeLogSectionHead(expect, page, currentPage)` checks the adopted
-owner in all three kits, its five section links in Vue or four in React and
-Angular while Archive is unbuilt there, current page and absence of child
-cards. The owner-page checks exercise the shared head in Vue Chat,
-React Tasks and Angular Concert Tickets, while preserving the exact legacy heading
-fallback for consumers that have not adopted the shared head.
+`expectChangeLogSectionHead(expect, page, currentPage)` checks the shared head
+in all three kits. It checks each accessible navigation link and its address,
+including Archive, verifies `aria-current="page"` on the current link and
+checks that child cards are absent. The owner-page checks retain
+the exact legacy heading fallback for consumers without the shared head.
 `expectChangeLogArchive(expect, page)` checks the Archive owner and its loaded
 table. The Roblox spec,
 `demo/roblox-game-server/tests/e2e/tests/change-log.spec.ts`, checks Archive
