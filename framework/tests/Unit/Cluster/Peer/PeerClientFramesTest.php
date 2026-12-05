@@ -9,12 +9,15 @@ use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsDeltaDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -50,122 +53,104 @@ final class PeerClientFramesTest extends TestCase
 {
     public function testAConnectionsSnapshotRoundTripsThroughTheWire(): void
     {
-        $frame = new PeerConnectionsSnapshotDTO(nodeId: 'node-A', acceptKeys: ['ak-1', 'ak-2']);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 3, new ConnectionsPicture(['ak-1', 'ak-2']));
 
         $parsed = PeerDTO::fromWire($frame->toJson());
 
-        $this->assertInstanceOf(PeerConnectionsSnapshotDTO::class, $parsed);
-        $this->assertSame(PeerConnectionsSnapshotDTO::MESSAGE_TYPE, $parsed->getType());
-        $this->assertSame('node-A', $parsed->nodeId);
-        $this->assertSame(['ak-1', 'ak-2'], $parsed->acceptKeys);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $parsed);
+        self::assertSame(PeerTopicSnapshotDTO::MESSAGE_TYPE, $parsed->getType());
+        self::assertSame(PeerTopicName::BrowserConnections, $parsed->topic);
+        self::assertSame(3, $parsed->version);
+        self::assertEquals(new ConnectionsPicture(['ak-1', 'ak-2']), $parsed->picture);
     }
 
-    /**
-     * A node whose last client just left announces exactly this, and the receiver is meant to
-     * end up holding nothing for it — which is why an empty list is a snapshot of nothing and
-     * not a missing field.
-     */
     public function testASnapshotOfNoConnectionsIsCarried(): void
     {
-        $frame = new PeerConnectionsSnapshotDTO('node-A', []);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([]));
 
         $parsed = PeerDTO::fromWire($frame->toJson());
 
-        $this->assertInstanceOf(PeerConnectionsSnapshotDTO::class, $parsed);
-        $this->assertSame([], $parsed->acceptKeys);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $parsed);
+        self::assertEquals(new ConnectionsPicture([]), $parsed->picture);
     }
 
-    public function testASnapshotRejectsAMissingNodeId(): void
+    public function testASnapshotRejectsAMissingVersion(): void
     {
-        $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage('Peer connections snapshot is missing the node id');
+        $data = (new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1'])))->toArray();
+        unset($data[PeerTopicSnapshotDTO::FIELD_VERSION]);
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionsSnapshotDTO::MESSAGE_TYPE,
-            PeerConnectionsSnapshotDTO::FIELD_ACCEPT_KEYS => ['ak-1'],
-        ]));
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage(PeerTopicSnapshotDTO::FIELD_VERSION);
+
+        PeerDTO::fromWire(json_encode($data));
     }
 
     public function testASnapshotRejectsAMissingKeyList(): void
     {
         $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage("Peer connections snapshot is missing the 'acceptKeys' list");
+        $this->expectExceptionMessage("Peer connections picture is missing the 'acceptKeys' list");
 
         PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionsSnapshotDTO::MESSAGE_TYPE,
-            PeerConnectionsSnapshotDTO::FIELD_NODE_ID => 'node-A',
+            PeerDTO::TYPE => PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            PeerTopicSnapshotDTO::FIELD_TOPIC => PeerTopicName::BrowserConnections->value,
+            PeerTopicSnapshotDTO::FIELD_VERSION => 1,
+            PeerTopicSnapshotDTO::FIELD_PICTURE => [],
         ]));
     }
 
-    /**
-     * A blank entry is not a connection: it is an address nothing can be delivered to, and one
-     * more entry in a set the receiver is about to trust whole.
-     */
     public function testASnapshotRejectsABlankAcceptKey(): void
     {
         $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage('Peer connections snapshot carries a malformed accept key');
+        $this->expectExceptionMessage('Peer connections picture carries a malformed accept key');
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionsSnapshotDTO::MESSAGE_TYPE,
-            PeerConnectionsSnapshotDTO::FIELD_NODE_ID => 'node-A',
-            PeerConnectionsSnapshotDTO::FIELD_ACCEPT_KEYS => ['ak-1', ''],
-        ]));
+        PeerDTO::fromWire((new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1', ''])))->toJson());
     }
 
-    public function testAConnectionsDeltaRoundTripsThroughTheWire(): void
+    public function testAConnectionsChangeRoundTripsThroughTheWire(): void
     {
-        $frame = new PeerConnectionsDeltaDTO(nodeId: 'node-A', opened: ['ak-2'], closed: ['ak-1']);
+        $frame = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['ak-2'], ['ak-1']));
 
         $parsed = PeerDTO::fromWire($frame->toJson());
 
-        $this->assertInstanceOf(PeerConnectionsDeltaDTO::class, $parsed);
-        $this->assertSame(PeerConnectionsDeltaDTO::MESSAGE_TYPE, $parsed->getType());
-        $this->assertSame('node-A', $parsed->nodeId);
-        $this->assertSame(['ak-2'], $parsed->opened);
-        $this->assertSame(['ak-1'], $parsed->closed);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $parsed);
+        self::assertSame(PeerTopicChangeDTO::MESSAGE_TYPE, $parsed->getType());
+        self::assertSame(PeerTopicName::BrowserConnections, $parsed->topic);
+        self::assertSame(2, $parsed->version);
+        self::assertEquals(new ConnectionsChange(['ak-2'], ['ak-1']), $parsed->change);
     }
 
-    /**
-     * The common shape by far — a tick in which only openings happened — and the one a lenient
-     * reader would turn into "nothing closed" for a frame that actually lost its list.
-     */
-    public function testADeltaCarriesAnEmptySideAsAnEmptyList(): void
+    public function testAChangeCarriesAnEmptySideAsAnEmptyList(): void
     {
-        $frame = new PeerConnectionsDeltaDTO('node-A', ['ak-2'], []);
+        $frame = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['ak-2'], []));
 
         $parsed = PeerDTO::fromWire($frame->toJson());
 
-        $this->assertInstanceOf(PeerConnectionsDeltaDTO::class, $parsed);
-        $this->assertSame([], $parsed->closed);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $parsed);
+        self::assertEquals(new ConnectionsChange(['ak-2'], []), $parsed->change);
     }
 
-    /**
-     * A delta with a side missing is refused rather than read as "nothing closed": that reading
-     * is exactly how a key stays pointing at a node that no longer holds it.
-     */
-    public function testADeltaRejectsAMissingCloseList(): void
+    public function testAChangeRejectsAMissingCloseList(): void
     {
         $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage("Peer connections delta is missing the 'closed' list");
+        $this->expectExceptionMessage("Peer connections change is missing the 'closed' list");
 
         PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionsDeltaDTO::MESSAGE_TYPE,
-            PeerConnectionsDeltaDTO::FIELD_NODE_ID => 'node-A',
-            PeerConnectionsDeltaDTO::FIELD_OPENED => ['ak-2'],
+            PeerDTO::TYPE => PeerTopicChangeDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::FIELD_TOPIC => PeerTopicName::BrowserConnections->value,
+            PeerTopicChangeDTO::FIELD_VERSION => 2,
+            PeerTopicChangeDTO::FIELD_CHANGE => [ConnectionsChange::FIELD_OPENED => ['ak-2']],
         ]));
     }
 
-    public function testADeltaRejectsAMissingNodeId(): void
+    public function testAChangeRejectsAMissingTopic(): void
     {
-        $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage('Peer connections delta is missing the node id');
+        $data = (new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [])))->toArray();
+        unset($data[PeerTopicChangeDTO::FIELD_TOPIC]);
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionsDeltaDTO::MESSAGE_TYPE,
-            PeerConnectionsDeltaDTO::FIELD_OPENED => [],
-            PeerConnectionsDeltaDTO::FIELD_CLOSED => [],
-        ]));
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage(PeerTopicChangeDTO::FIELD_TOPIC);
+
+        PeerDTO::fromWire(json_encode($data));
     }
 
     /**

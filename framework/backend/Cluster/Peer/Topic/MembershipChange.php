@@ -10,7 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Core\Exception\InvalidFormatException;
 
 /** The single membership fact replaced at one version. */
-final class MembershipChange extends BaseDTO
+final class MembershipChange extends BaseDTO implements PeerTopicChange
 {
     public const string FIELD_KIND = 'kind';
     public const string FIELD_NODE = 'node';

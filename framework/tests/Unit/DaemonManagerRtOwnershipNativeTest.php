@@ -11,7 +11,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtSyncMesh;
@@ -413,6 +413,7 @@ final class DaemonManagerRtOwnershipNativeTest extends TestCase
         $this->set('servers', $servers);
         $this->dispatch();
         self::assertSame([], $this->peer->snapshots, 'A late peer does not invent a local ownership change');
+        self::assertCount(1, $this->peer->claims, 'The publisher starts from the current reports');
         $this->manager->handOverRtSnapshots('remote');
         self::assertEquals([new OwnershipNativeSnapshot('local', OwnershipNativeRuntime::NAMED,
             ['a' => ['id' => 'a', 'owner' => 'owner', 'text' => 'Ada']], ['a'])], $this->peer->snapshots);
@@ -625,12 +626,10 @@ final class OwnershipNativeManager extends DaemonManager
 
     /**
      * @param ?RtClaimMesh $mesh Actual registered claim port
-     * @param ?string $nodeId Original report addressee
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
-    protected function sendRtClaims(?RtClaimMesh $mesh, ?string $nodeId, ?SignalDispatch $origin = null): void
+    protected function sendRtClaims(?RtClaimMesh $mesh): void
     {
-        parent::sendRtClaims($mesh === null ? null : $this->mesh, $nodeId, $origin);
+        parent::sendRtClaims($mesh === null ? null : $this->mesh);
     }
 
     /**
@@ -768,7 +767,9 @@ final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
      */
     public function announceRtClaims(array $claims, ?SignalDispatch $origin = null): void
     {
-        $this->claims[] = $claims;
+        if ($this->claims === [] || end($this->claims) != $claims) {
+            $this->claims[] = $claims;
+        }
     }
 
     /**
@@ -805,23 +806,9 @@ final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
 
     /**
      * @param string $nodeId Original peer
-     * @param array $claims Whole claim report
+     * @param list<RtClaimRefusal> $refusals Unused verdicts
      */
-    public function sendRtClaimsToNode(string $nodeId, array $claims): void
-    {
-        $this->claims[] = $claims;
-    }
-
-    /** This port records announcements; it never starts a peer query. */
-    public function broadcastRtClaimsQuery(): void
-    {
-    }
-
-    /**
-     * @param string $nodeId Original peer
-     * @param PeerRtClaimRefusedDTO $refusal Unused refusal
-     */
-    public function sendRtClaimRefused(string $nodeId, PeerRtClaimRefusedDTO $refusal): void
+    public function publishRtClaimRefusals(string $nodeId, array $refusals): void
     {
     }
 

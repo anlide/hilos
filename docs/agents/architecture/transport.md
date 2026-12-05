@@ -189,9 +189,79 @@ a fact that has one owner.
   session it travels whole, inside a session its changes travel in order, and
   the receiver always knows whether its copy is true as of version N or stale. A resumed session replays its missing suffix.
   A fresh session starts with the current snapshot, even for the same node start.
-- A topic is kept by every node that has a session with its owner, because any
-  master may become the leader and needs the picture at once, and a slave needs
-  to know its leader.
+- Membership and announced RT claims are copied across the mesh. Any master
+  may become leader and needs the claims at once, and a slave needs to know
+  its leader. An addressed topic has one recipient per picture.
+
+The master publishes `rt_claims` from its immutable local source reports.
+Its first known picture includes the empty list. Each change replaces the
+owner's whole list. A fresh session takes its snapshot after membership and
+behind already queued RT writes. The session keeps the snapshot and consecutive
+changes through a writer replacement, including the time without a writer.
+A refused admission ends the exact session, including when a turn is refused
+after waiting behind RT writes. A version gap or session end withdraws that
+copy's contribution to arbitration.
+
+The source FIFO retains delivery across bounded passes over the original
+session slots. A change has one version and one encoded frame. Each visit uses
+the current exact session and skips a recipient whose snapshot covers the version.
+
+The leader applies accepted versions in order while their exact copy is fresh.
+A new leader first applies its local publication, then the fresh peer pictures
+in order of acceptance, before subsequent versions. Each deferred application
+checks the copy's freshness, and arbitration checks its term. Topic versions and
+copies are protocol state owned by the master and the exact peer session. An
+agent's rights and the application rows it holds remain with their RT owners.
+
+The leader publishes `rt_claim_refusals` to each recipient in its term. Every
+picture and change is the entire list for that recipient's process start.
+The leader withdraws a decision when the claim or the accepted overlap ends.
+A claim that lost never becomes a holding through that withdrawal. A resumed
+session replays its missing versions. A fresh session of the same process
+gets the current list, and a new process starts with an empty list until it
+publishes its own claim. The exact session supplies the address.
+
+A recipient applies refusals with fresh membership for their term and the
+same authority check as a Stop. A follower master can take the picture before
+it takes the heartbeat that establishes its consensus leader. Only a picture
+compatible with the local term and known leader can hold a dependent order.
+The master's source FIFO gives each picture and dependent order its place at
+receipt. A continuation can apply only its original picture and release only
+its original prefix of orders. A replacement keeps the eligible remainder at
+its new place in the FIFO and settles the remaining orders for the removed
+targets. Preparation and release of retained pictures use the same bounded
+steps as review and application. A step releases at most one received row key
+or decision entry. Each dependent order checks the session, leave generation,
+term and current decision. An independent order classified after preparation
+continues on its original session and leave generation. If a held in-place
+Restart loses its placing leader before release, its refusal keeps the
+original caller's return session.
+A withdrawal clears the former decision from the applied history even when
+the publisher has announced its leave before that withdrawal is processed.
+An empty list clears the term's applied decisions, and a new term retires
+the old history. A repeat of a continuously active refusal has no second
+effect. The local leader reviews and applies a decision at the FIFO position
+of its claim fold. A withdrawal that keeps the exact rejected claim and its
+incumbent keeps the judgment available to that position. The next eligible
+publication can attempt a judgment left unfinished by a failed or canceled
+position. A changed basis takes its own position with the predecessors
+already known at admission. A comparison visits one predecessor or one row
+key per step. A withdrawn judgment that returns begins a fresh generation.
+The leader installs the local picture and registers its retirement before
+publishing to remote recipients. The local Restart door reads that picture
+immediately.
+
+The RT sink sets the worker's start prohibition before the dependent Stop.
+The local history records the confirmed sink and the subsequent transfer of
+the Stop to the placement executor. Authority and the current judgment are
+checked before the sink and again before Stop. An admitted Stop keeps its
+ordinary completion, including the worker connection and its RT write
+barrier. Retirement releases former pictures and history in bounded steps.
+If the parent fails or is canceled, the live dispatcher owns the remaining
+retirement steps, including an unstarted cursor. During graceful drain,
+detached bookkeeping still enters the cleanup queue while application
+intake is closed.
+The worker keeps the start prohibition after a withdrawal.
 
 A slave remembers the highest term it has seen in a fresh membership copy from
 a master since the slave started. Its leader is the master whose own fresh copy
@@ -209,8 +279,10 @@ replaced goes to every linked master (`PeerServer::broadcastConnectionDrop()`),
 and taking a connection out of its groups and re-deciding its access to pages go
 to every linked node. A node out of reach at that moment never learns of them.
 
-- The index of browser connections is a state topic
-  (not in the code yet — HIL-2376).
+- The `browser_connections` topic publishes a node's announced accept keys and
+  their openings and closings. Its fresh snapshot follows membership and
+  includes the empty set. A resumed session replays its changes. A version
+  gap or the end of that session withdraws the node's browser routes.
 - Those three obligations travel as part of that topic, and a node carries all
   three out when it gets the picture on its next session
   (not in the code yet — HIL-2385).
@@ -334,10 +406,10 @@ ceiling. Received worker debt stays charged until settlement.
   content differs. Replay leaves already accepted versions alone and applies
   missing versions to the same copy in order. Those changes can update the
   registry independently of the entry supplied by the handshake.
-  Placement, interest, RT snapshots and browser connections still follow the
-  handshake after a cut. Each node re-reads its database copies once per session,
-  after the first handshake that completes its hand-overs. A session that ends
-  before then re-reads nothing.
+  The browser connections copy also stays with its session. Placement, interest
+  and RT snapshots still follow the handshake after a cut. Each node re-reads
+  its database copies once per session, after the first full hand-over. A
+  session that ends before then re-reads nothing.
 - An addressed send uses the active link. If the route was cut or replaced,
   numbered control can still enter the original live node session. A replacement
   writer puts the frame through its usual RT ordering. Between connections,
@@ -379,6 +451,7 @@ A fresh session offered by the other peer records an end that happened there.
 | silence on the current writer or after its connection is cut | both deadlines run from the latest input on any link of the node with the session's start number |
 | the node came back with a new start number | ends the old session immediately |
 | a control payload exceeds the resend limit, or the waiting queue exceeds its own limit | `PeerSession` ends with `ResendBufferFull` |
+| a browser connections publication is refused while the recipient session still lives | `TopicAdmissionRefused`: the next handshake starts a fresh session with the current picture |
 | the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
 | the node left by itself | `Left`: the close of its writer ends the session at once, and a silence that runs out first ends it too |
 
@@ -416,7 +489,17 @@ A fresh session offered by the other peer records an end that happened there.
   frames that follow the leave are still read. The close of its writer ends the
   session at once with `Left`, with no window to resume, and a silence that
   runs out first ends it with `Left` too. A writer that takes the session
-  again brings the node back and clears the mark.
+  again brings the node back and clears the mark. The node's browser routes
+  and RT claims leave the local indexes while it is offline. On return the
+  master restores routes from the fresh connections copy and queues the
+  fresh claims in source order using the current term and session. It also
+  restores an eligible addressed refusal picture from the same session.
+  Leaving withdraws the orders held at its announcement. A Restart refusal
+  and an executed Restart's outcome both retain the caller's original return
+  session. A separate origin session can still carry the refusal after the
+  publisher's session ends. If the original return session has ended, a
+  Restart already handed to the writer follows the existing caller timeout. An ordinary writer cut preserves the
+  held orders until the session resumes or ends.
 - A master preparing to stop waits for no session: its own closes arm no
   deadline and end no session, `Left` included, and the sessions its terminal
   cleanup disposes of depart nobody. A session ended for another cause while
@@ -536,9 +619,6 @@ nothing at all.
 - An RT hand-over walk that lost its session drops the rest and writes nothing
   down (`DaemonManager::sendRtSnapshotsToNode()`). A node that announces its
   interest again on a replacement is answered as on an ordinary announcement.
-- The claims query and the hand-over of browser connections are still sent
-  again on the replacing link, until claims and connections are state topics
-  (not in the code yet — HIL-2376).
 - The interest announcement is still sent again on the replacing link, until
   what a node reads is a state topic
   (not in the code yet — HIL-2377).
@@ -598,8 +678,8 @@ Today an upload's window is counted on the link instance that carries it.
 **What a type declares.**
 
 Together with its class, each peer frame type declares its lane, whether it
-must follow preceding RT writes, and its order groups. The transport does
-not read these declarations yet. `PeerFrameDeliveryDeclarationTest` visits
+must follow preceding RT writes, and its order groups. The current RT queue
+reads the after-write declaration for topic frames. `PeerFrameDeliveryDeclarationTest` visits
 every concrete peer frame type and the upload portion of `peer_signal`,
 checking that each returns a declaration with a list of distinct order groups.
 
@@ -640,12 +720,11 @@ Which types carry the mark is decided here, from today's list of thirteen:
 
 - Nine types of today's list carry the mark: `peer_signal` (not its upload
   portion), `peer_command_reply`, `peer_page_access_reassess`,
-  `peer_rt_claims`, `peer_source_interest_answered`, `peer_place_agent`,
-  `peer_agent_status`, `peer_placement_report` and `peer_rt_claim_refused` —
-  the last one harmlessly, since no read of RT was found behind it
+  the `rt_claims` and `rt_claim_refusals` topics, `peer_source_interest_answered`,
+  `peer_place_agent`, `peer_agent_status` and `peer_placement_report`
   (not in the code yet — HIL-2383).
 - The other four carry no mark. `peer_placement_query`,
-  `peer_topic_snapshot` and `peer_topic_change` rely on control-lane order;
+  `peer_topic_snapshot` and `peer_topic_change` rely on control-lane order for topics without the after-write mark;
   `peer_request_outcome` carrying a `peer_placement_verdict` reply also carries
   the reply's `agent` order group.
   (not in the code yet — HIL-2383).
@@ -1175,14 +1254,19 @@ How a row is read:
 
 Today the order behind RT writes is two lists in `PeerLink`:
 `readsBehindRtWrites()` names the nine types in the **`after`** column,
-`peer_placement_query`, `peer_topic_snapshot`, `peer_topic_change`, and
-`peer_request_outcome` when it carries a `peer_placement_verdict` reply.
-`agentIdOf()` names the ordinary `peer_signal`, `peer_agent_status`,
-`peer_place_agent`, `peer_stop_agent`, `peer_agent_restart`,
-`peer_rt_claim_refused`, and `peer_request_outcome` when it carries that
-placement reply. A stop and a protected-mode sync both follow pending placement queries and
-topic frames on their session. This lets a slave see the leader's claim before it checks the
-sync. Both topic frames take this turn so versions of one topic reach the receiver in order.
+`peer_placement_query`, and `peer_request_outcome` when it carries a
+`peer_placement_verdict` reply. Topic frames use their topic's after-write
+declaration, with membership also waiting behind RT writes on the current queue.
+`agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
+Restart, placement requests and placement replies. An RT refusal snapshot
+or change holds the order of every agent in its list. Both refusal frames
+follow preceding RT writes and the membership for their term. The order
+holds while the session has no writer. If a refusal misses its position
+when its turn comes, the exact session ends and discards its dependent
+turns. Placement counts a dependent Stop as sent once the Stop acquires
+its session position, so an unsent order remains eligible for the existing
+placement replay. A stop and a protected-mode sync also follow pending placement
+queries and membership on their session.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -1199,9 +1283,9 @@ sync. Both topic frames take this turn so versions of one topic reach the receiv
 | **Clock** | | | | | | |
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
-| **Membership** | | | | | | |
-| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | no | by topic, `placement` for membership | today |
-| `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | no | by topic, `placement` for membership | today |
+| **Topics** | | | | | | |
+| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
+| `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
 | **Placement** | | | | | | |
 | `peer_place_agent` | the leader asks the node once after 16 s what it hosts, and places the agent again | `request` | `control` | yes | `agent`, `placement` | (not in the code yet — HIL-2372) |
 | `peer_stop_agent` | the leader sends the stop once more after 16 s, and again when the node rejoins | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
@@ -1220,8 +1304,6 @@ sync. Both topic frames take this turn so versions of one topic reach the receiv
 | `peer_client_fanout` | the browsers on that node miss the broadcast for good | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
 | `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
-| `peer_connections_snapshot` | the receiver lacks the node's connections until the next handshake | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
-| `peer_connections_delta` | as `peer_connections_snapshot` | `state` — browser connections | `control` | no | — | (not in the code yet — HIL-2376) |
 | `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
 | `peer_group_leave_all` | that node keeps the connection in the previous person's groups and keeps sending it their fan-outs | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
 | `peer_page_access_reassess` | pages on that node keep showing what the person may no longer see until something else re-decides them | `state` — part of browser connections | `control` | yes | — | (not in the code yet — HIL-2385) |
@@ -1234,9 +1316,6 @@ sync. Both topic frames take this turn so versions of one topic reach the receiv
 | `peer_rt_snapshot_query` | rows of unowned collections stay missing until the next handshake | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_snapshot_request` | the collection is not asked again on this link; its hold and its stale mark stay | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_rt_replica_offer` | the rows stay missing until the next query | `state` — what a node reads | `control`, or `data` | yes in `control` | — | (not in the code yet — HIL-2377); the choice of mark or data lane (not in the code yet — HIL-2383) |
-| `peer_rt_claims` | the leader's map of claims is stale for that node until its next report | `state` — claims to RT state | `control` | yes | — | (not in the code yet — HIL-2376) |
-| `peer_rt_claims_query` | a new leader's map lacks that node until its next report | `state` — claims to RT state | `control` | no | — | (not in the code yet — HIL-2376) |
-| `peer_rt_claim_refused` | the agent that lost keeps writing as a second owner until its next report | `state` — claims to RT state | `control` | yes | `agent` | (not in the code yet — HIL-2376) |
 | **Source interest** | | | | | | |
 | `peer_source_interest` | peers send this node no changes of the new collections, and its copy waits, until the link closes or is replaced | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
 | `peer_source_interest_answered` | the copy stays awaited, and its workers get no first snapshot while the link lives | `state` — what a node reads | `control` | yes | — | (not in the code yet — HIL-2377) |
@@ -1272,14 +1351,14 @@ Why a row stands as it does, where the row itself does not say:
   `peer_agent_status` and `peer_placement_report` are not read ahead of that
   node's writes. `peer_place_agent` starts an instance that reads and writes
   the rows its predecessor wrote on the sending node. The leader drops a claim
-  a node no longer reports, so `peer_rt_claims` is read behind the node's
+  a node no longer reports, so the `rt_claims` topic is read behind the node's
   writes. The caller of a command acts on `peer_command_reply`, so what the
   answering agent wrote before it is applied first. Workers
   re-decide `peer_page_access_reassess` against their RT copy, where who is
   behind a connection is a row. A node takes `peer_source_interest_answered`
   as the word that every snapshot it is owed is already ahead of it.
 - **Four entries of today's list read no RT.** `peer_placement_query`,
-  `peer_topic_snapshot` and `peer_topic_change` need their place among the orders of the same
+  `peer_topic_snapshot` and `peer_topic_change` for membership need their place among the orders of the same
   leader, not among writes: absence in a report judges an order only when the
   query follows that order, and a release that overtook an earlier order would
   see that order restore the authority it ended. A `peer_request_outcome`
@@ -1288,8 +1367,9 @@ Why a row stands as it does, where the row itself does not say:
 - **A stop and a restart carry no mark and name both groups.** Neither is read
   against a write, and neither may overtake a frame that names the same agent
   or an earlier order of the same leader.
-- **`peer_placement_report` and `peer_rt_claims` name no group.** They travel
-  from a node to its leader; the group `placement` orders what a leader sends.
+- **`peer_placement_report` and the `rt_claims` topic name no group.** A report
+  describes what a node hosts, and a claims publication describes its local
+  ownership. The group `placement` orders what a leader sends.
 - **`peer_command_reply` names no group**: it answers a console's caller, not
   an agent.
 - **`peer_agent_status` has two builders** because it does two things today:

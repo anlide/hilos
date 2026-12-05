@@ -13,13 +13,20 @@ use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -363,13 +370,7 @@ final class PeerSessionDbReReadTest extends TestCase
     public function testLiveReplacementDefersReReadUntilTheRegistryReturns(): void
     {
         $this->recordHandOvers('a');
-        $server = $this->network->server('a');
-        $this->onHandOver('a', function (string $peer) use ($server): void {
-            $this->events['a'][] = "handover:$peer";
-            $server->sendConnectionsSnapshotToNode($peer, []);
-        });
-        $claimSink = $this->createStub(RtClaimSink::class);
-        $this->network->within('a', static fn () => Hilos::$cluster->registerRtClaimSink($claimSink));
+        $this->network->within('a', static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation('a')));
         $this->onPlacementHandOver('a', function (): void {
             $this->events['a'][] = 'placement:b';
         });
@@ -389,11 +390,16 @@ final class PeerSessionDbReReadTest extends TestCase
             putenv("$clusterEnabled=true");
         }
         self::assertSame(['handover:b'], $this->events['a']);
+        $firstFrames = array_map(PeerDTO::fromWire(...), $first->deliveredFrames('a'));
+        self::assertContainsEquals(
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])),
+            $firstFrames,
+        );
         $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerConnectionsSnapshotDTO
-                || $frame instanceof PeerSourceInterestDTO || $frame instanceof PeerRtClaimsQueryDTO));
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO
+                || $frame instanceof PeerSourceInterestDTO));
         self::assertEquals(
-            [new PeerConnectionsSnapshotDTO('a', []), new PeerSourceInterestDTO('a', [], [], 0), new PeerRtClaimsQueryDTO()],
+            [new PeerSourceInterestDTO('a', [], [], 0)],
             $frames,
         );
 
@@ -420,11 +426,12 @@ final class PeerSessionDbReReadTest extends TestCase
         );
     }
 
-    /** Accepted reports still waiting on the old writer are refreshed before the first DB re-read on its replacement. */
-    public function testFirstFullHandOverOnAReplacementRepairsDeferredInterestAndClaims(): void
+    /** The first full hand-over repairs reader interest and retains the claims topic before the DB re-read. */
+    public function testFirstFullHandOverOnAReplacementRetainsClaimsAndRepairsDeferredInterest(): void
     {
         $a = $this->network->server('a');
         $b = $this->network->server('b');
+        $this->network->within('a', static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation('a')));
         $claimQueue = new SplQueue();
         $appliedClaims = [];
         $claimsA = $this->createStub(RtClaimSink::class);
@@ -439,10 +446,10 @@ final class PeerSessionDbReReadTest extends TestCase
                 });
             },
         );
-        $claimsB = $this->createStub(RtClaimSink::class);
-        $claimsB->method('reportRtClaims')->willReturnCallback(static fn (string $nodeId) => $b->sendRtClaimsToNode($nodeId, []));
-        $this->network->within('a', static fn () => Hilos::$cluster->registerRtClaimSink($claimsA));
-        $this->network->within('b', static fn () => Hilos::$cluster->registerRtClaimSink($claimsB));
+        $this->network->within('a', static function () use ($a, $claimsA): void {
+            $a->announceRtClaims([]);
+            Hilos::$cluster->registerRtClaimSink($claimsA);
+        });
 
         $clusterEnabled = EnvConstants::CLUSTER_ENABLED->name;
         putenv("$clusterEnabled=false");
@@ -466,7 +473,7 @@ final class PeerSessionDbReReadTest extends TestCase
         $interestPosition = $held->session->nextPosition();
         $claimPosition = $this->session('b', 'a')->session->nextPosition();
         $this->network->within('a', static fn () => $a->announceSourceInterest([], [], 2));
-        $this->network->within('b', static fn () => $b->sendRtClaimsToNode('a', []));
+        $this->network->within('b', static fn () => $b->announceRtClaims([]));
         $this->network->run();
         self::assertTrue($held->session->hasReceipt($interestPosition));
         self::assertTrue($this->session('b', 'a')->session->hasReceipt($claimPosition));
@@ -477,9 +484,7 @@ final class PeerSessionDbReReadTest extends TestCase
         $oldClaim = $claimQueue->dequeue();
 
         $rt = $this->createStub(RtSyncSink::class);
-        $rt->method('handOverRtSnapshots')->willReturnCallback(static fn (string $peer) => $a->sendRtClaimsToNode($peer, []));
         $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($rt));
-        $this->onHandOver('a', static fn (string $peer) => $a->sendConnectionsSnapshotToNode($peer, []));
         $reReadPositions = [];
         $db = $this->createStub(DbSyncSink::class);
         $db->method('reReadOnNewSession')->willReturnCallback(static function () use ($held, &$reReadPositions): void {
@@ -493,34 +498,46 @@ final class PeerSessionDbReReadTest extends TestCase
         $this->network->within('b', static fn () => $oldInterest->runPortion(256));
         self::assertFalse($oldInterest->hasWork());
         $this->network->within('a', $oldClaim);
-        self::assertSame([], $appliedClaims);
+        self::assertSame(['b'], $appliedClaims, 'The accepted picture belongs to the resumed session');
         self::assertTrue($readers->holds('a', SourceChange::KIND_RT, 'rows'));
         self::assertTrue($readers->holds('a', SourceChange::KIND_DB, 'records'));
 
         self::assertCount(1, $reReadPositions);
+        $pictures = [];
+        foreach ($first->deliveredFrames('a') as $wire) {
+            $frame = PeerDTO::fromWire($wire);
+            if ($frame instanceof PeerTopicSnapshotDTO && $frame->topic !== PeerTopicName::Membership) {
+                self::assertLessThan($reReadPositions[0], json_decode($wire, true)[PeerSessionWire::FIELD_SEQUENCE]);
+                $pictures[] = $frame;
+            }
+        }
+        self::assertEquals([
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])),
+            new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture([])),
+        ], $pictures);
         $transfers = [];
         foreach ($replacement->deliveredFrames('a') as $wire) {
             $frame = PeerDTO::fromWire($wire);
-            if ($frame instanceof PeerSourceInterestDTO || $frame instanceof PeerRtClaimsDTO
-                || $frame instanceof PeerRtClaimsQueryDTO || $frame instanceof PeerConnectionsSnapshotDTO) {
+            if ($frame instanceof PeerSourceInterestDTO || $frame instanceof PeerTopicSnapshotDTO) {
                 $position = json_decode($wire, true)[PeerSessionWire::FIELD_SEQUENCE];
                 self::assertLessThan($reReadPositions[0], $position);
                 $transfers[] = $frame;
             }
         }
-        self::assertEquals([
-            new PeerSourceInterestDTO('a', [], [], 2), new PeerRtClaimsDTO('a', []),
-            new PeerRtClaimsQueryDTO(), new PeerConnectionsSnapshotDTO('a', []),
-        ], $transfers);
+        self::assertEquals([new PeerSourceInterestDTO('a', [], [], 2)], $transfers);
+        self::assertSame([
+            PeerWelcomeDTO::class, PeerSourceInterestDTO::class, PeerProtectedModeNodeReportDTO::class,
+        ], array_values(array_filter(
+            array_map(static fn (string $wire): string => PeerDTO::fromWire($wire)::class, $replacement->deliveredFrames('a')),
+            static fn (string $type): bool => !in_array($type, [PeerSessionAckDTO::class, PeerPingDTO::class, PeerPongDTO::class], true),
+        )));
         self::assertCount(1, $interestQueue);
         $newInterest = new SignalDispatch(null, static fn (): Generator => $interestQueue->dequeue());
         $this->network->within('b', static fn () => $newInterest->runPortion(256));
         self::assertFalse($newInterest->hasWork());
         self::assertFalse($readers->holds('a', SourceChange::KIND_RT, 'rows'));
         self::assertFalse($readers->holds('a', SourceChange::KIND_DB, 'records'));
-        self::assertCount(1, $claimQueue);
-        $this->network->within('a', $claimQueue->dequeue());
-        self::assertSame(['b'], $appliedClaims);
+        self::assertCount(0, $claimQueue, 'A replacement does not ask for a new claims picture');
     }
 
     public function testOnlineRowFromAnEndedSessionDoesNotSkipTheNextSessionsHandOver(): void
@@ -684,13 +701,13 @@ final class PeerSessionDbReReadTest extends TestCase
     }
 
     /**
-     * @param string $node Node handing over its connections
-     * @param Closure(string): void $handOver Receives the peer at the last hand-over of the handshake
+     * @param string $node Node recovering its page handoffs
+     * @param Closure(string): void $handOver Receives the peer at the page recovery cue
      */
     private function onHandOver(string $node, Closure $handOver): void
     {
         $sink = $this->createStub(ClientSignalSink::class);
-        $sink->method('handOverConnections')->willReturnCallback($handOver);
+        $sink->method('recoverPeerPageHandoffs')->willReturnCallback($handOver);
         $this->network->within($node, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
     }
 

@@ -7,12 +7,16 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
@@ -31,6 +35,7 @@ use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -39,17 +44,24 @@ use Hilos\Cluster\Peer\PeerDial;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\SocketException;
+use Hilos\Tests\Unit\DaemonManagerRtSyncPeerTestManager;
+use Hilos\TruthSource\RtClusterClaimRegistry;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use Socket;
+
+require_once dirname(__DIR__, 2) . '/DaemonManagerRtSyncPeerTest.php';
 
 /**
  * Unit tests that a node's liveness comes from its own link and a neighbour's gossip carries
@@ -239,7 +251,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertEquals(new PeerSourceInterestDTO('node-a', ['readRt'], ['readDb'], 1), $newFrames[2]);
         $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[3]);
         $this->assertCount(4, $newFrames, 'An online duplicate sends one targeted reader repair without a full hand-over');
-        $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
+        $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool =>
+            $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::Membership));
 
         $this->closeLink($server, $old);
         $this->assertSame(['node-0'], $server->linkedNodeIds());
@@ -840,7 +853,8 @@ final class PeerServerMembershipTest extends TestCase
         $server->onTick();
         $frames = $this->framesOf($this->drain($link, $far));
         $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool =>
-            $frame instanceof PeerTopicChangeDTO && $frame->change->value instanceof MembershipLeaving));
+            $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Membership
+            && $frame->change->value instanceof MembershipLeaving));
         $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool => $frame instanceof PeerHeartbeatDTO));
         $this->assertTrue($server->isReadyToShutdown());
         $this->closeLink($server, $link);
@@ -892,17 +906,51 @@ final class PeerServerMembershipTest extends TestCase
     {
         $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-peer-rejoin-');
         Logger::setLogFile($logFile);
+        $previousRouter = Hilos::$sr;
 
         try {
             $observer = $this->registerObserver();
             $server = $this->makeServer();
+            $connections = new ClusterClientLocation('node-a');
+            Hilos::$cluster->registerClientConnections($connections);
+            $leadership = $this->createStubForIntersectionOfInterfaces([Leadership::class, ConsensusInspection::class]);
+            $leadership->method('amLeader')->willReturn(true);
+            $leadership->method('term')->willReturn(1);
+            Hilos::$cluster->registerLeadership($leadership);
+            $manager = new DaemonManagerRtSyncPeerTestManager();
+            new ReflectionProperty(DaemonManager::class, 'servers')->setValue($manager, [$server]);
+            Hilos::$cluster->registerRtClaimSink($manager);
+            $membership = $this->createStub(MembershipObserver::class);
+            $membership->method('onNodeJoined')->willReturnCallback($observer->onNodeJoined(...));
+            $membership->method('onNodeLeft')->willReturnCallback(static function (ClusterNode $node) use ($manager, $observer): void {
+                $manager->onNodeLeft($node);
+                $observer->onNodeLeft($node);
+            });
+            Hilos::$cluster->registerMembershipObserver($membership);
+            $registry = new ReflectionProperty(DaemonManager::class, 'rtClaimRegistry')->getValue($manager);
+            $holdings = new ReflectionProperty(RtClusterClaimRegistry::class, 'byNode');
             $server->announceSourceInterest(['readRt'], ['readDb'], 1);
+            $server->announceRtClaims([]);
             // A dial of the same dialer replaces its working route; an accepted dial of node-0, the smaller id, wins anyway.
             [$old, $oldFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->linkTo($server, 'node-0');
+            $sessionId = $old->nodeSession()->id;
             $this->drain($old, $oldFar);
 
-            $this->feed($old, $oldFar, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
+            $claim = new PeerRtClaimEntry('owner', 'owner', null, ['rows']);
+            $this->feed(
+                $old,
+                $oldFar,
+                PeerTestMembership::snapshot(),
+                new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['open-tab'])),
+                new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture([$claim])),
+            );
+            $this->assertSame('node-0', $connections->nodeFor('open-tab'));
+            $this->assertEquals(['node-0' => [$claim]], $holdings->getValue($registry));
+
+            $this->feed($old, $oldFar, PeerTestMembership::change(2, new MembershipLeaving(null)));
             $this->assertFalse(Hilos::$cluster->registry()->isOnline('node-0'));
+            $this->assertNull($connections->nodeFor('open-tab'));
+            $this->assertSame([], $holdings->getValue($registry));
             $this->assertSame(['node-0'], $observer->left);
             $this->assertSame(['node-0'], $server->linkedNodeIds());
             $this->assertFalse($old->shouldClose());
@@ -926,6 +974,9 @@ final class PeerServerMembershipTest extends TestCase
             $this->assertSame(['readRt'], $newFrames[0]->rtCollections);
             $this->assertSame(['readDb'], $newFrames[0]->dbCollections);
             $this->assertSame('node-0', $candidate->remoteIdentity()?->nodeId);
+            $this->assertSame($sessionId, $candidate->nodeSession()->id);
+            $this->assertSame('node-0', $connections->nodeFor('open-tab'));
+            $this->assertEquals(['node-0' => [$claim]], $holdings->getValue($registry));
             $this->assertTrue(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertSame(['node-0', 'node-0'], $observer->joined);
             $this->assertSame(['node-0'], $observer->left);
@@ -945,7 +996,18 @@ final class PeerServerMembershipTest extends TestCase
             $log = (string)file_get_contents($logFile);
             $this->assertSame(2, substr_count($log, 'Peer joined: node-0 role=master'));
             $this->assertStringNotContainsString('Peer left:', $log);
+
+            $this->assertTrue(socket_shutdown($candidateFar, 1));
+            $candidate->read();
+            $this->closeLink($server, $candidate);
+            $this->assertSame('node-0', $connections->nodeFor('open-tab'));
+            $this->assertEquals(['node-0' => [$claim]], $holdings->getValue($registry));
+            PeerTestSession::outlast($server, 'node-0');
+            $this->assertNull($server->sessionClaimFor('node-0'));
+            $this->assertNull($connections->nodeFor('open-tab'));
+            $this->assertSame([], $holdings->getValue($registry));
         } finally {
+            Hilos::$sr = $previousRouter;
             Logger::resetLogFile();
             unlink($logFile);
         }

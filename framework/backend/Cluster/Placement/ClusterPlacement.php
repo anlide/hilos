@@ -1667,11 +1667,19 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param string $nodeId Node the agent runs on
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only; deferred reports use the registered sink
+     * @param ?Closure(PeerStopAgentDTO, Closure(): void): void $sendRefusedStop Route tied to admission of the refusal picture
+     * @param ?Closure(): void $localStopAdmitted Marks handoff to the local executor with its completion registered
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      */
-    public function refusePlacement(string $agentType, ?string $agentIndex, string $nodeId, ?AgentStartSink $immediateStartSink = null): void
-    {
+    public function refusePlacement(
+        string $agentType,
+        ?string $agentIndex,
+        string $nodeId,
+        ?AgentStartSink $immediateStartSink = null,
+        ?Closure $sendRefusedStop = null,
+        ?Closure $localStopAdmitted = null,
+    ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $record = $this->registry->get($agentId);
         $generation = $this->authorityGeneration;
@@ -1685,7 +1693,13 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             if ($nodeId === $this->selfNodeId || AgentRegistry::placement($entry) !== AgentPlacement::POLICY
                 || ($record?->nodeId === $nodeId && $record->placementId !== null)) {
-                $this->revokeOnNode($agentType, $agentIndex, $nodeId, immediateStartSink: $immediateStartSink);
+                if ($nodeId === $this->selfNodeId) {
+                    $this->revokeOnNode(
+                        $agentType, $agentIndex, $nodeId, immediateStartSink: $immediateStartSink, localStopAdmitted: $localStopAdmitted,
+                    );
+                } else {
+                    $this->revokePeerPlacement($agentType, $agentIndex, $nodeId, $sendRefusedStop);
+                }
             }
         } finally {
             if ($this->isCurrentPass($generation)) {
@@ -1721,7 +1735,10 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?Closure(): void $stopped Told once the local stopped instance is gone, or null when nobody waits
      *     for it; a peer host answers for its own stop, so the stop frame carries no such wait
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only; deferred reports use the registered sink
+     * @param ?Closure(): void $localStopAdmitted Marks handoff to the local executor
      * @return bool Whether the local stop ran or a peer link carried it
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
      */
     private function revokeOnNode(
         string $agentType,
@@ -1729,12 +1746,16 @@ final class ClusterPlacement implements WorkerPlacement
         string $nodeId,
         ?Closure $stopped = null,
         ?AgentStartSink $immediateStartSink = null,
+        ?Closure $localStopAdmitted = null,
     ): bool
     {
         if ($nodeId === $this->selfNodeId) {
             $agentId = $this->agentId($agentType, $agentIndex);
             $order = $this->hosted[$agentId] ?? null;
-            $this->revokeLocalPlacement($agentType, $agentIndex, $order?->placementId, $stopped, $immediateStartSink, cancelRecovery: true);
+            $this->revokeLocalPlacement(
+                $agentType, $agentIndex, $order?->placementId, $stopped, $immediateStartSink,
+                cancelRecovery: true, admitted: $localStopAdmitted,
+            );
 
             return true;
         }
@@ -1746,9 +1767,10 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent type to stop
      * @param ?string $agentIndex Agent index
      * @param string $nodeId Remote host to stop
+     * @param ?Closure(PeerStopAgentDTO, Closure(): void): void $sendRefusedStop Route tied to the refusal picture, when used
      * @return bool Whether the current peer link carried the Stop
      */
-    private function revokePeerPlacement(string $agentType, ?string $agentIndex, string $nodeId): bool
+    private function revokePeerPlacement(string $agentType, ?string $agentIndex, string $nodeId, ?Closure $sendRefusedStop = null): bool
     {
         $agentId = $this->agentId($agentType, $agentIndex);
         $record = $this->registry->get($agentId);
@@ -1768,6 +1790,12 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         // Register the order before the port, which may answer synchronously.
+        if ($sendRefusedStop !== null) {
+            $sendRefusedStop($stop->order, static function () use ($stop): void {
+                $stop->sent = true;
+            });
+            return $stop->sent;
+        }
         $sent = $this->mesh->sendToNode($nodeId, $stop->order);
         $stop->sent = $stop->sent || $sent;
 
@@ -1811,6 +1839,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?Closure(): void $stopped Fact to publish after the instance and its writes settle
      * @param ?AgentStartSink $immediateStartSink Sink for synchronous reports
      * @param bool $cancelRecovery Whether the revocation is terminal for this order
+     * @param ?Closure(): void $admitted Marks handoff to the executor
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
@@ -1821,8 +1850,14 @@ final class ClusterPlacement implements WorkerPlacement
         ?Closure $stopped = null,
         ?AgentStartSink $immediateStartSink = null,
         bool $cancelRecovery = false,
+        ?Closure $admitted = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
+        if ($admitted !== null && $cancelRecovery) {
+            // A wake can fail before the executor has accepted the stop. Leave no completion debt in that case.
+            $this->cancelPlacementRecovery($agentId);
+            $cancelRecovery = false;
+        }
         $finished = $this->afterStopAnswered($this->trackLocalStop($agentId, $stopped));
         if ($placementId !== null) {
             $this->discardLocalStart($agentId, $placementId);
@@ -1832,6 +1867,7 @@ final class ClusterPlacement implements WorkerPlacement
         if ($cancelRecovery) {
             $this->cancelPlacementRecovery($agentId);
         }
+        $admitted?->__invoke();
         $this->executor->revokePlacement($agentType, $agentIndex, $finished, $immediateStartSink);
     }
 

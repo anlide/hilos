@@ -136,11 +136,10 @@ final class ClusterClientLocation implements ClientLocation
     }
 
     /**
-     * Drops everything this index holds for a node that has left the cluster.
+     * Drops everything this index holds for a node whose connection picture became stale.
      *
-     * Driven by membership going down rather than by a link breaking: a broken link is healed
-     * by re-dialing, and dropping the node's connections on it would blind this node to every
-     * browser attached there for as long as the reconnect takes.
+     * A topic version gap or session departure withdraws the node's routes. A cut link
+     * can resume the same session and keeps its routes while it reconnects.
      *
      * @param string $nodeId Node that left
      */
@@ -283,10 +282,8 @@ final class ClusterClientLocation implements ClientLocation
     /**
      * Returns the accept keys this node has announced to the mesh.
      *
-     * What a node that has just linked is handed, and therefore what {@see diffLocal()} has
-     * settled on — not what the sockets say this instant. The two agree at every point a
-     * hand-over can happen, and taking the announced set keeps the snapshot and the deltas
-     * telling one story even if they ever did not.
+     * A fresh topic session starts with the set settled by diffLocal(). Pending changes to
+     * the live sockets join the next announcement.
      *
      * @return list<string> Accept keys this node holds, as the mesh has been told
      */

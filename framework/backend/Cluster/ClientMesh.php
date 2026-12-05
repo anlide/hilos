@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Random\RandomException;
 
 /**
  * Outbound peer port the daemon announces its own browser connections through.
@@ -53,10 +55,8 @@ interface ClientMesh
      * else describes the job — the fan-out kind, the target group and the excluded accept key
      * travel inside the signal.
      *
-     * Best-effort in the same sense as {@see broadcastConnectionsDelta()}: a node that is not
-     * linked right now misses the fan-out, and unlike a connection set there is nothing to
-     * hand it later — a signal nobody was there to receive is gone, exactly as it is for a
-     * browser that was not connected when it was sent.
+     * A node that is out of reach misses the fan-out, just as a browser that was not
+     * connected when the signal was sent misses it.
      *
      * @param SignalDTO $signal Signal every node expands against its own subscription registry
      */
@@ -85,35 +85,13 @@ interface ClientMesh
      * Asks every other node, slaves included, to drop every group membership of connections
      * whose person changed (HIL-1284).
      *
-     * Broadcast rather than addressed: a membership is written on the master of the node whose
-     * agent admitted the join, which the sender cannot know. Delivery is best-effort, as with
-     * {@see broadcastClientFanout()}.
-     *
-     * @param list<string> $acceptKeys Connections leaving every group
-     */
-    public function broadcastGroupLeaveAll(array $acceptKeys): void;
-
-    /**
-     * Hands one node the whole set of browser connections this node holds.
-     *
-     * Addressed, and sent off the handshake rather than off membership: a node is a member as
-     * soon as a peer mentions it, which is well before this node has a link to reach it with.
-     *
-     * @param string $nodeId Node this one can now reach
-     * @param list<string> $acceptKeys Every accept key this node holds right now
-     */
-    public function sendConnectionsSnapshotToNode(string $nodeId, array $acceptKeys): void;
-
-    /**
-     * Announces which browser connections this node has gained and lost to every other node.
-     *
-     * Broadcast rather than addressed: any node may be the one whose agent answers one of
-     * these browsers, so there is nobody to leave out. Delivery is best-effort — a node that
-     * is not linked right now simply misses the delta and is handed the whole set when it
-     * links.
+     * Advances the owner's connection topic. Subscribed node sessions retain each change
+     * while between writers, and a fresh session starts from the announced index.
      *
      * @param list<string> $opened Accept keys this node has gained since its last announcement
      * @param list<string> $closed Accept keys this node has lost since its last announcement
+     * @throws ClusterException When the change cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function broadcastConnectionsDelta(array $opened, array $closed): void;
 }

@@ -7,9 +7,12 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
@@ -28,7 +31,6 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
@@ -41,6 +43,7 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -479,7 +482,9 @@ final class PeerBroadcastEncodingTest extends TestCase
     {
         $server = $this->makeServer();
         $target = $this->linkTo($server, 'node-b', NodeRole::Master);
-        $this->clearQueued($target);
+        $second = $this->linkTo($server, 'node-c', NodeRole::Master);
+        $departing = $this->linkTo($server, 'node-d', NodeRole::Master);
+        $this->clearQueued($target, $second, $departing);
         $previousRouter = Hilos::$sr;
         $previousRuntime = Hilos::$rt;
         Hilos::$rt = null;
@@ -523,16 +528,58 @@ final class PeerBroadcastEncodingTest extends TestCase
                 $journal .= $fresh;
             }
             self::assertSame([
-                PeerRtClaimsDTO::MESSAGE_TYPE, PeerSourceInterestDTO::MESSAGE_TYPE,
+                PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerSourceInterestDTO::MESSAGE_TYPE,
                 ...array_fill(0, 130, self::SNAPSHOT_PART),
             ], $this->frameTypesOf($journal));
             $lines = explode("\n", rtrim($journal, "\n"));
             $frames = array_map(static fn(string $line): array => json_decode($line, true), $lines);
-            self::assertCount(130, $frames[0][PeerRtClaimsDTO::FIELD_CLAIMS]);
+            $claims = PeerDTO::fromWire($lines[0]);
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $claims);
+            self::assertSame(PeerTopicName::RtClaims, $claims->topic);
+            self::assertInstanceOf(RtClaimsPicture::class, $claims->picture);
+            self::assertCount(130, $claims->picture->claims);
             self::assertSame($names, $frames[1][PeerSourceInterestDTO::FIELD_RT_COLLECTIONS]);
             self::assertSame('source_0', $this->snapshotOf($lines[2])[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
             self::assertSame('source_129', $this->snapshotOf($lines[131])[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
             self::assertSame([], $this->snapshotOf($lines[131])[RtSyncStreamSnapshot::FIELD_ROWS]);
+            $this->answerParts($target, $fresh);
+            $this->clearQueued($second, $departing);
+
+            $manager->getAgentManagerDaemon()->rtNodeSourceMap()->note('last_owner', ['last_source']);
+            $manager->claims($server);
+            $dispatcher = SignalDispatcherFixture::owner($manager);
+            $state = $dispatcher->retainedState();
+            $step = new ReflectionMethod(SignalDispatcher::class, 'advanceSignalEffect');
+            $firstVisit = '';
+            for ($portion = 0; $portion < 512 && $firstVisit === '' && ($head = array_key_first($state->causalEffects)) !== null; $portion++) {
+                $step->invoke($dispatcher, $head);
+                $firstVisit = $this->sentTo($target);
+            }
+            self::assertSame([PeerTopicChangeDTO::MESSAGE_TYPE], $this->frameTypesOf($firstVisit));
+            self::assertSame('', $this->sentTo($second), 'The next original recipient still owns a separate visit');
+            self::assertSame('', $this->sentTo($departing));
+
+            $departing[0]->nodeSession()->session->end(PeerSessionEndReason::Left);
+            $late = $this->linkTo($server, 'node-e', NodeRole::Master);
+            // A new picture during the retained walk must follow the previous version for every original subscriber.
+            $server->announceRtClaims([]);
+            for ($portion = 0; $portion < 32; $portion++) {
+                $manager->dispatch();
+            }
+            $claimsFrames = static fn (string $wire): array => array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), array_filter(explode("\n", $wire))),
+                static fn (PeerDTO $frame): bool => ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
+                    && $frame->topic === PeerTopicName::RtClaims,
+            ));
+            $first = $claimsFrames($firstVisit . $this->sentTo($target));
+            $next = $claimsFrames($this->sentTo($second));
+            $joined = $claimsFrames($this->sentTo($late));
+            self::assertSame([2, 3], array_column($first, 'version'));
+            self::assertEquals($first, $next);
+            self::assertSame([2, 3], array_column($joined, 'version'));
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $joined[0]);
+            self::assertEquals($first[1], $joined[1]);
+            self::assertSame([], $claimsFrames($this->sentTo($departing)));
             $due->close();
         } finally {
             new ReflectionMethod(DaemonManager::class, 'discardSignalDispatch')->invoke($manager);
@@ -1108,7 +1155,7 @@ final class PeerSourceOrderTestManager extends DaemonManager
     /** @param PeerServer $server Actual peer transport carrying the claim report */
     public function claims(PeerServer $server): void
     {
-        $this->sendRtClaims($server, null);
+        $this->sendRtClaims($server);
     }
 
     /** @param PeerServer $server Actual peer transport carrying reader interest */

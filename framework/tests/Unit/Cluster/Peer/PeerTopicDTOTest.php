@@ -11,16 +11,27 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -84,7 +95,97 @@ final class PeerTopicDTOTest extends TestCase
                 $frame->frameDelivery(),
             );
             self::assertTrue($frame->frameDelivery()->isNumbered());
+            self::assertTrue(PeerLink::readsBehindRtWrites($frame));
         }
+    }
+
+    /**
+     * @return iterable<string, array{
+     *     PeerTopicName, PeerTopicPicture|PeerTopicChange, string, array<string, mixed>, bool, list<PeerOrderGroup>
+     * }> New topic bodies and their wire and delivery contracts
+     */
+    public static function topicBodies(): iterable
+    {
+        yield 'connections snapshot' => [
+            PeerTopicName::BrowserConnections, new ConnectionsPicture(['tab-a']), 'browser_connections', ['acceptKeys' => ['tab-a']], false, [],
+        ];
+        yield 'connections change' => [
+            PeerTopicName::BrowserConnections, new ConnectionsChange(['tab-b'], ['tab-a']), 'browser_connections',
+            ['opened' => ['tab-b'], 'closed' => ['tab-a']], false, [],
+        ];
+
+        $claim = new PeerRtClaimEntry('owner:a', 'owner', 'a', ['singletons', 'rows'], ['singletons'], ['rows' => ['row-a']]);
+        $claims = ['claims' => [[
+            'agentId' => 'owner:a',
+            'agentType' => 'owner',
+            'agentIndex' => 'a',
+            'collectionKeys' => ['singletons', 'rows'],
+            'partialCollectionKeys' => ['singletons'],
+            'keysByCollection' => ['rows' => ['row-a']],
+        ]]];
+        yield 'RT claims snapshot' => [PeerTopicName::RtClaims, new RtClaimsPicture([$claim]), 'rt_claims', $claims, true, []];
+        yield 'RT claims change' => [PeerTopicName::RtClaims, new RtClaimsChange([$claim]), 'rt_claims', $claims, true, []];
+
+        $refusal = new RtClaimRefusal('rows', ['row-a'], 'owner', 'a', 'owner:a', 'holder', 'owner:b', 4);
+        $refusals = ['refusals' => [[
+            'collectionKey' => 'rows',
+            'stateIds' => ['row-a'],
+            'agentType' => 'owner',
+            'agentIndex' => 'a',
+            'agentId' => 'owner:a',
+            'holderNodeId' => 'holder',
+            'holderAgentId' => 'owner:b',
+            'authorityTerm' => 4,
+        ]]];
+        yield 'RT claim refusals snapshot' => [
+            PeerTopicName::RtClaimRefusals, new RtClaimRefusalsPicture([$refusal]), 'rt_claim_refusals', $refusals, true, [PeerOrderGroup::Agent],
+        ];
+        yield 'RT claim refusals change' => [
+            PeerTopicName::RtClaimRefusals, new RtClaimRefusalsChange([$refusal]), 'rt_claim_refusals', $refusals, true, [PeerOrderGroup::Agent],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $expected Expected body fields
+     * @param list<PeerOrderGroup> $groups Expected order groups
+     */
+    #[DataProvider('topicBodies')]
+    public function testTopicBodyAndDeliveryMatchTheEnvelope(
+        PeerTopicName $topic,
+        PeerTopicPicture|PeerTopicChange $body,
+        string $wireTopic,
+        array $expected,
+        bool $afterWrites,
+        array $groups,
+    ): void {
+        if ($body instanceof PeerTopicPicture) {
+            $frame = new PeerTopicSnapshotDTO($topic, 1, $body);
+            $wire = ['type' => 'peer_topic_snapshot', 'topic' => $wireTopic, 'version' => 1, 'picture' => $expected];
+            $bodyField = PeerTopicSnapshotDTO::FIELD_PICTURE;
+            $otherBody = new MembershipPicture([], null, null);
+        } else {
+            $frame = new PeerTopicChangeDTO($topic, 2, $body);
+            $wire = ['type' => 'peer_topic_change', 'topic' => $wireTopic, 'version' => 2, 'change' => $expected];
+            $bodyField = PeerTopicChangeDTO::FIELD_CHANGE;
+            $otherBody = new MembershipChange(new MembershipLeaving(null));
+        }
+
+        self::assertSame($wire, json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR));
+        self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+        self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, $afterWrites, $groups), $frame->frameDelivery());
+        self::assertSame($afterWrites, PeerLink::readsBehindRtWrites($frame));
+
+        $frameClass = $frame::class;
+        try {
+            new $frameClass($topic, $frame->version, $otherBody);
+            self::fail('A membership body belongs to a different topic');
+        } catch (PeerTransportException $failure) {
+            self::assertStringContainsString($wireTopic, $failure->getMessage());
+        }
+
+        $wire[$bodyField] = $otherBody->toArray();
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
     }
 
     #[TestWith(['members', 1])]

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hilos\TruthSource;
 
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
+use Hilos\Cluster\Peer\RtClaimRefusalList;
+use Hilos\Cluster\Peer\RtClaimRefusalLocalDecision;
 use Hilos\Cluster\Placement\PlacementRegistry;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentScope;
@@ -50,17 +52,37 @@ use Hilos\Hilos;
  */
 final class RtClusterClaimRegistry
 {
+    public const string PREVIOUS_REFUSALS = 'previous';
+    public const string CURRENT_REFUSALS = 'current';
+
     /** @var array<string, list<PeerRtClaimEntry>> Claims of every node that has reported, keyed by node id */
     private array $byNode = [];
 
+    /** @var array<string, list<PeerRtClaimEntry>> Losing portions of the last report, never allowed to judge other claims */
+    private array $rejectedByNode = [];
+    /** @var array<string, true> Lost sessions may retain a refusal, but cannot supply a new claim */
+    private array $staleRejectedNodes = [];
+    /** @var array<string, RtClaimRefusalList> Last complete decisions for the current term */
+    private array $refusalsByNode = [];
+    private int $localDecisionSequence = 0;
+
     /**
-     * Drops everything one node claimed, because it owns nothing or is gone.
+     * Withdraws a node's holdings. A refusal against this start can still be valid on a fresh session.
      *
      * @param string $nodeId Node to forget
      */
     public function forget(string $nodeId): void
     {
         unset($this->byNode[$nodeId]);
+        if (isset($this->rejectedByNode[$nodeId])) {
+            $this->staleRejectedNodes[$nodeId] = true;
+        }
+    }
+
+    /** @param string $nodeId Node starting a different process */
+    public function forgetRefusedClaims(string $nodeId): void
+    {
+        unset($this->rejectedByNode[$nodeId], $this->staleRejectedNodes[$nodeId]);
     }
 
     /**
@@ -69,6 +91,9 @@ final class RtClusterClaimRegistry
     public function clear(): void
     {
         $this->byNode = [];
+        $this->rejectedByNode = [];
+        $this->staleRejectedNodes = [];
+        $this->refusalsByNode = [];
     }
 
     /**
@@ -118,7 +143,7 @@ final class RtClusterClaimRegistry
      *
      * @param string $nodeId Node whose report is being folded in
      * @param list<PeerRtClaimEntry> $claims What that node says its agents own
-     * @return list<PeerRtClaimRefusedDTO> One verdict per claim that lost, empty when none did
+     * @return list<RtClaimRefusal> One verdict per claim that lost, empty when none did
      * @param int $authorityTerm Leader term deciding these claims
      */
     public function fold(string $nodeId, array $claims, int $authorityTerm = 0): array
@@ -127,6 +152,7 @@ final class RtClusterClaimRegistry
 
         $refusals = [];
         $held = [];
+        $rejected = [];
         foreach ($claims as $claim) {
             $lost = [];
             foreach ($claim->collectionKeys as $collectionKey) {
@@ -137,6 +163,9 @@ final class RtClusterClaimRegistry
                 }
             }
 
+            if ($lost !== []) {
+                $rejected[] = $claim->without(array_values(array_diff($claim->collectionKeys, $lost)));
+            }
             $accepted = $lost === [] ? $claim : $claim->without($lost);
             if ($accepted->collectionKeys !== []) {
                 $held[] = $accepted;
@@ -144,12 +173,121 @@ final class RtClusterClaimRegistry
         }
 
         if ($held === []) {
-            $this->forget($nodeId);
+            unset($this->byNode[$nodeId]);
         } else {
             $this->byNode[$nodeId] = $held;
         }
 
+        unset($this->staleRejectedNodes[$nodeId]);
+        if ($rejected === []) {
+            unset($this->rejectedByNode[$nodeId]);
+        } else {
+            $this->rejectedByNode[$nodeId] = $rejected;
+        }
         return $refusals;
+    }
+
+    /**
+     * Rechecks prior losses against current holders without folding any report twice.
+     * A fresh rejected claim can meet a returning holder. Once the loser's source is stale,
+     * a ceased overlap is retired until the loser replaces its report.
+     *
+     * @param int $term Current leader term
+     * @param ?string $localNodeId Recipient whose decisions this leader applies here
+     * @param bool $onlyRemovedHoldings Whether this refresh only removed holdings from the registry
+     * @return array<string, array{previous: RtClaimRefusalList, current: RtClaimRefusalList}> Changed remote lists and the current local list
+     */
+    public function refreshRefusals(int $term, ?string $localNodeId, bool $onlyRemovedHoldings = false): array
+    {
+        $current = [];
+        foreach ($this->rejectedByNode as $nodeId => $claims) {
+            $local = (string)$nodeId === $localNodeId;
+            $previousList = $local ? ($this->refusalsByNode[$nodeId] ?? null) : null;
+            $rejected = [];
+            foreach ($claims as $claim) {
+                $released = [];
+                foreach ($claim->collectionKeys as $collectionKey) {
+                    $previousDecision = $previousList?->localDecisionFor($claim, $collectionKey);
+                    $previousHolder = $previousDecision?->holderFor($claim, $term);
+                    $holder = null;
+                    if ($onlyRemovedHoldings && $previousHolder !== null
+                        && in_array($previousHolder, $this->byNode[$previousDecision->refusal->holderNodeId] ?? [], true)) {
+                        // Removing holdings cannot place a new incumbent ahead of this exact one.
+                        $refusal = $previousDecision->refusal;
+                    } else {
+                        $refusal = $this->findConflict(
+                            (string)$nodeId, $claim, $collectionKey, $term, $holder, $previousDecision, $previousHolder,
+                        );
+                    }
+                    if ($refusal === null) {
+                        $released[] = $collectionKey;
+                    } else {
+                        $current[$nodeId] ??= new RtClaimRefusalList(local: $local);
+                        if (!$local) {
+                            $current[$nodeId]->append($refusal);
+                        } elseif ($refusal === $previousDecision?->refusal) {
+                            $current[$nodeId]->append($previousDecision);
+                        } else {
+                            $current[$nodeId]->append(
+                                new RtClaimRefusalLocalDecision(++$this->localDecisionSequence, $refusal, $claim, $holder, $previousDecision),
+                            );
+                        }
+                    }
+                }
+                if (count($released) < count($claim->collectionKeys)) {
+                    $rejected[] = $released === [] ? $claim : $claim->without($released);
+                }
+            }
+            if (isset($this->staleRejectedNodes[$nodeId])) {
+                if ($rejected === []) {
+                    $this->forgetRefusedClaims((string)$nodeId);
+                } else {
+                    $this->rejectedByNode[$nodeId] = $rejected;
+                }
+            }
+        }
+        $changed = [];
+        foreach ($current + $this->refusalsByNode as $nodeId => $_) {
+            $list = $current[$nodeId] ?? new RtClaimRefusalList();
+            $previous = $this->refusalsByNode[$nodeId] ?? new RtClaimRefusalList();
+            // Every local publication has a position that can take over any still-unapplied decision.
+            if ((string)$nodeId === $localNodeId || !$list->matches($previous)) {
+                $changed[$nodeId] = [self::PREVIOUS_REFUSALS => $previous, self::CURRENT_REFUSALS => $list];
+            } else {
+                $current[$nodeId] = $previous;
+            }
+        }
+        $this->refusalsByNode = $current;
+        return $changed;
+    }
+
+    /**
+     * @param string $nodeId Recipient of the list
+     * @return list<RtClaimRefusal> Decisions published for that recipient
+     */
+    public function refusalsFor(string $nodeId): array
+    {
+        return ($this->refusalsByNode[$nodeId] ?? null)?->entries() ?? [];
+    }
+
+    /**
+     * @param string $nodeId Recipient of these decisions
+     * @param RtClaimRefusalList $list Exact list returned by the refresh
+     * @return bool Whether the registry still supplies this list
+     */
+    public function suppliesRefusals(string $nodeId, RtClaimRefusalList $list): bool
+    {
+        return isset($this->refusalsByNode[$nodeId]) ? $this->refusalsByNode[$nodeId] === $list : $list->isEmpty();
+    }
+
+    /**
+     * @param string $nodeId Local recipient of the judgment
+     * @param RtClaimRefusal $refusal Exact decision from a local publication
+     * @return bool Whether the current registry picture supplies that decision
+     */
+    public function retainsRefusal(string $nodeId, RtClaimRefusal $refusal): bool
+    {
+        return ($this->refusalsByNode[$nodeId] ?? null)?->contains($refusal) ?? false;
     }
 
     /**
@@ -185,29 +323,39 @@ final class RtClusterClaimRegistry
             return;
         }
 
-        foreach ($this->byNode as $holderNodeId => $heldClaims) {
-            if ($holderNodeId === $nodeId) {
+        $this->byNode = self::withoutMovedClaims($this->byNode, $nodeId, $movedAgentIds);
+        $this->rejectedByNode = self::withoutMovedClaims($this->rejectedByNode, $nodeId, $movedAgentIds);
+        $this->staleRejectedNodes = array_intersect_key($this->staleRejectedNodes, $this->rejectedByNode);
+    }
+
+    /**
+     * @param array<string, list<PeerRtClaimEntry>> $reports Held or rejected portions of past reports
+     * @param string $nodeId Reporter of the new incarnations
+     * @param list<string> $movedAgentIds Agent ids the new report names
+     * @return array<string, list<PeerRtClaimEntry>> Report portions still belonging to each node
+     */
+    private static function withoutMovedClaims(array $reports, string $nodeId, array $movedAgentIds): array
+    {
+        foreach ($reports as $holderNodeId => $claims) {
+            if ((string)$holderNodeId === $nodeId) {
                 continue;
             }
 
             $kept = [];
-            foreach ($heldClaims as $held) {
-                if (AgentRegistry::startsOnEveryNode(Hilos::appClass()::AGENTS[$held->agentType] ?? null)) {
-                    $kept[] = $held;
-                    continue;
-                }
-
-                if (!in_array($held->agentId, $movedAgentIds, true)) {
-                    $kept[] = $held;
+            foreach ($claims as $claim) {
+                if (!in_array($claim->agentId, $movedAgentIds, true)
+                    || AgentRegistry::startsOnEveryNode(Hilos::appClass()::AGENTS[$claim->agentType] ?? null)) {
+                    $kept[] = $claim;
                 }
             }
 
             if ($kept === []) {
-                $this->forget($holderNodeId);
+                unset($reports[$holderNodeId]);
             } else {
-                $this->byNode[$holderNodeId] = $kept;
+                $reports[$holderNodeId] = $kept;
             }
         }
+        return $reports;
     }
 
     /**
@@ -217,28 +365,37 @@ final class RtClusterClaimRegistry
      * @param PeerRtClaimEntry $claim Claim being judged
      * @param string $collectionKey RT collection of that claim to judge
      * @param int $authorityTerm Leader term deciding the claim
-     * @return ?PeerRtClaimRefusedDTO Verdict against the claim, or null when it stands
+     * @param ?PeerRtClaimEntry $holder Selected incumbent, supplied when a conflict is found
+     * @param ?RtClaimRefusalLocalDecision $previous Prior local decision at the same address
+     * @param ?PeerRtClaimEntry $previousHolder Exact basis of that decision for this claim and term
+     * @return ?RtClaimRefusal Verdict against the claim, or null when it stands
      */
-    private function findConflict(string $nodeId, PeerRtClaimEntry $claim, string $collectionKey, int $authorityTerm): ?PeerRtClaimRefusedDTO
-    {
+    private function findConflict(
+        string $nodeId, PeerRtClaimEntry $claim, string $collectionKey, int $authorityTerm,
+        ?PeerRtClaimEntry &$holder = null, ?RtClaimRefusalLocalDecision $previous = null, ?PeerRtClaimEntry $previousHolder = null,
+    ): ?RtClaimRefusal {
         foreach ($this->byNode as $holderNodeId => $heldClaims) {
-            if ($holderNodeId === $nodeId) {
+            if ((string)$holderNodeId === $nodeId) {
                 continue;
             }
 
             foreach ($heldClaims as $held) {
+                if ($held === $previousHolder && (string)$holderNodeId === $previous->refusal->holderNodeId) {
+                    return $previous->refusal;
+                }
                 $stateIds = self::overlap($held, $claim, $collectionKey);
                 if ($stateIds === null) {
                     continue;
                 }
 
-                return new PeerRtClaimRefusedDTO(
+                $holder = $held;
+                return new RtClaimRefusal(
                     collectionKey: $collectionKey,
                     stateIds: $stateIds,
                     agentType: $claim->agentType,
                     agentIndex: $claim->agentIndex,
                     agentId: $claim->agentId,
-                    holderNodeId: $holderNodeId,
+                    holderNodeId: (string)$holderNodeId,
                     holderAgentId: $held->agentId,
                     authorityTerm: $authorityTerm,
                 );

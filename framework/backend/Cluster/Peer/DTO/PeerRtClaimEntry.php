@@ -11,7 +11,7 @@ use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
 use Hilos\TruthSource\RtNodeSourceMap;
 
 /**
- * Wire form of what one agent of a node owns, inside a {@see PeerRtClaimsDTO}.
+ * Wire form of what one agent of a node owns, in the RT claims topic.
  *
  * The right itself, told to the leader rather than inferred from traffic: a claim exists from
  * the moment an agent registers, which is before it has written a single row, and a snapshot

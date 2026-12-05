@@ -80,6 +80,47 @@ final class RtClusterClaimRegistryTest extends TestCase
         $this->assertSame([], $refusals[0]->stateIds, 'No rows named means the whole collection');
     }
 
+    public function testTheSameDecisionReturnsWithANewIdentityAfterWithdrawal(): void
+    {
+        $registry = new RtClusterClaimRegistry();
+        $holder = self::claim('library');
+        $registry->fold(self::HOLDER_NODE, [$holder]);
+        $registry->fold(self::LATE_NODE, [self::claim('twin')]);
+        $original = $registry->refreshRefusals(1, self::LATE_NODE)[self::LATE_NODE][RtClusterClaimRegistry::CURRENT_REFUSALS]->at(0);
+        self::assertTrue($registry->retainsRefusal(self::LATE_NODE, $original));
+
+        $registry->forget('another-node');
+        $unchanged = $registry->refreshRefusals(1, self::LATE_NODE, onlyRemovedHoldings: true);
+        self::assertSame($original, $unchanged[self::LATE_NODE][RtClusterClaimRegistry::CURRENT_REFUSALS]->at(0));
+
+        $registry->forget(self::HOLDER_NODE);
+        $registry->refreshRefusals(1, self::LATE_NODE);
+        self::assertFalse($registry->retainsRefusal(self::LATE_NODE, $original));
+
+        $registry->fold(self::HOLDER_NODE, [$holder]);
+        $returned = $registry->refreshRefusals(1, self::LATE_NODE)[self::LATE_NODE][RtClusterClaimRegistry::CURRENT_REFUSALS]->at(0);
+        self::assertTrue($returned->equals($original));
+        self::assertFalse($registry->retainsRefusal(self::LATE_NODE, $original));
+        self::assertTrue($registry->retainsRefusal(self::LATE_NODE, $returned));
+    }
+
+    public function testTheSameAddressAndNumberOfRowsCanDescribeADifferentDecision(): void
+    {
+        $registry = new RtClusterClaimRegistry();
+        $registry->fold(self::HOLDER_NODE, [self::rowClaim('library', ['1', '2'])]);
+        $registry->fold(self::LATE_NODE, [self::claim('twin')]);
+        $registry->refreshRefusals(1, self::LATE_NODE);
+        $original = $registry->refusalsFor(self::LATE_NODE)[0];
+
+        $registry->fold(self::HOLDER_NODE, [self::rowClaim('library', ['1', '3'])]);
+        $picture = $registry->refreshRefusals(1, self::LATE_NODE)[self::LATE_NODE][RtClusterClaimRegistry::CURRENT_REFUSALS];
+        $comparison = $picture->at(0)->compareInSteps($original, static fn (): bool => true);
+
+        self::assertSame(['1', '3'], $picture->at(0)->stateIds);
+        self::assertSame(2, iterator_count($comparison));
+        self::assertFalse($comparison->getReturn());
+    }
+
     public function testTheVerdictCarriesTheIdentityAPlacementFrameIsAddressedWith(): void
     {
         $registry = new RtClusterClaimRegistry();

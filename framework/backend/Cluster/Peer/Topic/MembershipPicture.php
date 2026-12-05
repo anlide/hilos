@@ -10,7 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Core\Exception\InvalidFormatException;
 
 /** Membership, leadership and planned departure as seen by one topic owner. */
-final class MembershipPicture extends BaseDTO
+final class MembershipPicture extends BaseDTO implements PeerTopicPicture
 {
     public const string FIELD_NODES = 'nodes';
     public const string FIELD_LEADERSHIP = 'leadership';
@@ -32,11 +32,15 @@ final class MembershipPicture extends BaseDTO
     }
 
     /**
-     * @param MembershipChange $change Fact changed since this picture
+     * @param PeerTopicChange $change Fact changed since this picture
      * @return self Picture at the new version
+     * @throws PeerTransportException When the change belongs to another topic
      */
-    public function withChange(MembershipChange $change): self
+    public function withChange(PeerTopicChange $change): self
     {
+        if (!$change instanceof MembershipChange) {
+            throw new PeerTransportException('Membership picture requires a membership change');
+        }
         $value = $change->value;
         if ($value instanceof MembershipLeadershipClaim) {
             return new self($this->nodes, $value, $this->leaving);

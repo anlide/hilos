@@ -22,8 +22,7 @@ use Hilos\Socket\DeliveryClass;
  * {@see PeerRtReplicaOfferDTO} — the one and only opening through which a non-owner is allowed
  * to hand rows out.
  *
- * It is a question the way {@see PeerRtClaimsQueryDTO} is a question, and unlike that one it
- * names its subject: the asker knows which collections it is missing, and a query without them
+ * The asker names the collections it is missing. A query without them
  * would ask every holder for its whole runtime. An empty list therefore never travels — a node
  * with nothing to ask about sends no frame at all — and a frame that arrives carrying one is
  * malformed rather than maximal.

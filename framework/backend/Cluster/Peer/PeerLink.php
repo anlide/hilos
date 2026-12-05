@@ -25,8 +25,6 @@ use Hilos\Cluster\Peer\DTO\PeerClockProbeDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsDeltaDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeDTO;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
@@ -63,9 +61,6 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeSettledDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeWindowDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -92,6 +87,9 @@ use Hilos\Cluster\Peer\Session\PeerSessionBinding;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Socket\JsonFrameCursor;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\EnvConstants;
@@ -297,16 +295,16 @@ final class PeerLink extends AbstractClient
      * the outcome. An access re-decision of pages, which reads who is behind a connection from the
      * RT copy. An order to place an agent: the linked node starts the new instance, which reads and
      * writes the rows the old one wrote when it ran on this node. A placement query: absence can
-     * judge an order only when the query follows that Place or Stop in the stream. Both topic frames follow preceding commands
-     * and queries, so a change of placement authority stays ordered with them and with every version of its topic.
+     * judge an order only when the query follows that Place or Stop in the stream. Membership stays ordered with
+     * those commands and queries. The RT claims and refusals topics follow the writes their facts concern.
      * The answer to the linked node's announcement of what it reads: the linked node takes it as the word that every
      * snapshot owed for that announcement is ahead of it. Every other frame - keepalive,
      * consensus, uploads, snapshots and their queries, DB sync, answers
      * to browsers and HTTP, protected mode - goes at once: none of them is read against a write sent
      * before it. A stop or a restart of an agent goes at once too, unless a frame naming the same agent
-     * still waits for its turn ({@see self::queueFrame()}). A Stop also follows pending placement queries and topic frames.
+     * still waits for its turn ({@see self::queueFrame()}). A Stop also follows pending placement queries and membership.
      *
-     * This list sets the order today. It holds the topic frames, peer_placement_query and peer_placement_verdict
+     * This list sets the order today. It holds membership, peer_placement_query and peer_placement_verdict
      * behind RT writes even though {@see PeerDTO::delivery()} declares each without the mark. HIL-2383 retires the list.
      *
      * @param PeerDTO $frame Frame to send
@@ -320,44 +318,65 @@ final class PeerLink extends AbstractClient
         if ($frame instanceof PeerSignalDTO) {
             return $frame->uploadReservation === null;
         }
+        $topic = self::topicOf($frame);
+        if ($topic !== null) {
+            return $topic === PeerTopicName::Membership || $frame->frameDelivery()->afterWrites;
+        }
 
-        return $frame instanceof PeerAgentStatusDTO || $frame instanceof PeerPlacementReportDTO || $frame instanceof PeerRtClaimsDTO
+        return $frame instanceof PeerAgentStatusDTO || $frame instanceof PeerPlacementReportDTO
             || $frame instanceof PeerCommandReplyDTO || $frame instanceof PeerPageAccessReassessDTO
-            || $frame instanceof PeerRtClaimRefusedDTO || $frame instanceof PeerPlacementVerdictDTO
+            || $frame instanceof PeerPlacementVerdictDTO
             || $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerPlacementQueryDTO
-            || self::isTopicFrame($frame) || $frame instanceof PeerSourceInterestAnsweredDTO;
+            || $frame instanceof PeerSourceInterestAnsweredDTO;
     }
 
     /**
      * @param PeerDTO $frame Frame entering the session
-     * @return bool Whether the recipient takes a topic snapshot or change
+     * @return ?PeerTopicName Topic of a snapshot or change, if this frame carries one
      */
-    private static function isTopicFrame(PeerDTO $frame): bool
+    private static function topicOf(PeerDTO $frame): ?PeerTopicName
     {
-        return $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO;
+        return $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO ? $frame->topic : null;
     }
 
     /**
-     * Names the agent a frame of this link is about, where its order behind another frame of the same
-     * agent matters: a signal to it, but not the budgeted portion of an upload, which keeps its own count
-     * of the link's bytes; its status; an order to place, stop or restart it. A forwarded command reply
-     * names none: it answers a console's caller.
-     *
-     * @param PeerDTO $frame Frame to send
-     * @return ?string Id of the agent, or null when the frame names none
+     * @param PeerDTO $frame Frame entering the session
+     * @return list<string> Agents whose later operations must follow this frame
      */
-    private static function agentIdOf(PeerDTO $frame): ?string
+    private static function agentIdsOf(PeerDTO $frame): array
     {
         if ($frame instanceof PeerRequestOutcomeDTO) {
-            return $frame->reply === null ? null : self::agentIdOf($frame->reply);
+            return $frame->reply === null ? [] : self::agentIdsOf($frame->reply);
+        }
+        $payload = match (true) {
+            $frame instanceof PeerTopicSnapshotDTO => $frame->picture,
+            $frame instanceof PeerTopicChangeDTO => $frame->change,
+            default => null,
+        };
+        if ($payload instanceof RtClaimRefusalsPicture || $payload instanceof RtClaimRefusalsChange) {
+            $ids = [];
+            foreach ($payload->refusals as $refusal) {
+                $ids[] = self::orderAgentId($refusal->agentType, $refusal->agentIndex);
+            }
+            return array_values(array_unique($ids));
         }
         if (($frame instanceof PeerSignalDTO && $frame->uploadReservation === null) || $frame instanceof PeerAgentStatusDTO
             || $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO || $frame instanceof PeerAgentRestartDTO
-            || $frame instanceof PeerRtClaimRefusedDTO || $frame instanceof PeerPlacementVerdictDTO || $frame instanceof PeerPlacementRequestDTO) {
-            return $frame->agentIndex !== null ? $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex : $frame->agentType;
+            || $frame instanceof PeerPlacementVerdictDTO || $frame instanceof PeerPlacementRequestDTO) {
+            return [self::orderAgentId($frame->agentType, $frame->agentIndex)];
         }
 
-        return null;
+        return [];
+    }
+
+    /**
+     * @param string $agentType Agent named by the operation
+     * @param ?string $agentIndex Index of an instance, absent for a singleton
+     * @return string Key shared by frames concerning this agent
+     */
+    private static function orderAgentId(string $agentType, ?string $agentIndex): string
+    {
+        return $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex;
     }
 
     /**
@@ -740,7 +759,7 @@ final class PeerLink extends AbstractClient
      * Queues one frame at once, or in its turn among the operations of the RT stream of this link's
      * session once the stream is open ({@see PeerNodeSession::writeInTurn()}): in its turn when the linked
      * node reads it behind the writes streamed before it ({@see self::readsBehindRtWrites()}), and when it
-     * names an agent a frame still waiting for its turn names ({@see self::agentIdOf()}) - then it goes
+     * names an agent a frame still waiting for its turn names ({@see self::agentIdsOf()}) - then it goes
      * behind that frame, as on a worker's link ({@see WorkerClient::sendInTurn()}). The agent counts as
      * waited for until the frame naming it is written; the stream writes every frame waiting in it in the
      * end, behind an operation dropped or refused as well. The queue and its counts are the session's, so
@@ -755,8 +774,7 @@ final class PeerLink extends AbstractClient
      */
     private function queueFrame(PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
-        if ($this->nodeSession === null || ($this->getSocket() === null && !self::isTopicFrame($frame))
-            || !self::goesInTurn($this->nodeSession, $frame)) {
+        if ($this->nodeSession === null || !self::goesInTurn($this->nodeSession, $frame)) {
             return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $positionAssigned, $mayAdmit);
         }
         return self::queueInTurn($this->server, $this->nodeSession, $frame, $turn, $positionAssigned, $mayAdmit);
@@ -793,7 +811,7 @@ final class PeerLink extends AbstractClient
     private static function goesInTurn(PeerNodeSession $held, PeerDTO $frame): bool
     {
         // A slave checks the sync sender against the leadership claim received on this session.
-        return self::readsBehindRtWrites($frame) || $held->waitsInTurn(self::agentIdOf($frame))
+        return self::readsBehindRtWrites($frame) || array_any(self::agentIdsOf($frame), $held->waitsInTurn(...))
             || (($frame instanceof PeerStopAgentDTO || $frame instanceof PeerProtectedModeSyncDTO) && $held->waitsForPlacementTurn());
     }
 
@@ -814,21 +832,40 @@ final class PeerLink extends AbstractClient
     private static function queueInTurn(
         PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit,
     ): PeerSendAdmission {
+        $topic = self::topicOf($frame);
+        $rtTopic = $topic === PeerTopicName::RtClaims || $topic === PeerTopicName::RtClaimRefusals;
         $admission = PeerSendAdmission::Accepted;
-        $write = static function () use ($server, $held, $turn, $positionAssigned, $mayAdmit, &$admission): void {
+        $write = static function () use ($server, $held, $rtTopic, $turn, $positionAssigned, $mayAdmit, &$admission): void {
+            $admission = PeerSendAdmission::Refused;
+            if ($held->session->endReason() !== null) {
+                return;
+            }
             $writer = $held->writer();
-            $admission = $writer !== null
-                ? $writer->queueSent($turn, false, $positionAssigned, $mayAdmit)
-                : $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit);
+            $positionTaken = false;
+            $assigned = $rtTopic ? static function (PeerSession $session, int $position) use (&$positionTaken, $positionAssigned): void {
+                $positionTaken = true;
+                $positionAssigned?->__invoke($session, $position);
+            } : $positionAssigned;
+            try {
+                $admission = $writer !== null
+                    ? $writer->queueSent($turn, false, $assigned, $mayAdmit)
+                    : $server->admitToSession($held, $turn, $assigned, $mayAdmit);
+            } finally {
+                // Acceptance into the stream, or a skipped send, is no session position.
+                if ($rtTopic && (!$positionTaken || $admission !== PeerSendAdmission::Accepted)) {
+                    $admission = PeerSendAdmission::Refused;
+                    $server->refuseTopicAdmission($held);
+                }
+            }
             if ($admission === PeerSendAdmission::Refused && $turn->request !== null) {
                 $server->refuseRequestAdmission($held, $turn->request);
             }
         };
-        $topic = self::isTopicFrame($frame);
+        $membership = $topic === PeerTopicName::Membership;
         $held->writeInTurn(
-            $topic ? $server->membershipWrite($held, $write) : $write,
-            self::agentIdOf($frame),
-            $topic || $frame instanceof PeerPlacementQueryDTO,
+            $membership ? $server->membershipWrite($held, $write) : $write,
+            self::agentIdsOf($frame),
+            $membership || $frame instanceof PeerPlacementQueryDTO,
         );
         return $admission;
     }
@@ -1613,9 +1650,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerDbSyncDTO => $this->onDbSync($frame),
             $frame instanceof PeerSourceInterestDTO => $this->onSourceInterest($frame),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnswered($frame),
-            $frame instanceof PeerRtClaimsDTO => $this->onRtClaims($frame),
-            $frame instanceof PeerRtClaimsQueryDTO => $this->onRtClaimsQuery($frame),
-            $frame instanceof PeerRtClaimRefusedDTO => $this->onRtClaimRefused($frame),
             $frame instanceof PeerRtSnapshotQueryDTO => $this->onRtSnapshotQuery($frame),
             $frame instanceof PeerRtSnapshotRequestDTO => $this->onRtSnapshotRequest($frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOffer($frame),
@@ -1626,8 +1660,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerGroupLeaveAllDTO => $this->onGroupLeaveAll($frame),
             $frame instanceof PeerHttpReplyDTO => $this->onHttpReply($frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReply($frame),
-            $frame instanceof PeerConnectionsSnapshotDTO => $this->onConnectionsSnapshot($frame),
-            $frame instanceof PeerConnectionsDeltaDTO => $this->onConnectionsDelta($frame),
             $frame instanceof PeerProtectedModeEnableDTO => $this->onProtectedModeEnable($frame),
             $frame instanceof PeerProtectedModeReadyDTO => $this->onProtectedModeReady($frame),
             $frame instanceof PeerProtectedModeRefusedDTO => $this->onProtectedModeRefused($frame),
@@ -1844,11 +1876,12 @@ final class PeerLink extends AbstractClient
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws ClusterException When the local leadership claim cannot be published
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
      */
     private function onHeartbeat(PeerHeartbeatDTO $frame): void
     {
         $this->requireHandshaked('heartbeat');
-        $this->server->onHeartbeat($frame);
+        $this->server->onHeartbeat($frame, $this->nodeSession);
     }
 
     /**
@@ -1925,6 +1958,7 @@ final class PeerLink extends AbstractClient
      * @throws PeerTransportException When the frame arrives before the handshake
      * @throws EnvException When this node cannot read its leader id
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
      */
     private function onAgentRestart(PeerAgentRestartDTO $frame): void
     {
@@ -1944,44 +1978,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('placement report');
         $this->server->onPlacementReportReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received claim report to the server for the leader to judge who owns what.
-     *
-     * @param PeerRtClaimsDTO $frame Incoming RT-claims frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onRtClaims(PeerRtClaimsDTO $frame): void
-    {
-        $this->requireHandshaked('RT claims');
-        $this->server->onRtClaimsReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received claim query to the server so this node reports what its agents own.
-     *
-     * @param PeerRtClaimsQueryDTO $frame Incoming RT-claims-query frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onRtClaimsQuery(PeerRtClaimsQueryDTO $frame): void
-    {
-        $this->requireHandshaked('RT claims query');
-        $this->server->onRtClaimsQueryReceived($this);
-    }
-
-    /**
-     * Hands a received claim refusal to the server for this node to act on the leader's verdict.
-     *
-     * @param PeerRtClaimRefusedDTO $frame Incoming RT-claim-refused frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
-     * @throws EventLoopException When the executor cannot arm the stop deadline
-     */
-    private function onRtClaimRefused(PeerRtClaimRefusedDTO $frame): void
-    {
-        $this->requireHandshaked('RT claim refusal');
-        $this->server->onRtClaimRefusedReceived($this, $frame);
     }
 
     /**
@@ -2232,30 +2228,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('group leave-all');
         $this->server->onGroupLeaveAllReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received connection set to the server for this node's index to be rebuilt.
-     *
-     * @param PeerConnectionsSnapshotDTO $frame Incoming connection-snapshot frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onConnectionsSnapshot(PeerConnectionsSnapshotDTO $frame): void
-    {
-        $this->requireHandshaked('connections snapshot');
-        $this->server->onConnectionsSnapshotReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received connection change to the server for this node's index to be updated.
-     *
-     * @param PeerConnectionsDeltaDTO $frame Incoming connection-delta frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onConnectionsDelta(PeerConnectionsDeltaDTO $frame): void
-    {
-        $this->requireHandshaked('connections delta');
-        $this->server->onConnectionsDeltaReceived($this, $frame);
     }
 
     /**

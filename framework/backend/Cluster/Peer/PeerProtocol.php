@@ -56,11 +56,12 @@ namespace Hilos\Cluster\Peer;
  *      every refusal reason and until (HIL-2363).
  * 39 — peer_topic_snapshot and peer_topic_change replace peer_roster, peer_announce, peer_node_leaving
  *      and peer_placement_release (HIL-2374).
+ * 40 — browser connections, RT claims and claim refusals move to versioned peer topics (HIL-2376).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 39;
+    public const int VERSION = 40;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

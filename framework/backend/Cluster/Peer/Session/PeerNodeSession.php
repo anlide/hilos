@@ -77,6 +77,8 @@ final class PeerNodeSession
      * and a silence that runs out ends it as a leave. A writer that takes the session again brings the node back.
      */
     public bool $announcedLeave = false;
+    /** Invalidates work accepted before an announced departure even if the same session returns. */
+    public int $announcedLeaves = 0;
     /** Local leaving change: null before shutdown, zero while awaiting its RT turn, then its numbered position. */
     public ?int $leavingPosition = null;
     /**
@@ -289,31 +291,32 @@ final class PeerNodeSession
      * Writes a frame for the node in its turn among the operations of the session's RT stream
      * ({@see RtSyncStreamChannel::writeInTurn()}): at once while the stream is not open or has nothing
      * unsent, otherwise behind the final part of the last operation taken before it. The frame is
-     * counted as waiting until its turn comes - by the agent it names, and as a placement turn - so the
-     * sender can put a later frame of the same agent, or a Stop, behind it ({@see self::waitsInTurn()},
-     * {@see self::waitsForPlacementTurn()}). The queue is the session's: a frame waiting in it stays
-     * through a cut and through a change of writer, and the writer is chosen when its turn comes.
+     * counted as waiting until its turn comes, by each agent it names and as a placement turn.
+     * This lets a later operation of any of those agents, or a Stop, take its turn behind the
+     * frame. The queue stays through a cut, and each turn finds the session's writer when it runs.
      *
      * @param Closure(): void $write Writes the frame to the writer the session has at that moment, or keeps it without one
-     * @param ?string $agentId Agent the frame names, or null when it names none
+     * @param list<string> $agentIds Agents named by the frame
      * @param bool $placementTurn Whether a following Stop must not overtake the frame
      */
-    public function writeInTurn(Closure $write, ?string $agentId = null, bool $placementTurn = false): void
+    public function writeInTurn(Closure $write, array $agentIds = [], bool $placementTurn = false): void
     {
         if ($this->rtSyncStream === null) {
             $write();
 
             return;
         }
-        if ($agentId !== null) {
+        foreach ($agentIds as $agentId) {
             $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
         }
         if ($placementTurn) {
             ++$this->waitingPlacementTurns;
         }
-        $this->rtSyncStream->writeInTurn(function () use ($write, $agentId, $placementTurn): void {
-            if ($agentId !== null && --$this->waitingInTurn[$agentId] === 0) {
-                unset($this->waitingInTurn[$agentId]);
+        $this->rtSyncStream->writeInTurn(function () use ($write, $agentIds, $placementTurn): void {
+            foreach ($agentIds as $agentId) {
+                if (--$this->waitingInTurn[$agentId] === 0) {
+                    unset($this->waitingInTurn[$agentId]);
+                }
             }
             if ($placementTurn) {
                 --$this->waitingPlacementTurns;

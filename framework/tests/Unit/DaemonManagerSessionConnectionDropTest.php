@@ -240,14 +240,6 @@ final class SessionConnectionDropTestMesh implements ClientMesh
     }
 
     /**
-     * @param string $nodeId Target node
-     * @param list<string> $acceptKeys Connection snapshot
-     */
-    public function sendConnectionsSnapshotToNode(string $nodeId, array $acceptKeys): void
-    {
-    }
-
-    /**
      * @param list<string> $opened Opened keys
      * @param list<string> $closed Closed keys
      */

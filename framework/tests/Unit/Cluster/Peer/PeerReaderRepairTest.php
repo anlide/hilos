@@ -13,8 +13,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -221,10 +219,9 @@ final class PeerReaderRepairTest extends TestCase
         };
         $a->setSourceInterestDelivery($binding);
         $answer = new PeerSourceInterestAnsweredDTO('node-a', 2);
-        $claims = new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]);
         $written = [new PeerSourceInterestDTO('node-a', [$collection], [], 2), $before[0]];
         if (!$waiting) {
-            array_push($written, $answer, $claims);
+            $written[] = $answer;
         }
         $new = $this->connect($a, $b, true, [$collection], [], $written, afterRepairA: [new PeerSessionAckDTO(4)]);
         $drained = $this->take($oldA);
@@ -260,7 +257,7 @@ final class PeerReaderRepairTest extends TestCase
                 [$next->frame->streamId, $next->frame->sequence, $next->frame->part], 'From the part it stood at');
             $part = $next->frame;
         }
-        self::assertEquals([$answer, $claims, $answer], $rest,
+        self::assertEquals([$answer, $answer], $rest,
             'What waited behind the snapshot follows its last part in its order, the answer to the repeat last');
     }
 
@@ -468,7 +465,6 @@ final class PeerReaderRepairTest extends TestCase
             new PeerSourceInterestDTO('node-a', [$collection], [], 2),
             $first[0],
             $answer,
-            new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]),
             $asked[0],
         ], afterRepairA: [new PeerSessionAckDTO(5)]);
         self::assertCount(1, $queue, 'The repeat on the new link waits for its delivery');
@@ -546,7 +542,6 @@ final class PeerReaderRepairTest extends TestCase
                 new PeerSourceInterestDTO('node-a', [$collection], [], 2),
                 $handedOver[0],
                 $answer,
-                new PeerRtClaimsDTO('node-a', [new PeerRtClaimEntry('owner', 'owner', null, [$collection])]),
             ], afterRepairA: [new PeerSessionAckDTO(5)]);
             self::assertSame([], $this->take($new[0]), 'The repeat\'s answer waits behind the request\'s work');
             $busy = false;
@@ -717,19 +712,16 @@ final class PeerReaderRepairTest extends TestCase
                 'The query after the fresh interest must obtain the update that the old interest filtered');
             self::assertEquals([new PeerSessionAckDTO(2), new PeerSourceInterestDTO('node-a', ['old'], ['old-db'], 1)], $first,
                 'A collection whose copy waits for the answer is not asked about on the move');
-            $claims = new PeerRtClaimsDTO('node-b', [
-                new PeerRtClaimEntry('update-owner', 'update-owner', null, [$collection], [$collection]),
-            ]);
-            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 1), $claims], $earlyOffers,
-                'The partial owner answers, and announces its claim without a future-scope row');
+            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 1)], $earlyOffers,
+                'The partial owner answers without a future-scope row');
             self::assertEquals([
-                new PeerSessionAckDTO(4),
+                new PeerSessionAckDTO(3),
                 new PeerRtSnapshotQueryDTO('node-a', ['old']),
                 new PeerSourceInterestDTO('node-a', [$collection], ['future-db'], 2),
             ], $second);
-            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 2), $claims], $answers,
+            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 2)], $answers,
                 'Its automatic whole hand-over remains empty');
-            self::assertEquals([new PeerSessionAckDTO(6), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
+            self::assertEquals([new PeerSessionAckDTO(4), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
                 'The query waits for its own interest and for the answer to it');
             self::assertEquals([new PeerRtReplicaOfferDTO('node-b', $collection, ['x' => ['id' => 'x', 'name' => 'v1']])], $offers,
                 'The partial owner answers the query');

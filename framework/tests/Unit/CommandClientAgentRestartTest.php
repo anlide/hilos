@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Constants\CliCommands;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Constants\CommandConstants;
@@ -139,7 +140,15 @@ final class AgentRestartTestDoor implements AgentRestartDoor
     }
 
     /** @param PeerAgentRestartDTO $frame Peer restart request */
-    public function requestPeerAgentRestart(PeerAgentRestartDTO $frame): void
+    public function requestPeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
+    {
+    }
+
+    /**
+     * @param PeerAgentRestartDTO $frame Expired peer restart request
+     * @param ?Closure(): bool $returnRoute Original reply route
+     */
+    public function refusePeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
     {
     }
 }

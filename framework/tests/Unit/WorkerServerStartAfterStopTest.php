@@ -12,7 +12,7 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ClusterPlacement;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
@@ -1009,7 +1009,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $mesh->sent = [];
         $mesh->holdRtWritesAnswered = true;
 
-        $daemon->applyRtClaimRefusal(new PeerRtClaimRefusedDTO(
+        $daemon->applyRtClaimRefusal(new RtClaimRefusal(
             'test_collection', [], self::AGENT_TYPE, null, self::AGENT_TYPE, 'follower', 'holder', 7,
         ));
         self::assertNull($placement->localPlacementId(self::AGENT_TYPE));
@@ -1021,6 +1021,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertSame([], $mesh->sent);
         $worker->reportStop();
         self::assertFalse($manager->hasAgent(self::AGENT_TYPE));
+        self::assertFalse($server->allowsPlacementRecovery(self::AGENT_TYPE, null));
         self::assertSame([], $mesh->sent);
 
         $mesh->releaseRtWritesAnswered();

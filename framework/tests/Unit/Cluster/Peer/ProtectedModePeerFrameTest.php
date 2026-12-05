@@ -24,9 +24,16 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
+use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
@@ -108,22 +115,24 @@ final class ProtectedModePeerFrameTest extends TestCase
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+        $server->publishLeadership(1, true);
         $this->protectedModePeerFrames($peer);
 
         $stream = $peer[0]->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('test_collection', 'row', ['id' => 'row']), 'node-a');
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 1, 1));
         $stop = new PeerStopAgentDTO('render', '9', 1, 'stop', $order->placementId);
-        $refused = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 1);
+        $refused = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 1);
         $rejoin = new PeerPlacementQueryDTO('rejoin', 1);
         self::assertTrue($server->sendToNode('follower', $order));
-        self::assertTrue($server->sendToNode('follower', $refused));
+        $server->publishRtClaimRefusals('follower', [$refused]);
         self::assertTrue($server->sendToNode('follower', $stop));
         self::assertTrue($server->sendToNode('follower', $rejoin));
 
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$order, $refused, $stop, $rejoin], $frames);
+        $change = new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([$refused]));
+        self::assertEquals([$order, $change, $stop, $rejoin], $frames);
     }
 
     /** @param bool $replaceLink Whether the queued authority announcement transfers to a successor */
@@ -421,12 +430,14 @@ final class ProtectedModePeerFrameTest extends TestCase
         );
         Hilos::$cluster->registerRtClaimSink($sink);
         $first = $this->protectedModePeerLink($server, 'source', NodeRole::Slave);
-        $report = new PeerRtClaimsDTO('source', []);
+        $report = new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture([]));
         socket_write($first[1], $this->peerSession->lines($first[0], $report));
         $first[0]->read();
         self::assertTrue($reports[0]());
 
         $this->dropProtectedModePeer($server, $first[0]);
+        self::assertTrue($reports[0](), 'The copy stays fresh through a writer cut');
+        PeerTestSession::outlast($server, 'source');
         $rejoined = $this->protectedModePeerLink($server, 'source', NodeRole::Slave);
         socket_write($rejoined[1], $this->peerSession->lines($rejoined[0], $report));
         $rejoined[0]->read();
@@ -434,14 +445,10 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertTrue($reports[1]());
 
         $replacement = $this->protectedModePeerLink($server, 'source', NodeRole::Slave);
-        $fresh = array_filter(
-            $this->protectedModePeerFrames($replacement),
-            static fn(PeerDTO $frame): bool => $frame instanceof PeerRtClaimsQueryDTO,
-        );
-        self::assertCount(1, $fresh);
-        socket_write($replacement[1], $this->peerSession->lines($replacement[0], $report));
+        $change = new PeerTopicChangeDTO(PeerTopicName::RtClaims, 2, new RtClaimsChange([]));
+        socket_write($replacement[1], $this->peerSession->lines($replacement[0], $change));
         $replacement[0]->read();
-        self::assertFalse($reports[1]());
+        self::assertTrue($reports[1](), 'The admitted snapshot remains valid across writer and version changes');
         self::assertTrue($reports[2]());
     }
 
@@ -455,7 +462,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         Closure::bind(static function () use ($server, $placement): void {
             $server->placement = $placement;
         }, null, PeerServer::class)();
-        $refused = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 2);
+        $refused = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 2);
         $sink = $this->createMock(RtClaimSink::class);
         $sink->expects(self::once())->method('applyRtClaimRefusal')->with($refused);
         Hilos::$cluster->registerRtClaimSink($sink);
@@ -476,12 +483,15 @@ final class ProtectedModePeerFrameTest extends TestCase
         $recovery = $placement->placementRecovery('render:9');
         self::assertNotNull($recovery);
         $stop = new PeerStopAgentDTO('render', '9', 2, 'new-stop', $second);
-        socket_write($old[1], $this->peerSession->lines($old[0], $refused, $stop));
+        $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$refused]));
+        socket_write($old[1], $this->peerSession->lines($old[0], $oldPicture, $stop));
         $old[0]->read();
         self::assertTrue($second->equals($placement->localPlacementId('render:9')));
         self::assertFalse($recovery->canceled);
 
-        socket_write($new[1], $this->peerSession->lines($new[0], $refused, $stop));
+        $membership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
+            new MembershipPicture([], new MembershipLeadershipClaim(2, true), null));
+        socket_write($new[1], $this->peerSession->lines($new[0], $membership, $oldPicture, $stop));
         $new[0]->read();
         self::assertNull($placement->localPlacementId('render:9'));
         self::assertTrue($recovery->canceled);
@@ -508,8 +518,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         });
         Hilos::$cluster->registerLeadership($leadership);
         $sink = $this->createMock(RtClaimSink::class);
-        $sink->expects(self::exactly(2))->method('applyRtClaimRefusal')->with(self::callback(
-            static fn(PeerRtClaimRefusedDTO $frame): bool => $frame->authorityTerm === 8,
+        $sink->expects(self::once())->method('applyRtClaimRefusal')->with(self::callback(
+            static fn(RtClaimRefusal $frame): bool => $frame->authorityTerm === 8,
         ));
         Hilos::$cluster->registerRtClaimSink($sink);
         $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
@@ -523,7 +533,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             1, DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('lookup', null, 'stale-host')->withAuthorityTerm(7),
         );
 
-        $oldRefusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 7);
+        $oldRefusal = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 7);
         $oldStop = new PeerStopAgentDTO('render', '9', 7, 'old-stop', $order);
         $term = 8;
         $placement->requirePlacement('lookup', null);
@@ -532,7 +542,10 @@ final class ProtectedModePeerFrameTest extends TestCase
             $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         }
         $source = $oldLink ?? $peer;
-        $stale = $this->peerSession->lines($source[0], $oldRefusal, $oldStop, $oldVerdict);
+        $oldMembership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
+            new MembershipPicture([], new MembershipLeadershipClaim(7, true), null));
+        $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$oldRefusal]));
+        $stale = $this->peerSession->lines($source[0], $oldMembership, $oldPicture, $oldStop, $oldVerdict);
         socket_write($source[1], $stale);
         $source[0]->read();
         if ($replaceLink) {
@@ -545,12 +558,14 @@ final class ProtectedModePeerFrameTest extends TestCase
         $address = new ReflectionMethod($placement, 'hostingNode');
         self::assertNull($address->invoke($placement, 'lookup'));
 
-        $refusal = new PeerRtClaimRefusedDTO('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 8);
+        $refusal = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 8);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'current-stop', $order);
         $verdict = new PeerRequestOutcomeDTO(
             2, DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::placed('lookup', null, 'current-host')->withAuthorityTerm(8),
         );
-        socket_write($peer[1], $this->peerSession->lines($peer[0], $refusal, $stop, $verdict));
+        $membership = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(new MembershipLeadershipClaim(8, true)));
+        $current = new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([$refusal]));
+        socket_write($peer[1], $this->peerSession->lines($peer[0], $membership, $current, $stop, $verdict));
         $peer[0]->read();
         $server->onTick();
         self::assertNull($placement->localPlacementId('render:9'));
@@ -560,7 +575,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $term = 8;
 
         $stop = new PeerStopAgentDTO('render', '10', 8, 'after-query', $other);
-        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $refusal, $stop));
+        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $current, $stop));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:10'));
     }

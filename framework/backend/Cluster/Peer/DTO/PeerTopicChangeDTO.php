@@ -7,7 +7,7 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
@@ -24,16 +24,20 @@ final class PeerTopicChangeDTO extends PeerDTO
     /**
      * @param PeerTopicName $topic Topic the owner publishes
      * @param int $version Version after applying this change
-     * @param MembershipChange $change One change to the owner's picture
-     * @throws PeerTransportException When the version does not follow a snapshot
+     * @param PeerTopicChange $change One change to the owner's picture
+     * @throws PeerTransportException When the version does not follow a snapshot or the change belongs to another topic
      */
     public function __construct(
         public readonly PeerTopicName $topic,
         public readonly int $version,
-        public readonly MembershipChange $change,
+        public readonly PeerTopicChange $change,
     ) {
         if ($version <= PeerTopicSnapshotDTO::FIRST_VERSION) {
             throw new PeerTransportException('A peer topic change requires a version of at least two');
+        }
+        $expected = $topic->changeClass();
+        if (!$change instanceof $expected) {
+            throw new PeerTransportException("Peer topic {$topic->value} requires a {$expected} change");
         }
     }
 
@@ -52,7 +56,7 @@ final class PeerTopicChangeDTO extends PeerDTO
     /** @return PeerFrameDelivery State delivery with this topic's ordering */
     public function frameDelivery(): PeerFrameDelivery
     {
-        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: $this->topic->orderGroups());
+        return $this->topic->frameDelivery();
     }
 
     /** @return array<string, mixed> The versioned change on the wire */
@@ -75,9 +79,9 @@ final class PeerTopicChangeDTO extends PeerDTO
     {
         try {
             $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
-            return new static($topic, self::requireInt($data, self::FIELD_VERSION), match ($topic) {
-                PeerTopicName::Membership => MembershipChange::fromArray(self::requireArray($data, self::FIELD_CHANGE)),
-            });
+            $version = self::requireInt($data, self::FIELD_VERSION);
+            $changeClass = $topic->changeClass();
+            return new static($topic, $version, $changeClass::fromArray(self::requireArray($data, self::FIELD_CHANGE)));
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
         }

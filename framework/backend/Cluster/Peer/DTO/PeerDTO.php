@@ -20,7 +20,7 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
  * the topic frames ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO})
- * carry membership entries, leadership and planned departure; the consensus frames ({@see PeerRequestVoteDTO},
+ * carry membership entries, leadership, planned departure and the browser connection index; the consensus frames ({@see PeerRequestVoteDTO},
  * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
  * placement frames ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO},
  * {@see PeerAgentStatusDTO}, {@see PeerPlacementQueryDTO}, {@see PeerPlacementReportDTO},
@@ -33,8 +33,7 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * RT replication frame ({@see PeerRtSyncStreamDTO}) carries one RT sync fact, and the snapshot of
  * a collection to a node that just joined, from the node that owns it to the other nodes'
  * read-only copies, and the snapshot request ({@see PeerRtSnapshotRequestDTO}) asks the owner for
- * another snapshot once a copy lost its base; the connection-index frames
- * ({@see PeerConnectionsSnapshotDTO}, {@see PeerConnectionsDeltaDTO}) tell the mesh which
+ * another snapshot once a copy lost its base; the browser connections topic tells the mesh which
  * browser connections each node holds, so a signal can be addressed to the node a browser is
  * attached to, and the client-forward frame ({@see PeerClientSignalDTO}) is what that
  * addressing then sends; the fan-out frame ({@see PeerClientFanoutDTO}) is what the same
@@ -46,11 +45,9 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * ({@see PeerGroupLeaveAllDTO}) drops every group membership of connections whose person
  * changed on every node; the reply frames
  * ({@see PeerHttpReplyDTO}, {@see PeerCommandReplyDTO}) return agent answers directly to the
- * node holding a parked connection; the claim frames
- * ({@see PeerRtClaimsDTO}, {@see PeerRtClaimsQueryDTO}, {@see PeerRtClaimRefusedDTO}) carry the
- * other half of the same subject the RT replication frames carry — not what a node wrote, but
- * the right it holds to write it, reported to the leader and answered only when two nodes claim
- * the same rows; the ask-for-a-copy frames ({@see PeerRtSnapshotQueryDTO},
+ * node holding a parked connection; the RT claims topic publishes each node's right to make
+ * RT writes. Only the leader judges overlapping claims and publishes the addressed refusals topic
+ * to their losing node. The ask-for-a-copy frames ({@see PeerRtSnapshotQueryDTO},
  * {@see PeerRtReplicaOfferDTO}) run the same replication the other way round — a node holding
  * none of a collection asks for it, and any holder answers with rows to top up rather than
  * rows to replace, which is the one opening through which a non-owner hands RT state out; the
@@ -152,9 +149,6 @@ abstract class PeerDTO extends BaseDTO
             PeerDbSyncDTO::MESSAGE_TYPE => PeerDbSyncDTO::fromArray($data),
             PeerSourceInterestDTO::MESSAGE_TYPE => PeerSourceInterestDTO::fromArray($data),
             PeerSourceInterestAnsweredDTO::MESSAGE_TYPE => PeerSourceInterestAnsweredDTO::fromArray($data),
-            PeerRtClaimsDTO::MESSAGE_TYPE => PeerRtClaimsDTO::fromArray($data),
-            PeerRtClaimsQueryDTO::MESSAGE_TYPE => PeerRtClaimsQueryDTO::fromArray($data),
-            PeerRtClaimRefusedDTO::MESSAGE_TYPE => PeerRtClaimRefusedDTO::fromArray($data),
             PeerRtSnapshotQueryDTO::MESSAGE_TYPE => PeerRtSnapshotQueryDTO::fromArray($data),
             PeerRtSnapshotRequestDTO::MESSAGE_TYPE => PeerRtSnapshotRequestDTO::fromArray($data),
             PeerRtReplicaOfferDTO::MESSAGE_TYPE => PeerRtReplicaOfferDTO::fromArray($data),
@@ -165,8 +159,6 @@ abstract class PeerDTO extends BaseDTO
             PeerGroupLeaveAllDTO::MESSAGE_TYPE => PeerGroupLeaveAllDTO::fromArray($data),
             PeerHttpReplyDTO::MESSAGE_TYPE => PeerHttpReplyDTO::fromArray($data),
             PeerCommandReplyDTO::MESSAGE_TYPE => PeerCommandReplyDTO::fromArray($data),
-            PeerConnectionsSnapshotDTO::MESSAGE_TYPE => PeerConnectionsSnapshotDTO::fromArray($data),
-            PeerConnectionsDeltaDTO::MESSAGE_TYPE => PeerConnectionsDeltaDTO::fromArray($data),
             PeerProtectedModeEnableDTO::MESSAGE_TYPE => PeerProtectedModeEnableDTO::fromArray($data),
             PeerProtectedModeReadyDTO::MESSAGE_TYPE => PeerProtectedModeReadyDTO::fromArray($data),
             PeerProtectedModeRefusedDTO::MESSAGE_TYPE => PeerProtectedModeRefusedDTO::fromArray($data),
@@ -198,11 +190,12 @@ abstract class PeerDTO extends BaseDTO
     }
 
     /**
-     * @param array<string, mixed> $data Frame payload
-     * @return int Authority term carried by the frame
+     * @internal Shared by peer frames and the RT claim refusal value.
+     * @param array<string, mixed> $data Peer payload carrying a leadership term
+     * @return int Authority term carried by the payload
      * @throws PeerTransportException When the term is missing or malformed
      */
-    protected static function readAuthorityTerm(array $data): int
+    public static function readAuthorityTerm(array $data): int
     {
         $term = $data[PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM] ?? null;
         if (!is_int($term) || $term < 0) {
@@ -229,13 +222,7 @@ abstract class PeerDTO extends BaseDTO
     }
 
     /**
-     * Reads one accept-key list out of a connection-index frame.
-     *
-     * Shared by {@see PeerConnectionsSnapshotDTO} and {@see PeerConnectionsDeltaDTO}, the
-     * latter carrying two such lists. Strict where {@see normalizeCapabilities()} is lenient,
-     * and for a reason: a capability tag nobody understands is noise, but an accept key is the
-     * address a signal is delivered to, so a blank or non-string entry would index a
-     * connection nothing can ever reach. Such a frame is refused whole rather than thinned.
+     * Reads an accept-key list from a browser connections topic body.
      *
      * @param array<string, mixed> $data Frame payload
      * @param string $field Payload key holding the list

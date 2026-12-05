@@ -8,7 +8,7 @@ use Closure;
 use Generator;
 use Hilos\Core\Daemon\SignalDispatch;
 
-/** Transfers process-private retired arrays to the master's existing guarded effect queue. */
+/** Transfers process-private retirement work to the master's guarded effect queue. */
 final class DeliveryCleanup
 {
     /** @param ?Closure(Generator<int, void>, ?SignalDispatch): void $defer Master owner, absent for standalone consuming clients */
@@ -51,6 +51,40 @@ final class DeliveryCleanup
         } else {
             foreach ($cleanup as $_) {
             }
+        }
+    }
+
+    /**
+     * Takes both unstarted and suspended cursors. Final discard releases them with their dispatch.
+     *
+     * @param array<int, Generator<int, void>> $cursors Retirements in original admission order
+     * @param SignalDispatch $origin Lifetime that previously owned these cursors
+     */
+    public function resumeRetirements(array &$cursors, SignalDispatch $origin): void
+    {
+        if ($cursors === [] || $this->defer === null) {
+            return;
+        }
+        $cleanup = self::resume($cursors);
+        $cursors = [];
+        $this->schedule($cleanup, $origin);
+    }
+
+    /**
+     * @param array<int, Generator<int, void>> $cursors Detached cursors with effect-free admission
+     * @return Generator<int, void> One retirement or cursor transfer per step
+     */
+    private static function resume(array $cursors): Generator
+    {
+        yield;
+        while ($cursors !== []) {
+            $id = array_key_first($cursors);
+            if ($cursors[$id]->valid()) {
+                $cursors[$id]->next();
+            } else {
+                unset($cursors[$id]);
+            }
+            yield;
         }
     }
 

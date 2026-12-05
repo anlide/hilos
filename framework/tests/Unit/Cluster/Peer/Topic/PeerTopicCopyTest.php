@@ -8,10 +8,13 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -20,6 +23,8 @@ use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPublisher;
+use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Utils\Logger;
@@ -125,6 +130,59 @@ final class PeerTopicCopyTest extends TestCase
         self::assertFalse($this->copy->fresh);
         self::assertSame(4, $this->copy->version);
         self::assertSame($snapshot->picture, $this->copy->picture);
+    }
+
+    public function testConnectionsGapKeepsTheLastCompletePictureUntilTheNextSession(): void
+    {
+        $topic = PeerTopicName::BrowserConnections;
+        $copy = new PeerTopicCopy($topic, $this->owner->nodeId);
+        $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO($topic, 3, new ConnectionsPicture(['tab-a', 'tab-b'])));
+        $change = new ConnectionsChange(['tab-c'], ['tab-a']);
+        $frame = new PeerTopicChangeDTO($topic, 4, $change);
+        self::assertSame($change, $copy->applyChange($this->owner, $frame));
+        self::assertEquals(new ConnectionsPicture(['tab-b', 'tab-c']), $copy->picture);
+        self::assertNull($copy->applyChange($this->owner, $frame));
+        self::assertTrue($copy->fresh);
+
+        $lastComplete = $copy->picture;
+        $close = new ConnectionsChange([], ['tab-b']);
+        self::assertNull($copy->applyChange($this->owner, new PeerTopicChangeDTO($topic, 6, $close)));
+        self::assertNull($copy->applyChange($this->owner, new PeerTopicChangeDTO($topic, 5, $close)));
+        self::assertFalse($copy->fresh);
+        self::assertSame(4, $copy->version);
+        self::assertSame($lastComplete, $copy->picture);
+
+        $next = $this->session('owner', 'next');
+        $picture = new ConnectionsPicture(['tab-d']);
+        $copy->applySnapshot($next, new PeerTopicSnapshotDTO($topic, 1, $picture));
+        $copy->markStale($this->owner);
+        self::assertTrue($copy->fresh);
+        self::assertSame(1, $copy->version);
+        self::assertSame($picture, $copy->picture);
+    }
+
+    public function testEndedClaimsCopyWaitsForANewSessionBeforeUsingChanges(): void
+    {
+        $topic = PeerTopicName::RtClaims;
+        $copy = new PeerTopicCopy($topic, $this->owner->nodeId);
+        $claim = new PeerRtClaimEntry('owner', 'owner', null, ['rows']);
+        $picture = new RtClaimsPicture([$claim]);
+        $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO($topic, 1, $picture));
+        $copy->markStale($this->owner);
+
+        $clear = new RtClaimsChange([]);
+        $frame = new PeerTopicChangeDTO($topic, 2, $clear);
+        self::assertNull($copy->applyChange($this->owner, $frame));
+        self::assertFalse($copy->fresh);
+        self::assertSame($picture, $copy->picture);
+
+        $next = $this->session('owner', 'next');
+        $copy->applySnapshot($next, new PeerTopicSnapshotDTO($topic, 1, $picture));
+        self::assertTrue($copy->fresh);
+        self::assertNull($copy->applyChange($this->owner, $frame));
+        self::assertSame($clear, $copy->applyChange($next, $frame));
+        self::assertEquals(new RtClaimsPicture([]), $copy->picture);
+        self::assertSame(2, $copy->version);
     }
 
     public function testNestedPublicationReachesEverySessionAfterTheCurrentVersion(): void

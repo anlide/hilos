@@ -37,6 +37,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Placement\PlacementRegistry;
@@ -50,6 +51,7 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
@@ -69,7 +71,8 @@ use Hilos\Cluster\Probe\ProbeFleetSupervisor;
 use Hilos\Cluster\DbSyncMesh;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
+use Hilos\Cluster\Peer\RtClaimRefusalList;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtClaimSink;
 use Hilos\Cluster\RtReplicaInspector;
@@ -677,6 +680,14 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var ?WeakReference<RtNodeSourceMap> Exact report owner without retaining a departed map */
     private ?WeakReference $rtOwnershipSourceMap = null;
+
+    /** @var ?WeakReference<RtClaimMesh> Publisher for the last queued local claims */
+    private ?WeakReference $rtClaimsMesh = null;
+
+    /** @var ?WeakReference<RtNodeSourceMap> Exact report ledger for the last queued local claims */
+    private ?WeakReference $rtClaimsSourceMap = null;
+
+    private ?int $rtClaimsReportRevision = null;
 
     /** @var ?WeakReference<RtContext> Exact runtime basis; null represents an actually absent context */
     private ?WeakReference $rtOwnershipRuntime = null;
@@ -4366,11 +4377,21 @@ abstract class DaemonManager extends BaseManager implements
 
     /**
      * @param PeerAgentRestartDTO $frame Authenticated peer restart request
+     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
      * @throws EventLoopException When the next restart caller deadline cannot be armed or canceled
      */
-    public function requestPeerAgentRestart(PeerAgentRestartDTO $frame): void
+    public function requestPeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
     {
-        $this->agentRestarts->fromPeer($frame);
+        $this->agentRestarts->fromPeer($frame, $returnRoute);
+    }
+
+    /**
+     * @param PeerAgentRestartDTO $frame Held restart whose placement authority or route expired
+     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
+     */
+    public function refusePeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
+    {
+        $this->agentRestarts->refuseFromPeer($frame, $returnRoute);
     }
 
     /**
@@ -6165,8 +6186,10 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function attachSignalDispatchEventLoop(): void
     {
+        $peers = $this->findPeerServer();
+        $peers?->setRtClaimRefusalCleanup($this->deliveryCleanup());
         $this->signalDispatcher()->attachEventLoop($this->eventLoop, $this->findWorkerServer(),
-            $this->agentManagerDaemon, $this->findPeerServer());
+            $this->agentManagerDaemon, $peers);
         $this->wakeRetirementRemainder();
     }
 
@@ -6179,7 +6202,11 @@ abstract class DaemonManager extends BaseManager implements
     /** Moves the existing exclusive FIFO binding only when its actual source owner changes. */
     private function bindSourceInterestDeliverySources(): void
     {
-        $this->signalDispatcher?->bindSourceInterestDeliverySources($this->agentManagerDaemon, $this->findPeerServer());
+        $peers = $this->findPeerServer();
+        if ($this->signalDispatcher?->isAttached()) {
+            $peers?->setRtClaimRefusalCleanup($this->deliveryCleanup());
+        }
+        $this->signalDispatcher?->bindSourceInterestDeliverySources($this->agentManagerDaemon, $peers);
     }
 
     /** Cues independent leader-page recovery when its router basis changes. */
@@ -6685,22 +6712,29 @@ abstract class DaemonManager extends BaseManager implements
         $signal = $dispatch->getSignal();
         $signalName = $signal->signalName->getName();
         $source = $signal->signalSource;
+        $returnRoute = null;
         if ($source instanceof PeerCommandRefusalSource) {
+            $returnRoute = $source->returnRoute;
             $originNodeId = $source->remoteOrigin;
-            if ($originNodeId !== null) {
+            if ($originNodeId !== null && $returnRoute === null) {
                 $this->commandReplyOrigins->take($destination->correlationId, microtime(true), $originNodeId);
             }
         } else {
             $originNodeId = $this->commandReplyOrigins->take($destination->correlationId, microtime(true));
         }
         if ($originNodeId !== null) {
+            if ($returnRoute !== null && !$returnRoute()) {
+                return;
+            }
             if ($peerServer === null) {
                 Logger::error("Peer command reply dropped: {$signalName} -> node {$originNodeId} - no peer server");
             } else {
                 $delivered = false;
                 yield from $peerServer->addressedDelivery($originNodeId,
-                    function () use ($peerServer, $originNodeId, $signal, &$delivered): void {
-                        $delivered = $peerServer->sendCommandReplyToNode($originNodeId, $signal);
+                    function () use ($peerServer, $originNodeId, $signal, $returnRoute, &$delivered): void {
+                        if ($returnRoute === null || $returnRoute()) {
+                            $delivered = $peerServer->sendCommandReplyToNode($originNodeId, $signal);
+                        }
                     });
                 if (!$delivered) {
                     Logger::warning("Peer command reply dropped: {$signalName} -> node {$originNodeId} - peer send refused");
@@ -7140,7 +7174,7 @@ abstract class DaemonManager extends BaseManager implements
      * The existing peer hook is called once; its transport walk is then retained as usual.
      *
      * @param SignalDispatch $dispatch Operation owning the announcement
-     * @param WeakReference<RtClaimMesh|RtSyncMesh|SourceInterestMesh> $mesh Original source transport
+     * @param WeakReference<RtSyncMesh|SourceInterestMesh|RtClaimMesh> $mesh Original source transport
      * @param Closure(object, SignalDispatch): void $announce Existing typed source announcement
      * @return Generator<int, void> One announcement followed by its original physical peer visits
      */
@@ -7424,10 +7458,6 @@ abstract class DaemonManager extends BaseManager implements
     public function answerSourceInterest(string $nodeId, array $addedCollectionKeys, int $announcement, ?SignalDispatch $origin = null): void
     {
         $this->sendRtSnapshotsToNode($this->findPeerServer(), $nodeId, $addedCollectionKeys, $announcement, $origin);
-        // What this node claims goes with a new reading, as with the hand-over of a new link.
-        if ($addedCollectionKeys !== []) {
-            $this->reportRtClaims($nodeId, $origin);
-        }
     }
 
     /**
@@ -8583,7 +8613,9 @@ abstract class DaemonManager extends BaseManager implements
         $this->rtOwnershipDue = false;
         try {
             $this->cancelRtStagingsCrossedByClaims();
-            $this->offerRtSnapshotsOnOwnershipChange($this->findPeerServer());
+            $mesh = $this->findPeerServer();
+            $this->sendRtClaims($mesh);
+            $this->offerRtSnapshotsOnOwnershipChange($mesh);
         } catch (Throwable $failure) {
             $this->rtOwnershipDue = true;
             $this->rtOwnershipWork?->markReady();
@@ -8650,17 +8682,7 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $signature = json_encode([$map->fullyOwnedCollections(), $scoped, $held, $map->setScopedCollections()]);
-        $changed = $signature !== $this->rtOwnershipSignature;
-        // What this node owns has just moved, so the leader's picture of who owns what is out of
-        // date - and it is the only place the two-owner question can be asked at all (HIL-696).
-        // Reported from here rather than from a trigger of its own because this is already the
-        // one pass in a thousand where ownership changed; a claim is declared, not written, so
-        // the extra reports this signature makes when a row first lands cost one small frame and
-        // land on an idempotent fold. Told to the whole mesh, because which peer leads is a
-        // question a data-plane node cannot answer at all - and those are the nodes placed agents
-        // run on ({@see PeerServer::announceRtClaims()}).
-        if ($changed) {
-            $this->reportRtClaims(null);
+        if ($signature !== $this->rtOwnershipSignature) {
             foreach ($mesh?->linkedNodeIds() ?? [] as $nodeId) {
                 $this->sendRtSnapshotsToNode($mesh, $nodeId);
             }
@@ -8675,59 +8697,44 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Says what this node's agents own of the RT state, to one node or to the whole mesh.
+     * Queues the current immutable reports independently of row snapshot offers.
      *
-     * Implements {@see RtClaimSink}. Three callers land here, and the argument is which of them
-     * it was: the pass on which what this node owns CHANGED tells everybody, because the node
-     * that judges cannot be named from here; a link that has just appeared, and a fresh leader's
-     * re-query over one, each tell the one peer that is short of the answer.
-     *
-     * The report is the node's WHOLE ownership every time, never a delta, which is what makes a
-     * lost frame cost nothing: the next report says the same thing again, and there is no state
-     * on either side to drift.
-     *
-     * @param ?string $nodeId Node to report to, or null to announce to the whole mesh
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?RtClaimMesh $mesh Registered publisher, or null off-cluster
      */
-    public function reportRtClaims(?string $nodeId, ?SignalDispatch $origin = null): void
-    {
-        $this->sendRtClaims($this->findPeerServer(), $nodeId, $origin);
-    }
-
-    /**
-     * Hands this node's claims to the mesh, or drops them when there is no mesh to hand them to.
-     *
-     * Protected for the reason {@see sendRtSnapshotsToNode()} is: it is how a subclass sees what
-     * this node declares. Silent off-cluster, and not merely as an optimisation - a split is
-     * between two nodes by definition, so on a single installation there is no question to ask.
-     *
-     * @param ?RtClaimMesh $mesh Peer server of this node, or null off-cluster
-     * @param ?string $nodeId Node to report to, or null to announce to the whole mesh
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     */
-    protected function sendRtClaims(?RtClaimMesh $mesh, ?string $nodeId, ?SignalDispatch $origin = null): void
+    protected function sendRtClaims(?RtClaimMesh $mesh): void
     {
         if ($mesh === null) {
+            $this->rtClaimsMesh = null;
             return;
         }
-        $route = $nodeId !== null && $mesh instanceof PeerServer ? $mesh->nodeRouteGuard($nodeId) : static fn(): bool => true;
-        $mesh = WeakReference::create($mesh);
-        $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $work = static function (SignalDispatch $dispatch) use ($mesh, $reports, $nodeId, $route): Generator {
+        $map = $this->agentManagerDaemon->rtNodeSourceMap();
+        $revision = $map->revision();
+        if ($this->rtClaimsMesh?->get() === $mesh && $this->rtClaimsSourceMap?->get() === $map && $this->rtClaimsReportRevision === $revision) {
+            return;
+        }
+        $this->rtClaimsMesh = WeakReference::create($mesh);
+        $this->rtClaimsSourceMap = WeakReference::create($map);
+        $this->rtClaimsReportRevision = $revision;
+        $reports = $map->sourceReports();
+        $owner = WeakReference::create($this);
+        $transport = $this->rtClaimsMesh;
+        $source = $this->rtClaimsSourceMap;
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport, $source, $reports): Generator {
             $claims = yield from self::buildRtClaims($reports);
-            if (!$route()) {
-                return;
-            }
-            if ($nodeId === null) {
-                yield from self::sourceBroadcastDelivery($mesh, static function (RtClaimMesh $transport) use ($claims, $dispatch): void {
-                    $transport->announceRtClaims($claims, $dispatch);
-                }, $dispatch);
-            } else {
-                $mesh->get()?->sendRtClaimsToNode($nodeId, $claims);
-                yield;
-            }
-        };
-        $this->dispatchSourceWork($work, $origin);
+            yield from self::sourceBroadcastDelivery(
+                $transport,
+                static function (RtClaimMesh $mesh, SignalDispatch $dispatch) use ($owner, $transport, $source, $reports, $claims): void {
+                    $daemon = $owner->get();
+                    $map = $source->get();
+                    if ($daemon !== null && !$daemon->shouldExit && $transport === $daemon->rtClaimsMesh
+                        && $map !== null && $map === $daemon->agentManagerDaemon->rtNodeSourceMap() && $reports === $map->sourceReports()
+                        && (!$mesh instanceof PeerServer || $mesh === $daemon->findPeerServer())) {
+                        $mesh->announceRtClaims($claims, $dispatch);
+                    }
+                },
+                $dispatch,
+            );
+        }, null);
     }
 
     /**
@@ -8747,36 +8754,66 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Queues the local report for the current election term, ahead of peer replies.
+     * Captures the peers' fresh pictures at election. One FIFO entry puts the local publication
+     * first, then that baseline, before any accepted changes that follow the election.
      *
      * @throws EnvException When cluster configuration cannot be read
      * @throws ClusterConfigurationException When the configured node identity is invalid
      * @throws ClusterDisabledException When the cluster refuses its own identity
      */
-    private function queueLocalElectionRtClaims(): void
+    private function queueElectionRtClaims(): void
     {
-        if ($this->findPeerServer() === null) {
-            return;
-        }
+        $mesh = $this->findPeerServer();
         $term = $this->rtClaimAuthorityTerm();
-        if ($term === null) {
+        if ($mesh === null || $term === null) {
             return;
         }
         $nodeId = Hilos::$cluster?->localNodeId() ?? StateHilosClusterNode::STANDALONE_NODE_ID;
-        $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
+        $replay = $mesh->freshRtClaims();
+        $transport = WeakReference::create($mesh);
         $owner = WeakReference::create($this);
-        $this->dispatchSourceWork(static function () use ($owner, $reports, $nodeId, $term): Generator {
-            $claims = yield from self::buildRtClaims($reports);
-            $daemon = $owner->get();
-            if ($daemon !== null && $term === $daemon->rtClaimAuthorityTerm()) {
-                $claims = $daemon->rtClaimRegistry->publishLocalElectionReport($nodeId, $claims);
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport, $nodeId, $replay, $term): Generator {
+            // A change during the portioned assembly restarts preparation within this same turn.
+            while (true) {
+                $daemon = $owner->get();
+                $mesh = $transport->get();
+                if ($daemon === null || $mesh === null || $mesh !== $daemon->findPeerServer() || $term !== $daemon->rtClaimAuthorityTerm()) {
+                    return;
+                }
+                $map = $daemon->agentManagerDaemon->rtNodeSourceMap();
+                $reports = $map->sourceReports();
+                $source = WeakReference::create($map);
+                unset($daemon, $mesh, $map);
+                $claims = yield from self::buildRtClaims($reports);
+                $daemon = $owner->get();
+                $mesh = $transport->get();
+                if ($daemon === null || $mesh === null || $mesh !== $daemon->findPeerServer() || $term !== $daemon->rtClaimAuthorityTerm()) {
+                    return;
+                }
+                $map = $daemon->agentManagerDaemon->rtNodeSourceMap();
+                if ($source->get() === $map && $reports === $map->sourceReports()) {
+                    break;
+                }
+                unset($daemon, $mesh, $map);
+                yield;
             }
-            unset($daemon);
 
-            // Release displaced or unpublished entries in subsequent steps of this effect.
-            yield;
-            while ($claims !== []) {
-                array_pop($claims);
+            $displaced = $daemon->rtClaimRegistry->publishLocalElectionReport($nodeId, $claims);
+            $delivery = $mesh->captureBroadcastDelivery(static fn () => $mesh->announceRtClaims($claims, $dispatch));
+            unset($daemon, $mesh, $map);
+            yield from $delivery;
+            foreach ($replay as $observation) {
+                yield;
+                $daemon = $owner->get();
+                if ($daemon === null || $daemon->rtClaimAuthorityTerm() !== $term) {
+                    break;
+                }
+                $daemon->applyRemoteRtClaims($observation->nodeId, $observation->picture->claims, $dispatch, $observation->isCurrent);
+                unset($daemon);
+            }
+            // Release the prior local entries in later steps of the same effect.
+            while ($displaced !== []) {
+                array_pop($displaced);
                 yield;
             }
         }, null);
@@ -8807,7 +8844,11 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $nodeId Node whose agents hold the claims
      * @param list<PeerRtClaimEntry> $claims What each agent of that node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @param ?Closure(): bool $sourceCurrent Original authenticated peer route, absent for the local fold
+     * @param ?Closure(): bool $sourceCurrent Freshness of the exact accepted copy, absent for the local fold
+     * @throws ClusterException When the addressed picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
      */
     public function applyRemoteRtClaims(
         string $nodeId,
@@ -8833,6 +8874,49 @@ abstract class DaemonManager extends BaseManager implements
         $this->applyRemoteRtClaimsInDispatch($this->directSignalDispatch(null), $nodeId, $claims, $sourceCurrent, $term);
     }
 
+    /**
+     * @param string $nodeId Owner whose exact copy became stale or departed
+     * @param bool $newStart Whether the peer's prior process ended as well
+     */
+    public function forgetRemoteRtClaims(string $nodeId, bool $newStart = false): void
+    {
+        $this->rtClaimRegistry->forget($nodeId);
+        if ($newStart) {
+            $this->rtClaimRegistry->forgetRefusedClaims($nodeId);
+        }
+        $term = $this->rtClaimAuthorityTerm();
+        if ($term !== null) {
+            $mesh = $this->findPeerServer();
+            $localNodeId = $mesh?->localHandshakeEntry()->nodeId;
+            $updates = $this->rtClaimRegistry->refreshRefusals($term, $localNodeId, onlyRemovedHoldings: true);
+            if ($mesh !== null && isset($updates[$localNodeId])) {
+                $refusals = $updates[$localNodeId][RtClusterClaimRegistry::CURRENT_REFUSALS];
+                // The peer cursor owns the displaced local picture, including any inline cleanup portion.
+                unset($updates[$localNodeId]);
+                try {
+                    $this->publishLocalRtClaimRefusals($mesh, $localNodeId, $refusals, null);
+                } catch (ClusterException | RandomException $failure) {
+                    $this->reportContainedFailure(new ContainedFailure(MasterFailureUnit::CONNECTION, $localNodeId, $failure));
+                }
+            }
+            foreach ($updates as $recipient => $update) {
+                $target = (string)$recipient;
+                if ($term !== $this->rtClaimAuthorityTerm()) {
+                    return;
+                }
+                $refusals = $update[RtClusterClaimRegistry::CURRENT_REFUSALS];
+                if (!$this->rtClaimRegistry->suppliesRefusals($target, $refusals)) {
+                    continue;
+                }
+                try {
+                    $mesh?->publishRtClaimRefusals($target, $refusals->entries());
+                } catch (ClusterException | RandomException $failure) {
+                    $this->reportContainedFailure(new ContainedFailure(MasterFailureUnit::CONNECTION, $target, $failure));
+                }
+            }
+        }
+    }
+
     /** @return ?int Term in which this node can judge claims, or null when it has no authority */
     private function rtClaimAuthorityTerm(): ?int
     {
@@ -8854,6 +8938,10 @@ abstract class DaemonManager extends BaseManager implements
      * @param list<PeerRtClaimEntry> $claims What each agent of that node owns
      * @param ?Closure(): bool $sourceCurrent Original authenticated peer route, absent for the local fold
      * @param ?int $term Leadership term at admission, when this node was judging
+     * @throws ClusterException When the addressed picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
      */
     private function applyRemoteRtClaimsInDispatch(
         SignalDispatch $dispatch,
@@ -8866,25 +8954,108 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
         $this->dropRtCopiesClaimedElsewhere($claims, $dispatch, $sourceCurrent);
-        if ($term === null || $term !== $this->rtClaimAuthorityTerm()) {
+        if ($term === null || $term !== $this->rtClaimAuthorityTerm() || ($sourceCurrent !== null && !$sourceCurrent())) {
             return;
         }
-        foreach ($this->rtClaimRegistry->fold($nodeId, $claims, $term) as $refusal) {
-            $this->rtClaimConflicts++;
-            Logger::error(
-                "RT collection {$refusal->collectionKey} claimed on two nodes:"
-                . " {$refusal->holderNodeId} agent {$refusal->holderAgentId}"
-                . " and {$nodeId} agent {$refusal->agentId}"
-                . self::claimedRowsSuffix($refusal),
-            );
-            $this->findPeerServer()?->sendRtClaimRefused($nodeId, $refusal);
-            // And the outcome, over the frame the leader already revokes a placement with. Sent
-            // after the verdict on purpose: the node marks the agent unstartable as it reads the
-            // refusal, so the stop cannot be undone by a start racing it.
-            Hilos::$cluster?->placement()?->refusePlacement(
-                $refusal->agentType, $refusal->agentIndex, $nodeId, $this->signalLifecycleSink($dispatch),
-            );
+        $this->rtClaimRegistry->fold($nodeId, $claims, $term);
+        $mesh = $this->findPeerServer();
+        $localNodeId = $mesh?->localHandshakeEntry()->nodeId;
+        $updates = $this->rtClaimRegistry->refreshRefusals($term, $localNodeId);
+        if ($mesh !== null && isset($updates[$localNodeId])) {
+            // Own the picture and its retirement before a remote publication can close a session and fail this fold.
+            $refusals = $updates[$localNodeId][RtClusterClaimRegistry::CURRENT_REFUSALS];
+            unset($updates[$localNodeId]);
+            $this->publishLocalRtClaimRefusals($mesh, $localNodeId, $refusals, $dispatch);
         }
+        foreach ($updates as $recipient => $update) {
+            if ($term !== $this->rtClaimAuthorityTerm()) {
+                return;
+            }
+            $target = (string)$recipient;
+            $refusals = $update[RtClusterClaimRegistry::CURRENT_REFUSALS];
+            if ($this->rtClaimRegistry->suppliesRefusals($target, $refusals)) {
+                $this->publishAndRevokeRtClaimRefusals($dispatch, $target, $refusals, $update[RtClusterClaimRegistry::PREVIOUS_REFUSALS]);
+            }
+        }
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Exact operation executing the current claim judgment
+     * @param string $nodeId Recipient of these decisions and any dependent Stop
+     * @param RtClaimRefusalList $refusals Current complete list
+     * @param RtClaimRefusalList $previous Previous decisions for this recipient
+     * @throws ClusterException When the addressed picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
+     */
+    private function publishAndRevokeRtClaimRefusals(
+        SignalDispatch $dispatch, string $nodeId, RtClaimRefusalList $refusals, RtClaimRefusalList $previous,
+    ): void {
+        $mesh = $this->findPeerServer();
+        $sendStop = $mesh?->rtClaimRefusalStopRoute($nodeId);
+        $mesh?->publishRtClaimRefusals($nodeId, $refusals->entries());
+        foreach ($refusals->walk() as $refusal) {
+            if ($refusal->authorityTerm !== $this->rtClaimAuthorityTerm()) {
+                return;
+            }
+            if (array_any($previous->entries(), $refusal->equals(...))
+                || !array_any($this->rtClaimRegistry->refusalsFor($nodeId), $refusal->equals(...))) {
+                continue;
+            }
+            $this->revokeRtClaim($dispatch, $nodeId, $refusal, $sendStop);
+        }
+    }
+
+    /**
+     * @param PeerServer $mesh Owner of the local refusal continuation
+     * @param string $nodeId Local recipient
+     * @param RtClaimRefusalList $refusals Complete local list, including a withdrawal
+     * @param ?SignalDispatch $origin Exact claim apply, absent for an independent withdrawal
+     * @throws ClusterException When the refusal picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishLocalRtClaimRefusals(
+        PeerServer $mesh, string $nodeId, RtClaimRefusalList $refusals, ?SignalDispatch $origin,
+    ): void {
+        $owner = WeakReference::create($this);
+        $mesh->publishLocalRtClaimRefusals(
+            $refusals,
+            static fn (RtClaimRefusal $refusal): bool => $owner->get()?->rtClaimRegistry->retainsRefusal($nodeId, $refusal) ?? false,
+            static function (RtClaimRefusal $refusal, ?SignalDispatch $effect, Closure $admitted) use ($owner, $nodeId): void {
+                $owner->get()?->revokeRtClaim($effect, $nodeId, $refusal, localStopAdmitted: $admitted);
+            },
+            $origin,
+        );
+    }
+
+    /**
+     * @param ?SignalDispatch $dispatch Effect that owns the Stop, absent on a direct local path
+     * @param string $nodeId Recipient whose claim was refused
+     * @param RtClaimRefusal $refusal New verdict for this recipient
+     * @param ?Closure(PeerStopAgentDTO, Closure(): void): void $sendStop Exact route for a remote Stop
+     * @param ?Closure(): void $localStopAdmitted Marks transfer to the local placement executor
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
+     */
+    private function revokeRtClaim(
+        ?SignalDispatch $dispatch, string $nodeId, RtClaimRefusal $refusal, ?Closure $sendStop = null, ?Closure $localStopAdmitted = null,
+    ): void {
+        ++$this->rtClaimConflicts;
+        Logger::error(
+            "RT collection {$refusal->collectionKey} claimed on two nodes:"
+            . " {$refusal->holderNodeId} agent {$refusal->holderAgentId}"
+            . " and {$nodeId} agent {$refusal->agentId}"
+            . self::claimedRowsSuffix($refusal),
+        );
+        Hilos::$cluster?->placement()?->refusePlacement(
+            $refusal->agentType,
+            $refusal->agentIndex,
+            $nodeId,
+            $this->signalLifecycleSink($dispatch),
+            $sendStop,
+            $localStopAdmitted,
+        );
     }
 
     /**
@@ -8893,10 +9064,15 @@ abstract class DaemonManager extends BaseManager implements
      *
      * @param list<PeerRtClaimEntry> $claims What each agent of the claiming node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @param ?Closure(): bool $sourceCurrent Original authenticated peer route
+     * @param ?Closure(): bool $sourceCurrent Freshness of the exact copy that supplied the claims
+     * @param ?list<string> $onlyCollections Newly unread collections, or null to consider every claim
      */
-    private function dropRtCopiesClaimedElsewhere(array $claims, ?SignalDispatch $origin = null, ?Closure $sourceCurrent = null): void
-    {
+    private function dropRtCopiesClaimedElsewhere(
+        array $claims,
+        ?SignalDispatch $origin = null,
+        ?Closure $sourceCurrent = null,
+        ?array $onlyCollections = null,
+    ): void {
         $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
         if (!$confirmation->awaitsPeers()) {
             return;
@@ -8904,15 +9080,32 @@ abstract class DaemonManager extends BaseManager implements
         $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
         foreach ($claims as $claim) {
             foreach ($claim->collectionKeys as $collectionKey) {
-                if ($confirmation->isRead($collectionKey) || $sourceMap->owns($collectionKey) || !self::isHandedOverInSnapshot($collectionKey)
-                    || !RtSnapshot::hasRows($collectionKey)) {
+                if (($onlyCollections !== null && !in_array($collectionKey, $onlyCollections, true))
+                    || $confirmation->isRead($collectionKey) || $sourceMap->owns($collectionKey)
+                    || !self::isHandedOverInSnapshot($collectionKey) || !RtSnapshot::hasRows($collectionKey)) {
                     continue;
                 }
                 $claimedKeys = $claim->claimedKeys($collectionKey);
-                $this->dropRtCopy($collectionKey, $this->linkedOriginSweep(
-                    $collectionKey,
-                    static fn (string $stateId): bool => $claimedKeys === null || in_array($stateId, $claimedKeys, true),
-                ), $origin, $sourceCurrent);
+                $owner = WeakReference::create($this);
+                $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use (
+                    $owner, $collectionKey, $claimedKeys, $sourceCurrent,
+                ): Generator {
+                    $daemon = $owner->get();
+                    if ($daemon === null || ($sourceCurrent !== null && !$sourceCurrent())
+                        || $daemon->agentManagerDaemon->rtCopyConfirmation()->isRead($collectionKey)
+                        || $daemon->agentManagerDaemon->rtNodeSourceMap()->owns($collectionKey)
+                        || !RtSnapshot::hasRows($collectionKey)) {
+                        return;
+                    }
+                    // Stage only when this version's sweep takes its turn. A later accepted
+                    // version can otherwise replace the staging before the earlier sweep runs.
+                    $drop = $daemon->stageRtCopyDrop($collectionKey, $daemon->linkedOriginSweep(
+                        $collectionKey,
+                        static fn (string $stateId): bool => $claimedKeys === null || in_array($stateId, $claimedKeys, true),
+                    ), $sourceCurrent);
+                    unset($daemon);
+                    yield from self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch);
+                }, $origin);
             }
         }
     }
@@ -8947,11 +9140,11 @@ abstract class DaemonManager extends BaseManager implements
      * declared per-node is started by this node's bootstrap, not by placement, so without it the
      * replica would be back the next time the workers came ready.
      *
-     * @param PeerRtClaimRefusedDTO $refusal What was claimed, by which agent, and who holds it
+     * @param RtClaimRefusal $refusal What was claimed, by which agent, and who holds it
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    public function applyRtClaimRefusal(PeerRtClaimRefusedDTO $refusal): void
+    public function applyRtClaimRefusal(RtClaimRefusal $refusal): void
     {
         $this->rtClaimRefusals++;
         // Marked before the stop frame that follows it, and marked whether or not the agent is
@@ -8970,12 +9163,13 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Names the rows a verdict is over, or nothing at all when it is over the whole collection.
      *
-     * @param PeerRtClaimRefusedDTO $refusal Verdict to describe
+     * @param RtClaimRefusal $refusal Verdict to describe
      * @return string Row clause to append to a log line, empty for a collection-wide clash
      */
-    private static function claimedRowsSuffix(PeerRtClaimRefusedDTO $refusal): string
+    private static function claimedRowsSuffix(RtClaimRefusal $refusal): string
     {
-        return $refusal->stateIds === [] ? '' : ' over rows [' . implode(', ', $refusal->stateIds) . ']';
+        $rows = $refusal->joinStateIds(', ');
+        return $rows === null ? '' : ' over rows [' . $rows . ']';
     }
 
     /**
@@ -9129,9 +9323,16 @@ abstract class DaemonManager extends BaseManager implements
             }
             $confirmation = $manager->agentManagerDaemon->rtCopyConfirmation();
             $manager->sendConfirmedRtCopies($confirmation->addressed($announcement, $addressed ?? []), $dispatch);
-            foreach (array_diff($wasRead, $reads[SourceChange::KIND_RT]) as $collectionKey) {
+            $unread = array_values(array_diff($wasRead, $reads[SourceChange::KIND_RT]));
+            foreach ($unread as $collectionKey) {
                 if (!$confirmation->isRead($collectionKey) && self::isHandedOverInSnapshot($collectionKey)) {
                     $manager->dropRtCopy($collectionKey, $manager->linkedOriginSweep($collectionKey), $dispatch);
+                }
+            }
+            $transport = $mesh->get();
+            if ($unread !== [] && $transport instanceof PeerServer) {
+                foreach ($transport->freshRtClaims() as $observation) {
+                    $manager->dropRtCopiesClaimedElsewhere($observation->picture->claims, $dispatch, $observation->isCurrent, $unread);
                 }
             }
         }, $origin);
@@ -9232,6 +9433,22 @@ abstract class DaemonManager extends BaseManager implements
         ?SignalDispatch $origin = null,
         ?Closure $sourceCurrent = null,
     ): void {
+        $drop = $this->stageRtCopyDrop($collectionKey, $maySweep, $sourceCurrent);
+        $owner = WeakReference::create($this);
+        $this->dispatchSourceWork(
+            static fn(SignalDispatch $dispatch): Generator => self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch),
+            $origin,
+        );
+    }
+
+    /**
+     * @param string $collectionKey Collection whose unread rows may be dropped
+     * @param Closure(string): bool $maySweep Whether the drop sweeps this row
+     * @param ?Closure(): bool $sourceCurrent Freshness of a claim that prompted the drop
+     * @return RtSnapshotImport Exact staged drop to advance in the caller's turn
+     */
+    private function stageRtCopyDrop(string $collectionKey, Closure $maySweep, ?Closure $sourceCurrent): RtSnapshotImport
+    {
         ($this->rtCopyDrops[$collectionKey] ?? null)?->cancel();
         $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
         $originMap = $this->agentManagerDaemon->rtReplicaOriginMap();
@@ -9253,11 +9470,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->watchRtClaimsUnder($drop, $collectionKey);
         $this->rtCopyDrops[$collectionKey] = $drop;
         $this->rtCopyDropSweeps[$collectionKey] = [$maySweep, $sourceCurrent];
-        $owner = WeakReference::create($this);
-        $this->dispatchSourceWork(
-            static fn(SignalDispatch $dispatch): Generator => self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch),
-            $origin,
-        );
+        return $drop;
     }
 
     /**
@@ -9623,12 +9836,6 @@ abstract class DaemonManager extends BaseManager implements
     public function handOverRtSnapshots(string $nodeId): void
     {
         $this->sendRtSnapshotsToNode($this->findPeerServer(), $nodeId);
-
-        // The other order the ownership-change trigger cannot answer (HIL-696): what this node
-        // owns has not moved, but until this link existed there was nobody there to hear it. Told
-        // to that one node, since it is the only one short of the answer, and told whoever it is:
-        // a node cannot tell whether the peer that just linked is the one that judges.
-        $this->reportRtClaims($nodeId);
     }
 
     /**
@@ -9850,6 +10057,9 @@ abstract class DaemonManager extends BaseManager implements
                 $this->dropRtCopy($collectionKey, $this->linkedOriginSweep($collectionKey));
             }
         }
+        foreach ($this->findPeerServer()?->freshRtClaims($nodeId) ?? [] as $observation) {
+            $this->dropRtCopiesClaimedElsewhere($observation->picture->claims, sourceCurrent: $observation->isCurrent);
+        }
     }
 
     /**
@@ -10064,18 +10274,12 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Hands the browser connections this node holds to a node the mesh has just linked to.
-     *
-     * Implements {@see ClientSignalSink}. The set is taken from the index rather than from the
-     * sockets, so the snapshot says exactly what this node's deltas have been saying; the two
-     * agree at every point a hand-over can happen, and taking the same source keeps them
-     * agreeing even where they might not.
+     * Retries page handoffs whose destination node has become reachable again.
      *
      * @param string $nodeId Node this one can now reach
      */
-    public function handOverConnections(string $nodeId): void
+    public function recoverPeerPageHandoffs(string $nodeId): void
     {
-        $this->sendConnectionsToNode($this->findPeerServer(), $nodeId);
         $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->recoveryCandidates(nodeId: $nodeId));
     }
 
@@ -11344,25 +11548,6 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Hands one node the browser connections this node holds.
-     *
-     * Protected, and taking the port rather than finding it, for the reason
-     * {@see sendRtSnapshotsToNode()} is: it is how a subclass sees what this node hands over.
-     *
-     * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
-     * @param string $nodeId Node the connections go to
-     */
-    protected function sendConnectionsToNode(?ClientMesh $mesh, string $nodeId): void
-    {
-        $connections = Hilos::$cluster?->clientConnections();
-        if ($mesh === null || $connections === null) {
-            return;
-        }
-
-        $mesh->sendConnectionsSnapshotToNode($nodeId, $connections->announcedLocalKeys());
-    }
-
-    /**
      * Re-reads every DB-backed collection of the daemon after the database was replaced (HIL-479).
      *
      * The failure is contained here and nowhere else. {@see DbSyncApplicator::applyReHydrate()}
@@ -11781,6 +11966,10 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /** Captures the attempted basis before extensions can mutate it; the original diff owns announcement advancement. */
+    /**
+     * @throws ClusterException When the change cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
     private function dispatchConnectionChanges(): void
     {
         $this->reconcileConnectionChangesSources();
@@ -11813,13 +12002,15 @@ abstract class DaemonManager extends BaseManager implements
      * and close. All mutations before this phase join the same current set, so even a reconnect
      * storm produces one batch. The main-loop guard returns before this entry on unrelated I/O.
      *
-     * Silent off-cluster and while nothing changed: there is no peer to tell, and an unchanged
-     * set is not news. The whole step costs one pass over the connected clients.
+     * Silent off-cluster and while nothing changed. An announcement advances the topic
+     * even if it has no peer sessions yet.
      *
      * Protected rather than private so that what this node tells the mesh can be observed from a
      * subclass, the same way {@see broadcastRtSyncToPeers()} is.
      *
      * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
+     * @throws ClusterException When the change cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     protected function announceConnectionChanges(?ClientMesh $mesh): void
     {
@@ -14948,7 +15139,7 @@ abstract class DaemonManager extends BaseManager implements
         // on a surviving node - would have its new host refused in favour of the dead one. A
         // report still in flight can no longer undo this: the membership check at the top of
         // applyRemoteRtClaims() drops whatever that node says from here on (HIL-913).
-        $this->rtClaimRegistry->forget($node->nodeId);
+        $this->forgetRemoteRtClaims($node->nodeId);
         try {
             $this->rerouteNodeAddressedPages($node->nodeId);
         } catch (EnvException | InvalidArgumentException | InvalidFormatException $e) {
@@ -15269,11 +15460,9 @@ abstract class DaemonManager extends BaseManager implements
             $term,
         );
 
-        // The RT claim map is also soft state (HIL-696). This node's report gets the first
-        // place in the queue, so even a reply received during its assembly meets the local claims.
+        // Rebuild authority from the published topics, with this node holding its claim first.
         $this->rtClaimRegistry->clear();
-        $this->queueLocalElectionRtClaims();
-        $this->findPeerServer()?->broadcastRtClaimsQuery();
+        $this->queueElectionRtClaims();
 
         // The new leader takes up the protected-mode freeze orchestration.
         Hilos::$cluster?->protectedModeLeadership()?->onBecameLeader();

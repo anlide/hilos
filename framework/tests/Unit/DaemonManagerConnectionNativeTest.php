@@ -12,9 +12,11 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsDeltaDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
-use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
@@ -31,9 +33,9 @@ use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
-use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -93,7 +95,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame([], $this->peer->frames, 'The native handshake hook never announces inline');
         $this->pass();
         // The random key is captured independently at onHandshake, before any announcement output.
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', [$client->handshakeKey], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange([$client->handshakeKey], [])], $this->peer->frames);
         self::assertSame(2, $this->manager->diffVisits);
         self::assertSame(2, $this->server->enumerations);
         for ($pass = 0; $pass < 12; ++$pass) {
@@ -102,7 +104,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         }
         self::assertSame(2, $this->manager->diffVisits);
         self::assertSame(2, $this->server->enumerations, 'Stable I/O never enters the real connected-client walk or diff');
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', [$client->handshakeKey], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange([$client->handshakeKey], [])], $this->peer->frames);
     }
 
     public function testNativeUnkeyedEofLeavesNoLocalConnectionDebt(): void
@@ -134,9 +136,9 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $client->acceptKey = '';
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', ['b'], ['a']),
-            new PeerConnectionsDeltaDTO('local', [], ['b']),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange(['b'], ['a']),
+            new ConnectionsChange([], ['b']),
         ], $this->peer->frames);
         self::assertSame(3, $this->server->localConnectionRevision());
         $this->server->dropClient($client);
@@ -159,14 +161,12 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $this->index->detachLocal('missing');
         $this->index->detachLocal('0');
         $this->index->detachLocal('0');
-        $this->manager->handOverConnections('remote');
+        self::assertSame(['0', 'old'], $this->index->announcedLocalKeys());
         $this->pass();
-        $this->manager->handOverConnections('remote');
+        self::assertSame(['7', 'live'], $this->index->announcedLocalKeys());
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['0', 'old'], []),
-            new PeerConnectionsSnapshotDTO('local', ['0', 'old']),
-            new PeerConnectionsDeltaDTO('local', ['7', 'live'], ['0', 'old']),
-            new PeerConnectionsSnapshotDTO('local', ['7', 'live']),
+            new ConnectionsChange(['0', 'old'], []),
+            new ConnectionsChange(['7', 'live'], ['0', 'old']),
         ], $this->peer->frames);
         self::assertSame(4, $this->index->localAttachmentRevision());
         $this->index->attachLocal('7');
@@ -179,7 +179,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $live->acceptKey = 'live';
         $this->pass();
         self::assertSame(3, $this->server->enumerations, 'A genuinely changed source is diffed once even if the final set agrees');
-        self::assertCount(4, $this->peer->frames, 'Same final union sends nothing');
+        self::assertCount(2, $this->peer->frames, 'Same final union sends nothing');
     }
 
     public function testRemoteLocationDeliveryAndSessionTrafficNeverInvalidateLocalInput(): void
@@ -201,7 +201,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame(1, $this->manager->diffVisits);
         self::assertSame(1, $this->server->localConnectionRevision());
         self::assertSame(0, $this->index->localAttachmentRevision());
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
     }
 
     /** @return iterable<string, array{?string}> Physical close, EOF and malformed input */
@@ -227,13 +227,13 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertNull($client->getSocket());
         self::assertSame(1, $client->closes);
         self::assertSame(2, $this->server->localConnectionRevision());
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
         $this->pass();
         $this->server->removeClient($client);
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', [], ['a']),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange([], ['a']),
         ], $this->peer->frames);
         self::assertSame(2, $this->server->enumerations);
         self::assertSame(2, $this->server->localConnectionRevision());
@@ -257,12 +257,12 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame($replacement, $target->getClient());
         self::assertNotNull($this->server->clientTarget('shared'));
         self::assertNull($this->server->clientTarget('escaped'));
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['shared'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['shared'], [])], $this->peer->frames);
         $this->server->dropClient($replacement);
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['shared'], []),
-            new PeerConnectionsDeltaDTO('local', [], ['shared']),
+            new ConnectionsChange(['shared'], []),
+            new ConnectionsChange([], ['shared']),
         ], $this->peer->frames);
     }
 
@@ -272,15 +272,15 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $this->server->afterCapture = function (): void { $this->open('b'); };
         $this->peer->afterDelta = function (): void { $this->index->attachLocal('7'); };
         $this->pass();
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
         $this->pump();
         self::assertFalse($this->loop->hasReadyWork());
         self::assertFalse($this->invoke('hasRunnableSignalDispatch'));
         self::assertTrue($this->invoke('hasRunnableConnectionChanges'), 'Captured revisions cannot be replaced with the latest after send');
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', ['7', 'b'], []),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange(['7', 'b'], []),
         ], $this->peer->frames);
         self::assertSame(2, $this->server->enumerations);
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
@@ -307,7 +307,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertTrue($this->invoke('hasRunnableConnectionChanges'));
         self::assertSame([], $this->peer->frames);
         $this->pass();
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['late-effect'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['late-effect'], [])], $this->peer->frames);
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
     }
 
@@ -324,7 +324,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'), 'An unregistered index has no runnable diff');
         Hilos::$cluster->registerClientConnections($this->index);
         $this->pass();
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['7', 'a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['7', 'a'], [])], $this->peer->frames);
         $this->set('servers', [$this->server]);
         $client->acceptKey = 'b';
         $this->pass();
@@ -333,29 +333,28 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $this->set('servers', [$this->server, $this->transport]);
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['7', 'a'], []),
-            new PeerConnectionsDeltaDTO('local', ['b'], ['a']),
+            new ConnectionsChange(['7', 'a'], []),
+            new ConnectionsChange(['b'], ['a']),
         ], $this->peer->frames);
         $this->transport = $this->newTransport();
         $this->set('servers', [$this->server, $this->transport]);
         $this->pass();
         self::assertCount(2, $this->peer->frames, 'A replacement mesh uses the existing announced index');
-        $this->manager->handOverConnections('remote');
+        self::assertSame(['7', 'b'], $this->index->announcedLocalKeys());
         $this->set('servers', [$this->transport]);
         $this->pass();
         $this->set('servers', [$this->server, $this->transport]);
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['7', 'a'], []),
-            new PeerConnectionsDeltaDTO('local', ['b'], ['a']),
-            new PeerConnectionsSnapshotDTO('local', ['7', 'b']),
-            new PeerConnectionsDeltaDTO('local', [], ['b']),
-            new PeerConnectionsDeltaDTO('local', ['b'], []),
+            new ConnectionsChange(['7', 'a'], []),
+            new ConnectionsChange(['b'], ['a']),
+            new ConnectionsChange([], ['b']),
+            new ConnectionsChange(['b'], []),
         ], $this->peer->frames);
         Hilos::$cluster->registerClientConnections(new ClusterClientLocation('local'));
         $this->pass();
-        self::assertEquals(new PeerConnectionsDeltaDTO('local', ['b'], []), $this->peer->frames[5]);
-        self::assertCount(6, $this->peer->frames);
+        self::assertEquals(new ConnectionsChange(['b'], []), $this->peer->frames[4]);
+        self::assertCount(5, $this->peer->frames);
     }
 
     public function testReattachmentPreservesConsumedBasisAndDetachCannotBeRevivedByReconciliation(): void
@@ -375,7 +374,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         $this->invoke('reconcileConnectionChangesSources');
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
         self::assertSame(1, $this->server->enumerations);
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
     }
 
     public function testEqualRevisionServerAndFacadeReplacementUseExactCurrentIdentities(): void
@@ -394,56 +393,56 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame(3, $this->manager->diffVisits);
         self::assertSame(2, $this->server->enumerations, 'A new facade is eligible against the same announced basis');
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', ['b'], ['a']),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange(['b'], ['a']),
         ], $this->peer->frames);
     }
 
-    public function testExplicitPeerHandshakeAndReconnectHandOverOnlyWholeAnnouncedNumericKeys(): void
+    public function testOnlyTheFreshPeerSessionReceivesWholeAnnouncedNumericKeys(): void
     {
         $this->index->attachLocal('7');
         $this->index->attachLocal('0');
         $this->open('a');
         $this->pass();
         $revision = $this->index->localAttachmentRevision();
-        $previous = [];
-        foreach ([EnvConstants::CLUSTER_NODE_ID, EnvConstants::CLUSTER_NODE_NAME, EnvConstants::CLUSTER_NODE_ROLE] as $key) {
-            $previous[$key->name] = getenv($key->name);
-        }
-        putenv(EnvConstants::CLUSTER_ENABLED->name . '=true');
-        putenv(EnvConstants::CLUSTER_NODE_ID->name . '=local');
-        putenv(EnvConstants::CLUSTER_NODE_NAME->name . '=Local');
-        putenv(EnvConstants::CLUSTER_NODE_ROLE->name . '=master');
-        Hilos::$cluster->registerClientSignalSink($this->manager);
-        $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
-        $link = new PeerLink($socket, $this->transport, NodeIdentity::of('local', 'Local', NodeRole::Master, []),
-            dialer: false, transport: new PlainSocketTransport($socket));
+        $network = new ScriptedPeerNetwork();
         try {
-            $remote = NodeIdentity::of('remote', 'Remote', NodeRole::Master, []);
-            $this->transport->onHandshakeComplete($link, $remote);
-            $this->transport->onHandshakeComplete($link, $remote);
-            self::assertSame($revision, $this->index->localAttachmentRevision(), 'Peer handshakes invent no local membership fact');
+            $network->addNode('local');
+            $network->addNode('remote');
+            $network->within('local', fn () => Hilos::$cluster->registerClientConnections($this->index));
+            $pipe = $network->link('local', 'remote');
+            $network->run();
+            $snapshots = static fn ($pipe): array => array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('local')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::BrowserConnections,
+            ));
+            self::assertEquals(
+                [new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['7', '0', 'a']))],
+                $snapshots($pipe),
+            );
+            self::assertSame($revision, $this->index->localAttachmentRevision());
             $this->invoke('reconcileConnectionChangesSources');
             self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
             self::assertSame(1, $this->server->enumerations);
+
             $this->index->attachLocal('pending');
-            $this->transport->onHandshakeComplete($link, $remote);
-            self::assertEquals([
-                new PeerConnectionsDeltaDTO('local', ['7', '0', 'a'], []),
-                new PeerConnectionsSnapshotDTO('local', ['7', '0', 'a']),
-                new PeerConnectionsSnapshotDTO('local', ['7', '0', 'a']),
-                new PeerConnectionsSnapshotDTO('local', ['7', '0', 'a']),
-            ], $this->peer->frames, 'A handshake reads announcedLocal, not the instant pending attachments');
+            $pipe->cut();
+            $network->run();
+            $resumed = $network->link('local', 'remote');
+            $network->run();
+            self::assertSame([], $snapshots($resumed));
+            $network->restart('remote');
+            $fresh = $network->link('local', 'remote');
+            $network->run();
+            self::assertEquals($snapshots($pipe), $snapshots($fresh), 'A snapshot reads the announced set with no pending attachments');
         } finally {
-            $link->close();
-            putenv(EnvConstants::CLUSTER_ENABLED->name . '=false');
-            foreach ($previous as $key => $value) {
-                putenv($key . ($value === false ? '' : '=' . $value));
-            }
+            $network->close();
         }
         $this->pass();
-        self::assertEquals(new PeerConnectionsDeltaDTO('local', ['pending'], []), $this->peer->frames[4]);
-        self::assertCount(5, $this->peer->frames);
+        self::assertEquals([
+            new ConnectionsChange(['7', '0', 'a'], []),
+            new ConnectionsChange(['pending'], []),
+        ], $this->peer->frames);
     }
 
     public function testConsumedWeakOriginsDoNotRetainTheOldGraphOrMistakeCollectionForAbsence(): void
@@ -494,13 +493,13 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         };
         $this->pass();
         $this->pump();
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
         self::assertFalse($this->loop->hasReadyWork());
         self::assertTrue($this->invoke('hasRunnableConnectionChanges'));
         $this->pass();
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', ['7', 'a'], []),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange(['7', 'a'], []),
         ], $this->peer->frames);
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
     }
@@ -515,10 +514,8 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'), 'No new delivery-success or retry protocol');
         $this->invoke('dispatchConnectionChanges');
         self::assertSame(1, $this->server->enumerations);
-        $this->manager->handOverConnections('remote');
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsSnapshotDTO('local', ['a']),
+            new ConnectionsChange(['a'], []),
         ], $this->peer->frames);
     }
 
@@ -536,7 +533,7 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertNotNull($client->getSocket());
         self::assertFalse($this->server->isReadyToShutdown());
         self::assertSame(1, $this->server->localConnectionRevision());
-        self::assertEquals([new PeerConnectionsDeltaDTO('local', ['a'], [])], $this->peer->frames);
+        self::assertEquals([new ConnectionsChange(['a'], [])], $this->peer->frames);
         $client->sendFrameBinary('final-worker-delivery');
         $workers->ready = true;
         $this->invoke('runGuardedIteration', microtime(true));
@@ -547,8 +544,8 @@ final class DaemonManagerConnectionNativeTest extends TestCase
         self::assertSame(1, $client->closes);
         self::assertTrue($this->server->isReadyToShutdown());
         self::assertEquals([
-            new PeerConnectionsDeltaDTO('local', ['a'], []),
-            new PeerConnectionsDeltaDTO('local', [], ['a']),
+            new ConnectionsChange(['a'], []),
+            new ConnectionsChange([], ['a']),
         ], $this->peer->frames);
         self::assertFalse($this->invoke('hasRunnableConnectionChanges'));
     }
@@ -703,15 +700,6 @@ final class ConnectionNativeManager extends DaemonManager
         parent::announceConnectionChanges($mesh === null ? null : $this->mesh);
     }
 
-    /**
-     * @param ?ClientMesh $mesh Actual registered transport
-     * @param string $nodeId Actual handshake/handover addressee
-     */
-    protected function sendConnectionsToNode(?ClientMesh $mesh, string $nodeId): void
-    {
-        parent::sendConnectionsToNode($mesh === null ? null : $this->mesh, $nodeId);
-    }
-
     /** Polls the real base without starting the inert peer fixture listener. */
     protected function processEventLoop(): void
     {
@@ -832,10 +820,10 @@ final class ConnectionNativeClient extends WebSocketClient
     }
 }
 
-/** Records every connection delta/snapshot invocation with no filtering or expected-output projection. */
+/** Records every change submitted to the peer topic. */
 final class ConnectionNativeMesh implements ClientMesh
 {
-    /** @var list<PeerConnectionsDeltaDTO|PeerConnectionsSnapshotDTO> Every typed connection output, in order */
+    /** @var list<ConnectionsChange> Every typed connection output, in order */
     public array $frames = [];
     public ?Closure $afterDelta = null;
 
@@ -878,19 +866,10 @@ final class ConnectionNativeMesh implements ClientMesh
      */
     public function broadcastConnectionsDelta(array $opened, array $closed): void
     {
-        $this->frames[] = new PeerConnectionsDeltaDTO('local', $opened, $closed);
+        $this->frames[] = new ConnectionsChange($opened, $closed);
         $after = $this->afterDelta;
         $this->afterDelta = null;
         $after?->__invoke();
-    }
-
-    /**
-     * @param string $nodeId Explicit handover addressee
-     * @param list<string> $acceptKeys Whole announced set
-     */
-    public function sendConnectionsSnapshotToNode(string $nodeId, array $acceptKeys): void
-    {
-        $this->frames[] = new PeerConnectionsSnapshotDTO('local', $acceptKeys);
     }
 }
 

@@ -17,8 +17,7 @@ use Throwable;
  * ends at a socket. It exists for the same two reasons — the transport must not reach into
  * the daemon, and a test supplies a fake so the transport runs without one.
  *
- * It carries one cue the other way, {@see handOverConnections()}, because only the transport
- * knows when a node became reachable and only the daemon knows which sockets it holds.
+ * The transport tells the daemon when a reachable peer can recover its pending page handoffs.
  */
 interface ClientSignalSink
 {
@@ -102,15 +101,9 @@ interface ClientSignalSink
     public function deliverGroupLeaveAll(string $originNodeId, array $acceptKeys): void;
 
     /**
-     * Hands the whole set of browser connections this node holds to a node the mesh has just
-     * linked to.
-     *
-     * Called once per completed handshake, from the side that completed it, for the same
-     * reason {@see RtSyncSink::handOverRtSnapshots()} is: membership is the wrong cue, since a
-     * node is a member before this one can reach it, and the handshake that finally opens the
-     * link changes no membership and would never ask again.
+     * Recovers browser page handoffs when the peer transport completes a handshake.
      *
      * @param string $nodeId Node this one can now reach
      */
-    public function handOverConnections(string $nodeId): void;
+    public function recoverPeerPageHandoffs(string $nodeId): void;
 }

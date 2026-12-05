@@ -13,8 +13,13 @@ use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsDeltaDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionsSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\PeerProtocol;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
@@ -58,6 +63,8 @@ final class PeerServerClientDeliveryTest extends TestCase
 
     /** @var list<Socket> Dummy sockets kept alive for the links under test */
     private array $sockets = [];
+    /** @var list<PeerLink> Session fixtures whose predecessors may already have closed */
+    private array $sessionLinks = [];
 
     protected function setUp(): void
     {
@@ -76,6 +83,9 @@ final class PeerServerClientDeliveryTest extends TestCase
 
     protected function tearDown(): void
     {
+        foreach ($this->sessionLinks as $link) {
+            $link->close();
+        }
         foreach ($this->sockets as $socket) {
             socket_close($socket);
         }
@@ -89,23 +99,22 @@ final class PeerServerClientDeliveryTest extends TestCase
         parent::tearDown();
     }
 
-    public function testACompletedHandshakeAsksTheDaemonToHandOverItsConnections(): void
+    public function testACompletedHandshakeAsksTheDaemonToRecoverPageHandoffs(): void
     {
         $sink = $this->registerSink();
         $server = $this->makeServer();
 
         $server->onHandshakeComplete($this->makeLink($server), NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []));
 
-        $this->assertSame(['node-b'], $sink->handedOverTo);
+        $this->assertSame(['node-b'], $sink->recoveredFor);
     }
 
     /**
      * The second handshake with a peer already in the registry — a reconnect, or the third node
      * this one had only heard about. It merges no membership change, so an offer waiting on that
-     * change would never happen; this one does. And it has to: while the link was down this node
-     * accepted and lost browsers the peer heard nothing about.
+     * change would never run, so recovery follows the handshake.
      */
-    public function testAHandshakeWithAKnownPeerHandsOverAllTheSame(): void
+    public function testAHandshakeWithAKnownPeerStillRecoversPageHandoffs(): void
     {
         $sink = $this->registerSink();
         $server = $this->makeServer();
@@ -115,7 +124,7 @@ final class PeerServerClientDeliveryTest extends TestCase
         $server->onHandshakeComplete($link, $remote);
         $server->onHandshakeComplete($link, $remote);
 
-        $this->assertSame(['node-b', 'node-b'], $sink->handedOverTo);
+        $this->assertSame(['node-b', 'node-b'], $sink->recoveredFor);
     }
 
     public function testAReceivedSnapshotLandsInThisNodesIndex(): void
@@ -123,9 +132,9 @@ final class PeerServerClientDeliveryTest extends TestCase
         $index = $this->registerIndex();
         $server = $this->makeServer();
 
-        $server->onConnectionsSnapshotReceived(
-            $this->makeLink($server),
-            new PeerConnectionsSnapshotDTO('node-b', ['ak-1']),
+        $server->onTopicSnapshotReceived(
+            $this->makeSessionLink($server),
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1'])),
         );
 
         $this->assertSame('node-b', $index->nodeFor('ak-1'));
@@ -135,13 +144,12 @@ final class PeerServerClientDeliveryTest extends TestCase
     {
         $index = $this->registerIndex();
         $server = $this->makeServer();
-        $remote = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []);
-        $original = $this->makeActiveLink($server, $remote);
-        $server->onConnectionsSnapshotReceived($original, new PeerConnectionsSnapshotDTO($remote->nodeId, ['ak-1']));
+        $original = $this->makeSessionLink($server);
+        $server->onTopicSnapshotReceived($original, new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1'])));
         self::assertSame('node-b', $index->nodeFor('ak-1'));
 
-        $replacement = $this->makeActiveLink($server, $remote);
-        $server->onConnectionsSnapshotReceived($replacement, new PeerConnectionsSnapshotDTO($remote->nodeId, []));
+        $replacement = $this->makeSessionLink($server, PeerTestStart::RESTARTED);
+        $server->onTopicSnapshotReceived($replacement, new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])));
         self::assertNull($index->nodeFor('ak-1'));
         self::assertSame([], $index->remoteAcceptKeys());
     }
@@ -150,10 +158,14 @@ final class PeerServerClientDeliveryTest extends TestCase
     {
         $index = $this->registerIndex();
         $server = $this->makeServer();
-        $link = $this->makeLink($server);
-        $server->onConnectionsSnapshotReceived($link, new PeerConnectionsSnapshotDTO('node-b', ['ak-1']));
+        $link = $this->makeSessionLink($server);
+        $server->onTopicSnapshotReceived($link, new PeerTopicSnapshotDTO(
+            PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1']),
+        ));
 
-        $server->onConnectionsDeltaReceived($link, new PeerConnectionsDeltaDTO('node-b', ['ak-2'], ['ak-1']));
+        $server->onTopicChangeReceived($link, new PeerTopicChangeDTO(
+            PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['ak-2'], ['ak-1']),
+        ));
 
         $this->assertNull($index->nodeFor('ak-1'));
         $this->assertSame('node-b', $index->nodeFor('ak-2'));
@@ -167,9 +179,9 @@ final class PeerServerClientDeliveryTest extends TestCase
     {
         $server = $this->makeServer();
 
-        $server->onConnectionsSnapshotReceived(
-            $this->makeLink($server),
-            new PeerConnectionsSnapshotDTO('node-b', ['ak-1']),
+        $server->onTopicSnapshotReceived(
+            $this->makeSessionLink($server),
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['ak-1'])),
         );
 
         $this->assertNull(Hilos::$cluster->clientConnections());
@@ -419,7 +431,7 @@ final class PeerServerClientDeliveryTest extends TestCase
     {
         $sink = new class implements ClientSignalSink {
             /** @var list<string> Nodes this one was asked to hand its connections to */
-            public array $handedOverTo = [];
+            public array $recoveredFor = [];
 
             /** @var list<array{0: string, 1: string}> Accept key and signal name of each delivery, in order */
             public array $delivered = [];
@@ -504,9 +516,9 @@ final class PeerServerClientDeliveryTest extends TestCase
             /**
              * @param string $nodeId Node this one can now reach
              */
-            public function handOverConnections(string $nodeId): void
+            public function recoverPeerPageHandoffs(string $nodeId): void
             {
-                $this->handedOverTo[] = $nodeId;
+                $this->recoveredFor[] = $nodeId;
             }
         };
         Hilos::$cluster->registerClientConnections(new ClusterClientLocation('node-a'));
@@ -562,16 +574,23 @@ final class PeerServerClientDeliveryTest extends TestCase
 
     /**
      * @param PeerServer $server Server accepting the link
-     * @param NodeIdentity $remote Identity confirmed by the handshake
-     * @return PeerLink Current working route for the peer
+     * @param string $start Remote startup declared on the handshake
+     * @return PeerLink Current session writer
      */
-    private function makeActiveLink(PeerServer $server, NodeIdentity $remote): PeerLink
+    private function makeSessionLink(PeerServer $server, string $start = PeerTestStart::SAME): PeerLink
     {
-        $link = $this->makeLink($server);
+        $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+        self::assertInstanceOf(Socket::class, $socket);
+        $link = new PeerLink(
+            $socket, $server, NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []),
+            dialer: false, transport: new NamedPeerTestTransport($socket, 'node-b'),
+        );
+        $this->sessionLinks[] = $link;
         new ReflectionMethod(PeerServer::class, 'addClient')->invoke($server, $link);
         new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
-        $link->activate($remote);
-        $server->onHandshakeComplete($link, $remote);
+        new ReflectionMethod(PeerLink::class, 'onHello')->invoke($link, new PeerHelloDTO(
+            PeerProtocol::VERSION, 'node-b', 'Node node-b', NodeRole::Master, [], PeerTestMarkers::onWire(), $start, null,
+        ));
 
         return $link;
     }

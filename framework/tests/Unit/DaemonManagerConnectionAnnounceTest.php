@@ -144,33 +144,19 @@ final class DaemonManagerConnectionAnnounceTest extends TestCase
         $this->assertSame([], $daemon->mesh->deltas);
     }
 
-    /**
-     * A node that has just linked is behind on everything, so it gets the set whole rather than
-     * the changes — and the set it gets is the one the deltas have been describing.
-     */
-    public function testANodeThatLinkedIsHandedTheWholeAnnouncedSet(): void
+    public function testTheAnnouncedBasisContainsTheKeysInTheLastBatch(): void
     {
         $daemon = new DaemonManagerConnectionAnnounceTestManager();
         $daemon->webSocketServer->connect('ak-1');
         $daemon->webSocketServer->connect('ak-2');
         $daemon->announce();
 
-        $daemon->handOverTo('node-b');
-
-        $this->assertSame([['node-b', ['ak-1', 'ak-2']]], $daemon->mesh->snapshots);
+        $this->assertSame(['ak-1', 'ak-2'], Hilos::$cluster->clientConnections()->announcedLocalKeys());
     }
 
-    /**
-     * A node linking to one that holds no browser is told exactly that: the empty set is what
-     * makes its index right, and leaving it unsaid would be indistinguishable from a lost frame.
-     */
-    public function testANodeThatLinkedToAnEmptyOneIsHandedNothing(): void
+    public function testTheAnnouncedBasisStartsEmpty(): void
     {
-        $daemon = new DaemonManagerConnectionAnnounceTestManager();
-
-        $daemon->handOverTo('node-b');
-
-        $this->assertSame([['node-b', []]], $daemon->mesh->snapshots);
+        $this->assertSame([], Hilos::$cluster->clientConnections()->announcedLocalKeys());
     }
 }
 
@@ -210,16 +196,6 @@ final class DaemonManagerConnectionAnnounceTestManager extends DaemonManager
         $this->announceConnectionChanges(null);
     }
 
-    /**
-     * Hands this node's connections to a node that has just linked.
-     *
-     * @param string $nodeId Node the set goes to
-     */
-    public function handOverTo(string $nodeId): void
-    {
-        $this->sendConnectionsToNode($this->mesh, $nodeId);
-    }
-
     protected function createSignalRouter(): SignalRouter
     {
         return new SignalRouter();
@@ -236,9 +212,6 @@ final class DaemonManagerConnectionAnnounceTestManager extends DaemonManager
  */
 final class DaemonManagerConnectionAnnounceTestMesh implements ClientMesh
 {
-    /** @var list<array{0: string, 1: list<string>}> Node and key set of each hand-over, in order */
-    public array $snapshots = [];
-
     /** @var list<array{opened: list<string>, closed: list<string>}> Each delta announced, in order */
     public array $deltas = [];
 
@@ -281,15 +254,6 @@ final class DaemonManagerConnectionAnnounceTestMesh implements ClientMesh
      */
     public function broadcastGroupLeaveAll(array $acceptKeys): void
     {
-    }
-
-    /**
-     * @param string $nodeId Node this one can now reach
-     * @param list<string> $acceptKeys Every accept key this node holds right now
-     */
-    public function sendConnectionsSnapshotToNode(string $nodeId, array $acceptKeys): void
-    {
-        $this->snapshots[] = [$nodeId, $acceptKeys];
     }
 
     /**

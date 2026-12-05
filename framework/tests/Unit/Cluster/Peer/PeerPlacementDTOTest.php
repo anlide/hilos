@@ -15,7 +15,10 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -419,9 +422,10 @@ final class PeerPlacementDTOTest extends TestCase
         $id = new PlacementId('old-leader', 7, 1);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $id);
         $ordinary = new PeerStopAgentDTO('per_node', null, 8, 'ordinary-stop');
+        $refusal = new RtClaimRefusal('render', [], 'render', '9', 'render:9', 'host', 'holder', 8);
+        $picture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$refusal]));
         foreach ([$stop, $ordinary, $stop->stoppedStatus(), $ordinary->stoppedStatus(),
-            PeerAgentStatusDTO::stopped('render', '9', $id, 8), PeerAgentStatusDTO::stopped('per_node', null),
-            new PeerRtClaimRefusedDTO('render', [], 'render', '9', 'render:9', 'host', 'holder', 8)] as $frame) {
+            PeerAgentStatusDTO::stopped('render', '9', $id, 8), PeerAgentStatusDTO::stopped('per_node', null), $picture] as $frame) {
             self::assertSame($frame->toArray(), PeerDTO::fromWire($frame->toJson())->toArray());
         }
         self::assertArrayNotHasKey(PeerStopAgentDTO::FIELD_PLACEMENT_ID, $ordinary->toArray());
@@ -435,7 +439,6 @@ final class PeerPlacementDTOTest extends TestCase
         $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $id);
         $request = new PeerPlacementRequestDTO('render', '9', 8);
         $verdict = PeerPlacementVerdictDTO::placed('render', '9', 'host')->withAuthorityTerm($request->authorityTerm);
-        $refusal = new PeerRtClaimRefusedDTO('render', [], 'render', '9', 'render:9', 'host', 'holder', 8);
         yield 'stop with string term' => [$stop, PeerStopAgentDTO::FIELD_AUTHORITY_TERM, '8'];
         yield 'stop with negative term' => [$stop, PeerStopAgentDTO::FIELD_AUTHORITY_TERM, -1];
         yield 'stop with empty correlation' => [$stop, PeerStopAgentDTO::FIELD_STOP_ID, ''];
@@ -445,7 +448,6 @@ final class PeerPlacementDTOTest extends TestCase
         yield 'receipt with worker proof' => [$stop->stoppedStatus(), PeerAgentStatusDTO::FIELD_WORKER_STARTED, false];
         yield 'spontaneous stop carrying only term' => [PeerAgentStatusDTO::stopped('render', '9'), PeerAgentStatusDTO::FIELD_AUTHORITY_TERM, 8];
         yield 'started with stop id' => [PeerAgentStatusDTO::started('render', '9', 2, $id, 8), PeerAgentStatusDTO::FIELD_STOP_ID, 'stop'];
-        yield 'refusal with float term' => [$refusal, PeerRtClaimRefusedDTO::FIELD_AUTHORITY_TERM, 8.0];
         yield 'request with null term' => [$request, PeerPlacementRequestDTO::FIELD_AUTHORITY_TERM, null];
         yield 'verdict with missing authority' => [$verdict, PeerPlacementVerdictDTO::FIELD_AUTHORITY_TERM, null];
     }
@@ -457,6 +459,17 @@ final class PeerPlacementDTOTest extends TestCase
         $wire[$field] = $value;
         $this->expectException(PeerTransportException::class);
         $frame::fromArray($wire);
+    }
+
+    public function testAnRtRefusalPictureRejectsAFloatTerm(): void
+    {
+        $refusal = new RtClaimRefusal('render', [], 'render', '9', 'render:9', 'host', 'holder', 8);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$refusal]));
+        $wire = $frame->toArray();
+        $wire[PeerTopicSnapshotDTO::FIELD_PICTURE][RtClaimRefusalsPicture::FIELD_REFUSALS][0][RtClaimRefusal::FIELD_AUTHORITY_TERM] = 8.0;
+
+        $this->expectException(PeerTransportException::class);
+        PeerTopicSnapshotDTO::fromArray($wire);
     }
 
     public function testPlacementReportRoundTripsEveryHostedAgent(): void

@@ -7,8 +7,8 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 use ValueError;
@@ -25,16 +25,20 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     /**
      * @param PeerTopicName $topic Topic the owner publishes
      * @param int $version Version described by the picture
-     * @param MembershipPicture $picture Current picture of the topic owner
-     * @throws PeerTransportException When the version is below the first snapshot
+     * @param PeerTopicPicture $picture Current picture of the topic owner
+     * @throws PeerTransportException When the version is below the first snapshot or the picture belongs to another topic
      */
     public function __construct(
         public readonly PeerTopicName $topic,
         public readonly int $version,
-        public readonly MembershipPicture $picture,
+        public readonly PeerTopicPicture $picture,
     ) {
         if ($version < self::FIRST_VERSION) {
             throw new PeerTransportException('A peer topic snapshot requires a version of at least one');
+        }
+        $expected = $topic->pictureClass();
+        if (!$picture instanceof $expected) {
+            throw new PeerTransportException("Peer topic {$topic->value} requires a {$expected} picture");
         }
     }
 
@@ -53,7 +57,7 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     /** @return PeerFrameDelivery State delivery with this topic's ordering */
     public function frameDelivery(): PeerFrameDelivery
     {
-        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: $this->topic->orderGroups());
+        return $this->topic->frameDelivery();
     }
 
     /** @return array<string, mixed> The versioned picture on the wire */
@@ -76,9 +80,9 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     {
         try {
             $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
-            return new static($topic, self::requireInt($data, self::FIELD_VERSION), match ($topic) {
-                PeerTopicName::Membership => MembershipPicture::fromArray(self::requireArray($data, self::FIELD_PICTURE)),
-            });
+            $version = self::requireInt($data, self::FIELD_VERSION);
+            $pictureClass = $topic->pictureClass();
+            return new static($topic, $version, $pictureClass::fromArray(self::requireArray($data, self::FIELD_PICTURE)));
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
         }

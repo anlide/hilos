@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -294,6 +295,10 @@ final class PeerSessionDepartureTest extends TestCase
     public function testAFailedDepartureObserverOnTheStackOfAFanOutLeavesTheFanOutWhole(): void
     {
         $this->network->addNode('c');
+        $local = new ClusterClientLocation('a');
+        $other = new ClusterClientLocation('c');
+        $this->network->within('a', static fn () => Hilos::$cluster->registerClientConnections($local));
+        $this->network->within('c', static fn () => Hilos::$cluster->registerClientConnections($other));
         // The session to b is taken first, so the fan-out visits b before c.
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
@@ -313,14 +318,17 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertNotNull($held->disconnectDeadline, 'The window of the cut session ran out, and its timer has not run');
         self::assertNull($held->session->endReason());
 
-        $this->network->within('a', static fn () => $server->broadcastConnectionsDelta(['tab'], []));
+        $this->network->within('a', static function () use ($server, $local): void {
+            $delta = $local->diffLocal(['tab']);
+            $server->broadcastConnectionsDelta($delta['opened'], $delta['closed']);
+        });
 
         self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason(), 'The fan-out found the window run out');
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertCount(1, $this->reports, 'Nothing the departure raised left through the fan-out');
         self::assertSame($failure, $this->reports[0]->failure);
         $this->network->run();
-        self::assertContains('p2 a>c peer_connections_delta', $this->network->journal(), 'The node after b got the frame');
+        self::assertSame('a', $other->nodeFor('tab'), 'The node after b got the change');
     }
 
     public function testAnEntropyRefusalOfADepartureObserverReachesWhoeverEndedTheSession(): void

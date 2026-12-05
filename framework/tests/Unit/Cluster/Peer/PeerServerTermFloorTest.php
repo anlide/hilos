@@ -16,6 +16,9 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerSession;
@@ -142,8 +145,8 @@ final class PeerServerTermFloorTest extends TestCase
         $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
         $this->tickElection($coordinator, $now);
         self::assertTrue($coordinator->amLeader());
-        // The election's rebuild query waits in the disconnected session behind the full replay.
-        self::assertSame($last + 3, $sender->session->counters()->sent);
+        // The election adds its addressed refusal snapshot before the rebuild query behind the full replay.
+        self::assertSame($last + 4, $sender->session->counters()->sent);
         $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
         $this->network->run();
 
@@ -153,10 +156,13 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($sender, $this->session('a', 's'));
         self::assertFalse($second->isCut());
         $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
-            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementQueryDTO::MESSAGE_TYPE,
-            PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            PeerPlacementQueryDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
         ]);
-        self::assertContains((new PeerSessionAckDTO($last + 5))->toJson(), $second->deliveredFrames('s'));
+        self::assertContains((new PeerSessionAckDTO($last + 6))->toJson(), $second->deliveredFrames('s'));
+        $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
+        self::assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([]))], $snapshots);
     }
 
     public function testReplacingAnOfflinePeersWriterRestoresMembershipWithoutAdoptingItsTerm(): void

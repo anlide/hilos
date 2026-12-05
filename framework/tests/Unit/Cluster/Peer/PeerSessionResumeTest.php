@@ -20,7 +20,6 @@ use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Cluster\AgentSignalSink;
-use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -1212,37 +1211,42 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame([], $this->network->membership('b')->left);
     }
 
-    /** @param list<string> $remaining Current socket set at the winning link's handover */
+    /** @param list<string> $remaining Announced socket set while replacing the writer */
     #[TestWith([[]])]
     #[TestWith([['remaining-tab']])]
-    public function testTheWinningLinkRepeatsTheCurrentSocketSetAfterTheHandshake(array $remaining): void
+    public function testAReplacementDeliversConnectionChangesOnTheResumedSession(array $remaining): void
     {
         $sender = $this->network->server('a');
         $local = new ClusterClientLocation('a');
         $remote = new ClusterClientLocation('b');
-        $local->diffLocal(['original-tab']);
-        $this->network->within('a', function () use ($sender, $local): void {
+        $this->network->within('a', static function () use ($sender, $local): void {
             Hilos::$cluster->registerClientConnections($local);
-            $sink = $this->createStub(ClientSignalSink::class);
-            $sink->method('handOverConnections')->willReturnCallback(
-                static fn (string $target) => $sender->sendConnectionsSnapshotToNode($target, $local->announcedLocalKeys()),
-            );
-            Hilos::$cluster->registerClientSignalSink($sink);
+            $delta = $local->diffLocal(['original-tab']);
+            $sender->broadcastConnectionsDelta($delta['opened'], $delta['closed']);
         });
         $this->network->within('b', static fn () => Hilos::$cluster->registerClientConnections($remote));
 
         $first = $this->network->link('b', 'a');
         $this->network->run();
+        $sessionId = $sender->sessionClaimFor('b')->id;
         self::assertSame(['original-tab'], $remote->remoteAcceptKeys());
 
-        $local->diffLocal($remaining);
         $first->hold('b');
+        $first->hold('a');
+        $this->network->within('a', static function () use ($sender, $local, $remaining): void {
+            $delta = $local->diffLocal($remaining);
+            $sender->broadcastConnectionsDelta($delta['opened'], $delta['closed']);
+        });
+        $this->network->run();
+        self::assertSame(['original-tab'], $remote->remoteAcceptKeys());
+
         $second = $this->network->link('a', 'b');
         $this->network->run();
         $first->release('b');
         $this->network->run();
         self::assertTrue($first->isCut());
         self::assertFalse($second->isCut());
+        self::assertSame($sessionId, $sender->sessionClaimFor('b')->id);
         self::assertSame($remaining, $remote->remoteAcceptKeys());
     }
 

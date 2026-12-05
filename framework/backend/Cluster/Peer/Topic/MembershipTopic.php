@@ -88,8 +88,10 @@ final class MembershipTopic
     {
         foreach ($sessions as $owner) {
             $copy = $this->copies[$owner->nodeId] ?? null;
-            if ($owner->identity?->role === NodeRole::Master && $copy?->fresh && $copy->picture->leadership !== null) {
-                yield $owner->nodeId => $copy->picture->leadership;
+            $picture = $copy?->picture;
+            if ($owner->identity?->role === NodeRole::Master && $copy?->fresh
+                && $picture instanceof MembershipPicture && $picture->leadership !== null) {
+                yield $owner->nodeId => $picture->leadership;
             }
         }
     }
@@ -134,7 +136,9 @@ final class MembershipTopic
      */
     public function publishLeadership(int $term, bool $leads): void
     {
-        $current = $this->publisher->snapshot()->picture->leadership;
+        /** @var MembershipPicture $picture */
+        $picture = $this->publisher->snapshot()->picture;
+        $current = $picture->leadership;
         if ($current === null || ($current->term === $term && $current->leads === $leads)) {
             return;
         }

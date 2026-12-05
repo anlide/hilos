@@ -5,13 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Cluster;
 
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
+use Random\RandomException;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 
 /**
  * Local port between the peer transport and the daemon's view of who owns which RT state.
@@ -21,9 +21,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtClaimsQueryDTO;
  * test supplies a fake so the transport runs without one — but it answers a different question:
  * that seam carries the CONTENT of an RT write, this one carries the RIGHT to make it.
  *
- * The three cues are the three claim frames arriving: a node's report to the leader
- * ({@see PeerRtClaimsDTO}), a fresh leader's re-query ({@see PeerRtClaimsQueryDTO}), and the
- * leader's verdict against one claim ({@see PeerRtClaimRefusedDTO}).
+ * The peer server supplies each accepted picture and the leader's verdicts.
  */
 interface RtClaimSink
 {
@@ -35,7 +33,11 @@ interface RtClaimSink
      * @param string $nodeId Node whose agents hold the claims
      * @param list<PeerRtClaimEntry> $claims What each agent of that node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @param ?Closure(): bool $sourceCurrent Original authenticated peer route, absent for the local fold
+     * @param ?Closure(): bool $sourceCurrent Freshness of the exact accepted copy, absent for the local fold
+     * @throws ClusterException When the addressed picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws EventLoopException When the executor cannot arm the stop deadline
      */
     public function applyRemoteRtClaims(
         string $nodeId,
@@ -45,23 +47,19 @@ interface RtClaimSink
     ): void;
 
     /**
-     * Node side: reports everything this node's agents own, to one node or to the whole mesh.
+     * Withdraws the judging contribution of the peer server's current copy.
      *
-     * Named node: a link has just appeared, or a fresh leader has asked over it — either way the
-     * one peer that has yet to hear this node is the one to tell. Null: what this node owns has
-     * moved, and which peer leads is a question a data-plane node cannot answer, so it tells all
-     * of them and the one that judges takes it.
-     *
-     * @param ?string $nodeId Node to report to, or null to announce to the whole mesh
+     * @param string $nodeId Owner whose exact session no longer has a fresh copy
+     * @param bool $newStart Whether the old process also lost any decisions addressed to it
      */
-    public function reportRtClaims(?string $nodeId): void;
+    public function forgetRemoteRtClaims(string $nodeId, bool $newStart = false): void;
 
     /**
      * Node side: acts on the leader's refusal of one claim made here.
      *
-     * @param PeerRtClaimRefusedDTO $refusal What was claimed, by which agent, and who holds it
+     * @param RtClaimRefusal $refusal What was claimed, by which agent, and who holds it
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    public function applyRtClaimRefusal(PeerRtClaimRefusedDTO $refusal): void;
+    public function applyRtClaimRefusal(RtClaimRefusal $refusal): void;
 }

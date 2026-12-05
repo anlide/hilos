@@ -15,6 +15,7 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
+use SplQueue;
 use Throwable;
 
 /**
@@ -24,7 +25,7 @@ final class SignalDispatch
 {
     /** Fixed ownership slots; clearing one must not skip another slot after a throwing finalizer. */
     private const array PAYLOAD_FIELDS = [
-        'work', 'signal', 'frame', 'release', 'destinations', 'physical', 'reparkPlacementAsk',
+        'work', 'continuations', 'signal', 'frame', 'release', 'destinations', 'physical', 'reparkPlacementAsk',
         'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation',
     ];
 
@@ -106,6 +107,12 @@ final class SignalDispatch
     /** @var ?Generator<int, void> Work yields once before its first effect and once after every bounded step */
     private ?Generator $work;
 
+    /** @var ?SplQueue<Generator<int, void>> Finite work retained at an executing step's FIFO position */
+    private ?SplQueue $continuations = null;
+
+    /** @var array<int, Generator<int, void>> Effect-free retirement cursors retained independently of the work */
+    private array $retirements = [];
+
     /**
      * @param ?SignalDTO $signal Original envelope, absent for a local lifecycle fact
      * @param Closure(self): Generator<int, void> $workFactory Binds the continuation to this exact lifetime
@@ -153,6 +160,31 @@ final class SignalDispatch
     }
 
     /**
+     * Keeps a synchronous source decision at this effect's position before its next step.
+     *
+     * @param Generator<int, void> $work Continuation with an effect-free initial yield
+     */
+    public function continueAfterStep(Generator $work): void
+    {
+        $this->continuations ??= new SplQueue();
+        $this->continuations->enqueue($work);
+    }
+
+    /**
+     * Registers retirement at admission, even if the delivery never reaches its first step.
+     *
+     * @param Generator<int, void> $work Effects at this lifetime's FIFO position
+     * @param Generator<int, void> $retirement Retirement cursor with an effect-free initial yield
+     * @return Generator<int, void> Original effects followed by their retirement steps
+     */
+    public function withRetirement(Generator $work, Generator $retirement): Generator
+    {
+        $id = spl_object_id($retirement);
+        $this->retirements[$id] = $retirement;
+        return $this->walkWithRetirement($work, $retirement, $id);
+    }
+
+    /**
      * The generator's first yield is effect-free. next() then performs at most one step,
      * so checking the last yield never executes an extra recipient outside the budget.
      * Exceptions end the cursor and propagate to the existing master guard, without retry.
@@ -167,13 +199,25 @@ final class SignalDispatch
         }
 
         try {
-            if (!$this->work->valid()) {
+            if ($this->continuations === null && !$this->work->valid()) {
                 $this->settle(SignalDispatchPhase::Complete);
                 return;
             }
             for ($step = 0; $step < $steps && $this->work !== null; $step++) {
-                $this->work->next();
-                if ($this->work !== null && !$this->work->valid()) {
+                if ($this->continuations === null) {
+                    $this->work->next();
+                } else {
+                    $continuation = $this->continuations->bottom();
+                    $continuation->next();
+                    if ($this->continuations !== null && !$continuation->valid()) {
+                        $this->continuations->dequeue();
+                        if ($this->continuations->isEmpty()) {
+                            $this->continuations = null;
+                        }
+                    }
+                    unset($continuation);
+                }
+                if ($this->work !== null && $this->continuations === null && !$this->work->valid()) {
                     $this->settle(SignalDispatchPhase::Complete);
                 }
             }
@@ -207,6 +251,19 @@ final class SignalDispatch
     }
 
     /**
+     * @param Generator<int, void> $work Original delivery, already registered with its owner
+     * @param Generator<int, void> $retirement Effect-free retirement at the same position
+     * @param int $id Registered retirement slot
+     * @return Generator<int, void> One delivery or retirement step per advance
+     */
+    private function walkWithRetirement(Generator $work, Generator $retirement, int $id): Generator
+    {
+        yield from $work;
+        yield from $retirement;
+        unset($this->retirements[$id]);
+    }
+
+    /**
      * Raw carriers end here; detached destination metadata uses the existing guarded cleanup.
      * This portions slot release, not a frame/DTO's decoded tree or PHP allocation costs.
      *
@@ -217,6 +274,12 @@ final class SignalDispatch
     private function settle(SignalDispatchPhase $phase, ?Throwable $failure = null): void
     {
         $this->phase = $phase;
+        try {
+            $this->cleanup?->resumeRetirements($this->retirements, $this);
+            $this->retirements = [];
+        } catch (Throwable $disposalFailure) {
+            $failure ??= $disposalFailure;
+        }
         foreach (self::PAYLOAD_FIELDS as $field) {
             try {
                 $this->$field = null;

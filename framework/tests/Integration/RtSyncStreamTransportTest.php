@@ -25,8 +25,10 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
@@ -1731,11 +1733,15 @@ final class RtSyncStreamTransportTest extends TestCase
     {
         [, $remote, $ends] = $this->replacementServers();
         [$there, $socket] = $ends[1];
+        $initial = [new PeerRtClaimEntry(RtSyncStreamTransportTestAgent::AGENT_TYPE,
+            RtSyncStreamTransportTestAgent::AGENT_TYPE, null, [self::COLLECTION])];
+        $remote->announceRtClaims($initial);
+        $there->write();
+        $this->assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture($initial))], $this->wireDtos($socket));
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-        $remote->announceRtClaims([new PeerRtClaimEntry(RtSyncStreamTransportTestAgent::AGENT_TYPE,
-            RtSyncStreamTransportTestAgent::AGENT_TYPE, null, [self::COLLECTION])]);
+        $remote->announceRtClaims([]);
         $there->write();
 
         $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($socket), 'The report waits for the write\'s last part');
@@ -1743,8 +1749,11 @@ final class RtSyncStreamTransportTest extends TestCase
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
         $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerRtClaimsDTO::class], $this->wireFrames($socket),
-            'The report goes behind the write\'s last part');
+        $frames = $this->wireDtos($socket);
+        $this->assertCount(2, $frames);
+        $this->assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+        $this->assertEquals(new PeerTopicChangeDTO(PeerTopicName::RtClaims, 2, new RtClaimsChange([])), $frames[1],
+            'The release goes behind the write\'s last part');
     }
 
     /**
@@ -2624,17 +2633,29 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertEquals(new PeerSessionAckDTO(5), $reply[1]);
 
             Hilos::$cluster->registerRtClaimSink($this->master);
-            $refusal = static fn (int $term): PeerRtClaimRefusedDTO => new PeerRtClaimRefusedDTO(
+            $refusal = static fn (int $term): RtClaimRefusal => new RtClaimRefusal(
                 self::COLLECTION, [], $agentType, null, $agentType, 'node-a', self::WRITER, $term);
-            $this->assertTrue($leader->sendToNode('node-b', $refusal(7)));
+            $leader->publishLeadership(7, true);
+            $leader->publishRtClaimRefusals('node-b', [$refusal(7)]);
             $this->relayReplacement($new[0], $new[1]);
             $this->assertTrue($this->master->worker->allowsPlacementRecovery($agentType, null),
                 'A late refusal of the old term is still turned away');
             $this->assertFalse($sourceLink->awaitsStopReport($agentType));
 
-            $this->assertTrue($leader->sendToNode('node-b', $refusal(8)));
-            $this->assertTrue($leader->sendToNode('node-b', new PeerStopAgentDTO($agentType, null, 8, 'stop-8', $order)));
-            $this->relayReplacement($new[0], $new[1]);
+            $leader->publishLeadership(8, true);
+            $sendStop = $leader->rtClaimRefusalStopRoute('node-b');
+            $leader->publishRtClaimRefusals('node-b', [$refusal(8)]);
+            $stop = new PeerStopAgentDTO($agentType, null, 8, 'stop-8', $order);
+            $admitted = false;
+            $sendStop($stop, static function () use (&$admitted): void {
+                $admitted = true;
+            });
+            $this->assertTrue($admitted);
+            $frames = $this->relayReplacement($new[0], $new[1]);
+            $this->assertEquals([
+                new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 4, new RtClaimRefusalsChange([$refusal(8)])),
+                $stop,
+            ], array_slice($frames, -2), 'The current refusal is read before the dependent Stop');
             $this->assertFalse($this->master->worker->allowsPlacementRecovery($agentType, null),
                 'The follower takes the refusal of the new term');
             $this->assertTrue($sourceLink->awaitsStopReport($agentType), 'and the stop of the new term takes the conflicting instance down');

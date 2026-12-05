@@ -119,7 +119,7 @@ class SignalDispatcher
     /** @var ?WeakReference<PeerServer> Exact source-interest transport on the same guarded source FIFO */
     private ?WeakReference $signalDispatchPeerServer = null;
 
-    /** @var ?Closure(Closure(SignalDispatch): Generator<int, void>): void Weak binding; no escaped peer retains its old manager */
+    /** @var ?Closure(Closure(SignalDispatch): Generator<int, void>, bool=, bool=, ?SignalDispatch=): void Weak peer binding */
     private ?Closure $sourceInterestDeliveryBinding = null;
 
     private ?ClusterPlacement $signalHoldPlacement = null;
@@ -2786,7 +2786,7 @@ class SignalDispatcher
 
     /**
      * @param AgentManagerDaemon|PeerServer $source Original source incarnation
-     * @return Closure(Closure(SignalDispatch): Generator<int, void>): void Weak observer confined to its exact source and native attachment
+     * @return Closure(Closure(SignalDispatch): Generator<int, void>, bool=, bool=, ?SignalDispatch=): void Weak source observer
      */
     private function sourceInterestDelivery(AgentManagerDaemon|PeerServer $source): Closure
     {
@@ -2794,7 +2794,9 @@ class SignalDispatcher
         $wake = WeakReference::create($this->signalDispatchWake);
         $incarnation = WeakReference::create($source);
         $binding = null;
-        $callback = static function (Closure $delivery, bool $workerLost = false) use ($owner, $wake, $incarnation, &$binding): void {
+        $callback = static function (
+            Closure $delivery, bool $inheritCause = false, bool $defer = false, ?SignalDispatch $origin = null,
+        ) use ($owner, $wake, $incarnation, &$binding): void {
             $dispatcher = $owner->get();
             $source = $incarnation->get();
             if ($dispatcher === null || $source === null || $wake->get() === null
@@ -2805,8 +2807,12 @@ class SignalDispatcher
                     && $dispatcher->readerInterestDeliveryBinding === $binding?->get())
                 || ($source instanceof PeerServer && $dispatcher->signalDispatchPeerServer?->get() === $source
                     && $dispatcher->sourceInterestDeliveryBinding === $binding?->get())) {
-                $effect = $dispatcher->queueSignalEffect($delivery, null, workerLifecycle: $workerLost);
-                if (!$workerLost) {
+                if ($origin !== null && $origin === $dispatcher->runningPortion && $origin->effectId !== null) {
+                    $origin->continueAfterStep($delivery($origin));
+                    return;
+                }
+                $effect = $dispatcher->queueSignalEffect($delivery, null, workerLifecycle: $inheritCause);
+                if (!$inheritCause && !$defer) {
                     $dispatcher->advanceInitialSignalEffect($effect);
                 }
                 $dispatcher->markReady();

@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\NodeName;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\PlacementState;
@@ -44,6 +45,7 @@ use Hilos\Socket\Server\WorkerServer;
 use Hilos\Utils\Logger;
 use LogicException;
 use Throwable;
+use WeakMap;
 
 /** Master-owned open agent restarts and their command-channel waiters. */
 final class AgentRestarts
@@ -57,6 +59,9 @@ final class AgentRestarts
     private float $nextWaitDeadline = INF;
 
     private ?EventLoopTimer $deadlineTimer = null;
+
+    /** @var WeakMap<CommandRequestDTO, Closure(): bool> Original return sessions for released peer work */
+    private readonly WeakMap $peerReturnRoutes;
 
     /**
      * @param AgentManagerDaemon $agents This master's agent roster
@@ -72,6 +77,7 @@ final class AgentRestarts
         private readonly ?Closure $peerServer = null,
         private readonly ?Closure $sendRestartFrame = null,
     ) {
+        $this->peerReturnRoutes = new WeakMap();
     }
 
     /**
@@ -148,6 +154,7 @@ final class AgentRestarts
      * @throws AgentDaemonCreationFailedException When a placement profile cannot be built
      * @throws HilosException When the project cannot describe a placement candidate
      * @throws LogicException When an agent declares a negative resource cost or the reserved slot
+     * @throws PeerTransportException When the local membership picture belongs to another topic
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
@@ -242,9 +249,10 @@ final class AgentRestarts
      * An authenticated peer request is a final destination: never route it to another peer.
      *
      * @param PeerAgentRestartDTO $frame Peer request with the caller's return address
+     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
-    public function fromPeer(PeerAgentRestartDTO $frame): void
+    public function fromPeer(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
     {
         $request = new CommandRequestDTO(
             $frame->correlationId,
@@ -256,6 +264,9 @@ final class AgentRestarts
             ],
             $frame->originNodeId,
         );
+        if ($returnRoute !== null) {
+            $this->peerReturnRoutes[$request] = $returnRoute;
+        }
         try {
             $this->fromPeerChecked($request, $frame);
         } catch (EventLoopException $failure) {
@@ -269,11 +280,25 @@ final class AgentRestarts
     }
 
     /**
+     * @param PeerAgentRestartDTO $frame Held peer restart no longer eligible to execute
+     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
+     */
+    public function refuseFromPeer(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
+    {
+        $id = $frame->agentIndex === null
+            ? $frame->agentType : $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex;
+        $this->replyTo($frame->originNodeId, CommandReplyDTO::error($frame->correlationId, sprintf(
+            'The placing leader changed or became unreachable before %s could be restarted', $id,
+        )), peerRefusal: true, returnRoute: $returnRoute);
+    }
+
+    /**
      * @param CommandRequestDTO $request Peer request with the original return address
      * @param PeerAgentRestartDTO $frame Validated peer frame
      * @throws AgentDaemonCreationFailedException When a placement profile cannot be built
      * @throws HilosException When the project cannot describe a placement candidate
      * @throws LogicException When an agent declares a negative resource cost or the reserved slot
+     * @throws PeerTransportException When the local membership picture belongs to another topic
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
     private function fromPeerChecked(CommandRequestDTO $request, PeerAgentRestartDTO $frame): void
@@ -398,6 +423,7 @@ final class AgentRestarts
      * @throws AgentDaemonCreationFailedException When a placement profile cannot be built
      * @throws HilosException When the project cannot describe a placement candidate
      * @throws LogicException When an agent declares a negative resource cost or the reserved slot
+     * @throws PeerTransportException When the local membership picture belongs to another topic
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
@@ -480,6 +506,10 @@ final class AgentRestarts
             }
             return;
         }
+        if ($record->nodeId === $nodeId && ($reply = $this->rtClaimRestartRefusal($request, $type, $index, $id, $nodeId)) !== null) {
+            $this->reply($request, $reply);
+            return;
+        }
         $run = $this->runs[$id] = new AgentRestartRun($id, $type, $index, $record->nodeId, true, true);
         $this->revision++;
         $this->addWaiter($run, $request, $now);
@@ -538,6 +568,7 @@ final class AgentRestarts
      * @param string $nodeId Node hosting the old instance
      * @param bool $leaderDependent Whether loss of leadership cancels this restart
      * @param float $now Monotonic seconds
+     * @throws PeerTransportException When the local membership picture belongs to another topic
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
     public function executeHere(
@@ -561,6 +592,10 @@ final class AgentRestarts
             $this->reply($request, CommandReplyDTO::error($request->correlationId, sprintf(
                 'Node %s is frozen by protected mode; %s was not stopped', $nodeId, $id,
             )));
+            return;
+        }
+        if (($reply = $this->rtClaimRestartRefusal($request, $type, $index, $id, $nodeId)) !== null) {
+            $this->reply($request, $reply);
             return;
         }
         if (isset($this->runs[$id])) {
@@ -618,6 +653,25 @@ final class AgentRestarts
                 : sprintf('Agent %s did not start again: %s', $id, $failure->getMessage());
             $this->finish($id, CommandReplyDTO::error($request->correlationId, $message), $run);
         }
+    }
+
+    /**
+     * @param CommandRequestDTO $request Original operator request
+     * @param string $type Agent type
+     * @param ?string $index Agent index
+     * @param string $id Agent id
+     * @param string $nodeId This node hosting the old instance
+     * @return ?CommandReplyDTO Refusal to restart an agent with a refused local claim
+     * @throws PeerTransportException When the local membership picture belongs to another topic
+     */
+    private function rtClaimRestartRefusal(CommandRequestDTO $request, string $type, ?string $index, string $id, string $nodeId): ?CommandReplyDTO
+    {
+        if (($this->peerServer?->__invoke())?->localRtClaimRefusesRestart($type, $index) !== true) {
+            return null;
+        }
+        return CommandReplyDTO::error($request->correlationId, sprintf(
+            'Agent %s cannot restart on node %s: its RT claim was refused', $id, $nodeId,
+        ));
     }
 
     /**
@@ -714,7 +768,11 @@ final class AgentRestarts
         foreach ($this->runs as $id => $run) {
             $removed = false;
             foreach ($run->waiters as $correlationId => $waiter) {
-                if ($waiter->request->originNodeId === $nodeId) {
+                if ($waiter->request->originNodeId !== $nodeId) {
+                    continue;
+                }
+                $route = $this->peerReturnRoutes[$waiter->request] ?? null;
+                if ($route === null || !$route()) {
                     unset($run->waiters[$correlationId]);
                     $removed = true;
                 }
@@ -842,26 +900,30 @@ final class AgentRestarts
      */
     private function reply(CommandRequestDTO $request, CommandReplyDTO $reply): void
     {
-        $this->replyTo($request->originNodeId, $reply);
+        $this->replyTo($request->originNodeId, $reply, returnRoute: $this->peerReturnRoutes[$request] ?? null);
     }
 
     /**
      * @param ?string $originNodeId Node holding the original caller
      * @param CommandReplyDTO $reply Correlated result for the held connection
-     * @param bool $peerRefusal Whether this reply settles an unwritten peer restart
+     * @param bool $peerRefusal Whether the refusal carries its original address through dispatch
+     * @param ?Closure(): bool $returnRoute Whether the captured remote session still answers
      */
-    private function replyTo(?string $originNodeId, CommandReplyDTO $reply, bool $peerRefusal = false): void
-    {
+    private function replyTo(
+        ?string $originNodeId, CommandReplyDTO $reply, bool $peerRefusal = false, ?Closure $returnRoute = null,
+    ): void {
         try {
             if ($reply->correlationId === '') {
                 return;
             }
             $remoteOrigin = $originNodeId === (Hilos::$cluster?->localNodeId() ?? HilosClusterNode::STANDALONE_NODE_ID) ? null : $originNodeId;
-            if ($remoteOrigin !== null) {
+            if ($remoteOrigin !== null && $returnRoute === null) {
                 $this->replyOrigins->note($reply->correlationId, $remoteOrigin, microtime(true));
             }
             Hilos::$sr->queueSignal(
-                $peerRefusal ? new PeerCommandRefusalSource($remoteOrigin) : new SignalSource(SignalSource::DAEMON),
+                $peerRefusal || $returnRoute !== null
+                    ? new PeerCommandRefusalSource($remoteOrigin, $returnRoute)
+                    : new SignalSource(SignalSource::DAEMON),
                 new SignalType(SignalTypeConstants::COMMAND_REPLY),
                 new SignalName($reply->correlationId),
                 $reply,

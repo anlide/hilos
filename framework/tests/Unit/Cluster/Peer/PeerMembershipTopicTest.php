@@ -41,6 +41,7 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementId;
@@ -1055,7 +1056,8 @@ final class PeerMembershipTopicTest extends TestCase
     private function topicFrames(ScriptedPeerPipe $pipe, string $owner): array
     {
         return array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames($owner)),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO));
+            static fn (PeerDTO $frame): bool => ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
+                && $frame->topic === PeerTopicName::Membership));
     }
 
     /**

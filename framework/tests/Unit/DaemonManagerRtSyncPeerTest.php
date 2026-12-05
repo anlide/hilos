@@ -47,7 +47,7 @@ use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
-use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
+use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtSyncMesh;
@@ -3616,7 +3616,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
     {
         $daemon = new DaemonManagerRtSyncPeerTestManager();
 
-        $daemon->applyRtClaimRefusal(new PeerRtClaimRefusedDTO(
+        $daemon->applyRtClaimRefusal(new RtClaimRefusal(
             collectionKey: DaemonManagerRtSyncPeerTestRtContext::ROWS,
             stateIds: [],
             agentType: 'twin',
@@ -3643,29 +3643,10 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon = new DaemonManagerRtSyncPeerTestManager();
         $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::ROWS]);
 
-        $daemon->reportClaims(null);
+        $daemon->publishClaims();
 
         $this->assertCount(1, $daemon->mesh->announcedClaims);
         $this->assertSame('rooms_agent', $daemon->mesh->announcedClaims[0][0]->agentId);
-        $this->assertSame([], $daemon->mesh->claimsByNode, 'Nobody was singled out to hear it');
-    }
-
-    /**
-     * The other cue names one peer — a link that has just appeared — and then only that peer is
-     * short of the answer. Re-announcing to the whole mesh on every link would re-tell every
-     * other node what it already holds, on the cue that fires most often of the three.
-     */
-    public function testALinkThatJustAppearedIsToldOnItsOwn(): void
-    {
-        $daemon = new DaemonManagerRtSyncPeerTestManager();
-        $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::ROWS]);
-
-        $daemon->reportClaims(DaemonManagerRtSyncPeerTest::REMOTE_NODE);
-
-        $this->assertSame([], $daemon->mesh->announcedClaims);
-        $this->assertCount(1, $daemon->mesh->claimsByNode);
-        $this->assertSame(DaemonManagerRtSyncPeerTest::REMOTE_NODE, $daemon->mesh->claimsByNode[0]['nodeId']);
-        $this->assertSame('rooms_agent', $daemon->mesh->claimsByNode[0]['claims'][0]->agentId);
     }
 
     /**
@@ -4958,14 +4939,10 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
         $this->offerRtSnapshotsOnOwnershipChange($this->mesh);
     }
 
-    /**
-     * Runs the claim report the way one of its cues does: to the whole mesh, or to one node.
-     *
-     * @param ?string $nodeId Node to report to, or null to announce to the whole mesh
-     */
-    public function reportClaims(?string $nodeId): void
+    /** Publishes the claims from the current source reports. */
+    public function publishClaims(): void
     {
-        $this->sendRtClaims($this->mesh, $nodeId);
+        $this->sendRtClaims($this->mesh);
     }
 
     /**
@@ -5374,9 +5351,6 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
     /** @var list<list<PeerRtClaimEntry>> Claim reports announced to the whole mesh, in order */
     public array $announcedClaims = [];
 
-    /** @var list<array{nodeId: string, claims: list<PeerRtClaimEntry>}> Claim reports sent to one node, in order */
-    public array $claimsByNode = [];
-
     /**
      * @param list<PeerRtClaimEntry> $claims What each agent of the announcing node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
@@ -5387,28 +5361,12 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
     }
 
     /**
-     * @param string $nodeId Node told on its own
-     * @param list<PeerRtClaimEntry> $claims What each agent of the reporting node owns
-     */
-    public function sendRtClaimsToNode(string $nodeId, array $claims): void
-    {
-        $this->claimsByNode[] = ['nodeId' => $nodeId, 'claims' => $claims];
-    }
-
-    /**
-     * Not exercised here: a fresh leader's re-query is answered through the sink, not sent by it.
-     */
-    public function broadcastRtClaimsQuery(): void
-    {
-    }
-
-    /**
      * Not exercised here: the verdict travels the leader's own send, which this stand-in never is.
      *
      * @param string $nodeId Node whose claim lost
-     * @param PeerRtClaimRefusedDTO $refusal What was claimed and who holds it
+     * @param list<RtClaimRefusal> $refusals Verdicts for that node
      */
-    public function sendRtClaimRefused(string $nodeId, PeerRtClaimRefusedDTO $refusal): void
+    public function publishRtClaimRefusals(string $nodeId, array $refusals): void
     {
     }
 

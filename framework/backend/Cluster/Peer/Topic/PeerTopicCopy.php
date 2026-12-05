@@ -15,7 +15,7 @@ final class PeerTopicCopy
 {
     public private(set) int $version = 0;
     public private(set) bool $fresh = false;
-    public private(set) ?MembershipPicture $picture = null;
+    public private(set) ?PeerTopicPicture $picture = null;
     private ?PeerNodeSession $session = null;
 
     /**
@@ -45,9 +45,10 @@ final class PeerTopicCopy
     /**
      * @param PeerNodeSession $session Source session
      * @param PeerTopicChangeDTO $frame Numbered change received from the owner
-     * @return ?MembershipChange Accepted fact for the reader to act on, or null when the copy cannot use it
+     * @return ?PeerTopicChange Accepted fact for the reader to act on, or null when the copy cannot use it
+     * @throws PeerTransportException If a change belongs to a different topic than the stored picture
      */
-    public function applyChange(PeerNodeSession $session, PeerTopicChangeDTO $frame): ?MembershipChange
+    public function applyChange(PeerNodeSession $session, PeerTopicChangeDTO $frame): ?PeerTopicChange
     {
         if (!$this->fresh || $session !== $this->session || $frame->topic !== $this->topic || $frame->version <= $this->version) {
             return null;

@@ -37,6 +37,7 @@ use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\AgentRestarts;
+use Hilos\Core\Daemon\PeerCommandRefusalSource;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -417,6 +418,35 @@ final class AgentRestartsTest extends TestCase
 
         self::assertSame('asking-node', $origins->take('c-peer', microtime(true)));
         self::assertSame('standalone', $this->nextReply()->payload[CommandConstants::FIELD_NODE_ID]);
+    }
+
+    public function testReleasedInPlaceRestartKeepsTheOriginalRouteUntilItsDeferredOutcome(): void
+    {
+        $this->installCluster(false, ['self' => ['slots=10'], 'leader' => ['slots=10']]);
+        $origins = new CommandReplyOrigins();
+        $restarts = new AgentRestarts($this->agents, fn (): WorkerServer => $this->worker, $origins);
+        $this->agents->started['policy'] = true;
+        $this->worker->linked['policy'] = true;
+        $routeLive = true;
+        $route = static function () use (&$routeLive): bool {
+            return $routeLive;
+        };
+
+        $restarts->fromPeer(new PeerAgentRestartDTO('placed-restart', 'caller', 'policy', null, 'self', true), $route);
+        self::assertSame('policy', $restarts->restartingAgents()[0]->id);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $restarts->onNodeLeft('caller');
+        $restarts->onAgentStarted('policy');
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertInstanceOf(PeerCommandRefusalSource::class, $signal->signalSource);
+        self::assertSame('caller', $signal->signalSource->remoteOrigin);
+        self::assertSame($route, $signal->signalSource->returnRoute);
+        self::assertSame('placed-restart', $signal->data->correlationId);
+        self::assertNull($origins->take('placed-restart', microtime(true)));
+        $routeLive = false;
+        self::assertFalse(($signal->signalSource->returnRoute)());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     public function testRemoteReplicaAndLeaderRequestsCarryOneFinalPeerAddress(): void
