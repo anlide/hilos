@@ -5,17 +5,9 @@ declare(strict_types=1);
 namespace Demo\Polls\Auth;
 
 use Demo\Polls\Constants\PollsEnvConstants;
-use Hilos\Auth\AuthMethodKey;
-use Hilos\Auth\OAuth\OAuthProviderConfig;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
-use Hilos\Constants\AppEnv;
-use Hilos\Constants\EnvConstants;
-use Hilos\Core\Exception\InvalidArgumentException;
-use Hilos\Environment\Exception\EnvException;
-use Hilos\Hilos;
-use Hilos\Utils\Logger;
 
 /**
  * PollsOAuthProviderDirectory - the OAuth providers the polls demo offers sign-in with (HIL-286).
@@ -50,39 +42,7 @@ final class PollsOAuthProviderDirectory extends OAuthProviderDirectory
             ),
         ]);
 
-        try {
-            if (
-                !isset(Hilos::$env[EnvConstants::APP_ENV])
-                || AppEnv::fromString(Hilos::$env[EnvConstants::APP_ENV]->string()) !== AppEnv::TEST
-            ) {
-                return $providers;
-            }
-
-            $standRecipe = OAuthProviderPreset::GITHUB->config('', '', '');
-            $fixture = OAuthProviderDescriptor::fromRecipe(
-                new OAuthProviderConfig(
-                    key: AuthMethodKey::OAUTH_PREFIX . 'integrations-test',
-                    clientId: 'stand-integrations-client',
-                    clientSecret: '',
-                    authorizeUrl: $standRecipe->authorizeUrl,
-                    tokenUrl: $standRecipe->tokenUrl,
-                    userInfoUrl: $standRecipe->userInfoUrl,
-                    scope: $standRecipe->scope,
-                    redirectUri: '',
-                    subjectKey: $standRecipe->subjectKey,
-                    emailKey: $standRecipe->emailKey,
-                    nameKey: $standRecipe->nameKey,
-                ),
-                'Integrations Test',
-            );
-            $providers[$fixture->key] = $fixture;
-        } catch (EnvException) {
-            Logger::warning('Polls Integrations OAuth fixture skipped: test environment or OAuth endpoints could not be read');
-        } catch (InvalidArgumentException) {
-            Logger::warning('Polls Integrations OAuth fixture skipped: the provider recipe is invalid');
-        }
-
-        return $providers;
+        return self::withIntegrationsTestProvider($providers);
     }
 
     /**

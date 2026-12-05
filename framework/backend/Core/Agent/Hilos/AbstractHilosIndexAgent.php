@@ -8,14 +8,11 @@ use Closure;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
 use Hilos\Auth\OAuth\OAuthProviderTestCommands;
-use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
-use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Action\ActionRefusal;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
@@ -27,27 +24,18 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalName;
-use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\PageSubscription;
-use Hilos\Core\Source\Interest\SourceInterestRegistry;
-use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Core\TruthSource\TruthSourceOperation;
-use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\DaemonSection\DaemonPictureLease;
 use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
-use Hilos\DaemonSection\DTO\IntegrationsPeerConnectionsSnapshotSignalData;
 use Hilos\Database\Context\HilosDbContext;
-use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
-use Hilos\Integrations\ServiceKey\ClusterServiceKeyViewer;
 use LogicException;
 use Hilos\Notification\HilosNotifier;
 use Hilos\Notification\Library\AbstractNotificationsLibraryAgent;
@@ -62,12 +50,12 @@ use Hilos\ProtectedMode\DTO\ManualMaintenancePassSignalData;
 use Hilos\ProtectedMode\DTO\ManualMaintenancePassDoneSignalData;
 use Hilos\ProtectedMode\ManualMaintenanceOutcome;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
-use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Users\AccountErasureProgressResolver;
 use Hilos\Users\AccountMergeProgressResolver;
 use Hilos\Users\AccountMergeProgressChangeSubscriber;
@@ -75,7 +63,6 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\WiringRefusal;
 use Random\RandomException;
 use Throwable;
-use WeakMap;
 
 /**
  * AbstractHilosIndexAgent - Abstract agent for Hilos dashboard, settings, i18n, and non-logs admin pages.
@@ -183,25 +170,8 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     private const string MANUAL_ENABLE = 'enable';
     private const string MANUAL_DISABLE = 'disable';
     private const string MANUAL_PASS = 'pass';
-    private const float INTEGRATIONS_WATCH_KEEPALIVE_SECONDS = 30.0;
-    private const float INTEGRATIONS_FIRST_SNAPSHOT_RETRY_SECONDS = 1.0;
 
-    /**
-     * Keeps stopped or refused admissions and marks sockets confirmed gone on their worker mirrors.
-     * The evidence dies with the mirror or with the worker on exit.
-     *
-     * @var ?WeakMap<PageSubscription, ClusterServiceKeyViewer|false> False marks a confirmed missing socket
-     */
-    private static ?WeakMap $integrationsMirrorEvidence = null;
-
-    /** @var array<string, ClusterServiceKeyViewer> Successful Integrations answers by accept key */
-    private array $integrationsViewers = [];
-
-    private bool $integrationsWatchDue = false;
-    /** Framework-first: the applied IPC count read when this instance computes its watch. */
-    private int $integrationsReleaseSequence = 0;
-    private int $lastIntegrationsWatchCount = 0;
-    private float $lastIntegrationsWatchAt = 0.0;
+    private ?DaemonPictureLease $integrationsLease = null;
 
     /** @var ?Closure(ManualMaintenanceOutcome):void Reply held until the requested state is observed */
     private ?Closure $manualMaintenanceReply = null;
@@ -271,10 +241,11 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, IntegrationsEnvPortionSignalData::class, $portion);
                 }
 
-                if ($this->integrationsViewers !== [] && $this->lastIntegrationsWatchCount > 0) {
+                if (ClusterServiceKeyPresence::viewerKeys() !== []) {
                     $before = ClusterServiceKeyPresence::picture();
                     $after = ClusterServiceKeyPresence::applyPortion($portion);
-                    $this->publishIntegrationsPresence($before, $after, $portion->snapshot);
+                    AbstractHilosIntegrationsPage::publishPresence($before, $after);
+                    AbstractHilosIntegrationsSecretsPage::publishPresence($before, $after);
                 }
 
                 break;
@@ -404,244 +375,20 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         AbstractHilosMaintenancePage::onAgentTick($this);
         AccountStandingAudience::onAgentTick($this);
         CommunicationsChannelSummaryAudience::onAgentTick($this);
-        $this->watchIntegrationsIfDue(microtime(true));
-    }
 
-    /**
-     * The Index reads the membership roster to suspend leases after grace.
-     * The pages get their environment picture from the collector.
-     *
-     * @return list<string> Lease sources to declare for this agent at start
-     * @throws EnvException When the cluster mode flag is invalid
-     */
-    public static function integrationsRtReads(): array
-    {
-        $pages = Hilos::appClass()::PAGES;
-        if ((!isset($pages[HilosPageConstants::HILOS_INTEGRATIONS]) && !isset($pages[HilosPageConstants::HILOS_INTEGRATIONS_SECRETS]))
-            || Hilos::$cluster?->isEnabled() !== true) {
-            return [];
-        }
-
-        return [HilosClusterNode::RT_COLLECTION];
-    }
-
-    /**
-     * Reconciles only the mirrors already served when the receiving master observed the list.
-     * Admission evidence left by a stopped Index is settled on the same worker.
-     *
-     * @param ?self $index Index currently hosted by this worker
-     * @param IntegrationsPeerConnectionsSnapshotSignalData $snapshot Complete list from the socket node
-     * @throws InvalidArgumentException When a last viewer's release cannot be named
-     */
-    public static function settleIntegrationsConnections(?self $index, IntegrationsPeerConnectionsSnapshotSignalData $snapshot): void
-    {
-        $router = Hilos::$sr;
-        if ($router === null || ($index === null && self::$integrationsMirrorEvidence === null)) {
-            return;
-        }
-
-        $present = array_fill_keys($snapshot->acceptKeys, true);
-        $removedActive = false;
-        foreach ($router->acceptKeysServedBy(self::AGENT_TYPE, null) as $acceptKey) {
-            if (ClusterAcceptKey::nodeOf($acceptKey) !== $snapshot->nodeId) {
-                continue;
-            }
-            $subscription = $router->pageSubscription($acceptKey);
-            if ($subscription === null) {
-                continue;
-            }
-            $active = $index?->integrationsViewers[$acceptKey] ?? null;
-            $viewer = $active ?? self::$integrationsMirrorEvidence[$subscription] ?? null;
-            if (!$viewer instanceof ClusterServiceKeyViewer || $viewer->mirror?->get() !== $subscription
-                || $viewer->admittedAt > $snapshot->receivedAt
-                || ($viewer->lastConfirmedAt !== null && $viewer->lastConfirmedAt > $snapshot->receivedAt)) {
-                continue;
-            }
-
-            if (isset($present[$acceptKey])) {
-                $viewer->lastConfirmedAt = $snapshot->receivedAt;
-                $viewer->suspended = false;
-                if (!$viewer->refused) {
-                    $viewer->presenceOwed = true;
-                }
-                if ($index !== null && $active !== null) {
-                    $index->integrationsWatchDue = true;
-                }
-            } else {
-                self::$integrationsMirrorEvidence ??= new WeakMap();
-                self::$integrationsMirrorEvidence[$subscription] = false;
-                if ($index !== null && $active !== null) {
-                    unset($index->integrationsViewers[$acceptKey]);
-                    $removedActive = $removedActive || !$viewer->suspended;
-                }
-            }
-        }
-
-        if ($index !== null && $removedActive && $index->countActiveIntegrationsViewers() === 0) {
-            $index->releaseIntegrationsWatch();
-        }
-    }
-
-    /**
-     * @param string $acceptKey Connection about to receive a whole subscribe answer
-     * @return ?ClusterServiceKeyViewer Answer evidence before dispatch
-     */
-    public function integrationsViewer(string $acceptKey): ?ClusterServiceKeyViewer
-    {
-        return $this->integrationsViewers[$acceptKey] ?? null;
-    }
-
-    /** @param PageSubscription $subscription Mirror whose registration ended */
-    public static function forgetIntegrationsMirror(PageSubscription $subscription): void
-    {
-        unset(self::$integrationsMirrorEvidence[$subscription]);
-    }
-
-    /**
-     * Follows the mirror written by subscribe, accepted update or access reassessment.
-     *
-     * @param string $acceptKey Connection whose subscription was written
-     * @param ?PageSubscription $previous Mirror before dispatch
-     * @param ?ClusterServiceKeyViewer $previousAnswer Evidence a whole subscribe must replace
-     * @param bool $newSubscribe Whether the worker booked a new registration
-     * @throws InvalidArgumentException When a last viewer's release cannot be named
-     */
-    public function bindIntegrationsViewerMirror(
-        string $acceptKey, ?PageSubscription $previous, ?ClusterServiceKeyViewer $previousAnswer = null, bool $newSubscribe = false,
-    ): void {
-        $viewer = $this->integrationsViewers[$acceptKey] ?? null;
-        $current = Hilos::$sr?->pageSubscription($acceptKey);
-        if ($current === null || $current === $previous) {
-            return;
-        }
-        if ($previous !== null && !$newSubscribe && $current->page === $previous->page
-            && $current->agentType === $previous->agentType && $current->agentIndex === $previous->agentIndex) {
-            $evidence = self::$integrationsMirrorEvidence[$previous] ?? null;
-            if ($evidence !== null) {
-                self::forgetIntegrationsMirror($previous);
-                self::$integrationsMirrorEvidence[$current] = $evidence;
-                if ($evidence instanceof ClusterServiceKeyViewer) {
-                    $evidence->bindMirror($current);
-                }
-            }
-        }
-        if ($viewer === null) {
-            return;
-        }
-        if ($viewer === $previousAnswer || $current->page !== $viewer->page
-            || $current->agentType !== $this->getType() || $current->agentIndex !== $this->getIndex()
-            || !self::keepsIntegrationsViewer($viewer, $previous)) {
-            $this->unwatchIntegrationsPage($acceptKey, $viewer->page);
-
-            return;
-        }
-        $viewer->bindMirror($current);
-    }
-
-    /**
-     * @param string $acceptKey Connection that received an Integrations page
-     * @param string $page Page that was served
-     * @param bool $newSubscribe Whether the answer admits a new registration
-     * @throws EnvException When the cluster mode flag is invalid
-     */
-    public function watchIntegrationsPage(string $acceptKey, string $page, bool $newSubscribe = false): void
-    {
-        if (Hilos::$cluster?->isEnabled() !== true) {
-            return;
-        }
-
-        $current = Hilos::$sr?->pageSubscription($acceptKey);
-        $evidence = $current === null ? null : self::$integrationsMirrorEvidence[$current] ?? null;
-        if (!$newSubscribe && $evidence === false) {
-            return;
-        }
-        $viewer = $newSubscribe ? null : ($this->integrationsViewers[$acceptKey] ?? $evidence);
-        if (!$viewer instanceof ClusterServiceKeyViewer || $viewer->page !== $page || !self::keepsIntegrationsViewer($viewer, $current)) {
-            $viewer = new ClusterServiceKeyViewer($page, microtime(true));
-        }
-        if ($current?->page === $page && $current->agentType === $this->getType() && $current->agentIndex === $this->getIndex()) {
-            self::forgetIntegrationsMirror($current);
-            $viewer->bindMirror($current);
-        }
-        $viewer->refused = false;
-        $this->integrationsViewers[$acceptKey] = $viewer;
-    }
-
-    /**
-     * Preserves socket evidence across a page refusal, until the same registration can answer again.
-     *
-     * @param string $acceptKey Connection refused by a page guard
-     * @param string $page Page whose live work will be released
-     */
-    public function retainRefusedIntegrationsMirror(string $acceptKey, string $page): void
-    {
-        $viewer = $this->integrationsViewers[$acceptKey] ?? null;
-        $subscription = Hilos::$sr?->pageSubscription($acceptKey);
-        if ($viewer?->page === $page && $subscription !== null && $viewer->mirror?->get() === $subscription) {
-            $viewer->refused = true;
-            self::$integrationsMirrorEvidence ??= new WeakMap();
-            self::$integrationsMirrorEvidence[$subscription] = $viewer;
-        }
-    }
-
-    /**
-     * @param string $acceptKey Connection leaving or refused the page
-     * @param string $page Page whose answer is being released
-     * @throws InvalidArgumentException When the release signal cannot be named
-     */
-    public function unwatchIntegrationsPage(string $acceptKey, string $page): void
-    {
-        $viewer = $this->integrationsViewers[$acceptKey] ?? null;
-        if ($viewer?->page !== $page) {
-            return;
-        }
-
-        unset($this->integrationsViewers[$acceptKey]);
-        if (!$viewer->suspended && $this->countActiveIntegrationsViewers() === 0) {
-            $this->releaseIntegrationsWatch();
-        }
-    }
-
-    /** @param int $sequence Last continuously applied exact release on this worker's IPC */
-    public function noteIntegrationsReleaseApplied(int $sequence): void
-    {
-        $this->integrationsReleaseSequence = $sequence;
-        $this->integrationsWatchDue = true;
-    }
-
-    /**
-     * @param float $now Local lease clock in seconds
-     * @throws InvalidArgumentException When the watch signal cannot be named
-     * @throws HilosException When the membership roster or failover grace cannot be read
-     */
-    protected function watchIntegrationsIfDue(float $now): void
-    {
-        $this->suspendDepartedIntegrationsViewers($now);
-        $count = $this->countActiveIntegrationsViewers();
-        if ($count === 0) {
-            if ($this->lastIntegrationsWatchCount > 0) {
-                $this->releaseIntegrationsWatch();
-            }
-
-            return;
-        }
-
-        $interval = ClusterServiceKeyPresence::picture()->hasFullSnapshot
-            ? self::INTEGRATIONS_WATCH_KEEPALIVE_SECONDS
-            : self::INTEGRATIONS_FIRST_SNAPSHOT_RETRY_SECONDS;
-        if ($this->integrationsWatchDue || $count !== $this->lastIntegrationsWatchCount
-            || $now - $this->lastIntegrationsWatchAt >= $interval) {
-            Hilos::$sr->queueSignalEnvelope(new SignalDTO(
-                $this->getAgentSignalSource(),
-                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-                new SignalName(HilosSignalConstants::INTEGRATIONS_ENV_WATCH),
-                new AgentSignalData(new DaemonPictureWatchSignalData($count)),
-                [...Hilos::$ac?->captureSignalMeta() ?? [], SignalDTO::integrationsReleaseSeq => $this->integrationsReleaseSequence],
-            ));
-            $this->integrationsWatchDue = false;
-            $this->lastIntegrationsWatchCount = $count;
-            $this->lastIntegrationsWatchAt = $now;
-        }
+        $this->integrationsLease ??= new DaemonPictureLease(
+            HilosSignalConstants::INTEGRATIONS_ENV_WATCH,
+            'Integrations section: first full cluster environment picture has not arrived for its viewers',
+            ClusterServiceKeyPresence::rosteredViewerKeys(),
+        );
+        $this->integrationsLease->watchIfDue(
+            microtime(true),
+            ClusterServiceKeyPresence::viewerKeys(),
+            ClusterServiceKeyPresence::removeViewer(...),
+            ClusterServiceKeyPresence::picture()->hasFullSnapshot,
+            $this->sendToAgent(...),
+            $this->logAgentWarning(...),
+        );
     }
 
     /**
@@ -689,6 +436,23 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     }
 
     /**
+     * Releases a viewer when a new page on the same Index replaces its subscription.
+     *
+     * @param WebSocketPageSubscribeSignalDTO $data New subscription
+     * @param string $source Signal origin
+     * @param string $name Signal name
+     * @throws HilosException When the parent subscribe handler fails
+     */
+    public function onSignalPageSubscribe(WebSocketPageSubscribeSignalDTO $data, string $source, string $name): void
+    {
+        parent::onSignalPageSubscribe($data, $source, $name);
+        $page = $data->page ?? $name;
+        if ($page !== HilosPageConstants::HILOS_INTEGRATIONS && $page !== HilosPageConstants::HILOS_INTEGRATIONS_SECRETS) {
+            ClusterServiceKeyPresence::removeViewer($data->acceptKey);
+        }
+    }
+
+    /**
      * Lets go of a closed connection's place among the people surfaces it had open (HIL-945).
      *
      * @param WebSocketCloseSignalDTO $data Closed connection
@@ -701,14 +465,11 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         parent::onSignalConnectionClose($data, $source, $name);
         AccountStandingAudience::removeSubscriber($data->acceptKey);
         AbstractHilosMaintenancePage::removeSubscriber($data->acceptKey);
-        $viewer = $this->integrationsViewers[$data->acceptKey] ?? null;
-        if ($viewer !== null) {
-            $this->unwatchIntegrationsPage($data->acceptKey, $viewer->page);
-        }
+        ClusterServiceKeyPresence::removeViewer($data->acceptKey);
     }
 
     /**
-     * Drops old progress and restores the interest of still-served Integrations tabs.
+     * Drops old progress before starting the agent.
      *
      * @throws HilosException When parent initialization fails
      * @throws LogicException When parent initialization rejects an unsupported agent id
@@ -719,7 +480,6 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         AccountErasureProgressResolver::forgetAll();
         AccountMergeProgressResolver::forgetAll();
         parent::onStart();
-        $this->restoreIntegrationsViewers();
     }
 
     /**
@@ -732,13 +492,11 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         AccountErasureProgressResolver::forgetAll();
         AccountMergeProgressResolver::forgetAll();
         $this->clearManualMaintenance();
-        if ($this->integrationsViewers !== []) {
-            $this->retainIntegrationsViewers();
-            if ($this->countActiveIntegrationsViewers() > 0 || $this->lastIntegrationsWatchCount > 0) {
-                $this->releaseIntegrationsWatch();
-            }
-            $this->integrationsViewers = [];
+        if ($this->integrationsLease !== null) {
+            ClusterServiceKeyPresence::rememberRosteredViewers($this->integrationsLease->rosteredViewerKeys());
         }
+        ClusterServiceKeyPresence::forget();
+        $this->integrationsLease = null;
         parent::onStop();
         AccountStandingAudience::reset();
         AbstractHilosMaintenancePage::reset();
@@ -885,131 +643,6 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
                 AccountErasureProgressResolver::forgetAll();
                 break;
         }
-    }
-
-    /**
-     * @param ClusterServiceKeyPresence $before Picture before the collector frame
-     * @param ClusterServiceKeyPresence $after Picture after the collector frame
-     * @param bool $snapshot Whether the frame contains the whole picture
-     */
-    private function publishIntegrationsPresence(ClusterServiceKeyPresence $before, ClusterServiceKeyPresence $after, bool $snapshot): void
-    {
-        foreach ([AbstractHilosIntegrationsPage::class, AbstractHilosIntegrationsSecretsPage::class] as $page) {
-            $ordinary = [];
-            foreach ($this->integrationsViewers as $acceptKey => $viewer) {
-                if ($viewer->page !== $page::PAGE || $viewer->suspended
-                    || !self::keepsIntegrationsViewer($viewer, Hilos::$sr?->pageSubscription($acceptKey))) {
-                    continue;
-                }
-                $reconcile = $viewer->presenceOwed;
-                if ($reconcile && (!$snapshot || $this->integrationsWatchDue)) {
-                    continue;
-                }
-                if (!$reconcile && ($viewer->lastConfirmedAt === null || !$snapshot || $before == $after)) {
-                    $ordinary[] = $acceptKey;
-                    continue;
-                }
-                // A current complete reply can follow an older full frame. Keep it owed when a
-                // whole answer or a publication guard takes precedence this turn.
-                $viewer->presenceOwed = true;
-                $page::publishPresence($before, $after, [$acceptKey], static function () use ($viewer): void {
-                    $viewer->presenceOwed = false;
-                }, reconcile: $reconcile);
-            }
-            $page::publishPresence($before, $after, $ordinary);
-        }
-    }
-
-    /**
-     * @param ClusterServiceKeyViewer $viewer Evidence created after the page was answered
-     * @param ?PageSubscription $subscription Current mirror of the socket
-     * @return bool Whether its bound mirror is still current, or is yet to be booked
-     */
-    private static function keepsIntegrationsViewer(ClusterServiceKeyViewer $viewer, ?PageSubscription $subscription): bool
-    {
-        return $viewer->mirror === null || ($subscription !== null && $viewer->mirror->get() === $subscription);
-    }
-
-    /** Saves only successful answers that still have their serving mirror in this worker. */
-    private function retainIntegrationsViewers(): void
-    {
-        foreach ($this->integrationsViewers as $acceptKey => $viewer) {
-            $subscription = Hilos::$sr?->pageSubscription($acceptKey);
-            if ($subscription !== null && $viewer->mirror?->get() === $subscription) {
-                self::$integrationsMirrorEvidence ??= new WeakMap();
-                self::$integrationsMirrorEvidence[$subscription] = $viewer;
-            }
-        }
-    }
-
-    /** Consumes the admission evidence of mirrors retained for this serving address. */
-    private function restoreIntegrationsViewers(): void
-    {
-        $router = Hilos::$sr;
-        $retained = self::$integrationsMirrorEvidence;
-        if ($router === null || $retained === null || count($retained) === 0) {
-            return;
-        }
-
-        foreach ($router->acceptKeysServedBy($this->getType(), $this->getIndex()) as $acceptKey) {
-            $subscription = $router->pageSubscription($acceptKey);
-            $viewer = $subscription === null ? null : $retained[$subscription] ?? null;
-            if ($viewer instanceof ClusterServiceKeyViewer && !$viewer->refused) {
-                $this->integrationsViewers[$acceptKey] = $viewer;
-                unset($retained[$subscription]);
-            }
-        }
-    }
-
-    /**
-     * Suspends the lease after grace while keeping the admission of the exact mirror.
-     * Only a fact about the socket can reactivate or finally retire that admission.
-     *
-     * @param float $now Local lease clock in seconds
-     * @throws HilosException When the membership roster or failover grace cannot be read
-     */
-    private function suspendDepartedIntegrationsViewers(float $now): void
-    {
-        if ($this->integrationsViewers === []) {
-            return;
-        }
-
-        $rosterReady = Hilos::$rt !== null && SourceInterestRegistry::isReady(SourceChange::KIND_RT, HilosClusterNode::RT_COLLECTION);
-        $graceSeconds = null;
-        foreach ($this->integrationsViewers as $acceptKey => $viewer) {
-            if (!self::keepsIntegrationsViewer($viewer, Hilos::$sr?->pageSubscription($acceptKey))) {
-                unset($this->integrationsViewers[$acceptKey]);
-                continue;
-            }
-            if (!$rosterReady || $viewer->suspended) {
-                continue;
-            }
-            $node = Hilos::$rt->hilosClusterNodes[ClusterAcceptKey::nodeOf($acceptKey)];
-            if ($node?->online !== false || $node->lastSeen < $viewer->admittedAt
-                || ($viewer->lastConfirmedAt !== null && $node->lastSeen <= $viewer->lastConfirmedAt)) {
-                continue;
-            }
-            $graceSeconds ??= Hilos::$env[EnvConstants::CLUSTER_FAILOVER_GRACE_MS]->int() / TimeConstants::MS_PER_SECOND;
-            if ($now - $node->lastSeen >= $graceSeconds) {
-                $viewer->suspended = true;
-            }
-        }
-    }
-
-    /** @return int Viewers that still count in the collector lease */
-    private function countActiveIntegrationsViewers(): int
-    {
-        return count(array_filter($this->integrationsViewers, static fn (ClusterServiceKeyViewer $viewer): bool => !$viewer->suspended));
-    }
-
-    /** @throws InvalidArgumentException When the release signal cannot be named */
-    private function releaseIntegrationsWatch(): void
-    {
-        ClusterServiceKeyPresence::forget();
-        $this->integrationsWatchDue = false;
-        $this->lastIntegrationsWatchCount = 0;
-        $this->lastIntegrationsWatchAt = 0.0;
-        $this->sendToAgent(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, new DaemonPictureWatchSignalData(0));
     }
 
     /**

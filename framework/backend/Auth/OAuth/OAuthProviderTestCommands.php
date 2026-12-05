@@ -11,7 +11,6 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Database\Database;
 use Hilos\Environment\NonProductionGate;
 use Hilos\Hilos;
-use Hilos\HilosException;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Throwable;
@@ -118,31 +117,21 @@ final class OAuthProviderTestCommands
                 if ($currentId !== $current->id || ($snapshot->id !== null && $currentId !== $snapshot->id)) {
                     throw new InvalidFormatException('The OAuth provider row was replaced.');
                 }
-                $before = self::offeredMethods();
+                $before = AuthMethodsSignalData::currentOrNull();
                 if ($snapshot->id !== null) {
                     Hilos::$db->oauthProviders[$snapshot->id]->actions->restoreRawForTest($snapshot);
                 } else {
                     Hilos::$db->oauthProviders[$currentId]->actions->deleteForTest();
                 }
-                $after = self::offeredMethods();
-                if ($before !== null && $after !== null && $before->toArray() !== $after->toArray()) {
-                    Database::afterCommit(static fn() => $announce($after));
+                $changed = AuthMethodsSignalData::changedSince($before, AuthMethodsSignalData::currentOrNull());
+                if ($changed !== null) {
+                    Database::afterCommit(static fn() => $announce($changed));
                 }
             }
             Database::transactionCommit();
         } catch (Throwable $failure) {
             Database::transactionRollbackSilent();
             throw $failure;
-        }
-    }
-
-    /** @return ?AuthMethodsSignalData Current offered set, or unread as on the provider page */
-    private static function offeredMethods(): ?AuthMethodsSignalData
-    {
-        try {
-            return AuthMethodsSignalData::current();
-        } catch (HilosException) {
-            return null;
         }
     }
 }

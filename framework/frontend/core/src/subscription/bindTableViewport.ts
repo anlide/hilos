@@ -12,11 +12,23 @@
 // returned unbind drops every subscription on the view's unmount.
 
 import {
+  admittedPageDeliveries,
+  bindPageWindowResponses,
   isCurrentProjectSignal,
+  isReplayedProjectSignal,
+  ownsTableWindow,
   type HilosConnection,
+  type RetainedTableWindow,
+  type TableViewportDescriptor,
 } from '../connection/HilosConnection.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../protocol/constants.js'
 import { type TableViewportDeltaSignalData } from '../protocol/envelope.js'
+import {
+  type ProjectSignal,
+  type TableViewportFrozenSignal,
+  type TableWindowRefusedSignal,
+  type TableWindowSignal,
+} from '../protocol/parseSignal.js'
 import {
   type PageResponseWire,
   type TableProgressWire,
@@ -27,13 +39,19 @@ import {
   type NormalizerOptions,
 } from '../state/normalizer.js'
 import { type Scope, type ScopeManager } from '../state/ScopeManager.js'
-import { subscribeSignal } from '../state/signal.js'
+import { subscribeSignal, type WritableSignal } from '../state/signal.js'
 import {
   type TableSortOrder,
   type TableViewportDelta,
   type TableWindowSink,
 } from '../table/TableViewportController.js'
 import { type HilosTableProgressFrame } from '../table/tableProgress.js'
+import {
+  applyTableWindow,
+  correctTableWindow,
+  matchesRetainedWindow,
+  type TableWindowApplication,
+} from '../table/tableWindowApplication.js'
 import { hilosTableRemovalReason } from '../table/tablePlaceholder.js'
 import {
   HOLD_ROW_PROJECTION,
@@ -67,6 +85,21 @@ export function bindTableViewport(
   sink: TableWindowSink,
   options: NormalizerOptions = {},
 ): () => void {
+  return bindTableViewportInternal(connection, scopes, address, sink, options)
+}
+
+/**
+ * Internal binding for a table whose actions require its current subscription
+ * section before any standalone snapshot or row mutation can be applied.
+ */
+export function bindTableViewportInternal(
+  connection: HilosConnection,
+  scopes: ScopeManager,
+  address: TableViewportAddress,
+  sink: TableWindowSink,
+  options: NormalizerOptions,
+  subscriptionConfirmed?: WritableSignal<boolean>,
+): () => void {
   const unsubscribeScope = subscribeSignal({ get: () => scopes.page() }, () =>
     sink.resetWindowRequests?.(),
   )
@@ -77,6 +110,11 @@ export function bindTableViewport(
 
     return scope?.key === address.page ? scope : undefined
   }
+  const isLive = () =>
+    !subscriptionConfirmed ||
+    (subscriptionConfirmed.get() &&
+      connection[ownsTableWindow](address.tableKey, sink))
+  const liveScope = () => (isLive() ? currentScope() : undefined)
 
   const withPresentationUpdate = <T>(
     change: TablePresentationChange,
@@ -86,133 +124,281 @@ export function bindTableViewport(
       ? sink.withPresentationUpdate(change, update)
       : update()
 
-  const unsubscribeWindow = connection.on('tableWindow', (signal) => {
-    const data = signal.data
-    if (data.tableKey !== address.tableKey || data.page !== address.page) {
-      return
+  const applyWindow = (
+    application: TableWindowApplication,
+    update: () => void,
+  ) => {
+    if (subscriptionConfirmed && sink[applyTableWindow]) {
+      sink[applyTableWindow](application, update)
+    } else {
+      update()
     }
-    const scope = currentScope()
-    if (!scope || sink.acceptsWindowResponse?.(data.requestId) === false) {
-      return
-    }
-    withPresentationUpdate({ kind: 'window' }, () => {
-      sink.ingestWindow(
-        data.rows.map((row) => normalizeTableRow(scope, row, options)),
-        data.totalCount,
-        data.totalExact,
-        data.firstAnchor,
-        data.lastAnchor,
-        data.limit,
-        data.rowsBefore ?? null,
-        data.requestId,
+  }
+
+  const normalizeRows = (
+    scope: Scope,
+    rows: TableWindowSignal['data']['rows'],
+    isCurrent: () => boolean,
+  ) => {
+    const normalized = []
+    for (const row of rows) {
+      if (!isCurrent()) return undefined
+      normalized.push(
+        normalizeTableRowWhileCurrent(scope, row, options, isCurrent),
       )
-    })
-  })
+    }
+    if (isCurrent()) return normalized
+    return undefined
+  }
 
-  const unsubscribeWindowRefused = connection.on(
-    'tableWindowRefused',
-    (signal) => {
-      const data = signal.data
-      if (data.tableKey !== address.tableKey || data.page !== address.page) {
-        return
-      }
-      const scope = currentScope()
-      if (!scope || sink.acceptsWindowResponse?.(data.requestId) === false) {
-        return
-      }
-      sink.ingestRefusal(data.errorCode, data.requestId)
-    },
-  )
+  const openingControls = (retained: RetainedTableWindow) =>
+    retained.opening && {
+      sort: toSortOrder(retained.opening.sort),
+      limit: retained.opening.limit,
+    }
+  const matchesWindow = (retained: RetainedTableWindow) => {
+    const { descriptor, status, applied, window } = retained
+    if (descriptor === undefined || status.kind === 'awaitingWindow')
+      return false
 
-  // Live, and not an answer to anything: the server says this window stopped receiving its
-  // changes, and the rows stay where they are until the window it sends on its own arrives.
-  const unsubscribeFrozen = connection.on('tableViewportFrozen', (signal) => {
+    const opening = openingControls(retained)
+    const matchesControls = (controls: TableViewportDescriptor | null) =>
+      sink[matchesRetainedWindow]?.(controls, opening) ?? true
+    return (
+      matchesControls(descriptor) &&
+      (!descriptor ||
+        (!applied && !window) ||
+        matchesControls({
+          ...descriptor,
+          ...applied,
+          limit: window?.limit ?? applied?.limit ?? descriptor.limit,
+        }))
+    )
+  }
+
+  const receiveWindow = (
+    signal: TableWindowSignal,
+    application?: TableWindowApplication,
+    accepted?: () => void,
+    retained?: RetainedTableWindow,
+  ) => {
     const data = signal.data
-    if (data.tableKey !== address.tableKey || data.page !== address.page) {
+    if (data.tableKey !== address.tableKey || data.page !== address.page) return
+    const scope = liveScope()
+    const isCurrent = () =>
+      application?.isCurrent() !== false && liveScope() === scope
+    if (
+      !scope ||
+      !isCurrent() ||
+      sink.acceptsWindowResponse?.(data.requestId) === false
+    )
       return
-    }
-    const scope = currentScope()
-    if (!scope) {
-      return
-    }
-    sink.ingestFrozen(data.since)
-  })
 
-  // Restore a replacement mount's controls before on(projectSignal) synchronously
-  // replays the held answer. Navigation has already discarded any continuation.
-  connection.registerTableWindow(address.tableKey, sink)
-
-  // The sixth road into the same sink, and the one a cold entry arrives by: the page's own
-  // answer carries the first window of every table it declares, so nothing is asked for it
-  // and nothing waits a round trip for it (HIL-642). A frame for another page, or one whose
-  // payload has no section for this table, is dropped by the same test as the other five.
-  const unsubscribePageWindow = connection.on('projectSignal', (signal) => {
-    if (signal.type !== SIGNAL_TYPE_PAGE_RESPONSE) {
-      return
-    }
-    // Validated against pageResponseSchema at the parse boundary; this cast is the
-    // declared typed selector for that schema's output, as in bindPageScope.
-    const data = signal.data as PageResponseWire
-    const isCurrent = () => isCurrentProjectSignal(signal)
-    if (data.page !== address.page || !isCurrent()) {
-      return
-    }
-    const window = data.payload?.windows?.[address.tableKey]
-    if (window !== undefined) {
-      const scope = currentScope()
-      if (!scope) {
-        return
-      }
+    applyWindow({ ...application, isCurrent }, () => {
       withPresentationUpdate({ kind: 'window' }, () => {
-        const rows = []
-        for (const row of window.rows) {
-          if (!isCurrent()) return
-          rows.push(
-            normalizeTableRowWhileCurrent(scope, row, options, isCurrent),
-          )
+        if (retained && !matchesWindow(retained)) {
+          if (isCurrent()) {
+            accepted?.()
+            sink[correctTableWindow]?.(
+              openingControls(retained),
+              data.requestId,
+            )
+          }
+          return
         }
-        if (!isCurrent()) return
-
-        sink.ingestSubscriptionWindow(
+        const rows = normalizeRows(scope, data.rows, isCurrent)
+        if (!rows || sink.acceptsWindowResponse?.(data.requestId) === false)
+          return
+        if (retained?.descriptor && sink.descriptor() === null) {
+          sink.ingestSubscriptionWindow(
+            rows,
+            data.totalCount,
+            data.totalExact,
+            data.firstAnchor,
+            data.lastAnchor,
+            data.limit,
+            toSortOrder(retained.descriptor.sort),
+            retained.descriptor.filter,
+            [],
+            data.rowsBefore ?? null,
+          )
+          return
+        }
+        accepted?.()
+        sink.ingestWindow(
           rows,
-          window.totalCount,
-          window.totalExact,
-          window.firstAnchor,
-          window.lastAnchor,
-          window.limit,
-          toSortOrder(window.sort),
-          window.filter,
-          toProgressFrames(window.progress),
-          window.rowsBefore ?? null,
+          data.totalCount,
+          data.totalExact,
+          data.firstAnchor,
+          data.lastAnchor,
+          data.limit,
+          data.rowsBefore ?? null,
+          data.requestId,
         )
       })
-      if (isCurrentProjectSignal(signal)) {
-        connection.clearTableWindowContinuation?.(address.tableKey, sink)
-      }
+    })
+  }
+  const receiveRefusal = (
+    signal: TableWindowRefusedSignal,
+    isCurrent = () => true,
+    accepted?: () => void,
+    retained?: RetainedTableWindow,
+  ) => {
+    const data = signal.data
+    if (data.tableKey !== address.tableKey || data.page !== address.page) return
+    if (
+      !liveScope() ||
+      !isCurrent() ||
+      sink.acceptsWindowResponse?.(data.requestId) === false
+    )
+      return
+    if (retained && !matchesWindow(retained)) {
+      applyWindow({ isCurrent }, () => {
+        accepted?.()
+        sink[correctTableWindow]?.(openingControls(retained), data.requestId)
+      })
+      return
+    }
+    accepted?.()
+    sink.ingestRefusal(data.errorCode, data.requestId)
+  }
 
-      return
-    }
-    const refusal = data.payload?.refusedWindows?.[address.tableKey]
-    if (refusal === undefined) {
-      return
-    }
+  const receiveFrozen = (signal: TableViewportFrozenSignal) => {
+    const data = signal.data
+    if (data.tableKey !== address.tableKey || data.page !== address.page) return
+    if (liveScope()) sink.ingestFrozen(data.since)
+  }
+
+  const receivePageWindow = (
+    signal: ProjectSignal,
+    ownsDelivery = () => true,
+    retained?: RetainedTableWindow,
+  ) => {
+    if (signal.type !== SIGNAL_TYPE_PAGE_RESPONSE) return
+    const data = signal.data as PageResponseWire
+    if (data.page !== address.page) return
+
     const scope = currentScope()
-    if (!scope) {
-      return
-    }
-    if (!isCurrent()) return
-    sink.ingestRefusal(refusal.errorCode)
-    if (isCurrentProjectSignal(signal)) {
-      connection.clearTableWindowContinuation?.(address.tableKey, sink)
-    }
-  })
+    const isCurrentAttempt =
+      admittedPageDeliveries.get(signal)?.isCurrentAttempt
+    const display = subscriptionConfirmed && isCurrentAttempt?.() !== true
+    const isCurrent = () =>
+      ownsDelivery() &&
+      currentScope() === scope &&
+      isCurrentProjectSignal(signal) &&
+      (!subscriptionConfirmed ||
+        isCurrentAttempt?.() === true ||
+        (isReplayedProjectSignal(signal) && !subscriptionConfirmed.get()))
+    if (!scope || !isCurrent()) return
+
+    const section = data.payload?.windows?.[address.tableKey]
+    const sectionRefusal = data.payload?.refusedWindows?.[address.tableKey]
+    if (!section && !sectionRefusal) return
+
+    const matches = !retained || matchesWindow(retained)
+    const recovery = matches ? retained?.window : undefined
+    const status = matches ? retained?.status : undefined
+    const refusal = matches
+      ? status?.kind === 'refused'
+        ? status.errorCode
+        : sectionRefusal?.errorCode
+      : undefined
+    const window = recovery ?? section
+    const controls = (recovery && retained?.descriptor) || section
+    let mode: TableWindowApplication['mode']
+    if (display) mode = 'display'
+    else if (section && !matches) mode = 'correct'
+    else if (section && refusal !== undefined) mode = 'controls'
+    const correction =
+      mode === 'correct' && retained ? openingControls(retained) : undefined
+    const frozenSince = status?.kind === 'frozen' ? status.since : undefined
+
+    applyWindow({ mode, frozenSince, isCurrent }, () => {
+      withPresentationUpdate({ kind: 'window' }, () => {
+        if (!isCurrent()) return
+        if (subscriptionConfirmed && isCurrentAttempt?.()) {
+          subscriptionConfirmed.set(true)
+        }
+        if (!isCurrent()) return
+        if (window) {
+          const rows =
+            mode === 'controls' || mode === 'correct'
+              ? []
+              : normalizeRows(scope, window.rows, isCurrent)
+          if (!rows || !isCurrent()) return
+
+          if (controls) {
+            sink.ingestSubscriptionWindow(
+              rows,
+              window.totalCount,
+              window.totalExact,
+              window.firstAnchor,
+              window.lastAnchor,
+              correction?.limit ?? window.limit,
+              correction ? correction.sort : toSortOrder(controls.sort),
+              controls.filter,
+              recovery ? [] : toProgressFrames(section?.progress),
+              window.rowsBefore ?? null,
+            )
+          } else {
+            sink.ingestWindow(
+              rows,
+              window.totalCount,
+              window.totalExact,
+              window.firstAnchor,
+              window.lastAnchor,
+              window.limit,
+              window.rowsBefore ?? null,
+            )
+          }
+        }
+        if (!isCurrent()) return
+        if (!recovery && refusal !== undefined) sink.ingestRefusal(refusal)
+        if (isCurrent() && sectionRefusal && retained && !matches) {
+          sink[correctTableWindow]?.(openingControls(retained))
+        }
+        if (!subscriptionConfirmed && isCurrent()) {
+          connection.clearTableWindowContinuation?.(address.tableKey, sink)
+        }
+      })
+    })
+  }
+
+  const unsubscribeWindow = subscriptionConfirmed
+    ? undefined
+    : connection.on('tableWindow', receiveWindow)
+  const unsubscribeWindowRefused = subscriptionConfirmed
+    ? undefined
+    : connection.on('tableWindowRefused', receiveRefusal)
+  const unsubscribeFrozen = subscriptionConfirmed
+    ? undefined
+    : connection.on('tableViewportFrozen', receiveFrozen)
+
+  // Registration can deliver a window synchronously and restores a replacement
+  // mount's controls before the project listener replays its page answer.
+  if (!subscriptionConfirmed)
+    connection.registerTableWindow(address.tableKey, sink)
+
+  const unsubscribePageWindow = subscriptionConfirmed
+    ? connection[bindPageWindowResponses](
+        address.tableKey,
+        sink,
+        () => subscriptionConfirmed.set(false),
+        {
+          answer: receivePageWindow,
+          window: receiveWindow,
+          refusal: receiveRefusal,
+          frozen: receiveFrozen,
+        },
+      )
+    : connection.on('projectSignal', receivePageWindow)
 
   const unsubscribeDelta = connection.on('tableViewportDelta', (signal) => {
     const data = signal.data
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
-    const scope = currentScope()
+    const scope = liveScope()
     if (!scope) {
       return
     }
@@ -230,6 +416,7 @@ export function bindTableViewport(
 
   const unsubscribeCount = connection.on('tableViewportCount', (signal) => {
     const data = signal.data
+    if (!isLive()) return
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
@@ -241,6 +428,7 @@ export function bindTableViewport(
   // them over the counts it holds.
   const unsubscribeFacetCounts = connection.on('tableFacetCounts', (signal) => {
     const data = signal.data
+    if (!isLive()) return
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
@@ -252,7 +440,7 @@ export function bindTableViewport(
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
-    const scope = currentScope()
+    const scope = liveScope()
     if (!scope) {
       return
     }
@@ -277,7 +465,7 @@ export function bindTableViewport(
       if (data.tableKey !== address.tableKey || data.page !== address.page) {
         return
       }
-      const scope = currentScope()
+      const scope = liveScope()
       if (!scope) {
         return
       }
@@ -303,6 +491,7 @@ export function bindTableViewport(
     'tableViewportAnnounce',
     (signal) => {
       const data = signal.data
+      if (!isLive()) return
       if (data.tableKey !== address.tableKey || data.page !== address.page) {
         return
       }
@@ -320,6 +509,7 @@ export function bindTableViewport(
     'tableViewportUnannounce',
     (signal) => {
       const data = signal.data
+      if (!isLive()) return
       if (data.tableKey !== address.tableKey || data.page !== address.page) {
         return
       }
@@ -334,6 +524,7 @@ export function bindTableViewport(
   // of the protocol is loose by design and a key it does not name is legal there.
   const unsubscribeProgress = connection.on('tableProgress', (signal) => {
     const data = signal.data
+    if (!isLive()) return
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
@@ -348,6 +539,7 @@ export function bindTableViewport(
   // can hold several tables of one page and several pages at once.
   const unsubscribeBulkReport = connection.on('tableBulkReport', (signal) => {
     const data = signal.data
+    if (!isLive()) return
     if (data.tableKey !== address.tableKey || data.page !== address.page) {
       return
     }
@@ -367,9 +559,9 @@ export function bindTableViewport(
   return () => {
     unsubscribeScope()
     sink.resetWindowRequests?.()
-    unsubscribeWindow()
-    unsubscribeWindowRefused()
-    unsubscribeFrozen()
+    unsubscribeWindow?.()
+    unsubscribeWindowRefused?.()
+    unsubscribeFrozen?.()
     unsubscribePageWindow()
     unsubscribeDelta()
     unsubscribeCount()
@@ -380,7 +572,8 @@ export function bindTableViewport(
     unsubscribeUnannounce()
     unsubscribeProgress()
     unsubscribeBulkReport()
-    connection.unregisterTableWindow(address.tableKey, sink)
+    if (!subscriptionConfirmed)
+      connection.unregisterTableWindow(address.tableKey, sink)
   }
 }
 

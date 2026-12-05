@@ -1245,7 +1245,11 @@ export {
   type HilosSiteMapEntry,
   type HilosSiteMapGroup,
 } from '../routing/hilosPages.js'
-export { hilosRoutedPages } from '../routing/routedPages.js'
+export {
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
+  hilosRoutedPages,
+  resolveMountedHilosPath,
+} from '../routing/routedPages.js'
 export {
   hilosSiteMapView,
   hilosPublicPageTitle,

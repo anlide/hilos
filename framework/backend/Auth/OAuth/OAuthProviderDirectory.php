@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Auth\OAuth;
 
 use Hilos\Auth\AuthMethodKey;
+use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\Utils\Logger;
 
 /**
  * OAuthProviderDirectory - the code-side catalog of a project's OAuth providers (HIL-286).
@@ -101,5 +105,48 @@ abstract class OAuthProviderDirectory
         }
 
         return static::get(AuthMethodKey::OAUTH_PREFIX . $name);
+    }
+
+    /**
+     * Appends the provider used by Integrations tests to exercise secret set and reset.
+     *
+     * @param array<string, OAuthProviderDescriptor> $providers Project providers in sign-in order
+     * @return array<string, OAuthProviderDescriptor> Providers including the fixture under APP_ENV=test
+     */
+    protected static function withIntegrationsTestProvider(array $providers): array
+    {
+        try {
+            if (
+                !isset(Hilos::$env[EnvConstants::APP_ENV])
+                || AppEnv::fromString(Hilos::$env[EnvConstants::APP_ENV]->string()) !== AppEnv::TEST
+            ) {
+                return $providers;
+            }
+
+            $standRecipe = OAuthProviderPreset::GITHUB->config('', '', '');
+            $fixture = OAuthProviderDescriptor::fromRecipe(
+                new OAuthProviderConfig(
+                    key: AuthMethodKey::OAUTH_PREFIX . 'integrations-test',
+                    clientId: 'stand-integrations-client',
+                    clientSecret: '',
+                    authorizeUrl: $standRecipe->authorizeUrl,
+                    tokenUrl: $standRecipe->tokenUrl,
+                    userInfoUrl: $standRecipe->userInfoUrl,
+                    scope: $standRecipe->scope,
+                    redirectUri: '',
+                    subjectKey: $standRecipe->subjectKey,
+                    emailKey: $standRecipe->emailKey,
+                    nameKey: $standRecipe->nameKey,
+                ),
+                'Integrations Test',
+            );
+            $providers[$fixture->key] = $fixture;
+        } catch (EnvException) {
+            Logger::warning('Integrations OAuth fixture skipped: test environment or OAuth endpoints could not be read');
+        } catch (InvalidArgumentException) {
+            Logger::warning('Integrations OAuth fixture skipped: the provider recipe is invalid');
+        }
+
+        return $providers;
     }
 }

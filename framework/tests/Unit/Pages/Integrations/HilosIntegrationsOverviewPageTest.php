@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Pages\Integrations;
 
-use Hilos\Auth\OAuth\OAuthProviderDescriptor;
-use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
@@ -30,12 +28,12 @@ use Hilos\Database\View\Collection\OAuthProviders;
 use Hilos\Database\View\Item\OAuthProvider;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
-use Hilos\Mail\Delivery\MailDeliveryChannel;
-use Hilos\Notification\Delivery\AbstractDeliveryChannel;
-use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsOverviewData;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestMailRegistry;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestProviderDirectory;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestRouter;
 use PHPUnit\Framework\TestCase;
 
 /** Counts from the real service-key catalog, and the viewer's copy of those counts. */
@@ -57,7 +55,7 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
         $this->previousHilosClass = Hilos::appClass();
         Hilos::$db = null;
         Hilos::$env = new IntegrationsOverviewTestEnv();
-        Hilos::$sr = new IntegrationsOverviewTestRouter();
+        Hilos::$sr = new ServiceKeyTestRouter();
         IntegrationsOverviewTestHilos::mount();
     }
 
@@ -230,7 +228,7 @@ abstract class IntegrationsOverviewTestHilos extends Hilos
         HilosPageConstants::HILOS_INTEGRATIONS => IntegrationsOverviewTestPage::class,
     ];
 
-    protected const string NOTIFICATION_CHANNEL_REGISTRY = IntegrationsOverviewMailRegistry::class;
+    protected const string NOTIFICATION_CHANNEL_REGISTRY = ServiceKeyTestMailRegistry::class;
 
     /** Captures this facade and the browser the overview is answered through. */
     public static function mount(?BrowserContext $browser = null): void
@@ -241,21 +239,12 @@ abstract class IntegrationsOverviewTestHilos extends Hilos
 
 abstract class IntegrationsOverviewOAuthTestHilos extends IntegrationsOverviewTestHilos
 {
-    protected const string OAUTH_PROVIDER_DIRECTORY = IntegrationsOverviewProviders::class;
+    protected const string OAUTH_PROVIDER_DIRECTORY = ServiceKeyTestProviderDirectory::class;
 }
 
 final class IntegrationsOverviewTestPage extends AbstractHilosIntegrationsPage
 {
     public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_SETTINGS_LIBRARY;
-}
-
-final class IntegrationsOverviewTestRouter extends SignalRouter
-{
-    /** @return class-string<Hilos> Facade bound by this test */
-    protected function hilosClass(): string
-    {
-        return Hilos::appClass();
-    }
 }
 
 final class IntegrationsOverviewTestBrowser extends IdentityTestBrowser
@@ -277,35 +266,6 @@ final class IntegrationsOverviewTestBrowser extends IdentityTestBrowser
     }
 }
 
-final class IntegrationsOverviewMailRegistry extends DeliveryChannelRegistry
-{
-    /**
-     * @return array<string, AbstractDeliveryChannel> Email delivery fixture
-     */
-    protected static function channels(): array
-    {
-        return [MailDeliveryChannel::NAME => new MailDeliveryChannel()];
-    }
-}
-
-final class IntegrationsOverviewProviders extends OAuthProviderDirectory
-{
-    /**
-     * @return array<string, OAuthProviderDescriptor> Google with no env secret, GitHub with one
-     */
-    protected static function providers(): array
-    {
-        return [
-            OAuthProviderPreset::GOOGLE->value => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GOOGLE, 'Google'),
-            OAuthProviderPreset::GITHUB->value => OAuthProviderDescriptor::fromPreset(
-                OAuthProviderPreset::GITHUB,
-                'GitHub',
-                envClientSecretKey: EnvConstants::MAIL_SMTP_PASSWORD,
-            ),
-        ];
-    }
-}
-
 final class IntegrationsOverviewTestEnv extends EnvAccessor
 {
     /**
@@ -318,10 +278,14 @@ final class IntegrationsOverviewTestEnv extends EnvAccessor
 
     /**
      * @param string $key Environment variable being read
-     * @return string Fixture value, or the empty string
+     * @return string|false Fixture value, false for the cluster flag, or the empty string
      */
     public function effectiveValueFor(string $key): mixed
     {
+        if ($key === EnvConstants::CLUSTER_ENABLED->name) {
+            return false;
+        }
+
         // external-boundary: missing env key; EnvAccessor answers ''
         return $this->values[$key] ?? '';
     }

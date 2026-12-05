@@ -7,9 +7,7 @@ namespace Demo\Chat\Tests\Integration;
 use Demo\Chat\Agents\Hilos\DemoHilosAgent;
 use Demo\Chat\Auth\ChatOAuthProviderDirectory;
 use Demo\Chat\Constants\ChatEnvConstants;
-use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
-use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Method\AuthMethodSettings;
 use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
 use Hilos\Auth\OAuth\OAuthConfigResolver;
@@ -17,11 +15,6 @@ use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Page\ActionRouteConfig;
-use Hilos\Core\Page\DTO\PageActionErrorSignalData;
-use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
-use Hilos\Core\Page\HilosPageFactory;
-use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -33,12 +26,10 @@ use Hilos\Database\Entity\Item\ChangeLogReceipt as EntityChangeLogReceipt;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
-use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Exercises reset previews and confirmations through the Chat page dispatcher. */
-final class IntegrationsServiceKeyResetActionTest extends IntegrationTestCase
+final class IntegrationsServiceKeyResetActionTest extends AbstractIntegrationsServiceKeyActionTestCase
 {
     private const string ACCEPT_KEY = 'integrations-reset-test';
     private const string REQUEST_ID = 'integrations-reset-request';
@@ -152,15 +143,7 @@ final class IntegrationsServiceKeyResetActionTest extends IntegrationTestCase
             $before = $row->rawSnapshotForTest()->toArray();
             $frames = $this->dispatch($agent, new HilosIntegrationsServiceKeyResetActionDTO($code, ServiceKeySource::ENV, false));
 
-            self::assertCount(1, $frames);
-            self::assertSame(SignalConstants::ACTION_ERROR, $frames[0]->signalName->getName());
-            self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
-            self::assertSame(self::ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
-            self::assertInstanceOf(PageActionErrorSignalData::class, $frames[0]->data->data);
-            self::assertSame(HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET, $frames[0]->data->data->action);
-            self::assertSame(self::REQUEST_ID, $frames[0]->data->data->requestId);
-            self::assertSame('fail', $frames[0]->data->data->getEnvelopeOutcome());
-            self::assertSame('view_mode', $frames[0]->data->data->errorCode);
+            $this->assertViewModeRefusal($frames, HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET, self::ACCEPT_KEY, self::REQUEST_ID);
             self::assertSame($before, $row->rawSnapshotForTest()->toArray());
         });
     }
@@ -190,133 +173,48 @@ final class IntegrationsServiceKeyResetActionTest extends IntegrationTestCase
             $dbSyncFrames[0]->data->previous,
         );
 
-        return $this->successAck($frames, $request->getAction())->reply;
+        return $this->successAck($frames, $request->getAction(), self::ACCEPT_KEY, self::REQUEST_ID)->reply;
     }
 
     /** @param list<SignalDTO> $frames Frames queued by a successful reset */
     private function assertResetSuccess(array $frames): void
     {
-        $ack = $this->successAck($frames, HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET);
+        $ack = $this->successAck($frames, HilosSignalConstants::INTEGRATIONS_SERVICE_KEY_RESET, self::ACCEPT_KEY, self::REQUEST_ID);
         self::assertSame('The service key was reset to its default.', $ack->message);
         self::assertNull($ack->reply);
     }
 
-    /** @param list<SignalDTO> $frames Frames queued by a tracked request */
-    private function successAck(array $frames, string $action): PageActionSuccessSignalData
-    {
-        $acks = $this->framesNamed($frames, SignalConstants::ACTION_SUCCESS);
-        self::assertCount(1, $acks);
-        self::assertInstanceOf(WebSocketSignalData::class, $acks[0]->data);
-        self::assertSame(self::ACCEPT_KEY, $acks[0]->data->targetAcceptKey);
-        self::assertInstanceOf(PageActionSuccessSignalData::class, $acks[0]->data->data);
-        self::assertSame($action, $acks[0]->data->data->action);
-        self::assertSame(self::REQUEST_ID, $acks[0]->data->data->requestId);
-        self::assertSame('success', $acks[0]->data->data->getEnvelopeOutcome());
-
-        return $acks[0]->data->data;
-    }
-
     /**
-     * @param list<SignalDTO> $frames Queued frames
-     * @param string $name Signal name to find
-     * @return list<SignalDTO> Frames of the requested signal
+     * @param DemoHilosAgent $agent Index agent owning the Integrations page and the provider row
+     * @param ActionPayloadDTO $dto Reset or preview request
+     * @return list<SignalDTO> Queued frames whose serialized forms omit both test secrets
      */
-    private function framesNamed(array $frames, string $name): array
-    {
-        return array_values(array_filter($frames, static fn (SignalDTO $frame): bool => $frame->signalName->getName() === $name));
-    }
-
-    /** @return list<SignalDTO> Queued frames whose serialized forms omit both test secrets */
     private function dispatch(DemoHilosAgent $agent, ActionPayloadDTO $dto): array
     {
-        $router = new PageSignalRouter(new HilosPageFactory($agent, Hilos::class), new ActionRouteConfig(Hilos::getPageActionRoutes()));
         $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, $dto->getAction(), $dto->toArray(), self::REQUEST_ID);
-        $this->underAgent($agent, static fn () => $router->dispatchAction($request, 'websocket'));
 
-        $frames = [];
-        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            $encoded = json_encode($frame->toArray(), JSON_THROW_ON_ERROR);
-            self::assertStringNotContainsString(self::LOCAL_SECRET, $encoded);
-            self::assertStringNotContainsString(self::ENV_SECRET, $encoded);
-            self::assertStringNotContainsString(ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET, $encoded);
-            $frames[] = $frame;
-        }
-
-        return $frames;
+        return $this->dispatchServiceKeyAction($agent, $request, [
+            self::LOCAL_SECRET,
+            self::ENV_SECRET,
+            ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET,
+        ]);
     }
 
     /**
-     * Sets up a signed-in connection and a stored GitHub client pair, then restores the fixture.
-     *
      * @param bool $admin Whether the connection has administrator rights
-     * @param callable(DemoHilosAgent):void $test Case to run with the fixture
+     * @param callable(DemoHilosAgent):void $test Case to run with a stored provider pair
      */
     private function withGitHubSecret(bool $admin, callable $test): void
     {
-        $agent = new DemoHilosAgent();
-        $providerKey = OAuthProviderPreset::GITHUB->value;
-        $snapshot = (Hilos::$db->oauthProviders[$providerKey] ?? null)?->rawSnapshotForTest();
-        $envKey = ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET;
-        $idEnvKey = ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID;
-        $previousSecret = getenv($envKey);
-        $previousId = getenv($idEnvKey);
-        $previousRouter = Hilos::$sr;
-        $previousBrowser = Hilos::$browser;
-        $mode = Hilos::$rt->hilosAdminViewModeRuntime;
-        self::assertNotNull($mode);
-        $previousMode = $mode->enabled;
-        TruthSourceRegistry::register(HilosDbContext::oauthProviders, TruthSourceKeys::all(), $agent->getId());
-        RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::ACCEPT_KEY);
-        RtTruthSourceRegistry::registerDaemon(AdminViewModeRuntime::RT_ITEM);
-
-        try {
-            Hilos::initBrowser();
-            Hilos::initSignalRouter(new ChatSignalRouter());
-            putenv($envKey . '=');
-            putenv($idEnvKey . '=');
-            $this->underAgent($agent, static function () use ($providerKey): void {
-                $row = Hilos::$db->oauthProviders[$providerKey] ?? Hilos::$db->oauthProviders->actions->add($providerKey);
-                $row->actions->updateClientId(self::CLIENT_ID);
-                $row->actions->updateScope(self::SCOPE);
-                $row->actions->writeClientSecret(self::LOCAL_SECRET);
-            });
-
-            $user = Hilos::$db->users->actions->createWithName('Integrations reset user');
-            $connection = null;
-            try {
-                $user->actions->setAdmin($admin);
-                $connection = Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, (int) $user->id);
-                $mode->actions->set(true);
-                $this->drainSignals();
-                $test($agent);
-            } finally {
-                $connection?->actions->unregister();
-                $user->actions->delete();
-            }
-        } finally {
-            try {
-                $this->underAgent($agent, static function () use ($providerKey, $snapshot): void {
-                    $row = Hilos::$db->oauthProviders[$providerKey] ?? null;
-                    if ($snapshot === null) {
-                        $row?->actions->deleteForTest();
-                    } else {
-                        $row->actions->restoreRawForTest($snapshot);
-                    }
-                });
-            } finally {
-                putenv($previousSecret === false ? $envKey : $envKey . '=' . $previousSecret);
-                putenv($previousId === false ? $idEnvKey : $idEnvKey . '=' . $previousId);
-                $mode->actions->set($previousMode);
-                RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
-                RtTruthSourceRegistry::unregisterAgent(self::ACCEPT_KEY);
-                TruthSourceRegistry::unregisterAgent($agent->getId());
-                Hilos::$sr = $previousRouter;
-                if ($previousBrowser === null) {
-                    Hilos::resetBrowser();
-                } else {
-                    Hilos::initBrowser($previousBrowser);
-                }
-            }
-        }
+        $this->withGitHubProvider(
+            self::ACCEPT_KEY,
+            $admin,
+            'Integrations reset user',
+            self::CLIENT_ID,
+            [ChatEnvConstants::OAUTH_GITHUB_CLIENT_SECRET, ChatEnvConstants::OAUTH_GITHUB_CLIENT_ID],
+            $test,
+            clientSecret: self::LOCAL_SECRET,
+            scope: self::SCOPE,
+        );
     }
 }

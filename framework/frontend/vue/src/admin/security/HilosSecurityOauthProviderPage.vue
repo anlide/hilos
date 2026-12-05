@@ -21,8 +21,11 @@ in advance (HilosEditNotice). Bootstrap classes only (styling-rules.md). -->
 import {
   bindPageInstanceName,
   computedSignal,
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   type Hideable,
   HilosPages,
+  hilosRoutedPages,
+  resolveMountedHilosPath,
 } from '@hilos/core/base'
 import {
   createHilosOauthProviderFieldEdit,
@@ -66,8 +69,13 @@ if (!router) {
     'HilosSecurityOauthProviderPage requires a provided router: app.provide(hilosRouterKey, router).',
   )
 }
-const integrationsSecretsPath = router.resolvePath(
-  HilosPages.INTEGRATIONS_SECRETS,
+const mountedPages = useSignal(hilosRoutedPages)
+const integrationsSecretsPath = computed(() =>
+  resolveMountedHilosPath(
+    router.resolvePath,
+    mountedPages.value,
+    HilosPages.INTEGRATIONS_SECRETS,
+  ),
 )
 
 // Both tables follow the full key restored from the route name. Navigation
@@ -342,9 +350,9 @@ async function submitReset(): Promise<void> {
               {{ row.setState ? 'Set' : 'Not set' }}
             </span>
             {{ ' ' }}
-            <span class="small text-body-secondary"
-              >· kept in Integrations</span
-            >
+            <span class="small text-body-secondary">{{
+              HILOS_INTEGRATIONS_SECRET_POINTER_COPY.field
+            }}</span>
           </template>
           <span v-else :data-id="`hilos-oauth-field-value-${row.field}`">
             {{ hilosOauthFieldDisplayValue(row.value) }}

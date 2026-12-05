@@ -58,7 +58,7 @@ enum ServiceKeyUse: string
             self::TELEGRAM_CODES, self::WATCHDOG_MAIL => null,
         };
 
-        return $section !== null && isset(Hilos::appClass()::getPageRoutes()[$section->page]) ? $section : null;
+        return $section !== null && Hilos::$sr->servesPage($section->page) ? $section : null;
     }
 
     /**

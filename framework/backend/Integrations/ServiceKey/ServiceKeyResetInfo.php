@@ -31,11 +31,20 @@ final readonly class ServiceKeyResetInfo
      */
     public static function withOverride(ServiceKeySource $afterSource, ?string $warning): self
     {
-        if ($afterSource === ServiceKeySource::HERE) {
-            throw new InvalidFormatException('The reset result must be an environment value or no value.');
-        }
+        self::requireDefaultSource($afterSource);
 
         return new self(ServiceKeySource::HERE, $afterSource, $warning, null);
+    }
+
+    /**
+     * @param ServiceKeySource $source Source after removing the override
+     * @throws InvalidFormatException When the reset result is a local override
+     */
+    public static function requireDefaultSource(ServiceKeySource $source): void
+    {
+        if ($source === ServiceKeySource::HERE) {
+            throw new InvalidFormatException('The reset result must be an environment value or no value.');
+        }
     }
 
     /**

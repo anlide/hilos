@@ -3,7 +3,12 @@ counts and channel controls, with no fields table or editor. Enablement follows
 only the server summary; tracked actions preserve the backend's refusal words
 and the test-send toast. The shared channel head owns the heading and tabs. -->
 <script setup lang="ts">
-import { computedSignal, HilosPages, isHiddenValue } from '@hilos/core/base'
+import {
+  computedSignal,
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
+  HilosPages,
+  isHiddenValue,
+} from '@hilos/core/base'
 import {
   CHANNEL_ENABLED_FIELD,
   createHilosChannelSummary,
@@ -107,7 +112,9 @@ function sendTest(): void {
               <p class="small text-body-secondary mb-0">
                 {{
                   channel.secretFieldCount > 0
-                    ? `${channel.secretFieldCount} secret, kept in Integrations`
+                    ? HILOS_INTEGRATIONS_SECRET_POINTER_COPY.count(
+                        channel.secretFieldCount,
+                      )
                     : 'no secrets'
                 }}
               </p>

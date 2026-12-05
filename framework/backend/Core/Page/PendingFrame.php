@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Page;
 
+use Hilos\Core\Daemon\PageSubscriptionContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
@@ -26,12 +27,14 @@ use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
  * when it arrived rather than when it may go, because the lag is read live: taking it off
  * lets the frame go at the next sweep instead of when the lag it came in under runs out.
  *
- * A record and not a closure, for the same reason as {@see DeferredAction}: only the raw
- * frame is kept, so the resumed dispatch walks the very same steps as one that never
- * waited, and nothing downstream can tell the two apart.
+ * The record keeps the raw frame and, for a worker's parked subscribe, its original
+ * page registration. A current frame resumes through the usual dispatch steps.
  */
 final class PendingFrame
 {
+    /** Worker mirror registered for this parked subscribe after dispatch. */
+    public ?PageSubscriptionContext $pageAnswer = null;
+
     /**
      * @param string $acceptKey Accept key of the connection whose identity is awaited
      * @param PendingFrameKind $kind Which door the frame was stopped at

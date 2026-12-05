@@ -20,6 +20,7 @@ use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Pages\PageCatalogConstants;
@@ -36,7 +37,6 @@ use Hilos\Integrations\ServiceKey\ServiceKeySection;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 use Hilos\Mail\Delivery\MailDeliveryChannel;
 use Hilos\Notification\Delivery\AbstractDeliveryChannel;
-use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 use Hilos\Push\Delivery\PushDeliveryChannel;
 use Hilos\Sms\Delivery\SmsDeliveryChannel;
 use LogicException;
@@ -49,6 +49,7 @@ final class ServiceKeyCatalogTest extends TestCase
 {
     private ?EnvAccessor $previousEnv;
     private ?DbContext $previousDb;
+    private ?SignalRouter $previousRouter;
 
     private ?BrowserContext $previousBrowser;
     /** @var class-string<Hilos> Facade bound before the test */
@@ -59,21 +60,40 @@ final class ServiceKeyCatalogTest extends TestCase
         parent::setUp();
         $this->previousEnv = Hilos::$env;
         $this->previousDb = Hilos::$db;
+        $this->previousRouter = Hilos::$sr;
         $this->previousBrowser = Hilos::$browser;
         $this->previousHilosClass = Hilos::appClass();
         Hilos::$env = null;
         Hilos::$db = null;
+        Hilos::$sr = new ServiceKeyTestRouter();
     }
 
     protected function tearDown(): void
     {
         Hilos::$env = $this->previousEnv;
         Hilos::$db = $this->previousDb;
+        Hilos::$sr = $this->previousRouter;
         $this->previousHilosClass::initBrowser($this->previousBrowser);
         if ($this->previousBrowser === null) {
             Hilos::resetBrowser();
         }
         parent::tearDown();
+    }
+
+    public function testDeliveryChannelSecretLabelsMatchTheServiceKeyCatalog(): void
+    {
+        $catalog = ServiceKeyCatalogStub::getCatalog();
+        foreach (ServiceKeyTestFullDeliveryRegistry::all() as $channel) {
+            foreach ($channel->configFields() as $field) {
+                if (!$field->secret || $field->envKey === null) {
+                    continue;
+                }
+
+                $envKey = $field->envKey instanceof EnvConstants ? $field->envKey->name : $field->envKey;
+                self::assertArrayHasKey($envKey, $catalog);
+                self::assertSame($field->label, $catalog[$envKey][ServiceKeyCatalogConstants::ENTRY_LABEL], $envKey);
+            }
+        }
     }
 
     public function testFrameworkRowsFollowDeclarationOrderWithLabelsAndSections(): void
@@ -99,15 +119,15 @@ final class ServiceKeyCatalogTest extends TestCase
 
         $rows = (new ServiceKeyCatalog())->rows();
         self::assertEquals([
-            [EnvConstants::MAIL_SMTP_USERNAME->name, 'SMTP user name', 'Mail server', $email],
+            [EnvConstants::MAIL_SMTP_USERNAME->name, 'SMTP username', 'Mail server', $email],
             [EnvConstants::MAIL_SMTP_PASSWORD->name, 'SMTP password', 'Mail server', $email],
-            [EnvConstants::SMS_API_KEY->name, 'SMS gateway key', 'SMS gateway', $sms],
-            [EnvConstants::SMS_API_PASSWORD->name, 'SMS gateway password', 'SMS gateway', $sms],
+            [EnvConstants::SMS_API_KEY->name, 'Gateway API key', 'SMS gateway', $sms],
+            [EnvConstants::SMS_API_PASSWORD->name, 'Gateway API password', 'SMS gateway', $sms],
             [EnvConstants::VAPID_PRIVATE->name, 'VAPID private key', 'Browser push', $push],
             [EnvConstants::TELEGRAM_GATEWAY_TOKEN->name, 'Telegram Gateway token', 'Codes through Telegram', null],
             [EnvConstants::LLM_EXTERNAL_API_KEY->name, 'Outside model API key', 'Outside LLM', $settings],
             [EnvConstants::BACKUP_SHIP_SSH_KEY->name, 'Off-site copy SSH key', 'Backup server', $backups],
-            [EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name, 'Watchdog SMTP user name', 'Watchdog alert mail', null],
+            [EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name, 'Watchdog SMTP username', 'Watchdog alert mail', null],
             [EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name, 'Watchdog SMTP password', 'Watchdog alert mail', null],
         ], array_map(static fn (ServiceKeyRow $row): array => [$row->code, $row->label, $row->service, $row->section], $rows));
 
@@ -352,17 +372,6 @@ final class ServiceKeyTestPage extends AbstractPage
     }
 }
 
-class ServiceKeyTestMailRegistry extends DeliveryChannelRegistry
-{
-    /**
-     * @return array<string, AbstractDeliveryChannel> Email delivery fixture
-     */
-    protected static function channels(): array
-    {
-        return [MailDeliveryChannel::NAME => new MailDeliveryChannel()];
-    }
-}
-
 final class ServiceKeyTestFullDeliveryRegistry extends ServiceKeyTestMailRegistry
 {
     /**
@@ -444,24 +453,6 @@ final class ServiceKeyTestPageCatalog implements PageCatalogProviderInterface
     public static function dashboardSections(): array
     {
         return [];
-    }
-}
-
-final class ServiceKeyTestProviderDirectory extends OAuthProviderDirectory
-{
-    /**
-     * @return array<string, OAuthProviderDescriptor> Two providers in sign-in order
-     */
-    protected static function providers(): array
-    {
-        return [
-            OAuthProviderPreset::GOOGLE->value => OAuthProviderDescriptor::fromPreset(OAuthProviderPreset::GOOGLE, 'Google'),
-            OAuthProviderPreset::GITHUB->value => OAuthProviderDescriptor::fromPreset(
-                OAuthProviderPreset::GITHUB,
-                'GitHub',
-                envClientSecretKey: EnvConstants::MAIL_SMTP_PASSWORD,
-            ),
-        ];
     }
 }
 

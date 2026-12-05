@@ -1008,9 +1008,8 @@ final class SettingsLibraryAgent extends AbstractAgent
             $this->answer($ask, null);
         }
 
-        $methodsAfter = $methodsBefore === null ? null : $this->offeredMethods();
-        if ($methodsAfter !== null && $methodsAfter->toArray() !== $methodsBefore->toArray()) {
-            $this->sendToAllConnected(HilosSignalConstants::HILOS_AUTH_METHODS, $methodsAfter);
+        if ($methodsBefore !== null) {
+            AuthMethodsSignalData::changedSince($methodsBefore, $this->offeredMethods())?->broadcast($this->getAgentSignalSource());
         }
 
         $deliveryAfter = CodeDeliverySignalData::current();
@@ -1190,25 +1189,10 @@ final class SettingsLibraryAgent extends AbstractAgent
         }
     }
 
-    /**
-     * Reads the frame of the sign-in method set as a surface is handed it, or null when it cannot be read.
-     *
-     * The whole frame - the enabled set and the passkey policy - because the frame is what a
-     * surface holds, and a change to either half is a change to announce. A read that fails is
-     * logged and answered with null rather than thrown: the write this library is serving must
-     * be answered either way, and a set nobody could read is not a change anybody can announce.
-     *
-     * @return ?AuthMethodsSignalData The frame as it stands, or null when unread
-     */
+    /** @return ?AuthMethodsSignalData The whole sign-in frame, or null after logging a read failure */
     private function offeredMethods(): ?AuthMethodsSignalData
     {
-        try {
-            return AuthMethodsSignalData::current();
-        } catch (HilosException $e) {
-            $this->logAgentError("Sign-in method set could not be read: {$e->getMessage()}");
-
-            return null;
-        }
+        return AuthMethodsSignalData::currentOrNull($this->logAgentError(...));
     }
 
     /**

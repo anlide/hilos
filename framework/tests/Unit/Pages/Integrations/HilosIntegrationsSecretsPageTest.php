@@ -296,7 +296,7 @@ class LinkedServiceKeysTestCatalog implements CatalogProviderInterface
     public static function getCatalog(): array
     {
         return [
-            EnvConstants::MAIL_SMTP_USERNAME->name => self::entry('SMTP user name', HilosPageConstants::HILOS_SETTINGS),
+            EnvConstants::MAIL_SMTP_USERNAME->name => self::entry('SMTP username', HilosPageConstants::HILOS_SETTINGS),
             EnvConstants::MAIL_SMTP_PASSWORD->name => self::entry('SMTP password', ServiceKeysPageTestCatalog::CHILD),
             EnvConstants::LLM_EXTERNAL_API_KEY->name => self::entry('Model key', HilosPageConstants::HILOS_SETTINGS),
             EnvConstants::BACKUP_SHIP_SSH_KEY->name => self::entry('Off-site copy SSH key', HilosPageConstants::HILOS_BACKUP),

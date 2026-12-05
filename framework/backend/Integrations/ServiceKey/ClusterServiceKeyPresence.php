@@ -16,6 +16,9 @@ final class ClusterServiceKeyPresence
 
     private static ?self $picture = null;
 
+    /** @var array<string, bool> Viewers of either page, marked true when rostered before a restart */
+    private static array $viewers = [];
+
     /**
      * @param bool $hasFullSnapshot Whether the collector sent a whole roster
      * @param array<string, ?list<string>> $nodes Presence reports keyed by node id, null for a missing report
@@ -53,6 +56,51 @@ final class ClusterServiceKeyPresence
         }
 
         return self::$picture = new self($portion->snapshot || self::picture()->hasFullSnapshot, $nodes);
+    }
+
+    /** @param string $acceptKey Connection that received a complete Integrations page response */
+    public static function addViewer(string $acceptKey): void
+    {
+        self::$viewers[$acceptKey] ??= false;
+    }
+
+    /** @param string $acceptKey Connection leaving the section or closing */
+    public static function removeViewer(string $acceptKey): void
+    {
+        if (!isset(self::$viewers[$acceptKey])) {
+            return;
+        }
+
+        unset(self::$viewers[$acceptKey]);
+        if (self::$viewers === []) {
+            self::forget();
+        }
+    }
+
+    /** @return list<string> Accept keys available for roster reconciliation */
+    public static function viewerKeys(): array
+    {
+        return array_keys(self::$viewers);
+    }
+
+    /**
+     * Carries roster evidence with the existing viewer mirror through an Index restart.
+     *
+     * @param list<string> $acceptKeys Viewers observed by the stopping Index
+     */
+    public static function rememberRosteredViewers(array $acceptKeys): void
+    {
+        foreach ($acceptKeys as $acceptKey) {
+            if (isset(self::$viewers[$acceptKey])) {
+                self::$viewers[$acceptKey] = true;
+            }
+        }
+    }
+
+    /** @return list<string> Current viewers already observed before an Index restart */
+    public static function rosteredViewerKeys(): array
+    {
+        return array_keys(array_filter(self::$viewers));
     }
 
     /** Drops the leased picture at the end of local interest. */

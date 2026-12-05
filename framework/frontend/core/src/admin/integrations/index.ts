@@ -21,9 +21,14 @@ export {
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
   serviceKeyRowSchema,
   integrationsServiceKeysDataSchema,
+  hilosServiceKeyValue,
   createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,
   type ServiceKeyResetInfo,
 } from './hilosIntegrationsServiceKeys.js'
+export {
+  createHilosIntegrationsServiceKeyWindows,
+  type HilosIntegrationsServiceKeyWindows,
+} from './hilosIntegrationsServiceKeyWindows.js'

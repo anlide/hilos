@@ -11,10 +11,12 @@ import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  lazyPage,
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
   createAppPageRouter,
+  createPageViewState,
   createSignal,
   pageIdentity,
 } from '@hilos/core/base'
@@ -277,11 +279,13 @@ function seededContext(initial: FieldSlot[]): {
 }
 
 const mounted: ReturnType<typeof mount>[] = []
+const disposeViewMaps: Array<() => void> = []
 
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) {
     wrapper.unmount()
   }
+  for (const dispose of disposeViewMaps.splice(0)) dispose()
   document.body.classList.remove('modal-open')
   vi.useRealTimers()
 })
@@ -289,7 +293,23 @@ afterEach(() => {
 async function mountPage(
   context: HilosCommunicationsContext,
   navigator: HilosRouter = router(),
+  integrationsMounted = true,
 ) {
+  const views = createPageViewState(navigator)
+  views.setPages({
+    [HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION]:
+      HilosCommunicationsChannelConfigurationPage,
+    ...(integrationsMounted
+      ? {
+          [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+            import('../integrations/HilosIntegrationsSecretsPage.vue').then(
+              (module) => module.default,
+            ),
+          ),
+        }
+      : {}),
+  })
+  disposeViewMaps.push(views.dispose)
   const wrapper = mount(HilosCommunicationsChannelConfigurationPage, {
     props: { context: markRaw(context) },
     attachTo: document.body,
@@ -698,7 +718,7 @@ describe('HilosCommunicationsChannelConfigurationPage surface', () => {
     ).toBe(false)
   })
 
-  it('keeps secret status without a link when the Integrations route is unresolved', async () => {
+  it('keeps secret status without a link when Service keys is not mounted', async () => {
     const { context, sent } = seededContext([
       {
         ...fromField('never render this', 'env'),
@@ -708,10 +728,11 @@ describe('HilosCommunicationsChannelConfigurationPage surface', () => {
         editable: false,
       },
     ])
-    const view = await mountPage(
-      context,
-      router(undefined, { resolvePath: () => undefined }),
+    const nav = router()
+    expect(nav.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+      '/hilos/integrations/secrets',
     )
+    const view = await mountPage(context, nav, false)
     const row = view.get('table tbody tr')
     expect(row.text()).toContain('Set in env')
     expect(row.text()).toContain('· kept in Integrations')

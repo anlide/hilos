@@ -502,6 +502,58 @@ describe('bindTableViewport', () => {
     expect(scopes.entitySignal(ref).get()?.fields['name']).toBe('Ada')
   })
 
+  it.each([
+    { delivery: 'the first window', needsCorrection: false },
+    { delivery: 'the response to a filter correction', needsCorrection: true },
+  ])('applies $delivery during registration', ({ needsCorrection }) => {
+    const connection = fakeConnection()
+    const scopes = new ScopeManager()
+    scopes.openPage(ADDRESS.page)
+    const window: TableWindowSignal['data'] = {
+      ...ADDRESS,
+      rows: [{ rowKey: 'a', slots: {} }],
+      totalCount: 1,
+      totalExact: true,
+      limit: 10,
+      firstAnchor: { id: 1 },
+      lastAnchor: { id: 1 },
+    }
+    const controller = new TableViewportController<TableRow>({
+      resolve: (row) => row,
+      sendViewport: ({ requestId }) =>
+        connection.emitWindow({ ...window, requestId }),
+      sendFocus: () => {},
+      frame: { columns: [] },
+      initialFilter: needsCorrection ? { state: 'up' } : {},
+    })
+    const registerTableWindow = connection.registerTableWindow
+    vi.spyOn(connection, 'registerTableWindow').mockImplementation(
+      (key, source) => {
+        registerTableWindow(key, source)
+        if (needsCorrection) {
+          controller.ingestSubscriptionWindow(
+            [],
+            0,
+            true,
+            null,
+            null,
+            10,
+            undefined,
+            {},
+            [],
+          )
+        } else {
+          connection.emitWindow(window)
+        }
+      },
+    )
+
+    const unbind = bind(connection, scopes, controller)
+
+    expect(controller.rows.get().map((row) => row.rowKey)).toEqual(['a'])
+    unbind()
+  })
+
   it('routes the window that arrives inside the page answer, order and all', () => {
     const connection = fakeConnection()
     const scopes = new ScopeManager()

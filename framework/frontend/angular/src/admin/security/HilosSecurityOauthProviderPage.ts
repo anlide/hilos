@@ -27,10 +27,12 @@ import {
   signal,
 } from '@angular/core'
 import {
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   HilosPages,
   computedSignal,
   hilosRoutedPages,
   hilosRowEditIdle,
+  resolveMountedHilosPath,
 } from '@hilos/core/base'
 import {
   createHilosOAuthProviderFields,
@@ -125,9 +127,9 @@ const SOURCE_LABEL: Record<OAuthValueSource, string> = {
                 {{ row.setState ? 'Set' : 'Not set' }}
               </span>
               {{ ' ' }}
-              <span class="small text-body-secondary"
-                >· kept in Integrations</span
-              >
+              <span class="small text-body-secondary">{{
+                secretPointerCopy.field
+              }}</span>
             } @else {
               <span [attr.data-id]="'hilos-oauth-field-value-' + row.field">
                 {{ displayValue(row.value) }}
@@ -395,11 +397,17 @@ export class HilosSecurityOauthProviderPage {
 
   protected readonly page = HilosPages.SECURITY_OAUTH_PROVIDER
 
+  protected readonly secretPointerCopy = HILOS_INTEGRATIONS_SECRET_POINTER_COPY
+
   private readonly router = inject(HILOS_ROUTER, { optional: true })
   private readonly routedPages = hilosSignal(hilosRoutedPages)
   protected readonly integrationsSecretsPath = computed(() =>
-    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
-      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+    this.router
+      ? resolveMountedHilosPath(
+          this.router.resolvePath,
+          this.routedPages(),
+          HilosPages.INTEGRATIONS_SECRETS,
+        )
       : undefined,
   )
 

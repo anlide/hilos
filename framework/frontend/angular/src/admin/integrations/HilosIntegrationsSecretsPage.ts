@@ -1,7 +1,6 @@
 import {
   ChangeDetectionStrategy,
   Component,
-  computed,
   effect,
   inject,
   input,
@@ -9,30 +8,29 @@ import {
   untracked,
 } from '@angular/core'
 import {
-  createHilosIntegrationsServiceKeyActions,
+  createHilosIntegrationsServiceKeyWindows,
   createHilosIntegrationsServiceKeysTable,
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  hilosServiceKeyValue,
   SERVICE_KEY_LABEL_FIELD,
   SERVICE_KEY_SERVICE_FIELD,
   SERVICE_KEY_SOURCE_FIELD,
+  type HilosIntegrationsServiceKeyWindows,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,
   type ServiceKeyResetInfo,
 } from '@hilos/core/admin/integrations'
 import {
-  ActionError,
   computedSignal,
-  formatNumber,
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   hilosReaderDisplay,
   hilosRoutedPages,
-  hilosToasts,
+  resolveMountedHilosPath,
   subscribeSignal,
   type Scope,
 } from '@hilos/core/base'
 import {
-  createHilosTrackedAction,
   HILOS_ROUTER,
   HilosAdminPage,
   HilosFormError,
@@ -41,7 +39,6 @@ import {
   hilosSignal,
   HilosTableCell,
   HilosViewportTable,
-  injectLookOnly,
   LoadingButton,
   mirrorHilosSignal,
 } from '@hilos/angular/base'
@@ -50,18 +47,10 @@ const page = HilosPages.INTEGRATIONS_SECRETS
 let formSequence = 0
 
 interface ServiceKeysBinding {
-  readonly context: HilosIntegrationsServiceKeysContext
-  readonly scope: Scope
   readonly controller: ReturnType<
     typeof createHilosIntegrationsServiceKeysTable
   >['controller']
-  readonly actions: ReturnType<typeof createHilosIntegrationsServiceKeyActions>
-}
-
-interface KeyDialog {
-  readonly kind: 'edit' | 'reset'
-  readonly row: HilosServiceKeyRow
-  readonly action: ReturnType<typeof createHilosTrackedAction>
+  readonly windows: HilosIntegrationsServiceKeyWindows
 }
 
 /** The live Service keys window, rendered inside the admin page's permission scope. */
@@ -118,7 +107,7 @@ interface KeyDialog {
           }
           @if (cell.mismatchPath; as path) {
             <div class="small">
-              <a [hilosLink]="path">Environment differences</a>
+              <a [hilosLink]="path">{{ copy.environmentDifferences }}</a>
             </div>
           }
         </ng-template>
@@ -134,7 +123,7 @@ interface KeyDialog {
                 class="btn-sm btn-outline-primary"
                 [attr.aria-label]="actionLabel(row) + ' ' + row.label"
                 data-id="integrations-service-key-set"
-                (click)="openDialog('edit', rowKey)"
+                (click)="current.windows.openEditor(rowKey)"
               >
                 <i class="bi bi-key" aria-hidden="true"></i>
               </button>
@@ -143,10 +132,10 @@ interface KeyDialog {
                   type="button"
                   class="btn btn-sm btn-outline-secondary"
                   [attr.aria-label]="
-                    'Why reset is unavailable for ' + row.label
+                    copy.whyResetUnavailable + ' for ' + row.label
                   "
                   data-id="integrations-service-key-reset-info"
-                  (click)="openDialog('reset', rowKey, true)"
+                  (click)="current.windows.openExplanation(rowKey)"
                 >
                   <i class="bi bi-question-circle" aria-hidden="true"></i>
                 </button>
@@ -157,7 +146,7 @@ interface KeyDialog {
                 [disabled]="row.source !== 'here'"
                 [attr.aria-label]="'Reset ' + row.label + ' to default'"
                 data-id="integrations-service-key-reset"
-                (click)="openDialog('reset', rowKey)"
+                (click)="current.windows.openReset(rowKey)"
               >
                 <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
               </button>
@@ -170,8 +159,8 @@ interface KeyDialog {
     <hilos-modal
       [open]="editing() !== null"
       [title]="editTitle()"
-      [busy]="editing()?.action.busy() ?? false"
-      (cancel)="closeDialog()"
+      [busy]="busy()"
+      (cancel)="binding()?.windows.close()"
     >
       @if (editing(); as edit) {
         <form
@@ -179,7 +168,7 @@ interface KeyDialog {
           data-id="integrations-service-key-form"
           (submit)="submitEdit($event)"
         >
-          <label [for]="inputId" class="form-label">{{ edit.row.label }}</label>
+          <label [for]="inputId" class="form-label">{{ edit.label }}</label>
           <input
             [id]="inputId"
             [value]="draft()"
@@ -192,22 +181,22 @@ interface KeyDialog {
             data-autofocus
           />
           <p [id]="hintId" class="form-text mb-0">
-            The value entered here takes precedence over the environment.
+            {{ copy.valuePrecedence }}
           </p>
-          <p class="form-text mb-0">Used by {{ edit.row.service }}.</p>
+          <p class="form-text mb-0">{{ copy.usedBy(edit.service) }}</p>
           <hilos-form-error
-            [message]="edit.action.error()"
+            [message]="editError()"
             dataId="integrations-service-key-error"
             [announce]="true"
           />
         </form>
       }
       <ng-template #modalActions let-requestClose="requestClose">
-        @if (editing(); as edit) {
+        @if (editing()) {
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="edit.action.busy()"
+            [disabled]="busy()"
             data-id="integrations-service-key-cancel"
             (click)="requestClose()"
           >
@@ -218,11 +207,11 @@ interface KeyDialog {
             type="submit"
             [attr.form]="formId"
             class="btn-primary"
-            [loading]="edit.action.busy()"
+            [loading]="busy()"
             [disabled]="!canSubmitEdit()"
             data-id="integrations-service-key-submit"
           >
-            {{ focusedRow()?.settable ? actionLabel(edit.row) : 'Deleted' }}
+            {{ editLabel() }}
           </button>
         }
       </ng-template>
@@ -231,44 +220,45 @@ interface KeyDialog {
     <hilos-modal
       [open]="resetting() !== null"
       [title]="resetTitle()"
-      [busy]="resetting()?.action.busy() ?? false"
+      [busy]="busy()"
       initialFocus="dialog"
-      (cancel)="closeDialog()"
+      (cancel)="binding()?.windows.close()"
     >
-      @if (resetting(); as reset) {
+      @if (resetting(); as row) {
         <div data-id="integrations-service-key-reset-dialog">
           <div class="text-body-secondary text-truncate" role="status">
             @if (readingReset()) {
-              Loading reset details…
+              {{ copy.loadingReset }}
             } @else {
               <span aria-hidden="true">&nbsp;</span>
             }
           </div>
           @if (!readingReset()) {
             @let unavailable = resetUnavailable();
-            @let current = resetSource();
             @let preview = resetPreview();
             @let info = resetInfo();
-            @if (unavailable || preview) {
+            @if (unavailable || info?.source === 'here') {
               @if (preview) {
-                <p class="mb-2">This removes the key value set here.</p>
+                <p class="mb-2">{{ copy.removingValue }}</p>
               }
               <dl class="row mb-2">
-                @if (current) {
-                  <dt class="col-4 fw-normal text-body-secondary">Current</dt>
+                @if (resetSource() !== undefined) {
+                  <dt class="col-4 fw-normal text-body-secondary">
+                    {{ copy.current }}
+                  </dt>
                   <dd class="col-8">
                     <span class="fst-italic me-2">{{
-                      current === 'none' ? copy.notSet : copy.set
+                      row.source === 'none' ? copy.notSet : copy.set
                     }}</span>
                     <span
                       class="badge bg-secondary-subtle text-secondary-emphasis"
-                      >{{ copy.sources[current] }}</span
+                      >{{ copy.sources[row.source] }}</span
                     >
                   </dd>
                 }
                 @if (preview) {
                   <dt class="col-4 fw-normal text-body-secondary">
-                    After reset
+                    {{ copy.afterReset }}
                   </dt>
                   <dd class="col-8 mb-0">
                     <span class="fst-italic me-2">{{
@@ -292,23 +282,23 @@ interface KeyDialog {
                   {{ warning }}
                 </p>
               }
-            } @else if (info && info.source !== 'here') {
+            } @else if (info) {
               <p class="mb-2">{{ info.reason }}</p>
             }
           }
           <hilos-form-error
-            [message]="reset.action.error() ?? resetInfoError()"
+            [message]="resetError()"
             dataId="integrations-service-key-reset-error"
             [announce]="true"
           />
         </div>
       }
       <ng-template #modalActions let-requestClose="requestClose">
-        @if (resetting(); as reset) {
+        @if (resetting()) {
           <button
             type="button"
             class="btn btn-secondary"
-            [disabled]="reset.action.busy()"
+            [disabled]="busy()"
             data-id="integrations-service-key-reset-close"
             (click)="requestClose()"
           >
@@ -318,13 +308,13 @@ interface KeyDialog {
             <button
               hilosLoadingButton
               class="btn-danger"
-              [loading]="reset.action.busy()"
+              [loading]="busy()"
               [disabled]="!canConfirmReset()"
               [aria-describedby]="
                 resetPreview()?.warning ? resetWarningId : undefined
               "
               data-id="integrations-service-key-reset-confirm"
-              (click)="submitReset()"
+              (click)="binding()?.windows.submitReset()"
             >
               Reset
             </button>
@@ -348,97 +338,31 @@ class HilosIntegrationsServiceKeys {
   protected readonly resetWarningId = `${this.formId}-reset-warning`
 
   private readonly router = inject(HILOS_ROUTER)
-  private readonly lookOnly = injectLookOnly()
   private readonly readerDisplay = hilosSignal(hilosReaderDisplay)
   private readonly routedPages = hilosSignal(hilosRoutedPages)
   protected readonly binding = signal<ServiceKeysBinding | null>(null)
-  protected readonly focusedRow = signal<HilosServiceKeyRow | undefined>(
-    undefined,
-  )
-  private readonly windowReady = signal(false)
-  // An unsent replacement can cancel tracking while Reset still needs a fresh window.
-  private readonly awaitingResetWindow = signal(false)
-  private readonly dialog = signal<KeyDialog | null>(null)
+  protected readonly editing = signal<HilosServiceKeyRow | null>(null)
+  protected readonly resetting = signal<HilosServiceKeyRow | null>(null)
+  protected readonly busy = signal(false)
   protected readonly draft = signal('')
-  protected readonly editing = computed(() => {
-    const dialog = this.dialog()
-
-    return dialog?.kind === 'edit' ? dialog : null
-  })
-  protected readonly resetting = computed(() => {
-    const dialog = this.dialog()
-
-    return dialog?.kind === 'reset' ? dialog : null
-  })
-  protected readonly editTitle = computed(() => {
-    const row = this.editing()?.row
-
-    return row ? `${this.actionLabel(row)} · ${row.label}` : ''
-  })
-  protected readonly canSubmitEdit = computed(() => {
-    const row = this.focusedRow()
-
-    return (
-      this.windowReady() &&
-      row?.settable === true &&
-      row.code === this.editing()?.row.code &&
-      this.draft() !== ''
-    )
-  })
-
-  private resetRead = 0
-  private readonly resetReadResult = signal<{
-    info: ServiceKeyResetInfo
-    windowRevision: number
-  } | null>(null)
-  protected readonly resetInfo = computed(
-    () => this.resetReadResult()?.info ?? null,
-  )
-  protected readonly resetInfoError = signal<string | null>(null)
+  protected readonly editTitle = signal('')
+  protected readonly editLabel = signal('')
+  protected readonly editError = signal<string | null>(null)
+  protected readonly canSubmitEdit = signal(false)
+  protected readonly resetTitle = signal('')
+  protected readonly resetSource = signal<
+    HilosServiceKeyRow['source'] | undefined
+  >(undefined)
+  protected readonly resetInfo = signal<ServiceKeyResetInfo | null>(null)
+  protected readonly resetPreview = signal<Extract<
+    ServiceKeyResetInfo,
+    { source: 'here' }
+  > | null>(null)
+  protected readonly resetError = signal<string | null>(null)
+  protected readonly resetUnavailable = signal<string | null>(null)
   protected readonly readingReset = signal(false)
-  protected readonly resetSource = computed(() => {
-    const row = this.focusedRow()
-
-    return row?.settable && row.code === this.resetting()?.row.code
-      ? row.source
-      : undefined
-  })
-  private readonly openedForReset = computed(
-    () => this.resetting()?.row.source === 'here',
-  )
-  protected readonly resetTitle = computed(() => {
-    const row = this.resetting()?.row
-    const title = this.openedForReset()
-      ? 'Reset to default'
-      : 'Why reset is unavailable'
-
-    return row ? `${title} · ${row.label}` : ''
-  })
-  protected readonly resetPreview = computed(() => {
-    const info = this.resetInfo()
-
-    return this.openedForReset() && info?.source === 'here' ? info : null
-  })
-  protected readonly showResetConfirmation = computed(
-    () =>
-      this.openedForReset() &&
-      (this.resetInfo() === null || this.resetPreview() !== null),
-  )
-  protected readonly resetUnavailable = computed(() => {
-    const source = this.resetSource()
-    if (source === undefined) return 'This key is no longer available.'
-    if (this.openedForReset() && source !== 'here')
-      return 'Already reset elsewhere.'
-
-    return null
-  })
-  protected readonly canConfirmReset = computed(
-    () =>
-      this.windowReady() &&
-      !this.awaitingResetWindow() &&
-      this.resetUnavailable() === null &&
-      this.resetPreview() !== null,
-  )
+  protected readonly showResetConfirmation = signal(false)
+  protected readonly canConfirmReset = signal(false)
 
   constructor() {
     effect((onCleanup) => {
@@ -450,7 +374,7 @@ class HilosIntegrationsServiceKeys {
         stopWindow = undefined
         if (active?.key !== page) return
 
-        const window = this.createWindow(context, active)
+        const window = this.createWindow(context)
         stopWindow = window.dispose
         window.start()
       }
@@ -463,296 +387,79 @@ class HilosIntegrationsServiceKeys {
     })
   }
 
-  private createWindow(
-    context: HilosIntegrationsServiceKeysContext,
-    scope: Scope,
-  ): { start(): void; dispose(): void } {
-    const table = createHilosIntegrationsServiceKeysTable(context, () => {
-      if (!this.isCurrent(binding)) return
-      this.awaitingResetWindow.set(true)
-      this.clearResetInfo()
-    })
-    const { controller } = table
-    const binding = {
-      context,
-      scope,
-      controller,
-      actions: createHilosIntegrationsServiceKeyActions(context),
-    }
-    const { connection } = context
-    const focusedSource = computedSignal(() => {
-      const row = controller.focusedRow.get()
-
-      return row?.settable ? row.source : undefined
-    })
-    this.binding.set(binding)
+  private createWindow(context: HilosIntegrationsServiceKeysContext): {
+    start(): void
+    dispose(): void
+  } {
+    const table = createHilosIntegrationsServiceKeysTable(context)
+    const windows = createHilosIntegrationsServiceKeyWindows(context, table)
     const stops = [
-      mirrorHilosSignal(controller.focusedRow, this.focusedRow),
-      subscribeSignal(focusedSource, () => void this.readResetInfo()),
-      // Reconnect can leave old rows on screen. Only an applied window renews row focus.
-      connection.on('state', (state) => {
-        if (state !== 'connected') this.suspendWindow()
-      }),
-      subscribeSignal(controller.frame.refusal, (reason) => {
-        if (reason !== null) this.suspendWindow()
-      }),
-      subscribeSignal(controller.frozenSince, (since) => {
-        if (since !== null) this.suspendWindow()
-      }),
-      subscribeSignal(controller.appliedWindowRevision, () => {
-        if (
-          this.isCurrent(binding) &&
-          connection.state === 'connected' &&
-          !controller.hasPendingWindowRequest
-        ) {
-          this.windowReady.set(true)
-          this.awaitingResetWindow.set(false)
-          void this.readResetInfo()
-        }
-      }),
+      mirrorHilosSignal(windows.editing, this.editing),
+      mirrorHilosSignal(windows.resetting, this.resetting),
+      mirrorHilosSignal(windows.busy, this.busy),
+      mirrorHilosSignal(windows.draft, this.draft),
+      mirrorHilosSignal(windows.editTitle, this.editTitle),
+      mirrorHilosSignal(windows.editLabel, this.editLabel),
+      mirrorHilosSignal(windows.editError, this.editError),
+      mirrorHilosSignal(windows.canSubmitEdit, this.canSubmitEdit),
+      mirrorHilosSignal(windows.resetTitle, this.resetTitle),
+      mirrorHilosSignal(windows.resetSource, this.resetSource),
+      mirrorHilosSignal(windows.resetInfo, this.resetInfo),
+      mirrorHilosSignal(windows.resetPreview, this.resetPreview),
+      mirrorHilosSignal(windows.resetError, this.resetError),
+      mirrorHilosSignal(windows.resetUnavailable, this.resetUnavailable),
+      mirrorHilosSignal(windows.readingReset, this.readingReset),
+      mirrorHilosSignal(
+        windows.showResetConfirmation,
+        this.showResetConfirmation,
+      ),
+      mirrorHilosSignal(windows.canConfirmReset, this.canConfirmReset),
     ]
+    this.binding.set({ controller: table.controller, windows })
     return {
       start: table.start,
       dispose: () => {
+        windows.dispose()
         for (const stop of stops) stop()
-        this.closeDialog()
         this.binding.set(null)
-        this.focusedRow.set(undefined)
-        this.windowReady.set(false)
         table.dispose()
       },
     }
   }
 
-  private suspendWindow(): void {
-    this.windowReady.set(false)
-    this.clearResetInfo()
-  }
-
   protected sectionPath(row: HilosServiceKeyRow): string | undefined {
-    if (row.sectionPage !== null && this.routedPages().has(row.sectionPage)) {
-      return this.router.resolvePath(row.sectionPage, row.sectionParams)
-    }
-
-    return undefined
+    return row.sectionPage === null
+      ? undefined
+      : resolveMountedHilosPath(
+          this.router.resolvePath,
+          this.routedPages(),
+          row.sectionPage,
+          row.sectionParams,
+        )
   }
 
-  protected valueCell(row: HilosServiceKeyRow): {
-    label: string
-    sourceLabel?: string
-    mismatchPath?: string
-  } {
-    const { envPresence, source, daemonMismatchPage } = row
-    const sourceLabel = this.copy.sources[source]
-    if (source === 'here' || envPresence === undefined) {
-      return {
-        label: source === 'none' ? this.copy.notSet : this.copy.set,
-        sourceLabel,
-      }
-    }
-    if (envPresence.state === 'pending')
-      return { label: 'Checking environment coverage' }
-
-    const { setNodes, totalNodes, unansweredNodes } = envPresence
-    const reportedNodes = totalNodes - unansweredNodes
-    if (reportedNodes === 0) return { label: 'No nodes have reported' }
-    if (unansweredNodes === 0 && (setNodes === 0 || setNodes === totalNodes)) {
-      return {
-        label: setNodes === 0 ? this.copy.notSet : this.copy.set,
-        sourceLabel,
-      }
-    }
-
+  protected valueCell(row: HilosServiceKeyRow) {
     this.readerDisplay()
-    const status =
-      setNodes === 0
-        ? 'Not set on reporting nodes'
-        : `Set on ${formatNumber(setNodes)} of ${formatNumber(totalNodes)} nodes`
-    const unanswered =
-      unansweredNodes === 1
-        ? '1 node has not reported'
-        : `${formatNumber(unansweredNodes)} nodes have not reported`
-    const mismatchPath =
-      setNodes > 0 &&
-      setNodes < reportedNodes &&
-      daemonMismatchPage !== undefined &&
-      this.routedPages().has(daemonMismatchPage)
-        ? this.router.resolvePath(daemonMismatchPage, {})
-        : undefined
-
-    return {
-      label: unansweredNodes === 0 ? status : `${status} · ${unanswered}`,
-      sourceLabel: setNodes === 0 ? undefined : sourceLabel,
-      mismatchPath,
-    }
+    return hilosServiceKeyValue(
+      row,
+      this.routedPages(),
+      this.router.resolvePath,
+    )
   }
 
   protected actionLabel(row: HilosServiceKeyRow): string {
-    return row.source === 'none' ? 'Set' : 'Replace'
-  }
-
-  protected openDialog(
-    kind: KeyDialog['kind'],
-    rowKey: string,
-    reasonOnly = false,
-  ): void {
-    const binding = this.binding()
-    if (!this.isCurrent(binding) || (!reasonOnly && this.lookOnly.locked()))
-      return
-
-    this.closeDialog()
-    const row = binding.controller.focusRow(rowKey)
-    if (!row?.settable || (reasonOnly && row.source === 'here')) {
-      binding.controller.releaseFocus()
-      return
-    }
-
-    this.dialog.set({
-      kind,
-      row,
-      action: createHilosTrackedAction({ toast: false }),
-    })
-    if (kind === 'reset') void this.readResetInfo()
-  }
-
-  protected closeDialog(): void {
-    this.dialog.set(null)
-    this.draft.set('')
-    this.clearResetInfo()
-    this.binding()?.controller.releaseFocus()
+    return row.source === 'none' ? this.copy.set : this.copy.replace
   }
 
   protected updateDraft(event: Event): void {
-    this.draft.set((event.target as HTMLInputElement).value)
+    this.binding()?.windows.updateDraft(
+      (event.target as HTMLInputElement).value,
+    )
   }
 
-  protected async submitEdit(event: Event): Promise<void> {
+  protected submitEdit(event: Event): void {
     event.preventDefault()
-    const binding = this.binding()
-    const edit = this.editing()
-    if (
-      !this.isCurrent(binding) ||
-      !edit ||
-      !this.canSubmitEdit() ||
-      edit.action.busy() ||
-      this.lookOnly.locked()
-    )
-      return
-
-    if (
-      await edit.action.run(
-        binding.actions.sendSet(edit.row.code, this.draft()),
-      )
-    ) {
-      const outcome = edit.row.source === 'none' ? 'set' : 'replaced'
-      this.finish(binding, edit, `${edit.row.label} ${outcome}.`)
-    }
-  }
-
-  private clearResetInfo(): void {
-    this.resetRead += 1
-    this.resetReadResult.set(null)
-    this.resetInfoError.set(null)
-    this.readingReset.set(false)
-  }
-
-  private currentResetWindow(binding: ServiceKeysBinding): number | undefined {
-    if (
-      !this.isCurrent(binding) ||
-      binding.context.connection.state !== 'connected' ||
-      !this.windowReady() ||
-      this.awaitingResetWindow() ||
-      binding.controller.hasPendingWindowRequest ||
-      this.resetUnavailable() !== null
-    )
-      return
-
-    return binding.controller.appliedWindowRevision.get()
-  }
-
-  private async readResetInfo(): Promise<void> {
-    this.clearResetInfo()
-    const binding = this.binding()
-    const reset = this.resetting()
-    if (!binding || !reset || reset.action.busy()) return
-    const windowRevision = this.currentResetWindow(binding)
-    if (windowRevision === undefined) return
-
-    const read = this.resetRead
-    const source = this.resetSource()
-    this.readingReset.set(true)
-    const accept = () =>
-      read === this.resetRead &&
-      this.resetting() === reset &&
-      this.currentResetWindow(binding) === windowRevision &&
-      this.resetSource() === source
-    try {
-      const { reply } = await binding.actions.sendResetInfo(reset.row.code).done
-      if (accept() && reply !== undefined) {
-        this.resetReadResult.set({ info: reply, windowRevision })
-      }
-    } catch (error) {
-      if (accept()) {
-        this.resetInfoError.set(
-          error instanceof ActionError && error.outcome === 'fail'
-            ? error.message
-            : 'Could not read reset details. Please try again.',
-        )
-      }
-    } finally {
-      if (accept()) this.readingReset.set(false)
-    }
-  }
-
-  protected async submitReset(): Promise<void> {
-    const binding = this.binding()
-    const reset = this.resetting()
-    const preview = this.resetPreview()
-    if (
-      !this.isCurrent(binding) ||
-      !reset ||
-      !preview ||
-      !this.canConfirmReset() ||
-      this.currentResetWindow(binding) !==
-        this.resetReadResult()?.windowRevision ||
-      reset.action.busy() ||
-      this.lookOnly.locked()
-    )
-      return
-
-    const handle = binding.actions.sendReset(
-      reset.row.code,
-      preview.afterSource,
-      preview.warning !== null,
-    )
-    if (await reset.action.run(handle)) {
-      this.finish(binding, reset, (await handle.done).message)
-    } else if (this.isCurrent(binding) && this.resetting() === reset) {
-      void this.readResetInfo()
-    }
-  }
-
-  private isCurrent(
-    binding: ServiceKeysBinding | null,
-  ): binding is ServiceKeysBinding {
-    return (
-      binding !== null &&
-      this.binding() === binding &&
-      this.context() === binding.context &&
-      binding.context.scopes.page() === binding.scope
-    )
-  }
-
-  private finish(
-    binding: ServiceKeysBinding,
-    dialog: KeyDialog,
-    message?: string,
-  ): void {
-    if (this.isCurrent(binding) && this.dialog() === dialog) {
-      this.closeDialog()
-      if (message !== undefined)
-        hilosToasts.push(message, { severity: 'success' })
-    }
+    void this.binding()?.windows.submitEdit()
   }
 }
 

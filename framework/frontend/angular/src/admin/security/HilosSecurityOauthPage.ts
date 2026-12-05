@@ -32,6 +32,7 @@ import {
   hilosRoutedPages,
   resolveHilosPath,
   hilosRowEditIdle,
+  resolveMountedHilosPath,
 } from '@hilos/core/base'
 import {
   createHilosOAuthProvidersTable,
@@ -372,8 +373,12 @@ export class HilosSecurityOauthPage {
   private readonly router = inject(HILOS_ROUTER, { optional: true })
   private readonly routedPages = hilosSignal(hilosRoutedPages)
   protected readonly integrationsSecretsPath = computed(() =>
-    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
-      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+    this.router
+      ? resolveMountedHilosPath(
+          this.router.resolvePath,
+          this.routedPages(),
+          HilosPages.INTEGRATIONS_SECRETS,
+        )
       : undefined,
   )
 

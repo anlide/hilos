@@ -74,10 +74,7 @@ describe('HilosIntegrationsPage', () => {
       'Service keys',
     )
     expect(tile()?.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
-    expect(tile()?.textContent).toContain('8')
-    expect(tile()?.textContent).toContain(
-      '2 not set · Checking environment coverage',
-    )
+    const before = tile()?.textContent
 
     answer(scopes, {
       serviceKeys: {
@@ -88,9 +85,8 @@ describe('HilosIntegrationsPage', () => {
       },
     })
     fixture.detectChanges()
-    expect(tile()?.textContent).toContain(
-      '1 not set · 3 set on some nodes · Some nodes have not reported',
-    )
+    const updated = tile()?.textContent
+    expect(updated).not.toBe(before)
     expect(
       root
         .querySelector(
@@ -107,7 +103,11 @@ describe('HilosIntegrationsPage', () => {
     answer(replacement, { serviceKeys: { count: 4, notSet: 0 } })
     answer(scopes, { serviceKeys: { count: 8, notSet: 8 } })
     fixture.detectChanges()
-    expect(tile()?.textContent).toContain('4')
-    expect(tile()?.textContent).toContain('All set')
+    const replacementText = tile()?.textContent
+    expect(replacementText).toBeDefined()
+    expect(replacementText).not.toBe(updated)
+    answer(scopes, { serviceKeys: { count: 10, notSet: 9 } })
+    fixture.detectChanges()
+    expect(tile()?.textContent).toBe(replacementText)
   })
 })

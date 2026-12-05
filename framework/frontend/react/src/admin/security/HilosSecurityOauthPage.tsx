@@ -21,6 +21,7 @@ import {
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   hilosRoutedPages,
+  resolveMountedHilosPath,
   resolveHilosPath,
 } from '@hilos/core/base'
 import {
@@ -88,11 +89,11 @@ export function HilosSecurityOauthPage({
       'HilosSecurityOauthPage requires a HilosRouterContext provider.',
     )
   }
-  const integrationsSecretsPath = routedPages.has(
+  const integrationsSecretsPath = resolveMountedHilosPath(
+    router.resolvePath,
+    routedPages,
     HilosPages.INTEGRATIONS_SECRETS,
   )
-    ? router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
-    : undefined
 
   const providers = useMemo(
     () => createHilosOAuthProvidersTable(context),

@@ -12,11 +12,13 @@ import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  lazyPage,
   ScopeManager,
   bindAdminAccess,
   bindSessionScope,
   createSignal,
   createAppPageRouter,
+  createPageViewState,
   pageIdentity,
 } from '@hilos/core/base'
 import type {
@@ -313,11 +315,13 @@ function seededContext(
 }
 
 const mounted: ReturnType<typeof mount>[] = []
+const disposeViewMaps: Array<() => void> = []
 
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) {
     wrapper.unmount()
   }
+  for (const dispose of disposeViewMaps.splice(0)) dispose()
   document.body.classList.remove('modal-open')
 })
 
@@ -810,22 +814,37 @@ describe('HilosSecurityOauthPage return-address reset dialog', () => {
   })
 })
 
+async function mountProviders(
+  context: HilosSecurityOauthContext,
+  nav: HilosRouter = router(context.scopes),
+  integrationsMounted = true,
+) {
+  const views = createPageViewState(nav)
+  views.setPages({
+    [HilosPages.SECURITY_OAUTH]: HilosSecurityOauthPage,
+    ...(integrationsMounted
+      ? {
+          [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+            import('../integrations/HilosIntegrationsSecretsPage.vue').then(
+              (module) => module.default,
+            ),
+          ),
+        }
+      : {}),
+  })
+  disposeViewMaps.push(views.dispose)
+  const wrapper = mount(HilosSecurityOauthPage, {
+    props: { context: markRaw(context) },
+    attachTo: document.body,
+    global: { provide: { [hilosRouterKey as symbol]: nav } },
+  })
+  mounted.push(wrapper)
+  await nextTick()
+
+  return wrapper
+}
+
 describe('HilosSecurityOauthPage provider secret links', () => {
-  async function mountProviders(
-    context: HilosSecurityOauthContext,
-    nav: HilosRouter = router(context.scopes),
-  ) {
-    const wrapper = mount(HilosSecurityOauthPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: { provide: { [hilosRouterKey as symbol]: nav } },
-    })
-    mounted.push(wrapper)
-    await nextTick()
-
-    return wrapper
-  }
-
   it('shows Set and Not set with in Integrations links and navigates without sending an action', async () => {
     const { context, sent } = seededContext(
       'https://a.example/cb',
@@ -892,7 +911,7 @@ describe('HilosSecurityOauthPage provider secret links', () => {
     expect(sent).toEqual([])
   })
 
-  it('keeps Set and Not set without links when the Integrations route is unresolved', async () => {
+  it('keeps Set and Not set without links when Service keys is not mounted', async () => {
     const { context, sent } = seededContext(
       'https://a.example/cb',
       {},
@@ -904,10 +923,11 @@ describe('HilosSecurityOauthPage provider secret links', () => {
         },
       },
     )
-    const wrapper = await mountProviders(
-      context,
-      router(context.scopes, { resolvePath: () => undefined }),
+    const nav = router(context.scopes)
+    expect(nav.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+      '/hilos/integrations/secrets',
     )
+    const wrapper = await mountProviders(context, nav, false)
     const rows = wrapper.findAll('table tbody tr')
     expect(rows).toHaveLength(2)
 
@@ -1101,15 +1121,7 @@ describe('HilosSecurityOauthPage in the admin view mode', () => {
     )
     bindSession(context.scopes).handshake(null, true)
     const nav = router(context.scopes)
-    const wrapper = mount(HilosSecurityOauthPage, {
-      props: { context: markRaw(context) },
-      attachTo: document.body,
-      global: {
-        provide: { [hilosRouterKey as symbol]: nav },
-      },
-    })
-    mounted.push(wrapper)
-    await nextTick()
+    const wrapper = await mountProviders(context, nav)
 
     const rows = wrapper.findAll('table tbody tr')
     expect(rows).toHaveLength(2)

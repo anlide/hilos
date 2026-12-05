@@ -28,7 +28,12 @@ import {
   type HilosOAuthRedirectRow,
   type HilosSecurityOauthContext,
 } from '@hilos/core/admin/security'
-import { HilosPages, resolveHilosPath } from '@hilos/core/base'
+import {
+  HilosPages,
+  hilosRoutedPages,
+  resolveHilosPath,
+  resolveMountedHilosPath,
+} from '@hilos/core/base'
 import { computed, inject, onMounted, onUnmounted, ref } from 'vue'
 
 import ConflictActions from '../../ConflictActions.vue'
@@ -58,8 +63,13 @@ if (!router) {
     'HilosSecurityOauthPage requires a provided router: app.provide(hilosRouterKey, router).',
   )
 }
-const integrationsSecretsPath = router.resolvePath(
-  HilosPages.INTEGRATIONS_SECRETS,
+const mountedPages = useSignal(hilosRoutedPages)
+const integrationsSecretsPath = computed(() =>
+  resolveMountedHilosPath(
+    router.resolvePath,
+    mountedPages.value,
+    HilosPages.INTEGRATIONS_SECRETS,
+  ),
 )
 
 const providers = createHilosOAuthProvidersTable(props.context)

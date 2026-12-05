@@ -10,17 +10,15 @@ use Hilos\Auth\Method\EnabledAuthMethods;
 use Hilos\Auth\OAuth\OAuthConfigField;
 use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthConfigSource;
+use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosPageConstants;
-use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
-use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSourceInterface;
-use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Exception\TableActionException;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\OAuthProvider;
@@ -36,8 +34,20 @@ use Throwable;
  */
 final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
 {
-    private const string PROVIDER_ID = 'providerId';
+    public const array READS_DB = [HilosDbContext::oauthProviders];
+
     private const int CLIENT_SECRET_MAX_LENGTH = 255;
+
+    /**
+     * @param OAuthProviderDescriptor $descriptor Provider's code-side declaration
+     * @return ?string Declared environment name, or null when there is no environment default
+     */
+    public static function secretEnvKeyName(OAuthProviderDescriptor $descriptor): ?string
+    {
+        $envKey = $descriptor->envClientSecretKey;
+
+        return $envKey instanceof EnvConstants ? $envKey->name : $envKey;
+    }
 
     /**
      * @return list<ServiceKeyRow> Client secret rows in provider directory order
@@ -51,14 +61,13 @@ final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
         $rows = [];
         $resolver = new OAuthConfigResolver();
         $page = HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER;
-        $servesProviderPage = isset(Hilos::appClass()::getPageRoutes()[$page]);
+        $servesProviderPage = Hilos::$sr->servesPage($page);
 
         foreach (Hilos::oauthProviderDirectoryClass()::all() as $descriptor) {
             $source = $resolver->resolve($descriptor, OAuthConfigField::CLIENT_SECRET)->source;
-            $envKey = $descriptor->envClientSecretKey;
             $section = $servesProviderPage ? new ServiceKeySection(
                 $page,
-                [self::PROVIDER_ID => substr($descriptor->key, strlen(AuthMethodKey::OAUTH_PREFIX))],
+                [HilosPageRouteParams::HILOS_SECURITY_OAUTH_PROVIDER_ID => substr($descriptor->key, strlen(AuthMethodKey::OAUTH_PREFIX))],
                 'Security · OAuth providers',
             ) : null;
 
@@ -67,12 +76,8 @@ final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
                 OAuthConfigField::CLIENT_SECRET->label() . ' · ' . $descriptor->label,
                 'Sign-in with ' . $descriptor->label,
                 $section,
-                match ($source) {
-                    OAuthConfigSource::DB => ServiceKeySource::HERE,
-                    OAuthConfigSource::ENV => ServiceKeySource::ENV,
-                    OAuthConfigSource::DEFAULT => ServiceKeySource::NONE,
-                },
-                $envKey instanceof EnvConstants ? $envKey->name : $envKey,
+                self::serviceKeySource($source),
+                self::secretEnvKeyName($descriptor),
                 settable: true,
             );
         }
@@ -125,16 +130,15 @@ final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
         }
 
         $resolver = new OAuthConfigResolver();
-        $current = $resolver->resolve($descriptor, OAuthConfigField::CLIENT_SECRET);
-        if ($current->source === OAuthConfigSource::ENV) {
+        $current = self::serviceKeySource($resolver->resolve($descriptor, OAuthConfigField::CLIENT_SECRET)->source);
+        if ($current === ServiceKeySource::ENV) {
             return ServiceKeyResetInfo::withoutOverride(ServiceKeySource::ENV, 'This key comes from the environment. No local override is stored.');
         }
-        if ($current->source === OAuthConfigSource::DEFAULT) {
+        if ($current === ServiceKeySource::NONE) {
             return ServiceKeyResetInfo::withoutOverride(ServiceKeySource::NONE, 'This key has no configured value.');
         }
 
-        $default = $resolver->resolveDefault($descriptor, OAuthConfigField::CLIENT_SECRET);
-        $afterSource = $default->source === OAuthConfigSource::ENV ? ServiceKeySource::ENV : ServiceKeySource::NONE;
+        $afterSource = self::serviceKeySource($resolver->resolveDefault($descriptor, OAuthConfigField::CLIENT_SECRET)->source);
         $warning = null;
         if ($afterSource === ServiceKeySource::NONE && EnabledAuthMethods::isEnabled($code) && $resolver->isReady($descriptor)) {
             $warning = 'Sign-in with ' . $descriptor->label . ' will no longer be offered.';
@@ -175,34 +179,33 @@ final class OAuthServiceKeys implements ServiceKeyWritableOwnerInterface
     }
 
     /**
+     * @param OAuthConfigSource $source Resolved OAuth configuration source
+     * @return ServiceKeySource Corresponding source in the service key catalog
+     */
+    private static function serviceKeySource(OAuthConfigSource $source): ServiceKeySource
+    {
+        return match ($source) {
+            OAuthConfigSource::DB => ServiceKeySource::HERE,
+            OAuthConfigSource::ENV => ServiceKeySource::ENV,
+            OAuthConfigSource::DEFAULT => ServiceKeySource::NONE,
+        };
+    }
+
+    /**
      * @param ?AuthMethodsSignalData $methodsBefore Offered methods before the committed write
      * @param SignalSourceInterface $source Owning agent's signal source
      * @throws InvalidArgumentException When the changed methods cannot be announced
      */
     private function announceMethodChanges(?AuthMethodsSignalData $methodsBefore, SignalSourceInterface $source): void
     {
-        $methodsAfter = $this->offeredMethods();
-        if ($methodsBefore !== null && $methodsAfter !== null && $methodsBefore->toArray() !== $methodsAfter->toArray()) {
-            Hilos::$sr->queueSignal(
-                signalSource: $source,
-                signalType: new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
-                signalName: new SignalName(HilosSignalConstants::HILOS_AUTH_METHODS),
-                signalData: new WebSocketSignalData(data: $methodsAfter),
-            );
-        }
+        AuthMethodsSignalData::changedSince($methodsBefore, $this->offeredMethods())?->broadcast($source);
     }
 
-    /**
-     * @return ?AuthMethodsSignalData Current sign-in methods, or null when their state cannot be read
-     */
+    /** @return ?AuthMethodsSignalData The whole sign-in frame, or null after logging a read failure */
     private function offeredMethods(): ?AuthMethodsSignalData
     {
-        try {
-            return AuthMethodsSignalData::current();
-        } catch (HilosException $failure) {
-            Logger::error('Sign-in method set could not be read.', ['exception' => $failure::class]);
-
-            return null;
-        }
+        return AuthMethodsSignalData::currentOrNull(
+            static fn(string $message, HilosException $failure) => Logger::error($message, ['exception' => $failure::class]),
+        );
     }
 }

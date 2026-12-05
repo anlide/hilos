@@ -20,6 +20,7 @@ import type {
   HilosCommunicationsContext,
 } from '@hilos/core/admin/communications'
 import {
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   HilosPages,
   bindPageInstanceName,
   computedSignal,
@@ -98,7 +99,7 @@ import { HilosCommunicationsChannelHead } from './HilosCommunicationsChannelHead
               <div class="small text-body-secondary">
                 {{
                   channel.secretFieldCount
-                    ? channel.secretFieldCount + ' secret, kept in Integrations'
+                    ? secretPointerCopy.count(channel.secretFieldCount)
                     : 'no secrets'
                 }}
               </div>
@@ -183,6 +184,7 @@ export class HilosCommunicationsChannelPage {
   readonly context = input.required<HilosCommunicationsContext>()
 
   protected readonly page = HilosPages.COMMUNICATIONS_CHANNEL
+  protected readonly secretPointerCopy = HILOS_INTEGRATIONS_SECRET_POINTER_COPY
   protected readonly summary = signal<HilosChannelSummary | null>(null)
   private readonly router = inject(HILOS_ROUTER)
   private readonly channelSignal = computedSignal(

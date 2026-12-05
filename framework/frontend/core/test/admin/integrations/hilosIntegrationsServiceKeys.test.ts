@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
   createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
   integrationsServiceKeysDataSchema,
@@ -24,33 +23,19 @@ import {
 } from '../../../src/subscription/bindPageScope.js'
 import { Socket } from '../../status/fixtures.js'
 
+import {
+  coverageKey,
+  outsideKey,
+  providerKey,
+  serviceKeySections as sectionData,
+} from '../../../../test-support/integrationsServiceKeysFixtures.js'
+
 const mailKey = {
+  ...outsideKey,
   code: 'SMTP_PASSWORD',
   label: 'SMTP password',
   service: 'Email',
-  sectionPage: null,
-  sectionParams: {},
-  sectionLabel: null,
-  section: 'none',
   source: 'env',
-  settable: false,
-}
-const providerKey = {
-  code: 'GOOGLE_CLIENT_SECRET',
-  label: 'Google client secret',
-  service: 'Google sign-in',
-  sectionPage: HilosPages.SECURITY_OAUTH_PROVIDER,
-  sectionParams: { providerId: 'google' },
-  sectionLabel: 'Google',
-  section: HilosPages.SECURITY,
-  source: 'here',
-  settable: true,
-}
-const sectionData = {
-  sections: [
-    { value: HilosPages.SECURITY, label: 'Security' },
-    { value: 'none', label: 'Outside sections' },
-  ],
 }
 
 describe('Integrations Service keys wire data', () => {
@@ -73,7 +58,7 @@ describe('Integrations Service keys wire data', () => {
     const ready = {
       ...mailKey,
       envPresence,
-      daemonMismatchPage: 'hilos_daemon_env_mismatch',
+      daemonMismatchPage: coverageKey.daemonMismatchPage,
     }
     expect(serviceKeyRowSchema.parse(pending)).toEqual(pending)
     expect(serviceKeyRowSchema.parse(ready)).toEqual(ready)
@@ -275,20 +260,6 @@ describe('Integrations Service keys table', () => {
     } finally {
       table.dispose()
     }
-  })
-
-  it('provides the labels used to display the key status and filters', () => {
-    expect(HILOS_INTEGRATIONS_SERVICE_KEYS_COPY).toEqual({
-      key: 'Key',
-      usedFor: 'Used for',
-      value: 'Value',
-      search: 'Key or service…',
-      source: 'Source',
-      section: 'Section',
-      set: 'Set',
-      notSet: 'Not set',
-      sources: { here: 'Set here', env: 'From env', none: 'Not set' },
-    })
   })
 })
 

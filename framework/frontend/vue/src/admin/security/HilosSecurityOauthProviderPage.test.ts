@@ -12,6 +12,7 @@ import {
   ActionLifecycle,
   HILOS_VIEW_MODE_STRIP_TEXT_ID,
   HilosPages,
+  lazyPage,
   PROTECTED_MODE_INACTIVE,
   RT_STALENESS_FRESH,
   ScopeManager,
@@ -19,6 +20,7 @@ import {
   bindSessionScope,
   computedSignal,
   createAppPageRouter,
+  createPageViewState,
   createSignal,
   pageIdentity,
   resolvePageTitle,
@@ -379,11 +381,13 @@ function seededContext(
 }
 
 const mounted: ReturnType<typeof mount>[] = []
+const disposeViewMaps: Array<() => void> = []
 
 afterEach(() => {
   for (const wrapper of mounted.splice(0)) {
     wrapper.unmount()
   }
+  for (const dispose of disposeViewMaps.splice(0)) dispose()
   document.body.classList.remove('modal-open')
 })
 
@@ -436,7 +440,22 @@ async function typeDraft(text: string): Promise<void> {
 async function mountPage(
   context: HilosSecurityOauthContext,
   nav: HilosRouter = router(),
+  integrationsMounted = true,
 ) {
+  const views = createPageViewState(nav)
+  views.setPages({
+    [HilosPages.SECURITY_OAUTH_PROVIDER]: HilosSecurityOauthProviderPage,
+    ...(integrationsMounted
+      ? {
+          [HilosPages.INTEGRATIONS_SECRETS]: lazyPage(() =>
+            import('../integrations/HilosIntegrationsSecretsPage.vue').then(
+              (module) => module.default,
+            ),
+          ),
+        }
+      : {}),
+  })
+  disposeViewMaps.push(views.dispose)
   const wrapper = mount(HilosSecurityOauthProviderPage, {
     props: { context: markRaw(context) },
     attachTo: document.body,
@@ -1208,7 +1227,7 @@ describe('HilosSecurityOauthProviderPage secret row', () => {
       expectedSource: 'Default',
     },
   ])(
-    'keeps secret status without a link when the Integrations route is unresolved ($expectedStatus)',
+    'keeps secret status without a link when Service keys is not mounted ($expectedStatus)',
     async ({ setState, source, expectedStatus, expectedSource }) => {
       const { context, sent } = seededContext('Iv1.a', {
         client_secret: {
@@ -1219,10 +1238,11 @@ describe('HilosSecurityOauthProviderPage secret row', () => {
             'No stored value: the field comes from the environment.',
         },
       })
-      const view = await mountPage(
-        context,
-        router({ resolvePath: () => undefined }),
+      const nav = router()
+      expect(nav.resolvePath(HilosPages.INTEGRATIONS_SECRETS)).toBe(
+        '/hilos/integrations/secrets',
       )
+      const view = await mountPage(context, nav, false)
       const secretRow = view.findAll('table tbody tr')[1]!
       expect(
         secretRow

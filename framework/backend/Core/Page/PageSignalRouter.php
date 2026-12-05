@@ -25,10 +25,10 @@ use Hilos\Core\Action\LookOnlyActions;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
-use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
+use Hilos\Core\Daemon\PageSubscriptionContext;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ValidationException;
@@ -86,7 +86,6 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Settings\Exception\SettingException;
 use Hilos\Hilos;
 use Hilos\HilosException;
-use Hilos\Pages\Integrations\AbstractHilosIntegrationsSectionPage;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
@@ -226,6 +225,27 @@ class PageSignalRouter
         }
 
         $this->runPageSubscribeFrame($data, $source, $name);
+    }
+
+    /**
+     * Binds a parked subscribe to the exact worker mirror just registered for it.
+     *
+     * @param WebSocketPageSubscribeSignalDTO $data Subscribe that the worker just dispatched
+     */
+    public function bindPendingPageSubscribe(WebSocketPageSubscribeSignalDTO $data): void
+    {
+        $frames = $this->pendingFrames[$data->acceptKey] ?? [];
+        $last = array_key_last($frames);
+        if ($last === null || $frames[$last]->data !== $data) {
+            return;
+        }
+
+        $router = Hilos::$sr;
+        $subscription = $router?->pageSubscription($data->acceptKey);
+        if ($subscription !== null) {
+            $subscription->awaitingFirstAnswer = true;
+            $frames[$last]->pageAnswer = new PageSubscriptionContext($router, $data->acceptKey, $subscription);
+        }
     }
 
     /**
@@ -591,9 +611,6 @@ class PageSignalRouter
                 if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
                     return PageResendOutcome::Unserved;
                 }
-                if ($pageInstance instanceof AbstractHilosIntegrationsSectionPage) {
-                    $pageInstance->recordIntegrationsPageAnswer($data->acceptKey, newSubscribe: $recordVisit);
-                }
                 if ($recordVisit) {
                     $this->recordPersonEvent($data->acceptKey, AnalyticsPersonEvent::PAGE_OPEN, page: $page, params: $params->toArray());
                 }
@@ -854,10 +871,6 @@ class PageSignalRouter
                     // Written here, beside the verdict, and no longer by the caller — the
                     // answer that used to travel back as a bool never leaves this method.
                     Hilos::$sr?->updatePageSubscription($page, $data);
-                    $agent = $pageInstance->getAgent();
-                    if ($agent instanceof AbstractHilosIndexAgent) {
-                        $agent->bindIntegrationsViewerMirror($data->acceptKey, $previous);
-                    }
                 } catch (PageSubscriptionNotFoundException|PageSubscriptionMismatchException $e) {
                     // The registry moved under an accepted update. The client is told nothing:
                     // its update did happen, and the page already ran it.
@@ -2475,6 +2488,17 @@ class PageSignalRouter
         $now = microtime(true);
         foreach (array_keys($this->pendingFrames) as $acceptKey) {
             while (($frame = $this->pendingFrames[$acceptKey][0] ?? null) !== null) {
+                $pageAnswer = $frame->pageAnswer;
+                if ($pageAnswer !== null && !$pageAnswer->isCurrent()) {
+                    // A same-address bind preserves the registration. A new subscribe replaces it.
+                    $current = $pageAnswer->currentAnswerRegistration();
+                    if ($current === null) {
+                        array_shift($this->pendingFrames[$acceptKey]);
+                        continue;
+                    }
+                    $frame->pageAnswer = new PageSubscriptionContext($pageAnswer->router, $acceptKey, $current);
+                }
+
                 $lagSeconds = self::tableLagSeconds($frame->kind);
                 if ($lagSeconds > 0.0 && $now < $frame->arrivedAt + $lagSeconds) {
                     $this->tableLagHeldAt[$acceptKey] = $now;
@@ -2563,7 +2587,12 @@ class PageSignalRouter
 
             try {
                 if ($data instanceof WebSocketPageSubscribeSignalDTO) {
-                    $this->runPageSubscribeFrame($data, $frame->source, $frame->name);
+                    $answer = fn (): PageResendOutcome => $this->runPageSubscribeFrame($data, $frame->source, $frame->name);
+                    if ($frame->pageAnswer === null) {
+                        $answer();
+                    } else {
+                        $frame->pageAnswer->router->withPageAnswerAuthority($frame->pageAnswer, $answer);
+                    }
                 } elseif ($data instanceof WebSocketPageUpdateSubscriptionSignalDTO) {
                     $this->runPageUpdateSubscriptionFrame($data, $frame->source, $frame->name);
                 } elseif ($data instanceof WebSocketActionSignalDTO) {
@@ -2894,12 +2923,6 @@ class PageSignalRouter
         }
 
         try {
-            if ($page instanceof AbstractHilosIntegrationsSectionPage) {
-                $agent = $page->getAgent();
-                if ($agent instanceof AbstractHilosIndexAgent) {
-                    $agent->retainRefusedIntegrationsMirror($acceptKey, $page->getPageName());
-                }
-            }
             if ($keepRecovery) {
                 $page->onDeliveryFailure($acceptKey);
             } else {

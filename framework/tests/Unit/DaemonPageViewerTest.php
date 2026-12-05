@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Generator;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosDaemonAgent;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -15,6 +16,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\DaemonSection\ClusterDaemonPictureMirror;
+use Hilos\DaemonSection\DaemonPictureLease;
 use Hilos\Hilos;
 use Hilos\Pages\Daemon\AbstractHilosDaemonNodeOverviewPage;
 use Hilos\Pages\Daemon\AbstractHilosDaemonNodePage;
@@ -90,19 +92,35 @@ final class DaemonPageViewerTest extends TestCase
         Hilos::$rt = new DaemonViewerRtContext();
         Hilos::$rt->configure();
         $agent = new DaemonViewerProbeAgent();
+        $lease = new DaemonPictureLease(HilosSignalConstants::DAEMON_PICTURE_WATCH, 'Waiting for the first full picture');
+        $tick = static function (float $now) use ($lease, $agent): void {
+            $lease->watchIfDue(
+                $now,
+                ClusterDaemonPictureMirror::viewerKeys(),
+                ClusterDaemonPictureMirror::removeViewer(...),
+                false,
+                $agent->sendToAgent(...),
+                self::fail(...),
+            );
+        };
 
         ClusterDaemonPictureMirror::addViewer('remote');
-        $agent->tickAt(microtime(true));
+        $tick(1.0);
         self::assertSame(['remote'], ClusterDaemonPictureMirror::viewerKeys());
         $agent->onSignalConnectionClose(new WebSocketCloseSignalDTO('remote'), 'websocket', 'connection_close');
         self::assertSame([], ClusterDaemonPictureMirror::viewerKeys());
+        $tick(1.1);
+        self::assertSame(1, Hilos::$sr?->getNextQueuedSignal()?->data?->data?->viewers);
+        self::assertSame(0, Hilos::$sr?->getNextQueuedSignal()?->data?->data?->viewers);
 
         Hilos::$rt->connectionsSource()?->add(DaemonViewerConnection::create('local', null));
         ClusterDaemonPictureMirror::addViewer('local');
-        $agent->tickAt(microtime(true) + 1.0);
+        $tick(1.2);
+        self::assertSame(1, Hilos::$sr?->getNextQueuedSignal()?->data?->data?->viewers);
         Hilos::$rt->connectionsSource()?->remove('local');
-        $agent->tickAt(microtime(true) + 2.0);
+        $tick(1.3);
         self::assertSame([], ClusterDaemonPictureMirror::viewerKeys());
+        self::assertSame(0, Hilos::$sr?->getNextQueuedSignal()?->data?->data?->viewers);
     }
 
     /** @return array<string, array{class-string<AbstractHilosDaemonNodePage>}> Node leaves sharing the viewer hooks */
@@ -142,10 +160,6 @@ final class DaemonViewerPageAgent implements PageAgentInterface
 
 final class DaemonViewerProbeAgent extends AbstractHilosDaemonAgent
 {
-    public function tickAt(float $now): void
-    {
-        $this->watchIfDue($now);
-    }
 }
 
 final class DaemonViewerConnection extends HilosConnection

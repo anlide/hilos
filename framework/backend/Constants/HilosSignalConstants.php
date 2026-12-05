@@ -3609,9 +3609,6 @@ final class HilosSignalConstants
     /** Whole snapshot or changed node slots of environment string key presence for the index agent (HIL-2443). */
     public const string INTEGRATIONS_ENV_PORTION = 'integrations_env_portion';
 
-    /** Master-to-worker confirmation from a complete socket snapshot of a linked node. */
-    public const string INTEGRATIONS_PEER_CONNECTIONS_SNAPSHOT = 'integrations_peer_connections_snapshot';
-
     /** Empty hint after a public Status file pair or heartbeat is successfully published. */
     public const string STATUS_FILES_CHANGED = 'status_files_changed';
 

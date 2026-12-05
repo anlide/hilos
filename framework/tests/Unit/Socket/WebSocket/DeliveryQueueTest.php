@@ -444,6 +444,29 @@ final class DeliveryQueueTest extends TestCase
         self::assertSame(1, json_decode($b->drain(10)[0])->data->payload->entities->thing->some_value);
     }
 
+    public function testRowUpdatesFromSuccessiveSubscriptionsKeepTheirOwnFields(): void
+    {
+        $queue = new DeliveryQueue();
+        $first = DeliveryFrame::fromJson(
+            '{"type":"table_viewport_delta","data":{"page":"p","tableKey":"t","kind":"row_updated","rowKey":"r",'
+                . '"row":{"rowKey":"r","slots":{"key":{"id":1,"label":"First"}}}}}',
+            pageDeliveryId: 'first',
+        );
+        $next = DeliveryFrame::fromJson(
+            '{"type":"table_viewport_delta","data":{"page":"p","tableKey":"t","kind":"row_updated","rowKey":"r",'
+                . '"row":{"rowKey":"r","slots":{"key":{"id":1,"source":"here"}}}}}',
+            pageDeliveryId: 'next',
+        );
+        $queue->beginSubscription('first', 0);
+        $queue->enqueue($first, 0);
+        $queue->completeDelivery('first', 0);
+        $queue->beginSubscription('next', 1);
+        $queue->enqueue($next, 1);
+        $queue->completeDelivery('next', 1);
+
+        self::assertSame([$next->json], $queue->drainPortion(1, 10, pageDeliveryId: 'next'));
+    }
+
     public function testStructuralBoundaryDoesNotAdvancePhysicalDeadline(): void
     {
         $queue = new DeliveryQueue();

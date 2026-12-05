@@ -9,16 +9,6 @@ export const INTEGRATIONS_OVERVIEW_DATA = 'integrationsOverview'
 
 const envCoverageSchema = z.enum(['pending', 'partial', 'complete'])
 
-/** Declared service keys, their configuration counts, and environment coverage. */
-export interface HilosIntegrationsOverview {
-  readonly serviceKeys: {
-    readonly count: number
-    readonly notSet: number
-    readonly notOnAllNodes?: number
-    readonly envCoverage?: z.infer<typeof envCoverageSchema>
-  }
-}
-
 /** The project binds its active page scopes to the overview reader. */
 export interface HilosIntegrationsOverviewContext {
   readonly scopes: ScopeManager
@@ -42,6 +32,11 @@ export const integrationsOverviewSchema = z.strictObject({
     })
     .refine(({ count, notSet }) => notSet <= count),
 })
+
+/** Declared service keys, their configuration counts, and environment coverage. */
+export type HilosIntegrationsOverview = Readonly<
+  z.infer<typeof integrationsOverviewSchema>
+>
 
 /**
  * Read the active Integrations page's overview without retaining missing or invalid data.

@@ -2,8 +2,10 @@
 import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   HILOS_TABLE_ACTIONS_KEY,
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   HilosPages,
   hilosRoutedPages,
+  resolveMountedHilosPath,
   computedSignal,
   type Hideable,
 } from '@hilos/core/base'
@@ -96,11 +98,11 @@ function ChannelConfiguration({
 }: HilosCommunicationsChannelConfigurationPageProps) {
   const router = useContext(HilosRouterContext)!
   const routedPages = useSignal(hilosRoutedPages)
-  const integrationsSecretsPath = routedPages.has(
+  const integrationsSecretsPath = resolveMountedHilosPath(
+    router.resolvePath,
+    routedPages,
     HilosPages.INTEGRATIONS_SECRETS,
   )
-    ? router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
-    : undefined
   const { headProps } = useHilosCommunicationsChannelHead(context)
 
   // The route channel, as a core signal the fields table follows: navigating to
@@ -257,7 +259,7 @@ function ChannelConfiguration({
                   {row.valueSource === 'env' ? 'Set in env' : 'Not set'}
                 </span>{' '}
                 <span className="small text-body-secondary">
-                  · kept in Integrations
+                  {HILOS_INTEGRATIONS_SECRET_POINTER_COPY.field}
                 </span>
               </>
             ) : (

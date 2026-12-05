@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Integrations\ServiceKey;
 
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
-use Hilos\Constants\EnvConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Page\PageReach;
@@ -145,11 +144,11 @@ final class ServiceKeyCatalogValidator
         }
 
         foreach ($providers as $key => $descriptor) {
-            $envKey = $descriptor->envClientSecretKey;
+            $envKey = OAuthServiceKeys::secretEnvKeyName($descriptor);
             if ($envKey !== null) {
                 $this->validateEnvKey(
                     $envCatalog,
-                    $envKey instanceof EnvConstants ? $envKey->name : $envKey,
+                    $envKey,
                     self::SECTION_OAUTH_PROVIDER_DIRECTORY . "[{$key}]: client secret env variable",
                     $errors,
                 );
@@ -176,6 +175,9 @@ final class ServiceKeyCatalogValidator
         }
         if (($entry[EnvCatalogConstants::CATALOG_ENTRY_SENSITIVE] ?? null) !== true) {
             $errors[] = "{$subject} must be declared sensitive";
+        }
+        if (($entry[EnvCatalogConstants::CATALOG_ENTRY_PER_NODE] ?? null) === true) {
+            $errors[] = "{$subject} must not be " . EnvCatalogConstants::CATALOG_ENTRY_PER_NODE . ': service keys are shared across nodes';
         }
         if (($entry[EnvCatalogConstants::CATALOG_ENTRY_TYPE] ?? null) !== EnvCatalogConstants::TYPE_STRING) {
             $errors[] = "{$subject} " . EnvCatalogConstants::CATALOG_ENTRY_TYPE . ' must be ' . EnvCatalogConstants::TYPE_STRING;

@@ -85,6 +85,20 @@ final class ServiceKeyCatalogValidatorTest extends TestCase
         ], new ServiceKeyCatalogValidator()->errors(InvalidOAuthEnvServiceKeyValidationHilos::class));
     }
 
+    /** Rejects per-node declarations for both kinds of env-backed service keys. */
+    public function testRejectsPerNodeServiceKeyAndOAuthSecret(): void
+    {
+        $facade = new class extends ServiceKeyValidationHilos {
+            protected const string ENV_CATALOG = PerNodeServiceKeyValidationEnvCatalog::class;
+            protected const string OAUTH_PROVIDER_DIRECTORY = ServiceKeyValidationDirectory::class;
+        };
+
+        self::assertSame([
+            'SERVICE_KEY_CATALOG[MAIL_SMTP_PASSWORD]: env variable must not be per_node: service keys are shared across nodes',
+            'OAUTH_PROVIDER_DIRECTORY[oauth:google]: client secret env variable must not be per_node: service keys are shared across nodes',
+        ], new ServiceKeyCatalogValidator()->errors($facade::class));
+    }
+
     public function testRejectsEnvMetadataThatPreventsOptionalStringReads(): void
     {
         self::assertSame([
@@ -282,7 +296,7 @@ final class InvalidServiceKeyValidationCatalog implements CatalogProviderInterfa
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::EMAIL->value,
             ],
             EnvConstants::MAIL_SMTP_USERNAME->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMTP user name',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMTP username',
                 ServiceKeyCatalogConstants::ENTRY_SERVICE => 'Mail server',
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::EMAIL,
                 ServiceKeyCatalogConstants::ENTRY_PAGE => HilosPageConstants::HILOS_SETTINGS,
@@ -304,10 +318,24 @@ final class ValidServiceKeyValidationEnvCatalog implements CatalogProviderInterf
             EnvConstants::MAIL_SMTP_PASSWORD->name => [
                 EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_STRING,
                 EnvCatalogConstants::CATALOG_ENTRY_SENSITIVE => true,
+                EnvCatalogConstants::CATALOG_ENTRY_PER_NODE => false,
                 EnvCatalogConstants::CATALOG_ENTRY_DEFAULT_VALUE => '',
                 EnvCatalogConstants::CATALOG_ENTRY_THROW_IF_MISSING => true,
             ],
         ]);
+    }
+}
+
+final class PerNodeServiceKeyValidationEnvCatalog implements CatalogProviderInterface
+{
+    /** @return array<string, array<string, mixed>> Two valid service key declarations marked as per-node */
+    public static function getCatalog(): array
+    {
+        $catalog = ValidServiceKeyValidationEnvCatalog::getCatalog();
+        $catalog[EnvConstants::MAIL_SMTP_PASSWORD->name][EnvCatalogConstants::CATALOG_ENTRY_PER_NODE] = true;
+        $catalog[ServiceKeyValidationDirectory::GOOGLE_CLIENT_SECRET][EnvCatalogConstants::CATALOG_ENTRY_PER_NODE] = true;
+
+        return $catalog;
     }
 }
 

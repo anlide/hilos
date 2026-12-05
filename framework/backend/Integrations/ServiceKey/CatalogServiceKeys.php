@@ -46,7 +46,7 @@ final class CatalogServiceKeys implements ServiceKeyOwnerInterface
      */
     private static function projectSection(?string $page): ?ServiceKeySection
     {
-        if ($page === null || !isset(Hilos::appClass()::getPageRoutes()[$page])) {
+        if ($page === null || !Hilos::$sr->servesPage($page)) {
             return null;
         }
 

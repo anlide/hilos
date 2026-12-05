@@ -50,7 +50,8 @@ use PHPUnit\Framework\TestCase;
 /** Pins the real Daemon feature definition and its startup refusal contract. */
 final class DaemonFeatureActivationTest extends TestCase
 {
-    public function testDefinitionRequiresExactlyTenPagesAndThreeAgentsWithoutLogs(): void
+    /** Pins the pages, page agent, and table bindings in the feature definition. */
+    public function testDefinitionRequiresDaemonPagesAgentAndTables(): void
     {
         $definition = (new FeatureRegistry())->definition(HilosFeature::DAEMON);
 
@@ -69,10 +70,7 @@ final class DaemonFeatureActivationTest extends TestCase
             AbstractHilosDaemonEnvMismatchPage::class,
         ], $definition->requirements()->requiredPages);
         self::assertSame([HilosAgentType::HILOS_DAEMON], $definition->requirements()->requiredAgents);
-        self::assertSame([
-            HilosAgentType::HILOS_DAEMON_NODE,
-            HilosAgentType::HILOS_DAEMON_COLLECTOR,
-        ], $definition->requirements()->requiredSharedAgents);
+        self::assertSame([], $definition->requirements()->requiredSharedAgents);
         self::assertSame([
             HilosDaemonCronTable::class,
             HilosDaemonWorkersTable::class,
@@ -98,8 +96,10 @@ final class DaemonFeatureActivationTest extends TestCase
         self::assertSame([], $definition->requirements()->requires);
     }
 
+    /** Accepts a complete Daemon-only topology and feature declaration. */
     public function testCompleteDaemonFeatureStartsWithoutLogs(): void
     {
+        DaemonFeatureCompleteHilos::validateTopology();
         DaemonFeatureCompleteHilos::validateFeatureActivation();
 
         $this->addToAssertionCount(1);
@@ -258,22 +258,32 @@ final class DaemonFeatureActivationTest extends TestCase
         DaemonFeatureMissingEnvPageHilos::validateFeatureActivation();
     }
 
+    /** Reports the missing collector through topology validation. */
     public function testMissingAgentRefusesStartup(): void
     {
-        $this->expectException(IncompleteFeatureActivationException::class);
-        $this->expectExceptionMessage('HilosFeature::DAEMON is declared but agent '
-            . HilosAgentType::HILOS_DAEMON_COLLECTOR . ' is not registered in AGENTS');
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage('Daemon requires the Daemon collector agent pair with POLICY placement in AGENTS');
 
-        DaemonFeatureMissingAgentHilos::validateFeatureActivation();
+        DaemonFeatureMissingAgentHilos::validateTopology();
     }
 
+    /** Reports the incomplete node pair through topology validation. */
     public function testMissingDaemonProxyRefusesStartup(): void
     {
-        $this->expectException(IncompleteFeatureActivationException::class);
-        $this->expectExceptionMessage('HilosFeature::DAEMON is declared but AGENTS['
-            . HilosAgentType::HILOS_DAEMON_NODE . '] does not declare both a worker and a daemon class');
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage('Daemon requires the Daemon node agent pair with NODE scope in AGENTS');
 
-        DaemonFeatureMissingProxyHilos::validateFeatureActivation();
+        DaemonFeatureMissingProxyHilos::validateTopology();
+    }
+
+    /** @param class-string<HilosFacade> $project Project serving one Daemon page */
+    #[DataProvider('standaloneDaemonPages')]
+    public function testStandaloneDaemonPageRejectsDefaultCollectorPlacement(string $project): void
+    {
+        $this->expectException(InvalidTopologyException::class);
+        $this->expectExceptionMessage('requires the Daemon collector agent pair with POLICY placement in AGENTS');
+
+        $project::validateTopology();
     }
 
     public function testRegistrationWithoutFeatureRefusesStartup(): void
@@ -285,10 +295,12 @@ final class DaemonFeatureActivationTest extends TestCase
         DaemonFeatureUndeclaredHilos::validateFeatureActivation();
     }
 
-    public function testIndexOwnedIntegrationsRequiresBothDaemonDataAgents(): void
+    /** @param class-string<HilosFacade> $project Project serving one Integrations page */
+    #[DataProvider('standaloneIntegrationsPages')]
+    public function testIndexOwnedIntegrationsRequiresBothDaemonDataAgents(string $project): void
     {
         try {
-            DaemonFeatureIntegrationsHilos::validateTopology();
+            $project::validateTopology();
             self::fail('Integrations was accepted without its Daemon data agents');
         } catch (InvalidTopologyException $exception) {
             self::assertStringContainsString('Integrations requires the Daemon node agent pair', $exception->getMessage());
@@ -321,6 +333,20 @@ final class DaemonFeatureActivationTest extends TestCase
         DaemonFeatureWrongIntegrationWorkerHilos::validateTopology();
     }
 
+    /** @return iterable<string, array{class-string<HilosFacade>}> Projects serving a single Daemon page */
+    public static function standaloneDaemonPages(): iterable
+    {
+        yield 'env' => [DaemonFeatureStandaloneEnvHilos::class];
+        yield 'placement' => [DaemonFeatureStandalonePlacementHilos::class];
+    }
+
+    /** @return iterable<string, array{class-string<HilosFacade>}> Projects serving a single Integrations page */
+    public static function standaloneIntegrationsPages(): iterable
+    {
+        yield 'overview' => [DaemonFeatureIntegrationsHilos::class];
+        yield 'service keys' => [DaemonFeatureIntegrationsSecretsOnlyHilos::class];
+    }
+
     /** @return iterable<string, array{class-string<HilosFacade>, string}> */
     public static function integrationsPageOwnerMistakes(): iterable
     {
@@ -339,6 +365,11 @@ abstract class DaemonFeatureIntegrationsHilos extends HilosFacade
             AgentRegistryKey::DAEMON => DaemonFeatureIntegrationIndexDaemon::class,
         ],
     ];
+}
+
+abstract class DaemonFeatureIntegrationsSecretsOnlyHilos extends DaemonFeatureIntegrationsHilos
+{
+    public const array PAGES = [DaemonFeatureIntegrationsSecretsPage::PAGE => DaemonFeatureIntegrationsSecretsPage::class];
 }
 
 abstract class DaemonFeatureCompleteIntegrationsHilos extends DaemonFeatureIntegrationsHilos
@@ -460,10 +491,12 @@ class DaemonFeatureCompleteHilos extends HilosFacade
         HilosAgentType::HILOS_DAEMON_NODE => [
             AgentRegistryKey::WORKER => DaemonNodeAgent::class,
             AgentRegistryKey::DAEMON => DaemonNodeAgentDaemon::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
         ],
         HilosAgentType::HILOS_DAEMON_COLLECTOR => [
             AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
             AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
     ];
 
@@ -527,34 +560,42 @@ final class DaemonFeatureTestPageAgentDaemon extends AbstractAgentDaemon
 
 final class DaemonFeaturePage extends AbstractHilosDaemonPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeaturePlacementPage extends AbstractHilosDaemonPlacementPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureNodePage extends AbstractHilosDaemonNodeOverviewPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureWorkersPage extends AbstractHilosDaemonWorkersPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureAgentsPage extends AbstractHilosDaemonAgentsPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureCronPage extends AbstractHilosDaemonCronPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureWebsocketsPage extends AbstractHilosDaemonWebsocketsPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureHttpServerPage extends AbstractHilosDaemonHttpServerPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureEnvPage extends AbstractHilosDaemonEnvPage
@@ -567,6 +608,7 @@ final class DaemonFeatureEnvOrphansPage extends AbstractHilosDaemonEnvOrphansPag
 
 final class DaemonFeatureEnvMismatchPage extends AbstractHilosDaemonEnvMismatchPage
 {
+    public const string SUBSCRIPTION_AGENT_TYPE = HilosAgentType::HILOS_DAEMON;
 }
 
 final class DaemonFeatureMissingPageHilos extends DaemonFeatureCompleteHilos
@@ -757,7 +799,10 @@ final class DaemonFeatureMissingProxyHilos extends DaemonFeatureCompleteHilos
 {
     public const array AGENTS = [
         HilosAgentType::HILOS_DAEMON => DaemonFeatureCompleteHilos::AGENTS[HilosAgentType::HILOS_DAEMON],
-        HilosAgentType::HILOS_DAEMON_NODE => [AgentRegistryKey::WORKER => DaemonNodeAgent::class],
+        HilosAgentType::HILOS_DAEMON_NODE => [
+            AgentRegistryKey::WORKER => DaemonNodeAgent::class,
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
         HilosAgentType::HILOS_DAEMON_COLLECTOR => DaemonFeatureCompleteHilos::AGENTS[HilosAgentType::HILOS_DAEMON_COLLECTOR],
     ];
 }
@@ -765,6 +810,34 @@ final class DaemonFeatureMissingProxyHilos extends DaemonFeatureCompleteHilos
 final class DaemonFeatureUndeclaredHilos extends DaemonFeatureCompleteHilos
 {
     protected const array FEATURES = [];
+}
+
+abstract class DaemonFeatureStandalonePlacementHilos extends DaemonFeatureCompleteHilos
+{
+    public const array PAGES = [DaemonFeaturePlacementPage::PAGE => DaemonFeaturePlacementPage::class];
+
+    public const array AGENTS = [
+        ...parent::AGENTS,
+        DaemonCollectorAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => DaemonCollectorAgent::class,
+            AgentRegistryKey::DAEMON => DaemonCollectorAgentDaemon::class,
+        ],
+    ];
+
+    public const array PAGE_TABLES = [
+        DaemonFeaturePlacementPage::PAGE => [HilosDaemonPlacementTable::TABLE => []],
+    ];
+
+    protected const array FEATURES = [];
+}
+
+abstract class DaemonFeatureStandaloneEnvHilos extends DaemonFeatureStandalonePlacementHilos
+{
+    public const array PAGES = [DaemonFeatureEnvPage::PAGE => DaemonFeatureEnvPage::class];
+
+    public const array PAGE_TABLES = [
+        DaemonFeatureEnvPage::PAGE => [HilosDaemonEnvKeysTable::TABLE => []],
+    ];
 }
 
 final class DaemonFeatureMissingNodePageHilos extends DaemonFeatureCompleteHilos

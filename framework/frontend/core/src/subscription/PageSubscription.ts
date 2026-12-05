@@ -31,10 +31,16 @@ import {
   type HilosConnection,
   type HilosConnectionEventMap,
   type ConnectionState,
+  type PageSubscriptionAttempt,
   type TableViewportDescriptor,
   captureCurrentSocket,
   capturePreparedSession,
 } from '../connection/HilosConnection.js'
+import { HilosPages } from '../routing/hilosPages.js'
+import {
+  INTEGRATIONS_SERVICE_KEYS_TABLE,
+  snapshotWindowDescriptor,
+} from '../table/tableWindowApplication.js'
 import {
   PAGE_ERROR_NOT_SERVED,
   type PageSubscriptionError,
@@ -107,6 +113,9 @@ export const capturePageDelivery = Symbol('capturePageDelivery')
 /** Internal response admission with the optional payload matcher. */
 export const admitPageResponse = Symbol('admitPageResponse')
 
+/** Internal lifetime of the subscribe whose table sections may confirm a window. */
+export const pageSubscriptionAttempt = Symbol('pageSubscriptionAttempt')
+
 /** Internal listener that follows a move while the originating delivery is live. */
 export const followCurrentPageMove = Symbol('followCurrentPageMove')
 
@@ -168,6 +177,9 @@ export class PageSubscription {
 
   /** An applied answer completes a wait without invalidating its delivery. */
   private answeredRevision: number | undefined
+
+  private readonly subscriptionAttempt =
+    createSignal<PageSubscriptionAttempt | null>(null)
 
   private readonly stopTransportListeners: ReadonlyArray<() => void>
 
@@ -253,6 +265,7 @@ export class PageSubscription {
         if (state !== 'connected') {
           this.sessionAnswered = false
           this.subscribeDelivered = false
+          this.subscriptionAttempt.set(null)
         }
       }),
       connection.on('protectedMode', (status) => {
@@ -268,6 +281,7 @@ export class PageSubscription {
           return
         }
         this.subscribeDelivered = false
+        this.subscriptionAttempt.set(null)
         this.sendSubscribe()
       }),
     ]
@@ -279,6 +293,7 @@ export class PageSubscription {
     this.detached = true
     this.current = null
     this.subscribeDelivered = false
+    this.subscriptionAttempt.set(null)
     for (const stop of this.stopTransportListeners) stop()
     this.notifySubscriptionWaiters()
     this.moveListeners.clear()
@@ -357,6 +372,7 @@ export class PageSubscription {
       params: { ...params },
       prepared: false,
     })
+    this.subscriptionAttempt.set(null)
     this.notifySubscriptionWaiters()
     this.pageErrorSignal.set(null)
     if (this.current !== current) return new Scope('page', pageKey)
@@ -571,6 +587,7 @@ export class PageSubscription {
     const left = this.current.pageKey
     this.subscribeDelivered = false
     this.current = null
+    this.subscriptionAttempt.set(null)
     this.notifySubscriptionWaiters()
     this.pageErrorSignal.set(null)
     this.pageLoadingSignal.set(false)
@@ -635,12 +652,23 @@ export class PageSubscription {
           current.refusal.scope === this.scopes.page()))
   }
 
+  [pageSubscriptionAttempt](): ReadonlySignal<PageSubscriptionAttempt | null> {
+    return this.subscriptionAttempt
+  }
+
   [admitPageResponse](
     pageKey: string,
     payload: ScopePayload,
     matcher?: PageResponseMatcher,
-  ): { isCurrent: () => boolean; omitData?: readonly string[] } | false {
+  ):
+    | {
+        isCurrent: () => boolean
+        isCurrentAttempt: () => boolean
+        omitData?: readonly string[]
+      }
+    | false {
     const current = this.current
+    const attempt = this.subscriptionAttempt.get()
     const isCurrent = this[capturePageDelivery](pageKey, { kind: 'response' })
     if (!current || isCurrent === false) return false
     if (matcher && current.scope !== this.scopes.page()) return false
@@ -648,9 +676,12 @@ export class PageSubscription {
     const match = matcher ? matcher(current.params, payload) : true
     if (!match || !isCurrent()) return false
 
+    const isCurrentAttempt = () =>
+      attempt !== null && this.subscriptionAttempt.get() === attempt
+
     return typeof match === 'object'
-      ? { isCurrent, omitData: match.omitData }
-      : { isCurrent }
+      ? { isCurrent, isCurrentAttempt, omitData: match.omitData }
+      : { isCurrent, isCurrentAttempt }
   }
 
   /**
@@ -853,6 +884,7 @@ export class PageSubscription {
     current.prepared = false
     current.followingMove = current.scope !== undefined
     this.subscribeDelivered = false
+    this.subscriptionAttempt.set(null)
     this.sendSubscribe()
   }
 
@@ -967,9 +999,29 @@ export class PageSubscription {
     }
     // A new opening will mount new controllers. Tables report their opening controls
     // instead of a departing controller's search and address.
-    const windows = this.connection.tableWindowDescriptors(
-      !current.prepared && !current.followingMove,
-    )
+    const opening = !current.prepared && !current.followingMove
+    const windows = this.connection.tableWindowDescriptors(opening)
+    const reported = windows[INTEGRATIONS_SERVICE_KEYS_TABLE]
+    let serviceKeys: PageSubscriptionAttempt['serviceKeys']
+    if (current.pageKey === HilosPages.INTEGRATIONS_SECRETS) {
+      const sent = reported && snapshotWindowDescriptor(reported)
+      const openingDescriptor =
+        reported && !opening
+          ? this.connection.tableWindowDescriptors(true)[
+              INTEGRATIONS_SERVICE_KEYS_TABLE
+            ]
+          : undefined
+      serviceKeys = {
+        reported: sent,
+        opening: openingDescriptor
+          ? snapshotWindowDescriptor(openingDescriptor)
+          : opening
+            ? sent
+            : undefined,
+        isOpening: isCurrent,
+      }
+      if (sent) windows[INTEGRATIONS_SERVICE_KEYS_TABLE] = sent
+    }
     if (Object.keys(windows).length > 0) {
       frame[FIELD_TABLE_WINDOWS] = windows
     }
@@ -983,6 +1035,7 @@ export class PageSubscription {
     if (delivered) {
       if (current.params !== params) current.params = { ...params }
       current.prepared = true
+      this.subscriptionAttempt.set({ serviceKeys })
     }
     this.notifySubscriptionWaiters()
   }

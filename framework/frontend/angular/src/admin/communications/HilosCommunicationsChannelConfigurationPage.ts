@@ -11,10 +11,12 @@ import {
   signal,
 } from '@angular/core'
 import {
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   HilosPages,
   bindPageInstanceName,
   computedSignal,
   hilosRoutedPages,
+  resolveMountedHilosPath,
   hilosRowEditIdle,
 } from '@hilos/core/base'
 import type { Hideable } from '@hilos/core/base'
@@ -125,9 +127,9 @@ const SOURCE_LABEL: Record<ChannelValueSource, string> = {
               {{ row.valueSource === 'env' ? 'Set in env' : 'Not set' }}
             </span>
             {{ ' ' }}
-            <span class="small text-body-secondary"
-              >· kept in Integrations</span
-            >
+            <span class="small text-body-secondary">{{
+              secretPointerCopy.field
+            }}</span>
           } @else {
             <hilos-hideable [value]="row.value">
               <ng-template let-value>
@@ -351,11 +353,17 @@ export class HilosCommunicationsChannelConfigurationPage {
 
   protected readonly page = HilosPages.COMMUNICATIONS_CHANNEL_CONFIGURATION
 
+  protected readonly secretPointerCopy = HILOS_INTEGRATIONS_SECRET_POINTER_COPY
+
   private readonly router = inject(HILOS_ROUTER, { optional: true })
   private readonly routedPages = hilosSignal(hilosRoutedPages)
   protected readonly integrationsSecretsPath = computed(() =>
-    this.routedPages().has(HilosPages.INTEGRATIONS_SECRETS)
-      ? this.router?.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
+    this.router
+      ? resolveMountedHilosPath(
+          this.router.resolvePath,
+          this.routedPages(),
+          HilosPages.INTEGRATIONS_SECRETS,
+        )
       : undefined,
   )
 

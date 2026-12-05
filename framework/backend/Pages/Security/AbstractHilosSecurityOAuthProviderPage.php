@@ -12,6 +12,7 @@ use Hilos\Auth\OAuth\OAuthConfigResolver;
 use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Constants\HilosPageConstants;
+use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
@@ -131,7 +132,7 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
      */
     protected function buildPagePayload(string $acceptKey, PageRouteParams $params): PagePayload
     {
-        $providerId = $params->getString('providerId');
+        $providerId = $params->getString(HilosPageRouteParams::HILOS_SECURITY_OAUTH_PROVIDER_ID);
         $descriptor = $providerId === null ? null : $this->providerDirectoryClass()::getByName($providerId);
 
         return new PagePayload(data: [
@@ -222,35 +223,13 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
         };
     }
 
-    /**
-     * Reads the frame of the sign-in method set as a surface is handed it, or null when it cannot be read.
-     *
-     * The whole frame, the passkey policy included (HIL-1105), because the frame is what goes out:
-     * a field write cannot move the policy, but the frame sent after it must carry the policy as
-     * it stands, or a surface would take a stale one from it. A read that fails is logged and
-     * answered with null rather than thrown: the field write this page is serving is answered
-     * either way, and a set nobody could read is not a change anybody can announce.
-     *
-     * @return ?AuthMethodsSignalData The frame as it stands, or null when unread
-     */
+    /** @return ?AuthMethodsSignalData The whole sign-in frame before or after a provider write */
     private function offeredMethods(): ?AuthMethodsSignalData
     {
-        try {
-            return AuthMethodsSignalData::current();
-        } catch (HilosException $e) {
-            $this->logAgentError("Sign-in method set could not be read: {$e->getMessage()}");
-
-            return null;
-        }
+        return AuthMethodsSignalData::currentOrNull($this->logAgentError(...));
     }
 
     /**
-     * Tells every connection the new method set when the field write changed it.
-     *
-     * A write moves a provider's readiness when it completes or breaks the client pair, and
-     * with it the entry the sign-in surfaces read. A set unread on either side of the write
-     * sends nothing.
-     *
      * @param ?AuthMethodsSignalData $methodsBefore Method-set frame before the write, or null when unread
      * @throws InvalidArgumentException When the new method set cannot be named or queued
      */
@@ -260,10 +239,7 @@ abstract class AbstractHilosSecurityOAuthProviderPage extends AbstractHilosPage
             return;
         }
 
-        $methodsAfter = $this->offeredMethods();
-        if ($methodsAfter !== null && $methodsAfter->toArray() !== $methodsBefore->toArray()) {
-            $this->sendToAllConnected(HilosSignalConstants::HILOS_AUTH_METHODS, $methodsAfter);
-        }
+        AuthMethodsSignalData::changedSince($methodsBefore, $this->offeredMethods())?->broadcast($this->getAgentSignalSource());
     }
 
     /**

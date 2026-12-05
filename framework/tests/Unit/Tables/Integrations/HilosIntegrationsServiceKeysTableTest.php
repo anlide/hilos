@@ -10,7 +10,6 @@ use Hilos\Auth\OAuth\OAuthProviderDescriptor;
 use Hilos\Auth\OAuth\OAuthProviderDirectory;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
@@ -40,7 +39,6 @@ use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\TableConstants;
 use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
 use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
-use Hilos\DaemonSection\DTO\IntegrationsPeerConnectionsSnapshotSignalData;
 use Hilos\DaemonSection\IntegrationsEnvNodePresence;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Entity\Item\OAuthProvider as EntityOAuthProvider;
@@ -57,14 +55,13 @@ use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
-use Hilos\Mail\Delivery\MailDeliveryChannel;
-use Hilos\Notification\Delivery\AbstractDeliveryChannel;
-use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 use Hilos\Pages\Daemon\AbstractHilosDaemonEnvMismatchPage;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestMailRegistry;
+use Hilos\Tests\Unit\Integrations\ServiceKey\ServiceKeyTestRouter;
 use Hilos\Users\AccountStandingResolver;
 use PHPUnit\Framework\TestCase;
 use stdClass;
@@ -99,6 +96,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
         AccountStandingResolver::forgetAll();
         Hilos::$setting = null;
         Hilos::$cluster = null;
+        Hilos::$sr = new ServiceKeyTestRouter();
         ServiceKeysTableTestHilos::initBrowser();
 
         $env = $this->getMockBuilder(EnvAccessor::class)->onlyMethods(['effectiveValueFor'])->getMock();
@@ -123,6 +121,9 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
         Hilos::$cluster = $this->previousCluster;
         Hilos::$sr = $this->previousRouter;
         Hilos::$table = $this->previousTable;
+        foreach (ClusterServiceKeyPresence::viewerKeys() as $acceptKey) {
+            ClusterServiceKeyPresence::removeViewer($acceptKey);
+        }
         ClusterServiceKeyPresence::forget();
         $this->previousFacade::initBrowser($this->previousBrowser);
         if ($this->previousBrowser === null) {
@@ -213,7 +214,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
 
     public function testSearchFindsTheLabelCodeAndServiceAndKeyCanBeSorted(): void
     {
-        self::assertSame([EnvConstants::MAIL_SMTP_USERNAME->name], $this->keys(new TableQueryDTO(search: 'smtp user name', filter: [
+        self::assertSame([EnvConstants::MAIL_SMTP_USERNAME->name], $this->keys(new TableQueryDTO(search: 'smtp username', filter: [
             'section' => HilosPageConstants::HILOS_COMMUNICATIONS,
         ])));
         self::assertSame([EnvConstants::LLM_EXTERNAL_API_KEY->name], $this->keys(new TableQueryDTO(search: 'llm_external')));
@@ -244,7 +245,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
         ])), [
             'source' => array_column(ServiceKeySource::cases(), 'value'),
             'section' => [HilosPageConstants::HILOS_COMMUNICATIONS, HilosPageConstants::HILOS_SECURITY, 'none'],
-            'label' => ['SMTP user name'],
+            'label' => ['SMTP username'],
         ]);
 
         self::assertSame(['source', 'section'], array_keys($counts));
@@ -350,7 +351,6 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
     public function testValueChangesInPlaceAndForeignFilterDepartureWaitsForApply(): void
     {
         Hilos::$cluster = new ClusterContext();
-        Hilos::$sr = new SignalRouter();
         Hilos::$table = new ServiceKeysTableLiveContext();
         Hilos::$table->configure();
         $browser = new ServiceKeysTableLiveBrowser();
@@ -380,7 +380,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
             $served[$acceptKey] = $response->payload->windows[$table]['rows'];
             if ($acceptKey === 'own') {
                 self::assertSame(['state' => 'pending'], $served[$acceptKey][0][PagePayload::slots]['key']['envPresence']);
-                $agent->tickAt(1.0);
+                $agent->onTick();
                 $watch = Hilos::$sr->getNextQueuedSignal();
                 self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $watch?->signalName->getName());
                 self::assertInstanceOf(DaemonPictureWatchSignalData::class, $watch->data->data);
@@ -434,124 +434,14 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
         self::assertSame([], $window->rows);
     }
 
-    public function testTheReturningSocketGetsTheCurrentWindowThroughForeignDeltas(): void
-    {
-        Hilos::$cluster = new ClusterContext();
-        Hilos::$sr = new SignalRouter();
-        Hilos::$table = new ServiceKeysTableLiveContext();
-        Hilos::$table->configure();
-        $browser = new ServiceKeysTableLiveBrowser();
-        ServiceKeysTableLiveHilos::initBrowser($browser);
-        $agent = new ServiceKeysTableLiveIndex();
-        $router = new PageSignalRouter(new HilosPageFactory($agent, ServiceKeysTableLiveHilos::class), new ActionRouteConfig());
-        $page = HilosPageConstants::HILOS_INTEGRATIONS_SECRETS;
-        $table = HilosIntegrationsServiceKeysTable::TABLE;
-        $key = ClusterAcceptKey::compose('b', str_repeat('r', ClusterAcceptKey::RANDOM_LENGTH));
-        $catalogKey = OAuthProviderPreset::GOOGLE->value;
-        $this->mountGoogleRow(false);
-        $full = new IntegrationsEnvPortionSignalData(true, [new IntegrationsEnvNodePresence('b', [EnvConstants::MAIL_SMTP_PASSWORD->name])]);
-        ClusterServiceKeyPresence::applyPortion($full);
-        $search = [TableConstants::FILTER_KEY_SEARCH => 'Google'];
-        $rendered = ['source', 'envPresence'];
-        foreach ([$key, 'other'] as $acceptKey) {
-            $filter = $search + [HilosIntegrationsServiceKeysTable::FILTER_SOURCE => ServiceKeySource::ENV->value];
-            $request = new WebSocketPageSubscribeSignalDTO($acceptKey, $page, tableWindows: [
-                $table => new TableWindowDescriptorDTO(filter: $filter, limit: 25, rendered: $rendered),
-            ]);
-            Hilos::$sr->subscribeToPage($page, $request);
-            Hilos::$sr->bindPageAgent($acceptKey, $page, HilosAgentType::HILOS_INDEX, null);
-            $router->dispatchPageSubscribe($request, 'ws', $page);
-            $response = Hilos::$sr->getNextQueuedSignal()?->data?->data;
-            self::assertInstanceOf(PageResponseSignalData::class, $response);
-            self::assertSame($catalogKey, $response->payload->windows[$table]['rows'][0]['rowKey']);
-        }
-        $agent->tickAt(1.0);
-        $this->assertWatchCount(2);
-        $this->mountGoogleRow(true);
-        $browser->record(SourceChange::dbUpdated(HilosDbContext::oauthProviders, (string) self::GOOGLE_ROW_ID, [], origin: 'other'));
-        $browser->flushToSignalRouter();
-        $missed = $this->tableDeltas()[$key];
-        self::assertSame(TableViewportDeltaDTO::REASON_LEFT_SET, $missed->reason);
-        self::assertFalse($missed->own);
-        self::assertFalse(Hilos::$sr->getTableViewport($key, $table)->hasRow($catalogKey));
-
-        AbstractHilosIndexAgent::settleIntegrationsConnections(
-            $agent, new IntegrationsPeerConnectionsSnapshotSignalData('b', [$key], microtime(true)),
-        );
-        $agent->tickAt(2.0);
-        $this->assertWatchCount(2);
-        $agent->onSignalAgent(new AgentSignalData($full), 'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
-        $browser->flushToSignalRouter();
-        $deltas = $this->tableDeltas(withoutWindow: true);
-        self::assertSame([$key], array_keys($deltas));
-        self::assertSame($catalogKey, $deltas[$key]->rowKey);
-        self::assertSame(TableViewportDeltaDTO::REASON_LEFT_SET, $deltas[$key]->reason);
-        self::assertFalse($deltas[$key]->own);
-        self::assertNull($deltas[$key]->row);
-
-        // The socket kept the old window while the key returned to its original source.
-        $this->mountGoogleRow(false);
-        AbstractHilosIndexAgent::settleIntegrationsConnections(
-            $agent, new IntegrationsPeerConnectionsSnapshotSignalData('b', [$key], microtime(true)),
-        );
-        $agent->tickAt(3.0);
-        $this->assertWatchCount(2);
-        $agent->onSignalAgent(new AgentSignalData($full), 'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
-        $browser->flushToSignalRouter();
-        $returned = $this->tableDeltas(withoutWindow: true)[$key];
-        self::assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $returned->kind);
-        self::assertFalse($returned->own);
-        self::assertSame(ServiceKeySource::ENV->value, $returned->row[PagePayload::slots]['key']['source']);
-
-        // A new requested window accepts the pending changes and reads the then-current projection.
-        ClusterServiceKeyPresence::forget();
-        AbstractHilosIndexAgent::settleIntegrationsConnections(
-            $agent, new IntegrationsPeerConnectionsSnapshotSignalData('b', [$key], microtime(true)),
-        );
-        $agent->tickAt(4.0);
-        $this->assertWatchCount(2);
-        $router->dispatchTableViewport(
-            new WebSocketTableViewportSignalDTO($key, $page, $table, $search, limit: 25, rendered: $rendered),
-            'ws',
-            $page,
-        );
-        $window = Hilos::$sr->getNextQueuedSignal()?->data?->data;
-        self::assertInstanceOf(TableWindowSignalData::class, $window);
-        self::assertSame(['state' => 'pending'], $window->rows[0][PagePayload::slots]['key']['envPresence']);
-
-        // Even a full reply left over from an older watch must converge when the current one arrives.
-        $agent->onSignalAgent(new AgentSignalData(new IntegrationsEnvPortionSignalData(true, [new IntegrationsEnvNodePresence('b', [])])),
-            'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
-        $browser->flushToSignalRouter();
-        $this->tableDeltas(withoutWindow: true);
-        $agent->onSignalAgent(new AgentSignalData($full), 'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
-        $browser->flushToSignalRouter();
-        $returned = $this->tableDeltas(withoutWindow: true)[$key];
-        self::assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $returned->kind);
-        self::assertFalse($returned->own);
-        self::assertSame(ServiceKeySource::ENV->value, $returned->row[PagePayload::slots]['key']['source']);
-        self::assertSame(1, $returned->row[PagePayload::slots]['key']['envPresence']['setNodes']);
-    }
-
-    private function assertWatchCount(int $viewers): void
-    {
-        $watch = Hilos::$sr->getNextQueuedSignal();
-        self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $watch?->signalName->getName());
-        self::assertInstanceOf(DaemonPictureWatchSignalData::class, $watch->data->data);
-        self::assertSame($viewers, $watch->data->data->viewers);
-    }
-
     /**
-     * @param bool $withoutWindow Whether an unsolicited window would reset the browser's pending Apply
      * @return array<string, TableViewportDeltaDTO> Most recent row delta per viewing connection
      */
-    private function tableDeltas(bool $withoutWindow = false): array
+    private function tableDeltas(): array
     {
         $deltas = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) instanceof SignalDTO) {
-            if ($withoutWindow) {
-                self::assertNotSame(SignalTypeConstants::TABLE_WINDOW, $signal->signalName->getName());
-            }
+            self::assertNotSame(SignalTypeConstants::TABLE_WINDOW, $signal->signalName->getName());
             if ($signal->signalName->getName() === SignalTypeConstants::TABLE_VIEWPORT_DELTA) {
                 $deltas[$signal->data->targetAcceptKey] = $signal->data->data;
             }
@@ -605,17 +495,8 @@ abstract class ServiceKeysTableTestHilos extends Hilos
         HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER => AbstractHilosIntegrationsSecretsPage::class,
     ];
 
-    protected const string NOTIFICATION_CHANNEL_REGISTRY = ServiceKeysTableTestMailRegistry::class;
+    protected const string NOTIFICATION_CHANNEL_REGISTRY = ServiceKeyTestMailRegistry::class;
     protected const string OAUTH_PROVIDER_DIRECTORY = ServiceKeysTableTestProviders::class;
-}
-
-final class ServiceKeysTableTestMailRegistry extends DeliveryChannelRegistry
-{
-    /** @return array<string, AbstractDeliveryChannel> Mail delivery fixture */
-    protected static function channels(): array
-    {
-        return [MailDeliveryChannel::NAME => new MailDeliveryChannel()];
-    }
 }
 
 final class ServiceKeysTableTestProviders extends OAuthProviderDirectory
@@ -647,10 +528,6 @@ abstract class ServiceKeysTableLiveHilos extends ServiceKeysTableTestHilos
 
 final class ServiceKeysTableLiveIndex extends AbstractHilosIndexAgent
 {
-    public function tickAt(float $now): void
-    {
-        $this->watchIntegrationsIfDue($now);
-    }
 }
 
 final class ServiceKeysTableLivePage extends AbstractHilosIntegrationsSecretsPage

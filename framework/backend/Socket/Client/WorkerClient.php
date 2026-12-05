@@ -151,9 +151,6 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private int $sourceInterestNumber = 0;
 
-    /** Framework-first: releases accepted before this IPC opened cannot have a mirror on it. */
-    private int $integrationsReleaseBaseline = 0;
-
     /** Framework-first: the pulse and allowance belong to this connection in its master's process. */
     private WorkerSilenceWatch $silence;
     private ?EventLoopTimer $pulseTimer = null;
@@ -267,7 +264,6 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     ) {
         parent::__construct($socket);
         $this->agentManager = $agentManager;
-        $this->integrationsReleaseBaseline = $agentManager->integrationsReleaseSequence();
         $this->connectTime = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
     }
 
@@ -905,7 +901,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleAgentMessageMessage(WorkerAgentMessageDTO $dto): void
     {
-        $this->agentManager->handleAgentMessage($dto, $this);
+        $this->agentManager->handleAgentMessage($dto);
     }
 
     /**
@@ -1658,38 +1654,6 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             }
             $write($client);
         });
-    }
-
-    /**
-     * @param int $applied Worker count of continuously applied exact releases
-     * @param int $accepted Master count of all accepted exact releases
-     * @return bool Whether this live IPC has caught up to the master
-     */
-    public function coversIntegrationsReleases(int $applied, int $accepted): bool
-    {
-        return $this->isRegistered && !$this->linkClosed && !$this->shouldClose()
-            && isset($this->workerServer->registrationSnapshot()[spl_object_id($this)])
-            && $applied >= 0 && $applied === $accepted - $this->integrationsReleaseBaseline;
-    }
-
-    /**
-     * @param string $agentId Index named by the exact release
-     * @param SignalDTO $signal Original release with the historical subscription token
-     * @param int $accepted Master sequence of the accepted release
-     * @throws InvalidArgumentException When the release cannot name its signal
-     * @throws InvalidFormatException When the release cannot form a worker delivery envelope
-     */
-    public function sendIntegrationsRelease(string $agentId, SignalDTO $signal, int $accepted): void
-    {
-        $sequence = $accepted - $this->integrationsReleaseBaseline;
-        if ($sequence <= 0 || $this->linkClosed || $this->shouldClose()) {
-            return;
-        }
-        $release = new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, [
-            ...$signal->meta,
-            SignalDTO::integrationsReleaseSeq => $sequence,
-        ]);
-        $this->sendInTurn((new DaemonAgentMessageDTO($agentId, $release))->toJson(), $agentId);
     }
 
     /**

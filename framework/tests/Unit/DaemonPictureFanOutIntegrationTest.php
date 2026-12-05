@@ -6,12 +6,9 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
-use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosDaemonAgent;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
@@ -23,6 +20,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\DaemonSection\ClusterDaemonPictureMirror;
+use Hilos\DaemonSection\DaemonPictureLease;
 use Hilos\DaemonSection\DaemonAgentPicture;
 use Hilos\DaemonSection\DaemonCronRuleReport;
 use Hilos\DaemonSection\DaemonProcessRoster;
@@ -33,7 +31,6 @@ use Hilos\DaemonSection\DTO\DaemonMasterCronSignalData;
 use Hilos\DaemonSection\DTO\DaemonNodePictureSignalData;
 use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
 use Hilos\DaemonSection\DTO\IntegrationsEnvPortionSignalData;
-use Hilos\DaemonSection\IntegrationsEnvNodePresence;
 use Hilos\DaemonSection\NodeDaemonPicture;
 use Hilos\DaemonSection\NodeEnvironmentKey;
 use Hilos\DaemonSection\NodeEnvironmentReading;
@@ -47,10 +44,8 @@ use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
-use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\View\Context\RtContext;
-use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 
@@ -87,6 +82,9 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         Hilos::$rt = $this->previousRt;
         Hilos::$cluster = $this->previousCluster;
         Hilos::$env = $this->previousEnv;
+        foreach (ClusterServiceKeyPresence::viewerKeys() as $key) {
+            ClusterServiceKeyPresence::removeViewer($key);
+        }
         ClusterServiceKeyPresence::forget();
         parent::tearDown();
     }
@@ -98,7 +96,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $this->report($collector, 'n1', NodeRole::Master);
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(0.0));
+        $pages->onTick();
         self::assertSame(1, $this->carryClaim($collector));
         $snapshot = $this->carryPortion($pages);
         self::assertTrue($snapshot->snapshot);
@@ -126,7 +124,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         );
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(0.0));
+        $pages->onTick();
         $this->carryClaim($collector);
         $portion = $this->carryPortion($pages);
 
@@ -171,7 +169,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
 
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(0.0));
+        $pages->onTick();
         $this->carryClaim($collector);
         $portion = $this->carryPortion($pages);
         $mirror = ClusterDaemonPictureMirror::picture();
@@ -194,13 +192,14 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
             $collector = $this->collector();
             $this->report($collector, 'n1', NodeRole::Master);
             $pages = new DaemonPictureFanOutProbeAgent();
+            $lease = new DaemonPictureLease(HilosSignalConstants::DAEMON_PICTURE_WATCH, 'Waiting for the first full picture');
             ClusterDaemonPictureMirror::addViewer('ak');
-            $pages->tickAt($this->at(0.0));
+            $this->watchDaemon($lease, $pages, $this->at(0.0));
             if ($deliverClaim) {
                 $this->carryClaim($collector);
             }
             $this->drain(); // Lose the claim, or the snapshot it generated.
-            $pages->tickAt($this->at(0.9));
+            $this->watchDaemon($lease, $pages, $this->at(0.9));
             self::assertSame([], $this->drain());
 
             if ($deliverClaim) {
@@ -212,7 +211,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
                 self::assertFalse(ClusterDaemonPictureMirror::hasFullSnapshot());
             }
 
-            $pages->tickAt($this->at(1.1));
+            $this->watchDaemon($lease, $pages, $this->at(1.1));
             self::assertSame(1, $this->carryClaim($collector));
             self::assertTrue($this->carryPortion($pages)->snapshot);
             self::assertTrue(ClusterDaemonPictureMirror::hasFullSnapshot());
@@ -224,8 +223,9 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
     {
         $collector = $this->collector();
         $pages = new DaemonPictureFanOutProbeAgent();
+        $lease = new DaemonPictureLease(HilosSignalConstants::DAEMON_PICTURE_WATCH, 'Waiting for the first full picture');
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(0.0));
+        $this->watchDaemon($lease, $pages, $this->at(0.0));
         $this->carryClaim($collector);
         $this->carryPortion($pages);
 
@@ -233,17 +233,45 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $this->report($restarted, 'n1', NodeRole::Master);
         $restarted->fanOutIfDue($this->at(1.0));
         self::assertSame([], $this->drain());
-        $pages->tickAt($this->at(30.0));
+        $this->watchDaemon($lease, $pages, $this->at(30.0));
         $this->carryClaim($restarted);
         self::assertTrue($this->carryPortion($pages)->snapshot);
 
         ClusterDaemonPictureMirror::removeViewer('ak');
-        $pages->tickAt($this->at(30.1));
+        $this->watchDaemon($lease, $pages, $this->at(30.1));
         $this->carryClaim($restarted);
         self::assertSame([], $this->drain());
         $this->report($restarted, 'n2', NodeRole::Slave);
         $restarted->fanOutIfDue($this->at(31.0));
         self::assertSame([], $this->drain());
+    }
+
+    public function testLeaseWarnsOnceForEachWaitForAFullPicture(): void
+    {
+        $warning = 'Waiting for the first full picture';
+        $lease = new DaemonPictureLease(HilosSignalConstants::DAEMON_PICTURE_WATCH, $warning);
+        $warnings = [];
+        $warn = static function (string $message) use (&$warnings): void {
+            $warnings[] = $message;
+        };
+        $send = static function (): void {
+        };
+        $remove = static function (string $acceptKey): void {
+            self::fail("Unexpected departure of {$acceptKey}");
+        };
+
+        $lease->watchIfDue(10.0, ['ak'], $remove, false, $send, $warn);
+        $lease->watchIfDue(39.9, ['ak'], $remove, false, $send, $warn);
+        self::assertSame([], $warnings);
+        $lease->watchIfDue(40.0, ['ak'], $remove, false, $send, $warn);
+        $lease->watchIfDue(41.0, ['ak'], $remove, false, $send, $warn);
+        self::assertSame([$warning], $warnings);
+
+        $lease->watchIfDue(42.0, ['ak'], $remove, true, $send, $warn);
+        $lease->watchIfDue(43.0, ['ak'], $remove, false, $send, $warn);
+        self::assertSame([$warning], $warnings);
+        $lease->watchIfDue(73.0, ['ak'], $remove, false, $send, $warn);
+        self::assertSame([$warning, $warning], $warnings);
     }
 
     public function testPageAndStatusConsumersReceiveTheirOwnSerializedSnapshotsAndPortions(): void
@@ -252,7 +280,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $this->report($collector, 'n1', NodeRole::Master);
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(0.0));
+        $pages->onTick();
         $this->carryClaim($collector);
         $pageSnapshot = $this->carryPortion($pages);
 
@@ -289,7 +317,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         self::assertSame(NodeRole::Slave, ClusterDaemonPictureMirror::picture()->node('n1')->slot->picture->role);
 
         ClusterDaemonPictureMirror::removeViewer('ak');
-        $pages->tickAt($this->at(1.0));
+        $pages->onTick();
         $this->carryClaim($collector);
         $this->report($collector, 'n2', NodeRole::Slave);
         $collector->fanOutIfDue($this->at(1.2));
@@ -359,7 +387,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
 
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(4.8));
+        $pages->onTick();
         $this->carryClaim($collector);
         $nested = $this->carryPortion($pages)->toArray()['nodes'];
         self::assertSame(['SERVICE_SECRET'], $nested[0]['picture']['environment']['nonEmptyStringKeys']);
@@ -386,7 +414,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $this->assertIntegrationsPortion($index, true, ['n1' => null, 'n2' => null]);
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(1.8));
+        $pages->onTick();
         $this->carryClaim($collector);
         $this->carryPortion($pages);
         $collector->onSignalAgent(
@@ -422,13 +450,13 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $this->publishNode('n2', true);
         $collector = $this->collector();
         $index = $this->clusteredIndex();
-        $index->watchIntegrationsPage('ak', HilosPageConstants::HILOS_INTEGRATIONS);
+        ClusterServiceKeyPresence::addViewer('ak');
         $secret = $this->environmentSummary('n1', 'ordinary-test-secret', EnvSource::PROCESS);
         $empty = $this->environmentSummary('n2', '', EnvSource::PROCESS);
         $this->report($collector, 'n1', NodeRole::Master, $secret);
         $this->report($collector, 'n2', NodeRole::Slave, $secret);
 
-        $index->tickAt($this->at(0.0));
+        $index->onTick();
         $this->carryIntegrationsClaim($collector, 1);
         $this->assertIntegrationsPortion($index, true, ['n1' => ['SERVICE_SECRET'], 'n2' => ['SERVICE_SECRET']]);
         $this->assertKeyPresence(2, 2, 0);
@@ -450,107 +478,6 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         $collector->fanOutIfDue($this->at(2.4));
         $this->assertIntegrationsPortion($index, false, ['n2' => ['SERVICE_SECRET']]);
         $this->assertKeyPresence(1, 2, 0);
-    }
-
-    public function testIndexRenewsItsOwnLeaseAndDiscardsPicturesWhenInterestEnds(): void
-    {
-        $collector = $this->collector();
-        $index = $this->clusteredIndex();
-        $key = 'ak';
-        $overview = HilosPageConstants::HILOS_INTEGRATIONS;
-        $secrets = HilosPageConstants::HILOS_INTEGRATIONS_SECRETS;
-        $index->watchIntegrationsPage($key, $overview);
-        $index->watchIntegrationsPage($key, $secrets);
-        $index->unwatchIntegrationsPage($key, $overview);
-        $index->tickAt($this->at(0.0));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->drain(); // The first snapshot did not arrive.
-
-        $this->report($collector, 'n1', NodeRole::Master);
-        $collector->fanOutIfDue($this->at(0.6));
-        $this->assertIntegrationsPortion($index, false, ['n1' => null]);
-        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-        self::assertSame('pending', ClusterServiceKeyPresence::picture()->coverage());
-        $index->tickAt($this->at(0.9));
-        self::assertSame([], $this->drain());
-
-        $index->tickAt($this->at(1.0));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
-        $index->tickAt($this->at(30.9));
-        self::assertSame([], $this->drain());
-        $index->tickAt($this->at(31.0));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
-
-        $index->onSignalConnectionClose(new WebSocketCloseSignalDTO(acceptKey: $key), 'ws', SignalTypeConstants::CONNECTION_CLOSE);
-        $this->carryIntegrationsClaim($collector, 0);
-        $late = new IntegrationsEnvPortionSignalData(true, [new IntegrationsEnvNodePresence('n1', [])]);
-        $index->onSignalAgent(new AgentSignalData($late), 'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
-        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-
-        $index->watchIntegrationsPage($key, $overview);
-        $index->tickAt($this->at(31.1));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->assertIntegrationsPortion($index, true, ['n1' => null]);
-        $index->onStop();
-        $this->carryIntegrationsClaim($collector, 0);
-        self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-    }
-
-    public function testIndexReleasesTheDepartedNodesViewersFromTheMembershipRoster(): void
-    {
-        Hilos::$rt = new DaemonPictureFanOutRtContext();
-        Hilos::$rt->mountFeatureRuntime([]);
-        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
-        $collector = $this->collector();
-        $index = $this->clusteredIndex(failoverGraceMs: 8000);
-        $remote = ClusterAcceptKey::compose('n2', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH));
-        $other = ClusterAcceptKey::compose('n3', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH));
-        $page = HilosPageConstants::HILOS_INTEGRATIONS;
-        $this->publishNode('n2', true);
-        $this->publishNode('n3', true);
-        $index->watchIntegrationsPage($remote, $page);
-        $index->tickAt($this->at(1.0));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
-
-        RtStaleness::mark(HilosClusterNode::RT_COLLECTION, ['n2'], $this->at(2.0));
-        try {
-            $this->publishNode('n2', false, $this->at(2.0));
-            $index->tickAt($this->at(3.0));
-            self::assertSame([], $this->drain());
-            self::assertTrue(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-            $this->publishNode('n2', true, $this->at(4.0));
-        } finally {
-            RtStaleness::clear(HilosClusterNode::RT_COLLECTION, ['n2']);
-        }
-
-        $index->watchIntegrationsPage($other, $page);
-        $index->tickAt($this->at(5.0));
-        $this->carryIntegrationsClaim($collector, 2);
-        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
-        $this->publishNode('n3', false, $this->at(6.0));
-        $index->tickAt($this->at(14.0));
-        $this->carryIntegrationsClaim($collector, 1);
-        $this->assertIntegrationsPortion($index, true, ['n2' => null, 'n3' => null]);
-
-        $index->onSignalConnectionClose(new WebSocketCloseSignalDTO(acceptKey: $other), 'ws', SignalTypeConstants::CONNECTION_CLOSE);
-        self::assertSame([], $this->drain());
-        RtStaleness::mark(HilosClusterNode::RT_COLLECTION, ['n2'], $this->at(15.0));
-        try {
-            $this->publishNode('n2', false, $this->at(15.0));
-            $index->tickAt($this->at(22.9));
-            self::assertSame([], $this->drain());
-            self::assertTrue(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-            $index->tickAt($this->at(23.0));
-            $this->carryIntegrationsClaim($collector, 0);
-            self::assertFalse(ClusterServiceKeyPresence::picture()->hasFullSnapshot);
-        } finally {
-            RtStaleness::clear(HilosClusterNode::RT_COLLECTION, ['n2']);
-        }
-        $index->tickAt($this->at(38.0));
-        self::assertSame([], $this->drain());
     }
 
     public function testMasterRosterReachesNodeCollectorAndMirrorAsOneWholeSlot(): void
@@ -589,7 +516,7 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         );
         $pages = new DaemonPictureFanOutProbeAgent();
         ClusterDaemonPictureMirror::addViewer('ak');
-        $pages->tickAt($this->at(6.1));
+        $pages->onTick();
         $this->carryClaim($collector);
         $this->carryPortion($pages);
 
@@ -662,13 +589,12 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         ], [])->summary();
     }
 
-    private function clusteredIndex(int $failoverGraceMs = 8000): DaemonPictureFanOutIndexAgent
+    private function clusteredIndex(): DaemonPictureFanOutIndexAgent
     {
         Hilos::$cluster = new ClusterContext();
         $env = $this->getMockBuilder(EnvAccessor::class)->onlyMethods(['effectiveValueFor'])->getMock();
         $env->method('effectiveValueFor')->willReturnMap([
             [EnvConstants::CLUSTER_ENABLED->name, true],
-            [EnvConstants::CLUSTER_FAILOVER_GRACE_MS->name, $failoverGraceMs],
         ]);
         Hilos::$env = $env;
 
@@ -769,28 +695,36 @@ final class DaemonPictureFanOutIntegrationTest extends TestCase
         return $signals;
     }
 
+    /**
+     * @param DaemonPictureLease $lease Client to tick at the supplied time
+     * @param AbstractHilosDaemonAgent $agent Sender of the real watch frame
+     * @param float $now Wall clock of this tick
+     */
+    private function watchDaemon(DaemonPictureLease $lease, AbstractHilosDaemonAgent $agent, float $now): void
+    {
+        $lease->watchIfDue(
+            $now,
+            ClusterDaemonPictureMirror::viewerKeys(),
+            ClusterDaemonPictureMirror::removeViewer(...),
+            ClusterDaemonPictureMirror::hasFullSnapshot(),
+            $agent->sendToAgent(...),
+            self::fail(...),
+        );
+    }
+
     private function at(float $seconds): float
     {
         return $this->startedAt + $seconds;
     }
 }
 
-/** Public clock seam for the Daemon page agent's claim interval. */
 final class DaemonPictureFanOutProbeAgent extends AbstractHilosDaemonAgent
 {
-    public function tickAt(float $now): void
-    {
-        $this->watchIfDue($now);
-    }
 }
 
 /** Receives the typed Integrations portion on the existing index agent route. */
 final class DaemonPictureFanOutIndexAgent extends AbstractHilosIndexAgent
 {
-    public function tickAt(float $now): void
-    {
-        $this->watchIntegrationsIfDue($now);
-    }
 }
 
 /** Runtime context carrying the cluster roster for picture fan-out tests. */

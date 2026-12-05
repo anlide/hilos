@@ -18,6 +18,7 @@ use Hilos\Core\Browser\Config\BrowserTableConfigKey;
 use Hilos\Core\Browser\Config\BrowserTableFieldKey;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
+use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
@@ -47,6 +48,7 @@ use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\Delivery\DeliveryQueue;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -237,6 +239,41 @@ final class BrowserContextDeliveryErrorTest extends TestCase
 
         $this->assertCount(1, $resender->calls);
         $this->assertSame([SignalTypeConstants::PAGE_RESPONSE, SignalTypeConstants::TABLE_WINDOW], $this->drain());
+    }
+
+    public function testWindowRecoveryFollowsItsOrdinarySubscriptionThroughTheSocketQueue(): void
+    {
+        Hilos::$table = new DeliveryErrorWindowTableContext();
+        Hilos::$table->configure();
+        $context = new DeliveryErrorContext();
+        $page = DeliveryErrorContext::PAGE;
+        $tableKey = DeliveryErrorWindowTable::TABLE;
+        $acceptKey = 'ak-1';
+        $first = new WebSocketPageSubscribeSignalDTO($acceptKey, $page, deliveryId: $acceptKey . ':1');
+        $next = new WebSocketPageSubscribeSignalDTO($acceptKey, $page, deliveryId: $acceptKey . ':2');
+        $manager = $this->getMockBuilder(DaemonManager::class)->disableOriginalConstructor()
+            ->onlyMethods(['createSignalRouter', 'createAgentManagerDaemon'])->getMock();
+        $queue = new DeliveryQueue();
+
+        foreach ([$first, $next] as $request) {
+            $queue->beginSubscription($request->deliveryId, 0);
+            Hilos::$sr->subscribeToPage($page, $request);
+            Hilos::$sr->setTableViewport($acceptKey, new TableViewportSubscription(tableKey: $tableKey, limit: 10));
+            Hilos::$sr->oweTableWindow($acceptKey, $tableKey);
+            $context->recordDatabaseBack();
+            $context->flushToSignalRouter();
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalTypeConstants::TABLE_WINDOW, $signal?->signalName->getName());
+            $frame = $manager->prepareSignalFrame($signal);
+            self::assertNotNull($frame);
+            $queue->enqueue($frame, 0);
+            $queue->completeDelivery($request->deliveryId, 0);
+        }
+
+        $frames = $queue->drainPortion(0, 10, pageDeliveryId: $next->deliveryId);
+        self::assertSame([$frame->json], $frames);
+        self::assertSame($next->deliveryId, $frame->pageDeliveryId);
+        self::assertArrayNotHasKey('requestId', json_decode($frames[0], true, flags: JSON_THROW_ON_ERROR)['data']);
     }
 
     /**

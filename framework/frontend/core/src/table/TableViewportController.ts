@@ -108,6 +108,15 @@ import {
   type TablePresentationChange,
   type TableViewportGeometryView,
 } from './tableViewportGeometry.js'
+import {
+  applyingTableWindow,
+  applyTableWindow,
+  correctTableWindow,
+  matchesRetainedWindow,
+  sameJsonValue,
+  sameWindowDescriptor,
+  type TableWindowApplication,
+} from './tableWindowApplication.js'
 /** Sort direction for the active sort field. */
 export type SortDirection = 'asc' | 'desc'
 
@@ -375,6 +384,15 @@ export type TableFacetCountsByFilter = Readonly<
  * connection that reports its window on the next page subscribe.
  */
 export interface TableWindowSink extends TableWindowDescriptorSource {
+  [applyTableWindow]?(options: TableWindowApplication, update: () => void): void
+  [matchesRetainedWindow]?(
+    descriptor: TableViewportDescriptor | null,
+    opening?: { sort: TableSortOrder | undefined; limit: number },
+  ): boolean
+  [correctTableWindow]?(
+    opening?: { sort: TableSortOrder | undefined; limit: number },
+    requestId?: string,
+  ): void
   /** Reject stale tracked replies before any normalization or presentation writes. */
   acceptsWindowResponse?(requestId?: string): boolean
   /** End the local request epoch when its socket, scope or mount leaves. */
@@ -773,6 +791,9 @@ export class TableViewportController<R> implements TableWindowSink {
   private readonly loadedSignal = createSignal(false)
 
   private readonly appliedWindowRevisionSignal = createSignal(0)
+  private readonly tableWindowApplying = createSignal(false)
+  private windowApplication?: TableWindowApplication & { applied: boolean }
+  private appliedWindowOwner?: () => boolean
 
   /** Browser-mount identity; no server or other controller reads this local epoch. */
   private readonly windowRequestMount = Array.from(
@@ -1824,11 +1845,76 @@ export class TableViewportController<R> implements TableWindowSink {
   }
 
   /**
-   * Advances after each accepted window snapshot, including an empty one.
+   * Advances after each usable window snapshot, including an empty one.
    * Any held row focus has been renewed before this revision is published.
    */
   get appliedWindowRevision(): ReadonlySignal<number> {
     return this.appliedWindowRevisionSignal
+  }
+
+  get [applyingTableWindow](): ReadonlySignal<boolean> {
+    return this.tableWindowApplying
+  }
+
+  /** Publish the revision after the entire result, including its status and controls. */
+  [applyTableWindow](
+    options: TableWindowApplication,
+    update: () => void,
+  ): void {
+    const previous = this.windowApplication
+    const application = { ...options, applied: false }
+    this.windowApplication = application
+    this.appliedWindowOwner = undefined
+    try {
+      this.tableWindowApplying.set(true)
+      if (options.isCurrent()) update()
+      if (application.applied && options.isCurrent()) {
+        this.appliedWindowOwner = options.isCurrent
+      }
+    } finally {
+      this.windowApplication = previous
+      if (!previous) {
+        const ownsResult = this.appliedWindowOwner
+        this.appliedWindowOwner = undefined
+        this.tableWindowApplying.set(false)
+        if (ownsResult?.()) this.publishAppliedWindow()
+      }
+    }
+  }
+
+  /** A cold sink may learn the section's opening size and order on its first window. */
+  [matchesRetainedWindow](
+    descriptor: TableViewportDescriptor | null,
+    opening?: { sort: TableSortOrder | undefined; limit: number },
+  ): boolean {
+    const orderKnown = this.openingOrderKnown.get()
+    if (!descriptor) {
+      return !orderKnown && sameJsonValue(this.filterSignal.get(), {})
+    }
+    if (!orderKnown && !opening) return false
+
+    const current = this.currentDescriptor()
+    return sameWindowDescriptor(
+      orderKnown || !opening
+        ? current
+        : { ...current, sort: opening.sort ?? null, limit: opening.limit },
+      descriptor,
+    )
+  }
+
+  /** Request this controller's controls after a result it cannot apply. */
+  [correctTableWindow](
+    opening?: { sort: TableSortOrder | undefined; limit: number },
+    requestId?: string,
+  ): void {
+    if (requestId !== undefined) this.completeWindowRequest(requestId, false)
+    if (this.windowRequestPending || this.disposed) return
+    if (!this.openingOrderKnown.get()) {
+      if (!opening) return
+      this.learnOpeningControls(opening.sort, opening.limit)
+      this.openingOrderKnown.set(true)
+    }
+    if (this.windowApplication?.isCurrent() !== false) this.send()
   }
 
   /** Whether the current viewport request still awaits its matching outcome. */
@@ -2303,6 +2389,8 @@ export class TableViewportController<R> implements TableWindowSink {
     if (!this.acceptsWindowResponse(requestId)) {
       return
     }
+    const application = this.windowApplication
+    const isCurrent = () => application?.isCurrent() !== false
     const requestSort = this.receiveRequestSort(requestId)
     let sorted = subscriptionSorted ?? requestSort
     const catchingUp =
@@ -2322,7 +2410,7 @@ export class TableViewportController<R> implements TableWindowSink {
       this.deliveredSorted = sorted
       this.catchUpSorted = undefined
       this.refusalSignal.set(null)
-      this.frozenSinceSignal.set(null)
+      this.frozenSinceSignal.set(application?.frozenSince ?? null)
       this.clearHighlights()
       this.clearPending()
       this.recordedMembershipKnown = true
@@ -2338,7 +2426,9 @@ export class TableViewportController<R> implements TableWindowSink {
       if (heldFooter === null)
         this.heldFooterSignal.set(this.frame.footer.get())
       try {
+        if (!isCurrent()) return
         this.publishWindow(rows.map((row) => this.liveEntry(row)))
+        if (!isCurrent()) return
         this.totalCountSignal.set(Math.max(0, totalCount))
         this.totalExactSignal.set(totalExact)
         this.firstAnchor = firstAnchor
@@ -2362,7 +2452,7 @@ export class TableViewportController<R> implements TableWindowSink {
       }
       this.loadedSignal.set(true)
       this.clearAnnounced()
-      if (this.focusKey !== null) {
+      if (isCurrent() && this.focusKey !== null) {
         // The dialog over the row in focus stays open across windows: a page turn, a search and
         // a reconnect all bring one, with the row in it or not. The body is taken from the window
         // when the row is there; either way the focus is said again, and the server answers with
@@ -2372,7 +2462,9 @@ export class TableViewportController<R> implements TableWindowSink {
         if (held !== undefined) {
           this.focusBodySignal.set(held)
         }
-        this.sendFocus(this.focusKey)
+        if (isCurrent() && application?.mode !== 'display') {
+          this.sendFocus(this.focusKey)
+        }
       }
       // A window also arrives where nobody changed one — a refresh a page asked for,
       // a re-subscribe after a broken socket — and there the marks stay: the raw keys
@@ -2390,7 +2482,16 @@ export class TableViewportController<R> implements TableWindowSink {
         ),
       )
     })
+    if (!isCurrent() || application?.mode === 'display') return
     this.completeWindowRequest(requestId)
+    if (application) {
+      application.applied = application.frozenSince === undefined
+    } else {
+      this.publishAppliedWindow()
+    }
+  }
+
+  private publishAppliedWindow(): void {
     this.appliedWindowRevisionSignal.set(
       this.appliedWindowRevisionSignal.get() + 1,
     )
@@ -2441,9 +2542,26 @@ export class TableViewportController<R> implements TableWindowSink {
     if (!this.acceptsWindowResponse()) {
       return
     }
+    const application = this.windowApplication
     this.withPresentationUpdate({ kind: 'window' }, () => {
       // The descriptor is explicit even if these rows do not match the current filter.
       const sorted = (sort?.length ?? 0) > 0
+      if (application?.mode === 'display') {
+        if (sameJsonValue(filter, this.filterSignal.get())) {
+          this.ingestWindow(
+            rows,
+            totalCount,
+            totalExact,
+            firstAnchor,
+            lastAnchor,
+            limit,
+            rowsBefore,
+            undefined,
+            sorted,
+          )
+        }
+        return
+      }
       this.catchUpSorted = sorted
       this.replaceProgress(progress)
       // A refusal ends the skeleton without teaching the window's size or order.
@@ -2463,18 +2581,24 @@ export class TableViewportController<R> implements TableWindowSink {
         // Taken BEFORE the order itself is published: this is a plain field, not a signal, so
         // nothing recomputes when it lands, and the menu built off the order would otherwise
         // word its way home from the moment before the table knew where home was.
-        this.openingOrder = sort
-        this.orderSignal.set(sort)
-        this.pageSizeSignal.set(Math.max(1, Math.trunc(limit)))
+        this.learnOpeningControls(sort, limit)
       }
-      if (!sameJsonValue(filter, this.filterSignal.get())) {
+      if (application?.mode === 'controls') {
+        this.openingOrderKnown.set(true)
+        return
+      }
+      if (
+        !sameJsonValue(filter, this.filterSignal.get()) ||
+        application?.mode === 'correct'
+      ) {
         // Learn only unknown metadata. A reconnect with a different filter must
         // preserve the reader's current order, size and address as well as its filter.
         // A standalone snapshot may have ended loading without an order. Wait
         // for the matching window before its first facet declaration can run.
         if (firstSubscriptionWindow) this.loadedSignal.set(false)
         this.openingOrderKnown.set(true)
-        this.send()
+        if (application?.mode === 'correct') this[correctTableWindow]()
+        else if (application?.isCurrent() !== false) this.send()
         return
       }
       this.orderSignal.set(sort)
@@ -2489,6 +2613,7 @@ export class TableViewportController<R> implements TableWindowSink {
         undefined,
         sorted,
       )
+      if (application?.isCurrent() === false) return
       this.openingOrderKnown.set(true)
       if (wasReady) {
         // A new owner holds the window again but has never heard this loaded controller's
@@ -2510,6 +2635,15 @@ export class TableViewportController<R> implements TableWindowSink {
         this.options.sendRendered(this.renderedKeys.get())
       }
     })
+  }
+
+  private learnOpeningControls(
+    sort: TableSortOrder | undefined,
+    limit: number,
+  ): void {
+    this.openingOrder = sort
+    this.orderSignal.set(sort)
+    this.pageSizeSignal.set(Math.max(1, Math.trunc(limit)))
   }
 
   /**
@@ -4733,7 +4867,7 @@ export class TableViewportController<R> implements TableWindowSink {
   }
 
   /** Complete only the ask still current after synchronous controller subscribers ran. */
-  private completeWindowRequest(requestId?: string): void {
+  private completeWindowRequest(requestId?: string, applied = true): void {
     if (requestId === undefined) {
       if (!this.windowRequestPending) {
         this.clearWindowPending()
@@ -4746,50 +4880,7 @@ export class TableViewportController<R> implements TableWindowSink {
     ) {
       this.windowRequestPending = false
       this.clearWindowPending()
-      this.lastAppliedWindowRequestIdSignal.set(requestId)
+      if (applied) this.lastAppliedWindowRequestIdSignal.set(requestId)
     }
   }
-}
-
-/** Compare filter values and row projections without depending on object key order. */
-function sameJsonValue(left: unknown, right: unknown): boolean {
-  if (left === right) return true
-  if (
-    left === null ||
-    right === null ||
-    typeof left !== 'object' ||
-    typeof right !== 'object'
-  ) {
-    return false
-  }
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((value, index) => sameJsonValue(value, right[index]))
-    )
-  }
-  const leftPrototype: unknown = Object.getPrototypeOf(left)
-  const rightPrototype: unknown = Object.getPrototypeOf(right)
-  if (
-    (leftPrototype !== Object.prototype && leftPrototype !== null) ||
-    (rightPrototype !== Object.prototype && rightPrototype !== null)
-  ) {
-    return false
-  }
-  const leftMap = left as Record<string, unknown>
-  const rightMap = right as Record<string, unknown>
-  const keys = Object.keys(leftMap).filter((key) => leftMap[key] !== undefined)
-  const rightKeys = Object.keys(rightMap).filter(
-    (key) => rightMap[key] !== undefined,
-  )
-  return (
-    keys.length === rightKeys.length &&
-    keys.every(
-      (key) =>
-        Object.hasOwn(rightMap, key) &&
-        sameJsonValue(leftMap[key], rightMap[key]),
-    )
-  )
 }

@@ -65,6 +65,13 @@ import { unpackSignalFrames } from '../protocol/delivery.js'
 import { type PageMoved } from '../protocol/pageMoved.js'
 import { type PageSubscriptionError } from '../protocol/pageError.js'
 import { type PageResponseWire } from '../protocol/scopePayload.js'
+import { HilosPages } from '../routing/hilosPages.js'
+import {
+  INTEGRATIONS_SERVICE_KEYS_TABLE,
+  sameWindowDescriptor,
+  snapshotWindowDescriptor,
+  type TableWindowApplication,
+} from '../table/tableWindowApplication.js'
 import {
   isSameProtectedModeStatus,
   PROTECTED_MODE_INACTIVE,
@@ -89,6 +96,7 @@ import {
 } from './protectedModePass.js'
 import { isReconnectDragging } from './reconnectDragging.js'
 import { Emitter } from './events.js'
+import { subscribeSignal, type ReadonlySignal } from '../state/signal.js'
 import { type TablePresentationChange } from '../table/tableViewportGeometry.js'
 import { readBrowserTimeZone } from '../timeZone/timeZoneBrowser.js'
 
@@ -157,8 +165,72 @@ export interface TableWindowContinuation {
 interface TableWindowRegistration {
   source?: TableWindowDescriptorSource
   continuation?: TableWindowContinuation
+  onSuperseded?: () => void
 }
 
+/** The Service keys controls captured when the page subscribe was sent. */
+export interface PageSubscriptionAttempt {
+  readonly serviceKeys?: {
+    readonly reported?: TableViewportDescriptor
+    readonly opening?: TableViewportDescriptor
+    readonly isOpening: () => boolean
+  }
+}
+
+/** The last successful tracked send that may still change the installed window. */
+interface ServiceKeysViewportRequest {
+  readonly id: string
+  readonly descriptor: TableViewportDescriptor
+  readonly supersededDifferentControls: boolean
+  readonly isCurrent: () => boolean
+}
+
+type TableWindowSnapshot = Pick<
+  TableWindowSignal['data'],
+  | 'rows'
+  | 'totalCount'
+  | 'totalExact'
+  | 'firstAnchor'
+  | 'lastAnchor'
+  | 'limit'
+  | 'rowsBefore'
+>
+
+/** One result based on the current Service keys section of a full page answer. */
+export interface RetainedTableWindow {
+  readonly answer: ProjectSignal
+  /** Null is a cold refusal. Undefined means the request is unknown. */
+  readonly descriptor: TableViewportDescriptor | null | undefined
+  readonly opening?: Pick<TableViewportDescriptor, 'sort' | 'limit'>
+  readonly applied?: Pick<TableViewportDescriptor, 'filter' | 'sort' | 'limit'>
+  readonly window?: TableWindowSnapshot
+  readonly status:
+    | { readonly kind: 'ready' }
+    | { readonly kind: 'frozen'; readonly since: number }
+    | { readonly kind: 'refused'; readonly errorCode: string }
+    | { readonly kind: 'awaitingWindow' }
+}
+
+interface PageWindowReceivers {
+  answer(
+    signal: ProjectSignal,
+    isCurrent: () => boolean,
+    result?: RetainedTableWindow,
+  ): void
+  window(
+    signal: TableWindowSignal,
+    application: TableWindowApplication,
+    accepted: () => void,
+    retained?: RetainedTableWindow,
+  ): void
+  refusal(
+    signal: TableWindowRefusedSignal,
+    isCurrent: () => boolean,
+    accepted?: () => void,
+    retained?: RetainedTableWindow,
+  ): void
+  frozen(signal: TableViewportFrozenSignal): void
+}
 /**
  * Something holding a table window that can say what window it is holding.
  *
@@ -411,13 +483,21 @@ function hasNamedSection(section: unknown): boolean {
 /** The socket that was carrying an effect before it could call user code. */
 export const captureCurrentSocket = Symbol('captureCurrentSocket')
 
+/** Bind to a page attempt and its responses on the original connection instance. */
+export const bindPageWindowResponses = Symbol('bindPageWindowResponses')
+
+/** Check the original connection's registration, including through a reactive view. */
+export const ownsTableWindow = Symbol('ownsTableWindow')
+
 /** The scope owner consulted before a page delivery reaches any listener. */
 export const pageDeliveryAdmissions = new WeakMap<
   HilosConnection,
   {
+    attempt?: ReadonlySignal<PageSubscriptionAttempt | null>
     response(data: PageResponseWire):
       | {
           isCurrent: () => boolean
+          isCurrentAttempt?: () => boolean
           matched: boolean
           omitData?: readonly string[]
         }
@@ -436,6 +516,7 @@ export const admittedPageDeliveries = new WeakMap<
   {
     isCurrent: () => boolean
     isLive: () => boolean
+    isCurrentAttempt?: () => boolean
     omitData?: readonly string[]
   }
 >()
@@ -631,6 +712,8 @@ export class HilosConnection {
    * replay uses.
    */
   private readonly pageFrames = new Map<string, ProjectSignal>()
+  private retainedServiceKeysWindow?: RetainedTableWindow
+  private serviceKeysViewportRequest?: ServiceKeysViewportRequest
 
   constructor(options: HilosConnectionOptions) {
     this.url = options.url
@@ -829,6 +912,141 @@ export class HilosConnection {
     return unsubscribe
   }
 
+  // A reactive view can proxy both the connection and the frames in its cache.
+  // Keep the connection and frame identities used by the delivery admissions.
+  readonly [ownsTableWindow] = (
+    tableKey: string,
+    source: TableWindowDescriptorSource,
+  ): boolean => this.tableWindowSources.get(tableKey)?.source === source
+
+  readonly [bindPageWindowResponses] = (
+    tableKey: string,
+    source: TableWindowDescriptorSource,
+    onAttemptChange: () => void,
+    receive: PageWindowReceivers,
+  ): (() => void) => {
+    const ownsWindow = () => this[ownsTableWindow](tableKey, source)
+    this.setTableWindowSource(tableKey, source, onAttemptChange)
+    const attempt = pageDeliveryAdmissions.get(this)?.attempt
+    const stopAttempt =
+      attempt &&
+      subscribeSignal(attempt, () => {
+        if (ownsWindow()) onAttemptChange()
+      })
+    const windows = new WeakSet<TableWindowSnapshot>()
+    const answers = new WeakSet<ProjectSignal>()
+    const currentResult = () => this.currentServiceKeysWindow()
+    const stopWindow = this.on('tableWindow', (signal) => {
+      if (!ownsWindow() || windows.has(signal.data)) return
+      const result = currentResult()
+      if (!result) return
+      const { requestId, ...window } = signal.data
+      const request = this.currentServiceKeysViewportRequest()
+      if (requestId !== undefined && requestId !== request?.id) return
+      if (
+        requestId === undefined &&
+        result.window &&
+        result.window !== signal.data
+      )
+        return
+      windows.add(signal.data)
+      const isCurrent = () =>
+        ownsWindow() &&
+        (requestId !== undefined
+          ? currentResult()?.answer === result.answer
+          : currentResult() === result)
+      const reply =
+        requestId !== undefined && request
+          ? {
+              ...result,
+              descriptor: request.descriptor,
+              applied: undefined,
+              window,
+              status: { kind: 'ready' } as const,
+            }
+          : result
+      receive.window(
+        signal,
+        {
+          isCurrent,
+          frozenSince:
+            reply.status.kind === 'frozen' ? reply.status.since : undefined,
+        },
+        () => {
+          if (requestId !== undefined && request && isCurrent())
+            this.rememberTrackedWindow(request, reply)
+        },
+        reply,
+      )
+    })
+    const stopRefusal = this.on('tableWindowRefused', (signal) => {
+      const result = currentResult()
+      if (!result) return
+      const isCurrent = () =>
+        ownsWindow() && currentResult()?.answer === result.answer
+      if (!isCurrent()) return
+      const { requestId, errorCode } = signal.data
+      if (requestId === undefined) {
+        receive.refusal(signal, isCurrent)
+        return
+      }
+      const request = this.currentServiceKeysViewportRequest()
+      if (request?.id !== requestId) return
+      const reply: RetainedTableWindow = {
+        ...result,
+        descriptor: request.descriptor,
+        applied: undefined,
+        window: undefined,
+        status: { kind: 'refused', errorCode },
+      }
+      receive.refusal(
+        signal,
+        isCurrent,
+        () => {
+          if (isCurrent()) this.rememberTrackedWindow(request, reply)
+        },
+        reply,
+      )
+    })
+    const stopFrozen = this.on('tableViewportFrozen', (signal) => {
+      if (ownsWindow() && currentResult()) receive.frozen(signal)
+    })
+    const stopResponse = this.on('projectSignal', (signal) => {
+      if (
+        !ownsWindow() ||
+        answers.has(signal) ||
+        signal.type !== SIGNAL_TYPE_PAGE_RESPONSE
+      )
+        return
+      const isSection = () =>
+        this.pageFrames.get(SIGNAL_TYPE_PAGE_RESPONSE) === signal
+      if (!isSection()) return
+      answers.add(signal)
+      const result = currentResult()
+      const retained = result?.answer === signal ? result : undefined
+      if (retained?.window) windows.add(retained.window)
+      const isCurrent = () =>
+        ownsWindow() &&
+        isSection() &&
+        (!retained || currentResult() === retained)
+      receive.answer(signal, isCurrent, retained)
+      if (isCurrent() && currentResult()?.answer === signal) {
+        this.clearTableWindowContinuation(tableKey, source)
+      }
+    })
+
+    return () => {
+      stopAttempt?.()
+      stopWindow()
+      stopRefusal()
+      stopFrozen()
+      stopResponse()
+      if (ownsWindow()) {
+        this.unregisterTableWindow(tableKey, source)
+      }
+    }
+  }
+
   /**
    * Drop every buffered page frame.
    *
@@ -844,6 +1062,8 @@ export class HilosConnection {
   ): void {
     if (isCurrent?.() === false) return
     this.pageFrames.clear()
+    this.retainedServiceKeysWindow = undefined
+    this.serviceKeysViewportRequest = undefined
     const captured: Array<{
       key: string
       registration: TableWindowRegistration
@@ -1062,6 +1282,13 @@ export class HilosConnection {
     tableKey: string,
     descriptor: TableViewportDescriptor,
   ): boolean {
+    const request = this.captureServiceKeysViewportRequest(
+      page,
+      tableKey,
+      descriptor,
+    )
+    if (request) descriptor = request.descriptor
+
     const frame: Record<string, unknown> = {
       [FIELD_TYPE]: SIGNAL_TYPE_TABLE_VIEWPORT,
       [FIELD_PAGE]: page,
@@ -1087,7 +1314,58 @@ export class HilosConnection {
       frame[FIELD_RENDERED] = descriptor.rendered
     }
 
-    return this.send(JSON.stringify(frame))
+    const sent = this.send(JSON.stringify(frame))
+    if (sent) request?.remember()
+    return sent
+  }
+
+  /** Capture the attempt on the original connection, including through a reactive view. */
+  private readonly captureServiceKeysViewportRequest = (
+    page: string,
+    tableKey: string,
+    descriptor: TableViewportDescriptor,
+  ) => {
+    const id = descriptor.requestId
+    if (
+      id === undefined ||
+      page !== HilosPages.INTEGRATIONS_SECRETS ||
+      tableKey !== INTEGRATIONS_SERVICE_KEYS_TABLE
+    )
+      return
+
+    const binding = pageDeliveryAdmissions.get(this)
+    const attempt = binding?.attempt?.get()
+    const ownsScope = binding?.address(page, {})
+    if (!attempt || !ownsScope) return
+
+    const ownsSocket = this[captureCurrentSocket]()
+    const isCurrent = () =>
+      ownsScope() &&
+      ownsSocket() &&
+      pageDeliveryAdmissions.get(this) === binding &&
+      binding?.attempt?.get() === attempt
+    const snapshot = snapshotWindowDescriptor(descriptor)
+    const previous = this.currentServiceKeysViewportRequest()
+    return {
+      descriptor: snapshot,
+      remember: () => {
+        if (
+          !isCurrent() ||
+          this.currentServiceKeysViewportRequest() !== previous
+        )
+          return
+
+        this.serviceKeysViewportRequest = {
+          id,
+          descriptor: snapshot,
+          supersededDifferentControls:
+            !!previous &&
+            (previous.supersededDifferentControls ||
+              !sameWindowDescriptor(previous.descriptor, snapshot)),
+          isCurrent,
+        }
+      },
+    }
   }
 
   /**
@@ -1183,14 +1461,27 @@ export class HilosConnection {
     tableKey: string,
     source: TableWindowDescriptorSource,
   ): void {
+    this.setTableWindowSource(tableKey, source)
+  }
+
+  private setTableWindowSource(
+    tableKey: string,
+    source: TableWindowDescriptorSource,
+    onSuperseded?: () => void,
+  ): void {
     const previous = this.tableWindowSources.get(tableKey)
+    const registration = { source, onSuperseded }
+    this.tableWindowSources.set(tableKey, registration)
     if (previous?.source !== source) {
+      previous?.onSuperseded?.()
       previous?.source?.resetWindowRequests?.()
-      if (previous?.continuation) {
+      if (
+        this.tableWindowSources.get(tableKey) === registration &&
+        previous?.continuation
+      ) {
         source.restoreWindow?.(previous.continuation)
       }
     }
-    this.tableWindowSources.set(tableKey, { source })
   }
 
   /** Consume an access wait only when its still-mounted table accepts the page answer. */
@@ -1206,6 +1497,8 @@ export class HilosConnection {
 
   /** Cancel tracked asks before a new socket or subscription answers the held windows. */
   resetTableWindowRequests(): void {
+    this.retainedServiceKeysWindow = undefined
+    this.serviceKeysViewportRequest = undefined
     for (const { source } of this.tableWindowSources.values()) {
       source?.resetWindowRequests?.()
     }
@@ -1257,6 +1550,7 @@ export class HilosConnection {
       return
     }
     current?.source?.resetWindowRequests?.()
+    if (this.tableWindowSources.get(tableKey) !== current) return
     if (current?.continuation) {
       this.tableWindowSources.set(tableKey, {
         continuation: current.continuation,
@@ -1425,13 +1719,15 @@ export class HilosConnection {
         this.dispatchProjectSignal(signal, isCurrentSocket)
         break
       case 'tableWindow':
-        this.emitter.emit('tableWindow', signal)
+        this.rememberTableRecovery(signal)
+        this.emitter.emit('tableWindow', signal, isCurrentSocket)
         break
       case 'tableWindowRefused':
-        this.emitter.emit('tableWindowRefused', signal)
+        this.emitter.emit('tableWindowRefused', signal, isCurrentSocket)
         break
       case 'tableViewportFrozen':
-        this.emitter.emit('tableViewportFrozen', signal)
+        this.rememberTableFreeze(signal)
+        this.emitter.emit('tableViewportFrozen', signal, isCurrentSocket)
         break
       case 'tableViewportDelta':
         this.emitter.emit('tableViewportDelta', signal)
@@ -1491,6 +1787,7 @@ export class HilosConnection {
 
     const binding = pageDeliveryAdmissions.get(this)
     if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
+      const attempt = binding?.attempt?.get()
       const admission = binding?.response(signal.data as PageResponseWire)
       if (admission === false) return
 
@@ -1501,12 +1798,20 @@ export class HilosConnection {
       admittedPageDeliveries.set(signal, {
         isCurrent,
         isLive,
+        isCurrentAttempt: () =>
+          isReadySocket() &&
+          isCurrent() &&
+          admission?.isCurrentAttempt?.() === true,
         omitData: admission?.omitData,
       })
       this.withTablePresentationUpdate({ kind: 'window' }, () => {
         if (!isLive()) return
 
-        this.rememberPageFrame(signal, admission?.matched)
+        this.rememberPageFrame(
+          signal,
+          admission?.matched,
+          admission?.isCurrentAttempt?.() ? attempt?.serviceKeys : undefined,
+        )
         this.emitter.emit('projectSignal', signal, isLive)
       })
       return
@@ -1544,13 +1849,21 @@ export class HilosConnection {
    *
    * @param signal The project signal just parsed off the wire.
    * @param matched Whether a matcher identified this as the opening's complete answer.
+   * @param serviceKeys The Service keys controls sent by the admitted attempt.
    */
-  private rememberPageFrame(signal: ProjectSignal, matched = false): void {
+  private rememberPageFrame(
+    signal: ProjectSignal,
+    matched = false,
+    serviceKeys?: PageSubscriptionAttempt['serviceKeys'],
+  ): void {
     if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
-      if (opensTableWindows(signal.data)) {
+      const hasTableSection = opensTableWindows(signal.data)
+      if (hasTableSection) {
         this.pageFrames.set(signal.type, signal)
+        this.rememberServiceKeysSection(signal, serviceKeys)
       } else if (matched) {
         this.pageFrames.delete(signal.type)
+        this.retainedServiceKeysWindow = undefined
       }
 
       return
@@ -1562,6 +1875,138 @@ export class HilosConnection {
     ) {
       this.pageFrames.set(signal.type, signal)
     }
+  }
+
+  /** Start a new retained result under this complete answer's Service keys section. */
+  private rememberServiceKeysSection(
+    answer: ProjectSignal,
+    serviceKeys?: PageSubscriptionAttempt['serviceKeys'],
+  ): void {
+    const previous = this.currentServiceKeysWindow()
+    this.retainedServiceKeysWindow = undefined
+    const { page, payload } = answer.data as PageResponseWire
+    if (page !== HilosPages.INTEGRATIONS_SECRETS) return
+    const window = payload?.windows?.[INTEGRATIONS_SERVICE_KEYS_TABLE]
+    const refusal = payload?.refusedWindows?.[INTEGRATIONS_SERVICE_KEYS_TABLE]
+    if (!window && !refusal) return
+
+    const opening =
+      previous?.opening ??
+      serviceKeys?.opening ??
+      (window && { sort: window.sort, limit: window.limit })
+    const requested = previous
+      ? this.knownServiceKeysDescriptor(previous)
+      : serviceKeys?.isOpening()
+        ? (serviceKeys.reported ?? null)
+        : undefined
+    const applied = window && {
+      filter: window.filter,
+      sort: window.sort,
+      limit: window.limit,
+    }
+    const descriptor =
+      requested === null && applied
+        ? {
+            ...applied,
+            anchor: null,
+            anchorDirection: 'after' as const,
+            pageIndex: null,
+          }
+        : requested
+    this.retainedServiceKeysWindow = {
+      answer,
+      opening,
+      descriptor,
+      applied,
+      status:
+        descriptor === undefined
+          ? { kind: 'awaitingWindow' }
+          : refusal
+            ? { kind: 'refused', errorCode: refusal.errorCode }
+            : { kind: 'ready' },
+    }
+  }
+
+  /** The old display cache has no say over the current result. */
+  private currentServiceKeysWindow(): RetainedTableWindow | undefined {
+    const result = this.retainedServiceKeysWindow
+    if (
+      result &&
+      admittedPageDeliveries.get(result.answer)?.isCurrentAttempt?.()
+    )
+      return result
+    return undefined
+  }
+
+  /** Keep one unsolicited whole window, including when a mounted sink will apply it. */
+  private rememberTableRecovery(signal: TableWindowSignal): void {
+    const { page, tableKey, requestId } = signal.data
+    if (
+      page !== HilosPages.INTEGRATIONS_SECRETS ||
+      tableKey !== INTEGRATIONS_SERVICE_KEYS_TABLE ||
+      requestId !== undefined
+    )
+      return
+    const result = this.currentServiceKeysWindow()
+    if (!result) return
+
+    const descriptor = this.knownServiceKeysDescriptor(result)
+    this.retainedServiceKeysWindow =
+      descriptor === undefined
+        ? { ...result, window: undefined, status: { kind: 'awaitingWindow' } }
+        : {
+            ...result,
+            window: signal.data,
+            status: { kind: 'ready' },
+          }
+  }
+
+  private rememberTableFreeze(signal: TableViewportFrozenSignal): void {
+    const { page, tableKey, since } = signal.data
+    if (
+      page !== HilosPages.INTEGRATIONS_SECRETS ||
+      tableKey !== INTEGRATIONS_SERVICE_KEYS_TABLE
+    )
+      return
+    const result = this.currentServiceKeysWindow()
+    if (result?.status.kind !== 'ready') return
+    this.retainedServiceKeysWindow = {
+      ...result,
+      status: { kind: 'frozen', since },
+    }
+  }
+
+  private currentServiceKeysViewportRequest():
+    ServiceKeysViewportRequest | undefined {
+    const request = this.serviceKeysViewportRequest
+    if (request?.isCurrent()) return request
+    return undefined
+  }
+
+  /** A pending change can leave the source of a no-id result ambiguous. */
+  private knownServiceKeysDescriptor(
+    result: RetainedTableWindow,
+  ): RetainedTableWindow['descriptor'] {
+    const { descriptor } = result
+    const pending = this.currentServiceKeysViewportRequest()
+    if (
+      pending &&
+      (pending.supersededDifferentControls ||
+        descriptor === undefined ||
+        !sameWindowDescriptor(descriptor, pending.descriptor))
+    )
+      return undefined
+    return descriptor
+  }
+
+  /** Keep the correlated result for replay without its original request id. */
+  private rememberTrackedWindow(
+    request: ServiceKeysViewportRequest,
+    result: RetainedTableWindow,
+  ): void {
+    if (this.currentServiceKeysViewportRequest() !== request) return
+    this.serviceKeysViewportRequest = undefined
+    this.retainedServiceKeysWindow = result
   }
 
   private handleHandshake(

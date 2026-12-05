@@ -1,6 +1,10 @@
 // Overview shows the server summary and the channel's switch and test send.
 import { useMemo } from 'react'
-import { HilosPages, isHiddenValue } from '@hilos/core/base'
+import {
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
+  HilosPages,
+  isHiddenValue,
+} from '@hilos/core/base'
 import {
   CHANNEL_ENABLED_FIELD,
   createHilosCommunicationsActions,
@@ -74,7 +78,9 @@ export function HilosCommunicationsChannelPage({
                 </div>
                 <div className="small text-body-secondary">
                   {summary.secretFieldCount
-                    ? `${summary.secretFieldCount} secret, kept in Integrations`
+                    ? HILOS_INTEGRATIONS_SECRET_POINTER_COPY.count(
+                        summary.secretFieldCount,
+                      )
                     : 'no secrets'}
                 </div>
               </div>

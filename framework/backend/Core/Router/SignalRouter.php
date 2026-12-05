@@ -201,9 +201,6 @@ class SignalRouter
     /** @var ?Closure(): void Local dispatch cue; worker routers leave it unbound */
     private ?Closure $queueWake = null;
 
-    /** @var ?Closure(SignalDTO): void Socket navigation admitted on the master, before its dispatch can yield */
-    private ?Closure $socketNavigationObserver = null;
-
     /** @var bool Whether DB sync broadcast is enabled (false for CLI/migrations) */
     public bool $dbSyncBroadcastEnabled = true;
 
@@ -469,6 +466,7 @@ class SignalRouter
      * @param SignalNameInterface $signalName Signal to deliver
      * @param SignalDataInterface $signalData Signal payload
      * @param ?Closure(): bool $current Local authority that follows the original envelope
+     * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
      * @throws InvalidArgumentException When the signal name is empty
      */
     private function enqueueSignal(
@@ -477,6 +475,7 @@ class SignalRouter
         SignalNameInterface $signalName,
         SignalDataInterface $signalData,
         ?Closure $current = null,
+        ?PageSubscription $tableRegistration = null,
     ): void {
         if ($signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && $signalData instanceof AgentSignalData) {
             if ($signalData->data instanceof ReceiptFreeSignalData) {
@@ -514,11 +513,20 @@ class SignalRouter
             $authority = $this->pageAnswerAuthority?->acceptKey === $signalData->targetAcceptKey
                 ? $this->pageAnswerAuthority : null;
             $subscription = $this->pageAnswerSubscription($signalData->targetAcceptKey);
-            if ($answerPage !== null && $subscription?->page === $answerPage && $subscription->deliveryId !== null) {
-                $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $subscription->deliveryId;
+            // Resume and resend keep the authority of the ordinary socket registration they captured.
+            $deliveryId = $subscription?->deliveryId
+                ?? ($authority instanceof PageSubscriptionContext ? $authority->subscription?->socketDeliveryId : null);
+            if ($answerPage !== null && $subscription?->page === $answerPage && $deliveryId !== null) {
+                $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
                 $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $answerPage;
                 if ($authority !== null && $this->pageAnswerIdentity !== null) {
                     $meta += $this->pageAnswerIdentity->toMeta();
+                }
+            } elseif ($answerPage === null && $tableRegistration !== null) {
+                $deliveryId = $tableRegistration->deliveryId ?? $tableRegistration->socketDeliveryId;
+                if ($deliveryId !== null) {
+                    $meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] = $deliveryId;
+                    $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
                 }
             }
         }
@@ -551,17 +559,6 @@ class SignalRouter
     {
         $this->queuedSignals->enqueue($signal);
         $this->queueWake?->__invoke();
-        if ($this->socketNavigationObserver !== null && $signal->signalSource->getSource() === SignalSource::WEBSOCKET
-            && ($signal->signalType->getType() === SignalTypeConstants::PAGE_SUBSCRIBE
-                || $signal->signalType->getType() === SignalTypeConstants::PAGE_UNSUBSCRIBE)) {
-            ($this->socketNavigationObserver)($signal);
-        }
-    }
-
-    /** @param Closure(SignalDTO): void $observer Master's observer for queued browser navigation */
-    public function setSocketNavigationObserver(Closure $observer): void
-    {
-        $this->socketNavigationObserver = $observer;
     }
 
     /**
@@ -739,6 +736,7 @@ class SignalRouter
      * @param SignalNameInterface $name Signal to deliver
      * @param SignalDataInterface $data Signal payload
      * @param Closure(): bool $current Whether the effect is still authorized at delivery
+     * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
      * @throws InvalidArgumentException When the signal name is empty
      */
     public function queueGuardedSignal(
@@ -747,8 +745,9 @@ class SignalRouter
         SignalNameInterface $name,
         SignalDataInterface $data,
         Closure $current,
+        ?PageSubscription $tableRegistration = null,
     ): void {
-        $this->enqueueSignal($source, $type, $name, $data, $current);
+        $this->enqueueSignal($source, $type, $name, $data, $current, $tableRegistration);
     }
 
     /**

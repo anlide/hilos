@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Pages\Integrations;
 
-use Closure;
 use Hilos\AdminViewMode\WireField;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -19,12 +18,12 @@ use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\Exception\InvalidActionPayloadException;
 use Hilos\Core\Table\Exception\TableActionException;
-use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
@@ -56,34 +55,20 @@ abstract class AbstractHilosIntegrationsSecretsPage extends AbstractHilosIntegra
         BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS_SECRETS,
     ];
 
-    public const array READS_DB = [...parent::READS_DB, HilosDbContext::oauthProviders];
+    public const array READS_DB = [...parent::READS_DB, ...OAuthServiceKeys::READS_DB];
 
     /**
      * @param ClusterServiceKeyPresence $before Leased picture before the frame
      * @param ClusterServiceKeyPresence $after Leased picture after the frame
-     * @param list<string> $acceptKeys Served Service keys connections
-     * @param ?Closure(): void $published Called when the current window was served
-     * @param bool $reconcile Whether the complete projection is owed
      */
-    public static function publishPresence(
-        ClusterServiceKeyPresence $before,
-        ClusterServiceKeyPresence $after,
-        array $acceptKeys,
-        ?Closure $published = null,
-        bool $reconcile = false,
-    ): void {
+    public static function publishPresence(ClusterServiceKeyPresence $before, ClusterServiceKeyPresence $after): void
+    {
         $mutations = null;
-        $build = static function () use ($before, $after, &$mutations, $reconcile): array {
-            return $mutations ??= HilosIntegrationsServiceKeysTable::pictureMutations($reconcile ? null : $before, $after);
+        $build = static function () use ($before, $after, &$mutations): array {
+            return $mutations ??= HilosIntegrationsServiceKeysTable::pictureMutations($before, $after);
         };
-        foreach ($acceptKeys as $acceptKey) {
-            if ($published === null && !$reconcile) {
-                Hilos::$browser?->publishTableMutations(self::PAGE, $acceptKey, HilosIntegrationsServiceKeysTable::TABLE, $build);
-            } else {
-                Hilos::$browser?->publishRecoveringTableMutations(
-                    self::PAGE, $acceptKey, HilosIntegrationsServiceKeysTable::TABLE, $build, $published, reconcile: $reconcile,
-                );
-            }
+        foreach (Hilos::$sr?->getAcceptKeysForPage(self::PAGE) ?? [] as $acceptKey) {
+            Hilos::$browser?->publishTableMutations(self::PAGE, $acceptKey, HilosIntegrationsServiceKeysTable::TABLE, $build);
         }
     }
 

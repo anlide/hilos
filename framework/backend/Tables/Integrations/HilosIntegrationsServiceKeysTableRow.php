@@ -56,7 +56,7 @@ final class HilosIntegrationsServiceKeysTableRow extends AbstractTableRow
     /** @return ?string Confirmed source for filtering, or null while presence is unknown */
     public function knownSource(): ?string
     {
-        return $this->envPresence === null ? $this->source : $this->envPresence->source()?->value;
+        return ServiceKeyEnvPresence::knownSource($this->envPresence, $this->source);
     }
 
     /** @return string Stable row key */

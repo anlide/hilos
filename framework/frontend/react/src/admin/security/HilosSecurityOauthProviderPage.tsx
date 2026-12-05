@@ -21,8 +21,10 @@
 import { useContext, useEffect, useMemo, useState } from 'react'
 import {
   HILOS_TABLE_ACTIONS_KEY,
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
   HilosPages,
   hilosRoutedPages,
+  resolveMountedHilosPath,
   computedSignal,
 } from '@hilos/core/base'
 import {
@@ -88,11 +90,11 @@ export function HilosSecurityOauthProviderPage({
       'HilosSecurityOauthProviderPage requires a provided router: <HilosRouterContext.Provider value={router}>.',
     )
   }
-  const integrationsSecretsPath = routedPages.has(
+  const integrationsSecretsPath = resolveMountedHilosPath(
+    router.resolvePath,
+    routedPages,
     HilosPages.INTEGRATIONS_SECRETS,
   )
-    ? router.resolvePath(HilosPages.INTEGRATIONS_SECRETS)
-    : undefined
 
   // Both tables follow the full key restored from the route name. Navigation
   // sets their provider filter again and asks the server for its windows.
@@ -293,7 +295,7 @@ export function HilosSecurityOauthProviderPage({
                       {row.setState ? 'Set' : 'Not set'}
                     </span>{' '}
                     <span className="small text-body-secondary">
-                      · kept in Integrations
+                      {HILOS_INTEGRATIONS_SECRET_POINTER_COPY.field}
                     </span>
                   </>
                 ) : (

@@ -16,6 +16,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Hilos;
 use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\Row\RtRowRelease;
 use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Snapshot\RtWorkScheduler;
@@ -29,6 +30,7 @@ use Hilos\Utils\WorkerTickFailureLog;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
+use SplQueue;
 use Throwable;
 
 /**
@@ -222,6 +224,9 @@ final class WorkerManagerTickGuardTest extends TestCase
         $manager = new WorkerManagerTickGuardTestManager();
         new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(0, 0));
         $arena = RtRowArena::process();
+        while ($arena->hasPendingRetirement()) {
+            $arena->advanceRetirement(new RtWorkBudget());
+        }
         try {
             $burst = [];
             for ($agent = 0; $agent < RtRowArena::SHARED_BACKLOG_RELEASES + 4096; $agent++) {
@@ -231,21 +236,31 @@ final class WorkerManagerTickGuardTest extends TestCase
                 $values->release();
             }
             $burst = [];
+            /** @var SplQueue<RtRowRelease> $releases */
+            $releases = new ReflectionProperty(RtRowArena::class, 'releases')->getValue($arena);
             $pages = $arena->retention()->pages;
 
             $manager->run();
 
             $this->assertSame([], $manager->handledMessageTypes, 'No frame came');
-            $retired = $pages - $arena->retention()->pages;
+            $retention = $arena->retention();
+            $retired = $pages - $retention->pages;
             $this->assertGreaterThan(0, $retired, 'The pass retired a portion of the burst');
             $this->assertLessThanOrEqual(RtRowArena::EXCESS_RETIREMENT_STEPS, $retired, 'A pass spends no more than the limit');
-            for ($passes = 1; $arena->retention()->pendingReleases > RtRowArena::SHARED_BACKLOG_RELEASES; $passes++) {
-                $this->assertLessThan(64, $passes, 'The passes bring the queue down to its bound');
-                $pages = $arena->retention()->pages;
+            $passes = 1;
+            while ($releases->count() > RtRowArena::SHARED_BACKLOG_RELEASES
+                || $retention->queuedBytes + $retention->retiredBytes > RtRowArena::SHARED_BACKLOG_BYTES
+            ) {
+                $this->assertLessThan(64, $passes, 'The passes bring the backlog within its bounds');
+                $queuedReleases = $releases->count();
+                $pages = $retention->pages;
                 $manager->runRtPassAgain();
-                $retired = $pages - $arena->retention()->pages;
-                $this->assertGreaterThan(0, $retired, 'Every pass beyond the bound retires');
-                $this->assertLessThanOrEqual(RtRowArena::EXCESS_RETIREMENT_STEPS, $retired, 'A pass spends no more than the limit');
+                $retention = $arena->retention();
+                // Dequeuing a release and freeing a page spend separate steps.
+                $observedSteps = max(0, $queuedReleases - $releases->count()) + ($pages - $retention->pages);
+                $this->assertGreaterThan(0, $observedSteps, 'Every pass beyond either bound advances retirement');
+                $this->assertLessThanOrEqual(RtRowArena::EXCESS_RETIREMENT_STEPS, $observedSteps, 'A pass spends no more than the limit');
+                ++$passes;
             }
             $this->assertTrue($arena->hasPendingRetirement(), 'The rest is left to the share');
         } finally {

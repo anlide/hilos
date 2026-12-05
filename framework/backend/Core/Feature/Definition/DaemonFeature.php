@@ -28,7 +28,7 @@ use Hilos\Tables\Daemon\HilosDaemonHttpRoutesTable;
 use Hilos\Tables\Daemon\HilosDaemonPlacementTable;
 use Hilos\Tables\Daemon\HilosDaemonWorkersTable;
 
-/** The Daemon section's ten pages, three agents, node tables and comparison tables form one feature. */
+/** The Daemon section's pages, page agent, and tables. */
 final class DaemonFeature extends FeatureDefinition
 {
     /** @return HilosFeature Daemon feature case */
@@ -37,7 +37,7 @@ final class DaemonFeature extends FeatureDefinition
         return HilosFeature::DAEMON;
     }
 
-    /** @return FeatureRequirements Pages and agent pairs required at startup */
+    /** @return FeatureRequirements Pages, page agent, and tables required at startup */
     public function requirements(): FeatureRequirements
     {
         return new FeatureRequirements(
@@ -55,10 +55,6 @@ final class DaemonFeature extends FeatureDefinition
                 AbstractHilosDaemonEnvMismatchPage::class,
             ],
             requiredAgents: [HilosAgentType::HILOS_DAEMON],
-            requiredSharedAgents: [
-                HilosAgentType::HILOS_DAEMON_NODE,
-                HilosAgentType::HILOS_DAEMON_COLLECTOR,
-            ],
             requiredTables: [
                 HilosDaemonCronTable::class,
                 HilosDaemonWorkersTable::class,

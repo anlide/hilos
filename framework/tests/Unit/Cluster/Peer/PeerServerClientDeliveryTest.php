@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
-use Closure;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -132,36 +131,19 @@ final class PeerServerClientDeliveryTest extends TestCase
         $this->assertSame('node-b', $index->nodeFor('ak-1'));
     }
 
-    public function testAConfirmedSnapshotKeepsItsOriginalPeerRouteThroughDeferredDelivery(): void
+    public function testAReplacementLinkCanHandOverAnEmptyConnectionSet(): void
     {
         $index = $this->registerIndex();
         $server = $this->makeServer();
-        $confirmations = [];
-        $server->setConnectionsSnapshotSink(static function (PeerConnectionsSnapshotDTO $snapshot, Closure $isCurrent) use (
-            $index, &$confirmations,
-        ): void {
-            self::assertSame($snapshot->acceptKeys, $index->remoteAcceptKeys());
-            self::assertTrue($isCurrent());
-            $confirmations[] = [$snapshot, $isCurrent];
-        });
-
         $remote = NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []);
         $original = $this->makeActiveLink($server, $remote);
         $server->onConnectionsSnapshotReceived($original, new PeerConnectionsSnapshotDTO($remote->nodeId, ['ak-1']));
         self::assertSame('node-b', $index->nodeFor('ak-1'));
-        self::assertCount(1, $confirmations);
 
         $replacement = $this->makeActiveLink($server, $remote);
         $server->onConnectionsSnapshotReceived($replacement, new PeerConnectionsSnapshotDTO($remote->nodeId, []));
         self::assertNull($index->nodeFor('ak-1'));
-        self::assertCount(2, $confirmations);
-        $delivered = [];
-        foreach ($confirmations as [$snapshot, $isCurrent]) {
-            if ($isCurrent()) {
-                $delivered[] = $snapshot->acceptKeys;
-            }
-        }
-        self::assertSame([[]], $delivered);
+        self::assertSame([], $index->remoteAcceptKeys());
     }
 
     public function testAReceivedDeltaLandsInThisNodesIndex(): void

@@ -32,6 +32,7 @@ import {
   capturePageDelivery,
   detachPageSubscription,
   ingestAdmittedPageResponse,
+  pageSubscriptionAttempt,
   type PageResponseMatcher,
 } from './PageSubscription.js'
 import { prepareHilosPageSubscribeParams } from './hilosPageSubscribeParams.js'
@@ -82,6 +83,7 @@ export function bindPageScope(
   previous?.stop()
 
   pageDeliveryAdmissions.set(connection, {
+    attempt: pages[pageSubscriptionAttempt](),
     response: ({ page, payload }) => {
       const matcher = options.pageResponseMatchers?.get(page)
       const admission = pages[admitPageResponse](page, payload ?? {}, matcher)

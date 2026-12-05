@@ -193,7 +193,7 @@ final class DeliveryCoalescer
             return null;
         }
         if ($type === SignalTypeConstants::TABLE_VIEWPORT_COUNT) {
-            return serialize([$type, $page, $tableKey]);
+            return serialize([$type, $page, $tableKey, $frame->pageDeliveryId]);
         }
         if ($type === SignalTypeConstants::TABLE_PROGRESS) {
             $scope = $body->{TableProgressDTO::scope} ?? null;
@@ -205,13 +205,13 @@ final class DeliveryCoalescer
                 return null;
             }
 
-            return serialize([$type, $page, $tableKey, $scope, $progressKey, $rowKey]);
+            return serialize([$type, $page, $tableKey, $scope, $progressKey, $rowKey, $frame->pageDeliveryId]);
         }
         if ($type === SignalTypeConstants::TABLE_VIEWPORT_DELTA
             && ($body->{TableViewportDeltaDTO::kind} ?? null) === TableViewportDeltaDTO::KIND_ROW_UPDATED
             && self::isIdentity($body->{TableViewportDeltaDTO::rowKey} ?? null)
         ) {
-            return serialize([$type, $page, $tableKey, $body->{TableViewportDeltaDTO::rowKey}]);
+            return serialize([$type, $page, $tableKey, $body->{TableViewportDeltaDTO::rowKey}, $frame->pageDeliveryId]);
         }
 
         return null;

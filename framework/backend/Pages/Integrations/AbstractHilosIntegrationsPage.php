@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Pages\Integrations;
 
-use Closure;
 use Hilos\AdminViewMode\WireField;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -15,11 +14,11 @@ use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Source\SourceChange;
-use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
+use Hilos\Integrations\ServiceKey\OAuthServiceKeys;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsOverviewData;
 
@@ -36,39 +35,27 @@ abstract class AbstractHilosIntegrationsPage extends AbstractHilosIntegrationsSe
         BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_INTEGRATIONS,
     ];
 
-    public const array READS_DB = [HilosDbContext::oauthProviders];
+    public const array READS_DB = OAuthServiceKeys::READS_DB;
 
     /**
      * @param ClusterServiceKeyPresence $before Leased picture before the frame
      * @param ClusterServiceKeyPresence $after Leased picture after the frame
-     * @param list<string> $acceptKeys Served Overview connections
-     * @param ?Closure(): void $published Called when the current address was served
-     * @param bool $reconcile Whether the complete projection is owed
      */
-    public static function publishPresence(
-        ClusterServiceKeyPresence $before,
-        ClusterServiceKeyPresence $after,
-        array $acceptKeys,
-        ?Closure $published = null,
-        bool $reconcile = false,
-    ): void {
+    public static function publishPresence(ClusterServiceKeyPresence $before, ClusterServiceKeyPresence $after): void
+    {
         $payload = null;
-        $build = static function () use ($before, $after, &$payload, $reconcile): PagePayload {
+        $build = static function () use ($before, $after, &$payload): PagePayload {
             if ($payload === null) {
                 $rows = (new ServiceKeyCatalog())->rows();
                 $current = HilosIntegrationsOverviewData::fromRows($rows, $after)->toArray();
-                $changed = $reconcile || $current !== HilosIntegrationsOverviewData::fromRows($rows, $before)->toArray();
+                $changed = $current !== HilosIntegrationsOverviewData::fromRows($rows, $before)->toArray();
                 $payload = new PagePayload(data: $changed ? [HilosIntegrationsOverviewData::DATA => $current] : []);
             }
 
             return $payload;
         };
-        foreach ($acceptKeys as $acceptKey) {
-            if ($published === null) {
-                Hilos::$browser?->publishPageData(self::PAGE, $acceptKey, $build, self::overviewFields());
-            } else {
-                Hilos::$browser?->publishRecoveringPageData(self::PAGE, $acceptKey, $build, self::overviewFields(), $published);
-            }
+        foreach (Hilos::$sr?->getAcceptKeysForPage(self::PAGE) ?? [] as $acceptKey) {
+            Hilos::$browser?->publishPageData(self::PAGE, $acceptKey, $build, self::overviewFields());
         }
     }
 

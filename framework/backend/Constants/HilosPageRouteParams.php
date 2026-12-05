@@ -59,6 +59,9 @@ final class HilosPageRouteParams
     /** Route param shared by the communications channel's pages. */
     public const string HILOS_COMMUNICATIONS_CHANNEL_ID = 'channelId';
 
+    /** OAuth provider name in the Security detail route. */
+    public const string HILOS_SECURITY_OAUTH_PROVIDER_ID = 'providerId';
+
     /** Legal document and revision route parameters. */
     public const string HILOS_LEGAL_DOCUMENT_KEY = 'documentKey';
     public const string HILOS_LEGAL_REVISION_ID = 'revisionId';

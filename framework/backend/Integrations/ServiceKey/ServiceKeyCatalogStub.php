@@ -23,7 +23,7 @@ final class ServiceKeyCatalogStub implements CatalogProviderInterface
     {
         return [
             EnvConstants::MAIL_SMTP_USERNAME->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMTP user name',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMTP username',
                 ServiceKeyCatalogConstants::ENTRY_SERVICE => self::MAIL_SERVER,
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::EMAIL,
             ],
@@ -33,12 +33,12 @@ final class ServiceKeyCatalogStub implements CatalogProviderInterface
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::EMAIL,
             ],
             EnvConstants::SMS_API_KEY->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMS gateway key',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Gateway API key',
                 ServiceKeyCatalogConstants::ENTRY_SERVICE => self::SMS_GATEWAY,
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::SMS,
             ],
             EnvConstants::SMS_API_PASSWORD->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'SMS gateway password',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Gateway API password',
                 ServiceKeyCatalogConstants::ENTRY_SERVICE => self::SMS_GATEWAY,
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::SMS,
             ],
@@ -63,7 +63,7 @@ final class ServiceKeyCatalogStub implements CatalogProviderInterface
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::BACKUP_SHIP,
             ],
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Watchdog SMTP user name',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Watchdog SMTP username',
                 ServiceKeyCatalogConstants::ENTRY_SERVICE => self::WATCHDOG_ALERT_MAIL,
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::WATCHDOG_MAIL,
             ],

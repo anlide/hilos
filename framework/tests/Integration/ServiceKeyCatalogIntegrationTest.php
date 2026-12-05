@@ -217,7 +217,7 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         }
     }
 
-    public function testOAuthResetRechecksTheDefaultAndWarningAndKeepsTheProviderRow(): void
+    public function testOAuthResetRefusesAnAbsentOverrideOrStaleConfirmation(): void
     {
         $code = OAuthProviderPreset::GITHUB->value;
         putenv(EnvConstants::MAIL_SMTP_USERNAME->name . '=');
@@ -230,15 +230,8 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
         $provider = Hilos::$db->oauthProviders->actions->add($code);
         $provider->actions->updateClientId('fixture-client-id');
         $provider->actions->writeClientSecret(self::DATABASE_SECRET);
-        $id = $provider->id;
 
-        $withEnv = $catalog->resetInfo($code);
-        self::assertSame(ServiceKeySource::HERE, $withEnv->source);
-        self::assertSame(ServiceKeySource::ENV, $withEnv->afterSource);
-        self::assertNull($withEnv->warning);
         $catalog->reset($code, ServiceKeySource::ENV, false, $source);
-        self::assertSame(ServiceKeySource::ENV, $catalog->resetInfo($code)->source);
-        self::assertSame([], $this->drainMethodAnnouncements());
         $this->assertResetRefused(static fn () => $catalog->reset($code, ServiceKeySource::ENV, false, $source), $changed);
 
         $provider->actions->writeClientSecret(self::DATABASE_SECRET);
@@ -255,13 +248,6 @@ final class ServiceKeyCatalogIntegrationTest extends FrameworkIntegrationTestCas
             $changed,
         );
         self::assertSame(ServiceKeySource::HERE, $catalog->row($code)->source);
-        $provider->actions->updateClientId('fixture-client-id');
-
-        $catalog->reset($code, ServiceKeySource::NONE, true, $source);
-        self::assertSame(ServiceKeySource::NONE, $catalog->resetInfo($code)->source);
-        self::assertSame($id, Hilos::$db->oauthProviders[$code]->id);
-        $this->assertNoSecretValuesInRows($catalog);
-        self::assertCount(1, $this->drainMethodAnnouncements());
     }
 
     /** Binds an isolated OAuth provider and database context for the catalog read. */

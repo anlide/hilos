@@ -88,7 +88,8 @@ The two SMTP usernames, `MAIL_SMTP_USERNAME` and
 At startup, topology validation checks the project's final environment catalog,
 including overrides. Every env variable named by a service key or an OAuth
 client secret must be declared there with `sensitive` set to `true` and `type`
-set to `string`. Omit `default_value` or set it to `''`. When `default_value`
+set to `string`. Startup rejects `per_node: true` for both kinds of key.
+Omit `default_value` or set it to `''`. When `default_value`
 is omitted, leave `throw_if_missing` unset or set it to `false`. Startup
 rejects `null` and nonempty default values.
 
@@ -142,7 +143,20 @@ Overview counts confirmed absences and confirmed differences. It calls out
 incomplete coverage and reserves “All set” for a conclusive picture. A new
 collector picture updates Overview and the Service keys table through the
 existing browser fan-out, including the table's current window and pending
-changes under Apply. HIL-2450 covers the live cluster browser verification.
+changes under Apply.
+
+In cluster mode the Index uses the [same viewer lease client as Daemon](daemon-section.md#the-circulation).
+The two Integrations pages share one viewer set and one presence mirror. A
+complete page response adds its connection. Leaving the section or closing
+the socket removes it. The next tick reports a changed count, including zero.
+The mirror drops its picture when the last viewer leaves.
+
+A page served on another node follows the [peer session contract](transport.md).
+A link cut that resumes the living session keeps the transport's replay
+guarantees. A delta missed in an ended session is outside the replay of the
+next session. A new window request or ordinary page subscription reads the
+current projection. HIL-2450 covers live updates and a new window on the
+cluster browser without that session break.
 
 ## A Settable Key
 
@@ -219,8 +233,12 @@ React mounts both pages in `tasks`, `solar-system-model`, `ecommerce-shop` and
 `concert-tickets` and `preferans`.
 `hilos-website` does not register the page. Follow
 [Mode 1](admin-features.md) and the [activation recipe](admin-feature-scaffold.md#integrations--the-integrations-section).
-There is no `Hilos::FEATURES` line. The dashboard card comes from the page
-catalog, and Overview shows the Service keys tile.
+The pages activate through the project topology. Startup checks that their
+owner is the unindexed cluster `HILOS_INDEX` with an
+`AbstractHilosIndexAgent` worker and requires both
+[Daemon data agent pairs](daemon-section.md#switching-the-section-on).
+The dashboard card comes from the page catalog, and Overview shows the
+Service keys tile.
 
 OAuth client secrets are the only settable keys today. A secret saved in
 Integrations, or saved through Security before the move, has the **Set here**

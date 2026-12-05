@@ -84,6 +84,7 @@ use Hilos\Notification\Delivery\AbstractDeliveryChannel;
 use Hilos\Notification\Delivery\AbstractDeliveryChannelAgent;
 use Hilos\Notification\Delivery\DeliveryChannelRegistry;
 use Hilos\Notification\Delivery\DeliveryOwnerResolver;
+use Hilos\Pages\Daemon\AbstractHilosDaemonSectionPage;
 use Hilos\ProtectedMode\ProtectedModeStubConstants;
 use Hilos\ProtectedMode\ProtectedModeStubCopy;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
@@ -183,7 +184,7 @@ final class TopologyValidator
         $this->validatePages($pages, $errors);
         $this->validateGroups($groups, $errors);
         $this->validateAgents($agents, $errors);
-        $this->validateIntegrationsCollector($pageRoutes, $agents, $errors);
+        $this->validateDaemonDataTopology($pages, $pageRoutes, $agents, $errors);
         $this->validateDeclaredOwnership($agents, $hilosClass, $errors);
         $this->validateRegisteredTables($tables, $errors);
         $this->validateBrowserTables($browserTables, self::SECTION_BROWSER_TABLES, $errors);
@@ -1057,20 +1058,50 @@ final class TopologyValidator
     }
 
     /**
+     * @param array $pages Page registry
      * @param array<string, string> $pageRoutes Agent type per served page
      * @param array $agents Agent registry
      * @param list<string> $errors Validation error accumulator
      */
-    private function validateIntegrationsCollector(array $pageRoutes, array $agents, array &$errors): void
+    private function validateDaemonDataTopology(array $pages, array $pageRoutes, array $agents, array &$errors): void
     {
         $integrations = array_intersect_key($pageRoutes, array_fill_keys([
             HilosPageConstants::HILOS_INTEGRATIONS,
             HilosPageConstants::HILOS_INTEGRATIONS_SECRETS,
         ], true));
-        if ($integrations === []) {
+        if ($integrations !== []) {
+            $this->validateIntegrationsOwner($integrations, $agents, $errors);
+        } elseif (!array_any(
+            array_intersect_key($pages, $pageRoutes),
+            static fn(mixed $pageClass): bool => is_string($pageClass) && is_subclass_of($pageClass, AbstractHilosDaemonSectionPage::class),
+        )) {
             return;
         }
 
+        $section = $integrations === [] ? 'Daemon' : 'Integrations';
+        $node = $agents[DaemonNodeAgent::AGENT_TYPE] ?? null;
+        if (AgentRegistry::workerClass($node) !== DaemonNodeAgent::class
+            || AgentRegistry::daemonClass($node) !== DaemonNodeAgentDaemon::class
+            || AgentRegistry::scope($node) !== AgentScope::NODE) {
+            $errors[] = "{$section} requires the Daemon node agent pair with NODE scope in AGENTS";
+        }
+        $collector = $agents[DaemonCollectorAgent::AGENT_TYPE] ?? null;
+        if (AgentRegistry::workerClass($collector) !== DaemonCollectorAgent::class
+            || AgentRegistry::daemonClass($collector) !== DaemonCollectorAgentDaemon::class
+            || AgentRegistry::scope($collector) !== AgentScope::CLUSTER
+            || AgentRegistry::placement($collector) !== AgentPlacement::POLICY
+            || AgentRegistry::requiresIndex($collector)) {
+            $errors[] = "{$section} requires the Daemon collector agent pair with POLICY placement in AGENTS";
+        }
+    }
+
+    /**
+     * @param array<string, string> $integrations Agent type per served Integrations page
+     * @param array $agents Agent registry
+     * @param list<string> $errors Validation error accumulator
+     */
+    private function validateIntegrationsOwner(array $integrations, array $agents, array &$errors): void
+    {
         foreach ($integrations as $page => $owner) {
             if ($owner !== HilosAgentType::HILOS_INDEX) {
                 $errors[] = "PAGES[{$page}] requires " . HilosAgentType::HILOS_INDEX . ' as its subscription owner';
@@ -1083,21 +1114,6 @@ final class TopologyValidator
             || AgentRegistry::requiresIndex($index) || AgentRegistry::scope($index) !== AgentScope::CLUSTER) {
             $errors[] = 'Integrations requires an unindexed CLUSTER ' . HilosAgentType::HILOS_INDEX
                 . ' worker extending ' . AbstractHilosIndexAgent::class . ' in AGENTS';
-        }
-
-        $node = $agents[DaemonNodeAgent::AGENT_TYPE] ?? null;
-        if (AgentRegistry::workerClass($node) !== DaemonNodeAgent::class
-            || AgentRegistry::daemonClass($node) !== DaemonNodeAgentDaemon::class
-            || AgentRegistry::scope($node) !== AgentScope::NODE) {
-            $errors[] = 'Integrations requires the Daemon node agent pair with NODE scope in AGENTS';
-        }
-        $collector = $agents[DaemonCollectorAgent::AGENT_TYPE] ?? null;
-        if (AgentRegistry::workerClass($collector) !== DaemonCollectorAgent::class
-            || AgentRegistry::daemonClass($collector) !== DaemonCollectorAgentDaemon::class
-            || AgentRegistry::scope($collector) !== AgentScope::CLUSTER
-            || AgentRegistry::placement($collector) !== AgentPlacement::POLICY
-            || AgentRegistry::requiresIndex($collector)) {
-            $errors[] = 'Integrations requires the Daemon collector agent pair with POLICY placement in AGENTS';
         }
     }
 

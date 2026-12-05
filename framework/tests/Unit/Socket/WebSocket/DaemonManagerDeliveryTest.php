@@ -46,6 +46,7 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Hilos;
@@ -195,6 +196,55 @@ final class DaemonManagerDeliveryTest extends TestCase
         yield 'local' => ['local'];
         yield 'worker' => ['worker'];
         yield 'peer' => ['peer'];
+    }
+
+    /** @param string $path Master dispatch or serialized worker/peer delivery */
+    #[DataProvider('completionPaths')]
+    public function testAnOrdinaryPageKeepsItsWindowAuthorityAfterCompletion(string $path): void
+    {
+        $client = $this->connect(null, 'g');
+        $browser = new PlainSocketTransport($this->connections[0][1]);
+        $page = 'p';
+        $client->acceptJson('{"type":"page_subscribe","page":"p"}');
+        $first = Hilos::$sr->getNextQueuedSignal()->data;
+        Hilos::$sr->subscribeToPage($page, $first);
+        $this->complete($path, $client->acceptKey, $first->deliveryId);
+        $oldWindow = $this->scopedWindow($first, 10);
+        $this->deliver($path, $oldWindow);
+
+        $client->acceptJson('{"type":"page_subscribe","page":"p"}');
+        $current = Hilos::$sr->getNextQueuedSignal()->data;
+        Hilos::$sr->subscribeToPage($page, $current);
+        $client->sendFrame('{"type":"page_response","data":{"page":"p","payload":{"refusedWindows":{"t":{"errorCode":"internal_error"}}}}}');
+        $this->complete($path, $client->acceptKey, $current->deliveryId);
+        $this->deliver($path, $oldWindow);
+        $this->deliver($path, $this->scopedWindow($current, 20));
+        $client->write();
+        $bytes = $browser->read(4096);
+
+        self::assertIsString($bytes);
+        self::assertStringContainsString('signal_batch', $bytes);
+        self::assertStringContainsString('refusedWindows', $bytes);
+        self::assertStringContainsString('"limit":20', $bytes);
+        self::assertStringNotContainsString('"limit":10', $bytes);
+        self::assertStringNotContainsString('deliveryId', $bytes);
+        self::assertStringNotContainsString('requestId', $bytes);
+        self::assertCount(3, $client->prepared);
+    }
+
+    /**
+     * @param WebSocketPageSubscribeSignalDTO $request Ordinary subscription received by the socket
+     * @param int $limit Size of this subscription's recovered window
+     * @return SignalDTO Addressed recovery from the page owner
+     */
+    private function scopedWindow(WebSocketPageSubscribeSignalDTO $request, int $limit): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::WORKER), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalTypeConstants::TABLE_WINDOW),
+            new WebSocketSignalData(new TableWindowSignalData($request->page, 't', [], 0, true, $limit), targetAcceptKey: $request->acceptKey),
+            [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
+        );
     }
 
     /** @param string $path Master dispatch or serialized worker/peer delivery */
@@ -630,7 +680,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             $this->manager->deliverSignalToClient($acceptKey, $restored->signal);
             return;
         }
-        Hilos::$sr->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+        Hilos::$sr->queueSignalEnvelope($signal);
         new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($this->manager);
     }
 

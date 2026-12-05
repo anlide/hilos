@@ -1209,7 +1209,6 @@ final class PeerLink extends AbstractClient
             $this->inputCursor->compact($this->readBuffer);
         }
         $this->nodeSession?->session->flushAcknowledgement();
-        $this->server->advancePageReleasesAfterReceipt($this->nodeSession);
     }
 
     /**

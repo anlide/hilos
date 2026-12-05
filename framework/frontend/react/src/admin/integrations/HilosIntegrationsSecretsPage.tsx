@@ -1,26 +1,21 @@
-import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useId, useMemo, useState } from 'react'
 import {
-  createHilosIntegrationsServiceKeyActions,
+  createHilosIntegrationsServiceKeyWindows,
   createHilosIntegrationsServiceKeysTable,
   HILOS_INTEGRATIONS_SERVICE_KEYS_COPY,
+  hilosServiceKeyValue,
   SERVICE_KEY_LABEL_FIELD,
   SERVICE_KEY_SERVICE_FIELD,
   SERVICE_KEY_SOURCE_FIELD,
   type HilosIntegrationsServiceKeysContext,
   type HilosServiceKeyRow,
-  type ServiceKeyResetInfo,
 } from '@hilos/core/admin/integrations'
 import {
-  ActionError,
-  computedSignal,
-  createSignal,
-  formatNumber,
   HILOS_TABLE_ACTIONS_KEY,
   HilosPages,
   hilosReaderDisplay,
-  hilosToasts,
-  subscribeSignal,
-  type ActionHandle,
+  hilosRoutedPages,
+  resolveMountedHilosPath,
 } from '@hilos/core/base'
 
 import { HilosAdminPage } from '../../HilosAdminPage.js'
@@ -29,10 +24,8 @@ import { HilosLink } from '../../HilosLink.js'
 import { HilosModal } from '../../HilosModal.js'
 import { HilosViewportTable } from '../../HilosViewportTable.js'
 import { LoadingButton } from '../../LoadingButton.js'
-import { useLookOnly } from '../../hilosLookOnly.js'
 import { HilosRouterContext } from '../../hilosRouterContext.js'
 import { useSignal } from '../../useSignal.js'
-import { useTrackedAction } from '../../useTrackedAction.js'
 
 /** Props for {@link HilosIntegrationsSecretsPage}. */
 export interface HilosIntegrationsSecretsPageProps {
@@ -44,11 +37,6 @@ type ServiceKeySource = HilosServiceKeyRow['source']
 type PageScope = ReturnType<
   HilosIntegrationsServiceKeysContext['scopes']['page']
 >
-
-type KeyDialog = {
-  readonly kind: 'edit' | 'reset'
-  readonly row: HilosServiceKeyRow
-}
 
 const copy = HILOS_INTEGRATIONS_SERVICE_KEYS_COPY
 const page = HilosPages.INTEGRATIONS_SECRETS
@@ -89,43 +77,17 @@ function startServiceKeysWindow(
   context: HilosIntegrationsServiceKeysContext,
   scope: PageScope,
 ) {
-  const { connection, scopes } = context
   const table = createHilosIntegrationsServiceKeysTable(context)
-  const { controller } = table
-  const dialog = createSignal<KeyDialog | null>(null)
-  const windowReady = createSignal(false)
-  const offState = connection.on('state', (state) => {
-    if (state !== 'connected') windowReady.set(false)
-  })
-  // Reconnect alone leaves the old row in view. Wait for the controller to
-  // accept a new window and renew its focus before asking the key owner.
-  const offWindow = subscribeSignal(controller.appliedWindowRevision, () => {
-    if (connection.state === 'connected') windowReady.set(true)
-  })
-  const focusedSource = computedSignal(() => {
-    const row = controller.focusedRow.get()
-    return row?.settable ? row.source : undefined
-  })
-  const resetTarget = computedSignal(() => ({
-    ready: windowReady.get(),
-    source: focusedSource.get(),
-  }))
+  const windows = createHilosIntegrationsServiceKeyWindows(context, table)
   table.start()
 
   return {
     context,
     scope,
-    controller,
-    dialog,
-    windowReady,
-    resetTarget,
-    actions: createHilosIntegrationsServiceKeyActions(context),
-    isCurrent: (opening: KeyDialog) =>
-      dialog.get() === opening && scopes.page() === scope,
+    table,
+    windows,
     dispose() {
-      dialog.set(null)
-      offState()
-      offWindow()
+      windows.dispose()
       table.dispose()
     },
   }
@@ -135,31 +97,16 @@ type ServiceKeysWindowBinding = ReturnType<typeof startServiceKeysWindow>
 
 function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
   const router = useContext(HilosRouterContext)!
-  const dialog = useSignal(window.dialog)
+  const { table, windows } = window
+  const editing = useSignal(windows.editing)
+  const resetting = useSignal(windows.resetting)
+  const mountedPages = useSignal(hilosRoutedPages)
   useSignal(hilosReaderDisplay)
-
-  function openDialog(kind: KeyDialog['kind'], rowKey: string): void {
-    const row = window.controller.focusRow(rowKey)
-    if (row?.settable) window.dialog.set({ kind, row })
-    else window.controller.releaseFocus()
-  }
-
-  function closeDialog(): void {
-    window.dialog.set(null)
-    window.controller.releaseFocus()
-  }
-
-  function finishDialog(opening: KeyDialog, message?: string): void {
-    if (!window.isCurrent(opening)) return
-    closeDialog()
-    if (message !== undefined)
-      hilosToasts.push(message, { severity: 'success' })
-  }
 
   return (
     <>
       <HilosViewportTable
-        controller={window.controller}
+        controller={table.controller}
         cells={{
           [SERVICE_KEY_LABEL_FIELD]: (row) => (
             <>
@@ -176,7 +123,12 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
             const path =
               row.sectionPage === null
                 ? undefined
-                : router.resolvePath(row.sectionPage, row.sectionParams)
+                : resolveMountedHilosPath(
+                    router.resolvePath,
+                    mountedPages,
+                    row.sectionPage,
+                    row.sectionParams,
+                  )
             return (
               <>
                 {row.service}
@@ -197,7 +149,13 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
               </>
             )
           },
-          [SERVICE_KEY_SOURCE_FIELD]: (row) => <ServiceKeyValue row={row} />,
+          [SERVICE_KEY_SOURCE_FIELD]: (row) => (
+            <ServiceKeyValue
+              row={row}
+              mountedPages={mountedPages}
+              resolvePath={router.resolvePath}
+            />
+          ),
           [HILOS_TABLE_ACTIONS_KEY]: (row, rowKey) =>
             row.settable && (
               <div className="d-flex justify-content-end gap-1">
@@ -205,7 +163,7 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
                   className="btn-sm btn-outline-primary"
                   aria-label={`${actionLabel(row)} ${row.label}`}
                   data-id="integrations-service-key-set"
-                  onClick={() => openDialog('edit', rowKey)}
+                  onClick={() => windows.openEditor(rowKey)}
                 >
                   <i className="bi bi-key" aria-hidden="true" />
                 </LoadingButton>
@@ -213,9 +171,9 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-secondary"
-                    aria-label={`Why reset is unavailable for ${row.label}`}
+                    aria-label={`${copy.whyResetUnavailable} for ${row.label}`}
                     data-id="integrations-service-key-reset-info"
-                    onClick={() => openDialog('reset', rowKey)}
+                    onClick={() => windows.openExplanation(rowKey)}
                   >
                     <i className="bi bi-question-circle" aria-hidden="true" />
                   </button>
@@ -225,7 +183,7 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
                   disabled={row.source !== 'here'}
                   aria-label={`Reset ${row.label} to default`}
                   data-id="integrations-service-key-reset"
-                  onClick={() => openDialog('reset', rowKey)}
+                  onClick={() => windows.openReset(rowKey)}
                 >
                   <i
                     className="bi bi-arrow-counterclockwise"
@@ -236,89 +194,40 @@ function ServiceKeysWindow({ window }: { window: ServiceKeysWindowBinding }) {
             ),
         }}
       />
-      {dialog?.kind === 'edit' && (
-        <ServiceKeyEditor
-          opening={dialog}
-          window={window}
-          close={closeDialog}
-          finish={finishDialog}
-        />
-      )}
-      {dialog?.kind === 'reset' && (
-        <ServiceKeyReset
-          opening={dialog}
-          window={window}
-          close={closeDialog}
-          finish={finishDialog}
-        />
-      )}
+      {editing && <ServiceKeyEditor row={editing} windows={windows} />}
+      {resetting && <ServiceKeyReset row={resetting} windows={windows} />}
     </>
   )
 }
 
 function actionLabel(row: HilosServiceKeyRow): string {
-  return row.source === 'none' ? 'Set' : 'Replace'
+  return row.source === 'none' ? copy.set : copy.replace
 }
 
-function SourceBadge({
-  source,
-  dataId,
-}: {
-  source: ServiceKeySource
-  dataId?: string
-}) {
+function SourceBadge({ label, dataId }: { label: string; dataId?: string }) {
   return (
     <span
       className="badge text-bg-secondary-subtle text-secondary-emphasis"
       data-id={dataId}
     >
-      {copy.sources[source]}
+      {label}
     </span>
   )
 }
 
-function valueStatus(row: HilosServiceKeyRow): {
-  label: string
-  source?: ServiceKeySource
-  hasDifferences?: boolean
-} {
-  const { source, envPresence } = row
-  if (source === 'here' || envPresence === undefined) {
-    return { label: source === 'none' ? copy.notSet : copy.set, source }
-  }
-  if (envPresence.state === 'pending')
-    return { label: 'Checking environment coverage' }
-
-  const { setNodes, totalNodes, unansweredNodes } = envPresence
-  const reportedNodes = totalNodes - unansweredNodes
-  if (reportedNodes === 0) return { label: 'No nodes have reported' }
-  if (unansweredNodes === 0 && (setNodes === 0 || setNodes === totalNodes)) {
-    return { label: setNodes === 0 ? copy.notSet : copy.set, source }
-  }
-
-  const status =
-    setNodes === 0
-      ? 'Not set on reporting nodes'
-      : `Set on ${formatNumber(setNodes)} of ${formatNumber(totalNodes)} nodes`
-  const unanswered =
-    unansweredNodes === 1
-      ? '1 node has not reported'
-      : `${formatNumber(unansweredNodes)} nodes have not reported`
-
-  return {
-    label: unansweredNodes === 0 ? status : `${status} · ${unanswered}`,
-    source: setNodes === 0 ? undefined : source,
-    hasDifferences: setNodes > 0 && setNodes < reportedNodes,
-  }
-}
-
-function ServiceKeyValue({ row }: { row: HilosServiceKeyRow }) {
-  const router = useContext(HilosRouterContext)!
-  const value = valueStatus(row)
-  const mismatchPath =
-    value.hasDifferences && row.daemonMismatchPage
-      ? router.resolvePath(row.daemonMismatchPage, {})
-      : undefined
+function ServiceKeyValue({
+  row,
+  mountedPages,
+  resolvePath,
+}: {
+  row: HilosServiceKeyRow
+  mountedPages: ReadonlySet<string>
+  resolvePath: (
+    page: string,
+    params?: Record<string, string>,
+  ) => string | undefined
+}) {
+  const value = hilosServiceKeyValue(row, mountedPages, resolvePath)
 
   return (
     <>
@@ -328,77 +237,51 @@ function ServiceKeyValue({ row }: { row: HilosServiceKeyRow }) {
       >
         {value.label}
       </span>{' '}
-      {value.source && (
+      {value.sourceLabel && (
         <SourceBadge
-          source={value.source}
+          label={value.sourceLabel}
           dataId="integrations-service-key-source"
         />
       )}
-      {mismatchPath && (
+      {value.mismatchPath && (
         <div className="small">
-          <HilosLink to={mismatchPath}>Environment differences</HilosLink>
+          <HilosLink to={value.mismatchPath}>
+            {copy.environmentDifferences}
+          </HilosLink>
         </div>
       )}
     </>
   )
 }
 
-type DialogProps = {
-  opening: KeyDialog
-  window: ServiceKeysWindowBinding
-  close: () => void
-  finish: (opening: KeyDialog, message?: string) => void
-}
-
-function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
-  const edit = useTrackedAction({ toast: false })
-  const lookOnly = useLookOnly()
-  const liveRow = useSignal(window.controller.focusedRow)
-  const ready = useSignal(window.windowReady)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const [hasDraft, setHasDraft] = useState(false)
-  const submitting = useRef(false)
+function ServiceKeyEditor({
+  row,
+  windows,
+}: {
+  row: HilosServiceKeyRow
+  windows: ServiceKeysWindowBinding['windows']
+}) {
+  const busy = useSignal(windows.busy)
+  const title = useSignal(windows.editTitle)
+  const label = useSignal(windows.editLabel)
+  const error = useSignal(windows.editError)
+  const canSubmit = useSignal(windows.canSubmitEdit)
   const formId = useId()
   const inputId = useId()
   const hintId = useId()
-  const { row } = opening
-  const label = actionLabel(row)
-  const available = liveRow?.settable === true
-
-  async function submit(): Promise<void> {
-    const draft = inputRef.current?.value
-    if (
-      !draft ||
-      lookOnly.locked ||
-      submitting.current ||
-      !window.isCurrent(opening) ||
-      !window.windowReady.get() ||
-      !window.controller.focusedRow.get()?.settable
-    )
-      return
-
-    submitting.current = true
-    const saved = await edit.run(window.actions.sendSet(row.code, draft))
-    submitting.current = false
-    if (saved)
-      finish(
-        opening,
-        `${row.label} ${row.source === 'none' ? 'set' : 'replaced'}.`,
-      )
-  }
 
   return (
     <HilosModal
       open
-      title={`${label} · ${row.label}`}
-      busy={edit.busy}
-      onClose={close}
+      title={title}
+      busy={busy}
+      onClose={windows.close}
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={edit.busy}
+            disabled={busy}
             data-id="integrations-service-key-cancel"
             onClick={requestClose}
           >
@@ -408,11 +291,11 @@ function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
             form={formId}
             type="submit"
             className="btn-primary"
-            loading={edit.busy}
-            disabled={!hasDraft || !available || !ready}
+            loading={busy}
+            disabled={!canSubmit}
             data-id="integrations-service-key-submit"
           >
-            {available ? label : 'Deleted'}
+            {label}
           </LoadingButton>
         </>
       )}
@@ -422,7 +305,7 @@ function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
         data-id="integrations-service-key-form"
         onSubmit={(event) => {
           event.preventDefault()
-          void submit()
+          void windows.submitEdit()
         }}
       >
         <label htmlFor={inputId} className="form-label">
@@ -430,8 +313,7 @@ function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
         </label>
         <input
           id={inputId}
-          ref={inputRef}
-          onChange={(event) => setHasDraft(event.currentTarget.value !== '')}
+          onChange={(event) => windows.updateDraft(event.currentTarget.value)}
           type="password"
           autoComplete="new-password"
           aria-describedby={hintId}
@@ -440,11 +322,11 @@ function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
           data-autofocus
         />
         <p id={hintId} className="form-text mb-0">
-          The value entered here takes precedence over the environment.
+          {copy.valuePrecedence}
         </p>
-        <p className="form-text mb-0">Used by {row.service}.</p>
+        <p className="form-text mb-0">{copy.usedBy(row.service)}</p>
         <HilosFormError
-          message={edit.error}
+          message={error}
           dataId="integrations-service-key-error"
           announce
         />
@@ -453,124 +335,37 @@ function ServiceKeyEditor({ opening, window, close, finish }: DialogProps) {
   )
 }
 
-type ResetTarget = ReturnType<ServiceKeysWindowBinding['resetTarget']['get']>
-
-function ServiceKeyReset({ opening, window, close, finish }: DialogProps) {
-  const reset = useTrackedAction({ toast: false })
-  const lookOnly = useLookOnly()
-  const target = useSignal(window.resetTarget)
-  const [retry, setRetry] = useState(0)
-  const request = useRef<{
-    target: ResetTarget
-    retry: number
-    handle: ActionHandle<ServiceKeyResetInfo>
-  } | null>(null)
-  const [result, setResult] = useState<{
-    target: ResetTarget
-    retry: number
-    info?: ServiceKeyResetInfo
-    error?: string
-  } | null>(null)
-  const submitting = useRef(false)
-  const { row } = opening
-  const openedForReset = row.source === 'here'
-  const unavailable =
-    target.source === undefined
-      ? 'This key is no longer available.'
-      : openedForReset && target.source !== 'here'
-        ? 'Already reset elsewhere.'
-        : null
-  const guidance =
-    result?.target === target && result.retry === retry ? result : null
-  const info = guidance?.info
-  const currentSource = info?.source ?? target.source
-  const preview = openedForReset && info?.source === 'here' ? info : undefined
-  const showConfirmation =
-    openedForReset && (info === undefined || preview !== undefined)
-
-  useEffect(() => {
-    if (
-      !target.ready ||
-      unavailable !== null ||
-      submitting.current ||
-      !window.isCurrent(opening)
-    )
-      return
-    let current = true
-    // StrictMode can replay this effect while the first read is still pending.
-    if (request.current?.target !== target || request.current.retry !== retry) {
-      request.current = {
-        target,
-        retry,
-        handle: window.actions.sendResetInfo(row.code),
-      }
-    }
-    const accept = () =>
-      current &&
-      window.isCurrent(opening) &&
-      window.resetTarget.get() === target
-    void request.current.handle.done.then(
-      ({ reply }) => {
-        if (accept()) {
-          setResult({ target, retry, info: reply })
-        }
-      },
-      (error: unknown) => {
-        if (accept()) {
-          const message =
-            error instanceof ActionError && error.outcome === 'fail'
-              ? error.message
-              : 'Could not read reset details. Please try again.'
-          setResult({ target, retry, error: message })
-        }
-      },
-    )
-    return () => {
-      current = false
-    }
-  }, [opening, retry, row.code, target, unavailable, window])
-
-  async function submit(): Promise<void> {
-    if (
-      !preview ||
-      lookOnly.locked ||
-      submitting.current ||
-      !window.isCurrent(opening) ||
-      window.resetTarget.get() !== target
-    )
-      return
-
-    submitting.current = true
-    const handle = window.actions.sendReset(
-      row.code,
-      preview.afterSource,
-      preview.warning !== null,
-    )
-    const succeeded = await reset.run(handle)
-    submitting.current = false
-    if (succeeded) {
-      finish(opening, (await handle.done).message)
-    } else if (window.isCurrent(opening)) {
-      setRetry((previous) => previous + 1)
-    }
-  }
-
-  const title = openedForReset ? 'Reset to default' : 'Why reset is unavailable'
-  const reading = unavailable === null && guidance === null && !reset.busy
+function ServiceKeyReset({
+  row,
+  windows,
+}: {
+  row: HilosServiceKeyRow
+  windows: ServiceKeysWindowBinding['windows']
+}) {
+  const busy = useSignal(windows.busy)
+  const title = useSignal(windows.resetTitle)
+  const liveSource = useSignal(windows.resetSource)
+  const info = useSignal(windows.resetInfo)
+  const preview = useSignal(windows.resetPreview)
+  const error = useSignal(windows.resetError)
+  const unavailable = useSignal(windows.resetUnavailable)
+  const reading = useSignal(windows.readingReset)
+  const showConfirmation = useSignal(windows.showResetConfirmation)
+  const canConfirm = useSignal(windows.canConfirmReset)
 
   return (
     <HilosModal
       open
-      title={`${title} · ${row.label}`}
-      busy={reset.busy}
+      title={title}
+      busy={busy}
       initialFocus="dialog"
-      onClose={close}
+      onClose={windows.close}
       actions={({ requestClose }) => (
         <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={reset.busy}
+            disabled={busy}
             data-id="integrations-service-key-reset-close"
             onClick={requestClose}
           >
@@ -579,10 +374,10 @@ function ServiceKeyReset({ opening, window, close, finish }: DialogProps) {
           {showConfirmation && (
             <LoadingButton
               className="btn-danger"
-              loading={reset.busy}
-              disabled={preview === undefined || unavailable !== null}
+              loading={busy}
+              disabled={!canConfirm}
               data-id="integrations-service-key-reset-confirm"
-              onClick={() => void submit()}
+              onClick={() => void windows.submitReset()}
             >
               Reset
             </LoadingButton>
@@ -593,26 +388,24 @@ function ServiceKeyReset({ opening, window, close, finish }: DialogProps) {
       <div data-id="integrations-service-key-reset-dialog">
         {reading ? (
           <div role="status" className="mb-3 text-body-secondary">
-            Loading reset details…
+            {copy.loadingReset}
           </div>
         ) : unavailable || info?.source === 'here' ? (
           <>
-            {preview && (
-              <p className="mb-2">This removes the key value set here.</p>
-            )}
-            {currentSource && (
+            {preview && <p className="mb-2">{copy.removingValue}</p>}
+            {liveSource !== undefined && (
               <dl className="row mb-2">
-                <ResetSource label="Current" source={currentSource} />
+                <ResetSource label={copy.current} source={row.source} />
                 {preview && (
                   <ResetSource
-                    label="After reset"
+                    label={copy.afterReset}
                     source={preview.afterSource}
                   />
                 )}
               </dl>
             )}
             {unavailable && <p className="mb-2">{unavailable}</p>}
-            {preview?.warning != null && (
+            {preview?.warning !== null && preview?.warning !== undefined && (
               <p className="alert alert-warning small py-2 mb-2">
                 {preview.warning}
               </p>
@@ -622,7 +415,7 @@ function ServiceKeyReset({ opening, window, close, finish }: DialogProps) {
           <p className="mb-2">{info.reason}</p>
         ) : null}
         <HilosFormError
-          message={reset.error ?? guidance?.error ?? null}
+          message={error}
           dataId="integrations-service-key-reset-error"
           announce
         />
@@ -645,7 +438,7 @@ function ResetSource({
         <span className="fst-italic me-2">
           {source === 'none' ? copy.notSet : copy.set}
         </span>{' '}
-        <SourceBadge source={source} />
+        <SourceBadge label={copy.sources[source]} />
       </dd>
     </>
   )

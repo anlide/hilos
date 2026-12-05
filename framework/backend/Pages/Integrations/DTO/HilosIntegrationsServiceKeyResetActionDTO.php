@@ -8,6 +8,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Integrations\ServiceKey\ServiceKeyResetInfo;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 
 /** Confirms removal of a service key's local override and its expected effect. */
@@ -30,9 +31,7 @@ final class HilosIntegrationsServiceKeyResetActionDTO extends ActionPayloadDTO
         public readonly ServiceKeySource $expectedAfterSource,
         public readonly bool $warningShown,
     ) {
-        if ($expectedAfterSource === ServiceKeySource::HERE) {
-            throw new InvalidFormatException('The reset result must be an environment value or no value.');
-        }
+        ServiceKeyResetInfo::requireDefaultSource($expectedAfterSource);
     }
 
     /** @return string Action name constant */

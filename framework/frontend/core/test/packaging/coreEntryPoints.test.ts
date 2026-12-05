@@ -31,6 +31,7 @@ import * as daemonNode from '../../src/admin/daemon/hilosDaemonNode.js'
 import * as i18n from '../../src/admin/i18n/index.js'
 import * as integrations from '../../src/admin/integrations/index.js'
 import * as integrationsOverview from '../../src/admin/integrations/hilosIntegrationsOverview.js'
+import * as integrationsServiceKeyWindows from '../../src/admin/integrations/hilosIntegrationsServiceKeyWindows.js'
 import * as integrationsServiceKeys from '../../src/admin/integrations/hilosIntegrationsServiceKeys.js'
 import * as legal from '../../src/admin/legal/index.js'
 import * as legalOverview from '../../src/admin/legal/hilosLegalOverview.js'
@@ -81,6 +82,7 @@ import * as accountDeletion from '../../src/profile/accountDeletion.js'
 import * as timeZonePicker from '../../src/timeZone/timeZonePicker.js'
 import * as profileNameState from '../../src/profile/profileNameState.js'
 import * as profileRenameMemory from '../../src/profile/profileRenameMemory.js'
+import * as routedPages from '../../src/routing/routedPages.js'
 import * as legalAgreements from '../../src/legal/legalAgreements.js'
 import * as legalDocumentLabel from '../../src/legal/legalDocumentLabel.js'
 import * as legalHistory from '../../src/legal/legalHistory.js'
@@ -548,8 +550,12 @@ const integrationsServiceKeysValues = [
   'SERVICE_KEY_SOURCE_FIELD',
   'createHilosIntegrationsServiceKeyActions',
   'createHilosIntegrationsServiceKeysTable',
+  'hilosServiceKeyValue',
   'integrationsServiceKeysDataSchema',
   'serviceKeyRowSchema',
+]
+const integrationsServiceKeyWindowsValues = [
+  'createHilosIntegrationsServiceKeyWindows',
 ]
 /** Approved Status exports; keep the base graph unchanged. */
 const statusValues = [
@@ -1028,13 +1034,18 @@ describe('core public entries', () => {
     })
   })
 
-  it('exports the overview and Service keys table only from the lazy Integrations section', () => {
+  it('exports the overview, Service keys table, and windows only from the lazy Integrations section', () => {
     expect(Object.keys(integrations).sort()).toEqual(
-      [...integrationsOverviewValues, ...integrationsServiceKeysValues].sort(),
+      [
+        ...integrationsOverviewValues,
+        ...integrationsServiceKeysValues,
+        ...integrationsServiceKeyWindowsValues,
+      ].sort(),
     )
     for (const [names, owner] of [
       [integrationsOverviewValues, integrationsOverview],
       [integrationsServiceKeysValues, integrationsServiceKeys],
+      [integrationsServiceKeyWindowsValues, integrationsServiceKeyWindows],
     ] as const) {
       for (const name of names) {
         expect(base, name).not.toHaveProperty(name)
@@ -1048,6 +1059,13 @@ describe('core public entries', () => {
     expectTypeOf<integrations.HilosServiceKeysTile>().toEqualTypeOf<integrationsOverview.HilosServiceKeysTile>()
     expectTypeOf<integrations.HilosIntegrationsServiceKeysContext>().toEqualTypeOf<integrationsServiceKeys.HilosIntegrationsServiceKeysContext>()
     expectTypeOf<integrations.HilosServiceKeyRow>().toEqualTypeOf<integrationsServiceKeys.HilosServiceKeyRow>()
+    expectTypeOf<integrations.HilosIntegrationsServiceKeyWindows>().toEqualTypeOf<integrationsServiceKeyWindows.HilosIntegrationsServiceKeyWindows>()
+    expect(base.resolveMountedHilosPath).toBe(
+      routedPages.resolveMountedHilosPath,
+    )
+    expect(base.HILOS_INTEGRATIONS_SECRET_POINTER_COPY).toBe(
+      routedPages.HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
+    )
   })
 
   it('removes retired Analytics overview copy from base and section entries', () => {

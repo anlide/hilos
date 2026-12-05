@@ -10,6 +10,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
+use Hilos\Integrations\ServiceKey\ServiceKeyEnvPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
 
@@ -60,7 +61,7 @@ final readonly class HilosIntegrationsOverviewData
         $mixed = 0;
         foreach ($rows as $row) {
             $presence = $picture?->presenceFor($row);
-            if (($presence === null ? $row->source : $presence->source()) === ServiceKeySource::NONE) {
+            if (ServiceKeyEnvPresence::knownSource($presence, $row->source->value) === ServiceKeySource::NONE->value) {
                 $notSet++;
             }
             if ($presence?->hasMismatch() === true) {

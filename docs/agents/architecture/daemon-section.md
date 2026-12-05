@@ -249,9 +249,15 @@ Use the whole-copy chain in [logs.md](logs.md), *The Circulation*:
   keeps its last slot marked “silent”.
 - The page agent declares interest with a lease, receives a snapshot followed
   by changed whole slots, and holds the mirror in worker memory.
-- “No picture yet”, “empty” and “node silent” are three distinct states. None
-  is folded into zero.
-- The Daemon pages receive frames while they hold a viewer lease.
+- “No picture yet”, “empty” and “node silent” are three distinct states.
+
+Daemon and Integrations share the `DaemonPictureLease` client. Each has its
+own served viewers and mirror. A complete page response adds a viewer.
+Leaving the section, closing the socket, or losing a previously seen key from
+the worker's connection roster removes it. A new key may enter that roster
+after its page response. The client sends count changes, including zero, on
+the next tick. A positive lease renews every 30 seconds. Until a full snapshot
+arrives it retries every second and warns once after 30 seconds.
 
 Status adds a permanent internal consumer: it renews its own collector lease
 independently of admin viewers. With that consumer present, “nobody watches”
@@ -260,14 +266,19 @@ Use the existing whole-node picture chain, not the placement table or page
 mirror as a source; see [status-page.md](status-page.md#facts-and-ownership).
 
 `HILOS_INDEX` holds a separate viewer lease for Integrations Overview and Service
-keys, independent of Daemon viewers and the permanent Status lease. It releases
-the lease and drops its mirror when the last Integrations viewer leaves. The
-collector sends Integrations the roster and the cataloged names of environment
+keys and drops the presence picture when the last Integrations viewer leaves.
+The collector sends Integrations the roster and the cataloged names of environment
 keys with non-empty string values. Values and digests stay out of that feed.
 An offline node or a stale or missing presence report leaves presence unknown
 until a fresh report arrives. A fresh report with an empty list confirms zero
 set names. See [Where The Value Comes From](service-keys.md#where-the-value-comes-from)
 for the browser projection.
+
+Pages served on another node rely on the [peer session contract](transport.md).
+A resumed session can replay its accepted replayable frames after a cut.
+A fresh session starts its own delivery history. Deltas missed in an ended
+session are outside that history. A new window request or ordinary page
+subscription reads the current picture through the usual page and table paths.
 
 Keep the collector and page agent separate: the source of the cluster picture
 and the surface that shows it are different owners. On a standalone installation
@@ -646,9 +657,12 @@ measurement interval. The `.env` on disk belongs to the node agent.
 
 ## Switching The Section On
 
-The project declares `DAEMON` in `Hilos::FEATURES`. Startup requires eleven
-abstract Daemon pages, including `AbstractHilosDaemonEnvOrphansPage`, and three
-agents, refusing a partial activation. The required pages include Overview,
+The project declares `DAEMON` in `Hilos::FEATURES`. Feature activation checks
+for eleven Daemon pages and the section agent `HILOS_DAEMON`. Separately,
+startup topology validation requires both data agent pairs whenever the project
+serves a Daemon or Integrations page. `DaemonNodeAgent` and its daemon half use
+NODE scope. `DaemonCollectorAgent` and its daemon half use CLUSTER scope
+with POLICY placement. Both pairs are unindexed. The required Daemon pages include Overview,
 Agent placement, Node Overview, Workers, Agents, Cron, WebSockets, HTTP,
 Environment, Env orphans and Env mismatch. Thin backend page subclasses and
 `PAGE_TABLES` bindings activate the feature in all six demos: chat,

@@ -40,6 +40,16 @@ final class ServiceKeyEnvPresence extends BaseDTO
         return $this->totalNodes > 0 && $this->unansweredNodes === 0 ? ServiceKeySource::NONE : null;
     }
 
+    /**
+     * @param ?self $presence Cluster presence, or null when the row uses its local source
+     * @param string $localSource Catalog source as carried by the row
+     * @return ?string Known source, or null while cluster presence is incomplete
+     */
+    public static function knownSource(?self $presence, string $localSource): ?string
+    {
+        return $presence === null ? $localSource : $presence->source()?->value;
+    }
+
     /** @return bool Whether reporting nodes disagree about presence */
     public function hasMismatch(): bool
     {

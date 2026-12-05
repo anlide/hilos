@@ -520,6 +520,10 @@ abstract class AbstractPage implements ActionHostInterface
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;
         }
+        $subscription = $router?->pageSubscription($acceptKey);
+        if ($subscription?->page === static::PAGE) {
+            $subscription->awaitingFirstAnswer = false;
+        }
         $router?->bindPageResource($acceptKey, $pageResource);
         $router?->clearPageDeliveryFailure($acceptKey);
         if ($answer?->onQueued !== null) {
@@ -529,7 +533,7 @@ abstract class AbstractPage implements ActionHostInterface
             return;
         }
         Hilos::$browser?->sendSnapshotFacetCounts(static::PAGE, $acceptKey, $snapshot);
-        if ($router?->pageFanOutAnswer($acceptKey)?->isCurrent() !== false) {
+        if ($router?->isPageAnswerCurrent($acceptKey) !== false) {
             $this->onSubscribeAfterResponse($acceptKey, $params);
         }
     }

@@ -2,7 +2,14 @@
 and reset dialogs. The summary from the same page answer supplies the shared
 channel head; values still change only on the backend echo. -->
 <script setup lang="ts">
-import { computedSignal, type Hideable, HilosPages } from '@hilos/core/base'
+import {
+  computedSignal,
+  HILOS_INTEGRATIONS_SECRET_POINTER_COPY,
+  type Hideable,
+  HilosPages,
+  hilosRoutedPages,
+  resolveMountedHilosPath,
+} from '@hilos/core/base'
 import {
   createHilosChannelFieldEdit,
   createHilosChannelFields,
@@ -41,8 +48,13 @@ if (!router) {
     'HilosCommunicationsChannelConfigurationPage requires a provided router: app.provide(hilosRouterKey, router).',
   )
 }
-const integrationsSecretsPath = router.resolvePath(
-  HilosPages.INTEGRATIONS_SECRETS,
+const mountedPages = useSignal(hilosRoutedPages)
+const integrationsSecretsPath = computed(() =>
+  resolveMountedHilosPath(
+    router.resolvePath,
+    mountedPages.value,
+    HilosPages.INTEGRATIONS_SECRETS,
+  ),
 )
 
 // The route channel, as a core signal the fields table follows: navigating to
@@ -238,7 +250,9 @@ async function submitReset(): Promise<void> {
             {{ row.valueSource === 'env' ? 'Set in env' : 'Not set' }}
           </span>
           {{ ' ' }}
-          <span class="small text-body-secondary">· kept in Integrations</span>
+          <span class="small text-body-secondary">{{
+            HILOS_INTEGRATIONS_SECRET_POINTER_COPY.field
+          }}</span>
         </template>
         <HilosHideable v-else :value="row.value">
           <template #default="{ value }">
