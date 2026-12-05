@@ -1,16 +1,6 @@
-import {
-  hilosTableRowEditSource,
-  type HilosActionRun,
-} from '../../conflict/rowEditSession.js'
-import { HilosPages } from '../../routing/hilosPages.js'
-import { type Scope } from '../../state/ScopeManager.js'
-import {
-  computedSignal,
-  createSignal,
-  subscribeSignal,
-  type ReadonlySignal,
-  type Unsubscribe,
-} from '../../state/signal.js'
+import { type HilosActionRun } from '../../conflict/rowEditSession.js'
+import { type ReadonlySignal } from '../../state/signal.js'
+import { createHilosChangeLogBatchConfirmation } from './hilosChangeLogBatchConfirmation.js'
 import {
   formatChangeLogBatchMonth,
   type HilosChangeLogBatchesRow,
@@ -66,123 +56,13 @@ export function createHilosChangeLogBatchSendBack(
   context: HilosChangeLogReceiptContext,
   batches: HilosChangeLogBatchesTable,
 ): HilosChangeLogBatchSendBack {
-  const source = hilosTableRowEditSource(
-    batches.controller,
-    (row) => row.rowKey,
-  )
-  const openState = createSignal(false)
-  const target = createSignal<HilosChangeLogBatchSendBackTarget | null>(null)
-  const saving = createSignal(false)
-  const notice =
-    createSignal<ReturnType<HilosChangeLogBatchSendBack['notice']['get']>>(null)
-  let openedScope: Scope | undefined
-  let generation = 0
-  const teardown: Unsubscribe[] = []
-
-  const rowAvailable = computedSignal(() => {
-    const live = source.live.get()
-    return (
-      live !== undefined &&
-      live.month === target.get()?.month &&
-      canSendBackBatch(live)
-    )
+  return createHilosChangeLogBatchConfirmation(context, batches, {
+    action: HILOS_CHANGE_LOG_BATCH_SEND_BACK_ACTION,
+    gone: HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY.gone,
+    isEligible: canSendBackBatch,
+    projectTarget: (row) => ({
+      month: row.month,
+      label: formatChangeLogBatchMonth(row),
+    }),
   })
-  const submitAvailable = computedSignal(
-    () =>
-      openState.get() &&
-      openedScope === context.scopes.page() &&
-      rowAvailable.get() &&
-      notice.get() === null,
-  )
-  const canSubmit = computedSignal(() => submitAvailable.get() && !saving.get())
-
-  function reset(): void {
-    generation++
-    openedScope = undefined
-    const held = openState.get()
-    openState.set(false)
-    target.set(null)
-    saving.set(false)
-    notice.set(null)
-    if (held) source.close()
-  }
-
-  function observe(): void {
-    if (openState.get() && !rowAvailable.get() && notice.get() === null) {
-      notice.set({
-        kind: 'deleted',
-        text: HILOS_CHANGE_LOG_BATCH_SEND_BACK_COPY.gone,
-      })
-    }
-  }
-
-  return {
-    openState,
-    target,
-    saving,
-    submitAvailable,
-    canSubmit,
-    notice,
-    start() {
-      if (teardown.length > 0) return
-      if (openState.get() && openedScope !== context.scopes.page()) reset()
-      observe()
-      teardown.push(
-        subscribeSignal({ get: () => context.scopes.page() }, reset),
-        subscribeSignal(rowAvailable, observe),
-      )
-    },
-    open(month) {
-      if (saving.get()) return
-      reset()
-      const scope = context.scopes.page()
-      if (scope?.key !== HilosPages.CHANGE_LOG_ARCHIVE || month === '') return
-
-      const entry = batches.controller.rows
-        .get()
-        .find(({ row }) => row?.month === month)
-      if (entry === undefined) return
-      const fresh = source.open(entry.rowKey)
-      if (fresh === null) return
-      if (fresh.month !== month || !canSendBackBatch(fresh)) {
-        source.close()
-        return
-      }
-
-      openedScope = scope
-      target.set({
-        month: fresh.month,
-        label: formatChangeLogBatchMonth(fresh),
-      })
-      openState.set(true)
-    },
-    async submit(run) {
-      const captured = target.get()
-      if (captured === null || !canSubmit.get()) return
-      const attempt = generation
-      saving.set(true)
-      try {
-        const success = await run(
-          context.actions.dispatch(HILOS_CHANGE_LOG_BATCH_SEND_BACK_ACTION, {
-            month: captured.month,
-          }),
-        )
-        if (
-          generation === attempt &&
-          openedScope === context.scopes.page() &&
-          success
-        )
-          reset()
-      } finally {
-        if (generation === attempt) saving.set(false)
-      }
-    },
-    close() {
-      if (!saving.get()) reset()
-    },
-    dispose() {
-      for (const off of teardown.splice(0)) off()
-      reset()
-    },
-  }
 }

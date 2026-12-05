@@ -574,18 +574,44 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
             self::assertSame([$archivedReceipt], $batch->openReceipts);
 
             $liveReceipt = $this->receipt($receiptMonth->startMs());
-            $this->entry(ChangeLogMonth::fromString(self::MONTH)->startMs(), null);
-            $this->entry(ChangeLogMonth::fromString(self::NEIGHBOR)->startMs(), $archivedReceipt);
+            $bareMonth = ChangeLogMonth::fromString(self::MONTH);
+            $continuationMonth = ChangeLogMonth::fromString(self::NEIGHBOR);
             $lateEntryMonth = ChangeLogMonth::fromString(self::EMPTY);
-            $this->entry($lateEntryMonth->startMs(), $liveReceipt);
+            $bareEntry = $this->entry($bareMonth->startMs(), null);
+            $continuation = $this->entry($continuationMonth->startMs(), $archivedReceipt);
+            $lateEntry = $this->entry($lateEntryMonth->startMs(), $liveReceipt);
 
             $limit = ChangeLogMonth::current($lateEntryMonth->endMs());
             $this->receipt($limit->startMs());
             $archivedOpenReceipts = array_keys(Hilos::$db->changeLogBatches->openReceiptMonths());
+            self::assertSame([$archivedReceipt], $archivedOpenReceipts);
+            $rows = ChangeLogBatchRows::forJournal();
+            $entriesFor = static function (ChangeLogMonth $month) use ($rows, $archivedOpenReceipts): array {
+                $ids = [];
+                foreach ($rows->operations($month, $archivedOpenReceipts, 1) as $item) {
+                    if ($item[ChangeLogBatchFile::TABLE_KEY] === ChangeLogEntry::_table) {
+                        $ids[] = (int)$item[ChangeLogBatchFile::ROW_KEY][ChangeLogEntry::id];
+                    }
+                }
+                return $ids;
+            };
+
             self::assertSame(
                 [self::EARLIER, self::MONTH, self::NEIGHBOR],
-                ChangeLogBatchRows::forJournal()->operationMonthsBefore($limit, $archivedOpenReceipts),
+                $rows->operationMonthsBefore($limit, $archivedOpenReceipts),
             );
+            self::assertSame([$lateEntry], $entriesFor($receiptMonth));
+            self::assertSame([$bareEntry], $entriesFor($bareMonth));
+            self::assertSame([$continuation], $entriesFor($continuationMonth));
+            self::assertSame([], $entriesFor($lateEntryMonth));
+
+            $this->underOwner(static fn () => (new ChangeLogBatchReturn())->returnMonth($receiptMonth));
+            // Keep the original open id in both readers to exercise the live receipt check.
+            self::assertSame([self::EARLIER, self::MONTH], $rows->operationMonthsBefore($limit, $archivedOpenReceipts));
+            self::assertSame([$continuation, $lateEntry], $entriesFor($receiptMonth));
+            self::assertSame([$bareEntry], $entriesFor($bareMonth));
+            self::assertSame([], $entriesFor($continuationMonth));
+            self::assertSame([], $entriesFor($lateEntryMonth));
         });
     }
 
