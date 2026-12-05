@@ -440,7 +440,6 @@ final class HilosChangeLogAgentTest extends TestCase
             )]);
             $source = new AgentSignalData(new CustomTriggerFiredSignalData(
                 'project_source',
-                '11',
                 CustomTriggerFiredSignalData::INSERT,
                 41,
                 $writerAgentId,

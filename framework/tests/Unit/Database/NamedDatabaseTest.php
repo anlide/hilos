@@ -331,7 +331,7 @@ final class NamedDatabaseTest extends TestCase
             Database::configure(index: $index, database: 'archive');
             Database::useConnection($index);
 
-            self::assertSame([], JournalTriggerInstaller::verify());
+            self::assertSame([], JournalTriggerInstaller::verifyWithDeliveryKeys()[0]);
             self::assertSame($index, Database::getCurrentIndex());
         } finally {
             $appClass->setValue(null, $previousAppClass);

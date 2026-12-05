@@ -78,7 +78,7 @@ export function resolveHilosChangeLogTableTriggersRow(
 }
 
 /**
- * Build the service-trigger viewport over the selected table's Triggers page.
+ * Build the trigger viewport over the selected table's Triggers page.
  *
  * @param context Connection and page scope.
  * @param options Table named by the page address.

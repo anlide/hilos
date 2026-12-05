@@ -1095,7 +1095,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         if ($customTriggerName !== null) {
             $customNames[] = $customTriggerName;
         }
-        $customFiles = JournalTriggerInstaller::verify();
+        $customFiles = JournalTriggerInstaller::verifyWithDeliveryKeys()[0];
         $this->assertSame($customNames, array_column($customFiles, 'name'));
         array_push($names, ...$customNames);
 

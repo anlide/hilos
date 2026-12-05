@@ -86,7 +86,6 @@ final class SignalRouterCustomTriggerRowsTest extends TestCase
     {
         $fired = new CustomTriggerFiredSignalData(
             'invoice_lines',
-            '27:002',
             CustomTriggerFiredSignalData::UPDATE,
             41,
             'invoice_writer',

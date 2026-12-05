@@ -336,7 +336,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 
         file_put_contents($this->path . '/retired_probe.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `retired_probe`;\n");
         $before = self::ddlCounts();
-        $active = JournalTriggerInstaller::verify();
+        $active = JournalTriggerInstaller::verifyWithDeliveryKeys()[0];
         $this->assertSame(['custom_probe'], array_column($active, 'name'));
         $this->assertSame(['hilos_setting' => ['value'], 'bot' => ['name']], $active[0]->header->writes);
         $this->assertSame($before, self::ddlCounts());
@@ -397,7 +397,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         JournalTriggerFiles::write(JournalTriggerGenerator::plan());
         JournalTriggerInstaller::apply();
         $before = self::ddlCounts();
-        $this->assertSame(['BeforeWrite', 'CallerWrite'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['BeforeWrite', 'CallerWrite'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts());
         Database::sql("INSERT INTO `{$table}` (id, value, note) VALUES (1, 0, 10)");
@@ -419,7 +419,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         file_put_contents($this->path . '/CallerWrite.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `CallerWrite`;\n");
         $this->writeCustomTrigger('RenamedWrite', 'AFTER', $callerBody, $source, ["-- writes {$table}: value"]);
         JournalTriggerInstaller::apply();
-        $this->assertSame(['BeforeWrite', 'RenamedWrite'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['BeforeWrite', 'RenamedWrite'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
         Database::sql("UPDATE `{$table}` SET value = 0 WHERE id = 1");
         Database::sql("DELETE FROM `{$source}` WHERE id = 1");
         Database::sql("INSERT INTO `{$source}` (id, value) VALUES (1, 15)");
@@ -517,7 +517,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
 
         file_put_contents($this->path . '/BeforePatch.sql', "-- valid from migration #0\nDROP TRIGGER IF EXISTS `BeforePatch`;\n");
         JournalTriggerInstaller::apply();
-        $this->assertSame(['AfterNest', 'SourceTouch'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['AfterNest', 'SourceTouch'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
 
         Database::sql("UPDATE `{$table}` SET value = 5, note = 6 WHERE id = 2");
         $this->assertSame($connectionId, Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
@@ -1167,7 +1167,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         ], $after);
 
         JournalTriggerInstaller::apply();
-        $this->assertSame([], JournalTriggerInstaller::verify());
+        $this->assertSame([], JournalTriggerInstaller::verifyWithDeliveryKeys()[0]);
         $this->assertSame($after, self::ddlCounts());
         $this->assertCanonical();
     }
@@ -1553,7 +1553,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->historyRenamed = true;
         TriggerFixtureState::cleanUp(function (): void {
             $before = self::ddlCounts();
-            $this->assertSame([], JournalTriggerInstaller::verify());
+            $this->assertSame([], JournalTriggerInstaller::verifyWithDeliveryKeys()[0]);
             $this->assertSame($before, self::ddlCounts());
             $this->assertNull(Migration::readHistory(DatabaseConnectionDefaults::PRIMARY_INDEX));
 
@@ -1568,7 +1568,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             JournalTriggerFiles::setPath($this->path);
             $this->writeCustomTrigger('custom_probe', 'AFTER', $body);
             $before = self::ddlCounts();
-            $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+            $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
             $this->assertSame($before, self::ddlCounts());
 
             $this->writeCustomTrigger('custom_probe', 'AFTER', $body, validFrom: 1);
@@ -1618,7 +1618,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertSame(ExitCode::SUCCESS, $exitCode);
         $this->assertSame($this->fixtureMigration, max(Migration::appliedIndices()));
         JournalTriggerInstaller::apply();
-        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
     }
 
     public function testVerificationUsesTheHighestSuccessfulMigrationWithPendingAndFailedMigrations(): void
@@ -1631,11 +1631,11 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->fixtureMigration = $level + 1;
         $this->writeProbeMigration("SELECT 1;\n");
         $before = self::ddlCounts();
-        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
         $this->assertSame($before, self::ddlCounts());
 
         Database::sql('INSERT INTO `migration` (`index`, `failed`) VALUES (?, 1)', [$this->fixtureMigration]);
-        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verify(), 'name'));
+        $this->assertSame(['custom_probe'], array_column(JournalTriggerInstaller::verifyWithDeliveryKeys()[0], 'name'));
         $this->assertSame($before, self::ddlCounts());
 
         $this->writeCustomTrigger('custom_probe', 'AFTER', $body, validFrom: $this->fixtureMigration);
@@ -2047,7 +2047,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $after = self::ddlCounts();
         $this->assertSame($before['Com_drop_trigger'], $after['Com_drop_trigger']);
         $this->assertSame($before['Com_create_trigger'] + 6, $after['Com_create_trigger']);
-        $this->assertSame([], JournalTriggerInstaller::verify());
+        $this->assertSame([], JournalTriggerInstaller::verifyWithDeliveryKeys()[0]);
         $this->assertSame($after, self::ddlCounts());
         $this->assertCanonical();
     }
@@ -2438,7 +2438,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $catalog = self::catalog();
         $before = self::ddlCounts();
         try {
-            JournalTriggerInstaller::verify(beforeOfflineWrite: $beforeOfflineWrite);
+            JournalTriggerInstaller::verifyWithDeliveryKeys(beforeOfflineWrite: $beforeOfflineWrite);
             $this->fail('Verification must refuse the inconsistent trigger set');
         } catch (DatabaseException $e) {
             $this->assertStringContainsString($message, $e->getMessage());

@@ -66,17 +66,6 @@ final class JournalTriggerInstaller
     /**
      * Checks the source files against the installed primary catalog without applying DDL.
      *
-     * @param bool $beforeOfflineWrite Allow an uninstalled service set when no custom source or installed custom trigger exists
-     * @return list<CustomTriggerFile> Confirmed active custom files in filename order
-     * @throws DatabaseException When preflight, catalog reading or verification fails
-     */
-    public static function verify(bool $beforeOfflineWrite = false): array
-    {
-        [$files] = self::verifyWithDeliveryKeys($beforeOfflineWrite);
-        return $files;
-    }
-
-    /**
      * @internal
      * @param bool $beforeOfflineWrite Allow an uninstalled service set when no custom source or installed custom trigger exists
      * @return array{list<CustomTriggerFile>, array<string, CustomTriggerDeliveryKey|string>} Confirmed active files and their target keys

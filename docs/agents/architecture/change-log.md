@@ -18,8 +18,8 @@ not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 The archive is being built by HIL-2390 through HIL-2413. Its sentences carry the
-same markers. Work on custom project triggers continues from HIL-2419 through
-HIL-2433, with the same markers.
+same markers. Custom project triggers are in the code, except their delivery
+on a cluster, which carries the HIL-2433 marker.
 
 Four shared names are contracts here: the receipt variable, the journal database
 name, the trigger file format and the channel values. The owning leaf's interview
@@ -1363,7 +1363,8 @@ stays journaled and how the rows they touch reach the table's owner.
 The Vue, React and Angular table shells supply the shared entity head and its
 row: journaled tables show Overview, Columns, Triggers and History; untracked
 tables show Overview and Triggers. The Tracked tables list opens a journaled
-table at its Overview address. Angular's internal `HilosChangeLogTableShell`
+table, or an untracked table with a custom trigger on it, at its Overview
+address. Angular's internal `HilosChangeLogTableShell`
 renders `#pageBody` via `NgTemplateOutlet` with the `Injector` of its real
 `HilosAdminPage`, so body controls retain admin view mode and tables receive
 the h1 for their accessible name.
@@ -1834,7 +1835,7 @@ and announcement timing.
   physical primary database and expire with the verified trigger catalog.
   `Object_::queueCustomTriggerFired` queues one `CHANGE_LOG_CUSTOM_TRIGGER_FIRED`
   for the journal agent when the source connection commits. The payload carries
-  the source collection, key, event, receipt number and writer. The source
+  the source collection, event, receipt number and writer. The source
   table can be unjournaled, as with a bot's message in chat.
 - `CustomTriggerDelivery::forward` reads the receipt's rows in the selected
   tables once through `ChangeLogEntries::receiptTouches`. The projection
@@ -1938,23 +1939,24 @@ and announcement timing.
   header order by statement kind: updates with their columns, then inserts
   and deletes with empty column lists. Service triggers have an empty target
   list. The Triggers window and Overview snapshot carry the same metadata.
-- The Vue Tables tab counts custom triggers on each table and into it. A custom
-  trigger on an untracked table makes its detail link available when the route
-  resolves. The shared table head shows the missing journal label, and the
-  Overview explains that the project's triggers on the table are still visible.
+- The Tables tab in Vue, React and Angular counts custom triggers on each
+  table and into it. A custom trigger on an untracked table makes its detail
+  link available when the route resolves. The shared table head shows the
+  missing journal label, and the Overview explains that the project's triggers
+  on the table are still visible.
 - In a table's Triggers tab, list custom triggers on the table and into it, and
   in Overview show when a custom trigger writes into the table.
 - Show the mode of a column a custom trigger writes, and mark the field the
   trigger changed in the receipt and history. The field badge uses the trigger
   name saved with that change. The column mode comes from the declared schema.
-- React matches Vue's custom-trigger behavior on Tracked tables, Overview,
-  Columns, Triggers, History and the receipt. The ecommerce-shop
-  `change-log-stock.spec.ts` checks the installed warehouse triggers and the
-  mode of `product.stock_units`. It sets stock from 0 to 7 and opens the receipt
-  from the matching History row. Both views show the saved insert trigger name,
-  and the receipt shows the stock action and the values 0 and 7.
-- Match Vue in Angular and cover the snapshot rendering in component tests
-  because the Angular demos have no tables of their own.
+- Vue, React and Angular behave the same way with custom triggers on Tracked
+  tables, Overview, Columns, Triggers, History and the receipt. In React, the
+  ecommerce-shop `change-log-stock.spec.ts` checks the installed warehouse
+  triggers and the mode of `product.stock_units`. It sets stock from 0 to 7 and
+  opens the receipt from the matching History row. Both views show the saved
+  insert trigger name, and the receipt shows the stock action and the values 0
+  and 7. Angular covers the snapshot rendering in component tests because the
+  Angular demos have no tables of their own.
 
 ### The Demo Triggers
 

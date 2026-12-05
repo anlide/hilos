@@ -16,21 +16,18 @@ final class CustomTriggerFiredSignalData extends BaseDTO implements ReceiptFreeS
     public const string DELETE = 'DELETE';
 
     private const string collectionKey = 'collectionKey';
-    private const string idString = 'idString';
     private const string event = 'event';
     private const string receiptId = 'receiptId';
     private const string writerAgentId = 'writerAgentId';
 
     /**
      * @param string $collectionKey Key of the source object collection
-     * @param string $idString Source row key in ORM form
      * @param self::INSERT|self::UPDATE|self::DELETE $event SQL event of the original write
      * @param int $receiptId Receipt under which the database recorded the change
      * @param ?string $writerAgentId Agent that made the write, when there was one
      */
     public function __construct(
         public readonly string $collectionKey,
-        public readonly string $idString,
         public readonly string $event,
         public readonly int $receiptId,
         public readonly ?string $writerAgentId,
@@ -42,7 +39,6 @@ final class CustomTriggerFiredSignalData extends BaseDTO implements ReceiptFreeS
     {
         return [
             self::collectionKey => $this->collectionKey,
-            self::idString => $this->idString,
             self::event => $this->event,
             self::receiptId => $this->receiptId,
             self::writerAgentId => $this->writerAgentId,
@@ -63,7 +59,6 @@ final class CustomTriggerFiredSignalData extends BaseDTO implements ReceiptFreeS
 
         return new static(
             self::requireString($data, self::collectionKey),
-            self::requireString($data, self::idString),
             $event,
             self::requireInt($data, self::receiptId),
             self::optionalString($data, self::writerAgentId),

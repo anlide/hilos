@@ -108,7 +108,6 @@ export const CHANGE_LOG_TABLE_COPY = {
   storedAs: 'Stored as',
   inJournal: 'In the journal',
   noisyNote: 'An update touching only noisy columns is not journaled.',
-  triggers: 'Journal service triggers',
   triggersLead:
     "Service triggers are built by the generator from the entity's journal label, three per table; they only write the journal and never change the table's data. Custom triggers are the project's own logic and are not part of the journal: the journal only knows of them to reread the rows they touch and to show their interface here.",
   trigger: 'Trigger',

@@ -14,11 +14,11 @@ use RuntimeException;
 final class TriggerCatalog
 {
     /**
-     * @param int $index Physical connection whose selected database is read
      * @return list<array<string, mixed>> Definitions ordered by table, event, phase and execution order
      */
-    public static function read(int $index = DatabaseConnectionDefaults::PRIMARY_INDEX): array
+    public static function read(): array
     {
+        $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
         $session = self::session($index);
         $rows = [];
         FixtureCleanup::run(
@@ -56,11 +56,11 @@ final class TriggerCatalog
      *
      * @param list<array<string, mixed>> $original Snapshot from read(), or an empty catalog
      * @param ?list<string> $names Names changed by the fixture, or null for a full restore
-     * @param int $index Physical connection on which to restore the catalog
      */
-    public static function replace(array $original, ?array $names = null, int $index = DatabaseConnectionDefaults::PRIMARY_INDEX): void
+    public static function replace(array $original, ?array $names = null): void
     {
-        $live = self::read($index);
+        $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $live = self::read();
         if ($live === $original) {
             return;
         }
@@ -97,8 +97,8 @@ final class TriggerCatalog
                 FixtureCleanup::run(...$steps);
             },
             static fn () => self::restoreSession($session, $index),
-            static function () use ($original, $index): void {
-                if (self::read($index) !== $original) {
+            static function () use ($original): void {
+                if (self::read() !== $original) {
                     throw new RuntimeException('Fixture trigger catalog differs from its original definition or order');
                 }
             },

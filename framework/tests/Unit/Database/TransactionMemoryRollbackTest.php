@@ -538,7 +538,7 @@ final class TransactionMemoryRollbackTest extends TestCase
             }
             self::assertEquals(array_map(
                 static fn (string $event): CustomTriggerFiredSignalData => new CustomTriggerFiredSignalData(
-                    MemoryRollbackObjects::COLLECTION_KEY, (string)MemoryRollbackEntity::MINTED_ID, $event, 41, self::AGENT,
+                    MemoryRollbackObjects::COLLECTION_KEY, $event, 41, self::AGENT,
                 ),
                 [CustomTriggerFiredSignalData::INSERT, CustomTriggerFiredSignalData::UPDATE, CustomTriggerFiredSignalData::DELETE],
             ), $fired);

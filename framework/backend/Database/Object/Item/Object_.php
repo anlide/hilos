@@ -313,7 +313,7 @@ abstract class Object_
             if ($idString !== '') {
                 $admission = AccountMergeRowWrite::complete($this, $fence, delete: true);
                 $this->queueDbSyncDeleted($collectionKey, $idString, $row, $admission);
-                $this->queueCustomTriggerFired(CustomTriggerFiredSignalData::DELETE, $idString);
+                $this->queueCustomTriggerFired(CustomTriggerFiredSignalData::DELETE);
             }
         });
     }
@@ -990,12 +990,11 @@ abstract class Object_
      * Queues read-back work on the source write's connection and captures its origin before commit.
      *
      * @param CustomTriggerFiredSignalData::INSERT|CustomTriggerFiredSignalData::UPDATE|CustomTriggerFiredSignalData::DELETE $event SQL event
-     * @param string $idString Key of the source row
      * @throws NamedDatabaseException When the source binding or its physical identity is invalid
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
      * @throws InvalidArgumentException When the outgoing signal cannot be named
      */
-    private function queueCustomTriggerFired(string $event, string $idString): void
+    private function queueCustomTriggerFired(string $event): void
     {
         $receiptId = JournalReceiptScope::currentId();
         if ($receiptId === null || Hilos::$sr === null) {
@@ -1010,7 +1009,6 @@ abstract class Object_
 
         $payload = new CustomTriggerFiredSignalData(
             static::getCollectionKey(),
-            $idString,
             $event,
             $receiptId,
             ExecutionContext::currentAgentId(),
@@ -1072,10 +1070,7 @@ abstract class Object_
         // announcement that fails does not take the object back from it.
         $admission = $result === [] ? null : AccountMergeRowWrite::complete($this, $fence, transfer: $transfer);
         if ($didWrite && JournalReceiptScope::currentId() !== null && Hilos::$sr !== null && static::getCollectionKey() !== '') {
-            $this->queueCustomTriggerFired(
-                $isCreate ? CustomTriggerFiredSignalData::INSERT : CustomTriggerFiredSignalData::UPDATE,
-                $this->getIdString(),
-            );
+            $this->queueCustomTriggerFired($isCreate ? CustomTriggerFiredSignalData::INSERT : CustomTriggerFiredSignalData::UPDATE);
         }
         $this->broadcastDbSyncAfterSync($isCreate, $result, $previous, $admission);
     }

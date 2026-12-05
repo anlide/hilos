@@ -612,7 +612,7 @@ final class HilosPageCatalog
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_TRIGGERS => [
             PageCatalogConstants::CATALOG_ENTRY_LABEL => 'Triggers',
             PageCatalogConstants::CATALOG_ENTRY_BREADCRUMB => 'Triggers',
-            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Journal service triggers of this table.',
+            PageCatalogConstants::CATALOG_ENTRY_LEAD => 'Journal service triggers and the project\'s custom triggers of this table.',
             PageCatalogConstants::CATALOG_ENTRY_PARENT => HilosPageConstants::HILOS_CHANGE_LOG_TABLE,
         ],
         HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => [

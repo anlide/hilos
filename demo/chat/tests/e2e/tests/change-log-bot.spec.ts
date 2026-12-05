@@ -25,7 +25,7 @@ import {
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
 import { answerBotNow, openBotEdit, watchBotSearch } from '../helpers/bots.js'
 
-// spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes; chat's bot message counter is the only custom trigger
+// spec-owner: demo — chat's bots supply journaled long text and custom-trigger writes; chat's bot message counter is the only custom trigger in a Vue demo
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 
