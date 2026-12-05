@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use PHPUnit\Framework\Attributes\TestWith;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Closure;
@@ -20,7 +23,6 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimsDTO;
@@ -71,6 +73,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -154,7 +157,36 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertEquals([$query, $stop], $frames);
     }
 
-    public function testReleaseFollowsQueuedAuthorityAndStopOnThePeerLink(): void
+    /** The pending RT turn keeps the server draining even while the socket has no bytes. */
+    public function testShutdownWaitsForTheLeavingChangeBehindAnRtWrite(): void
+    {
+        $server = $this->protectedModePeerServer();
+        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+        $this->protectedModePeerFrames($peer);
+        $stream = $peer[0]->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $this->protectedModePeerFrames($peer);
+        $server->prepareShutdown();
+        self::assertFalse($peer[0]->hasPendingWrite());
+        self::assertFalse($server->isReadyToShutdown());
+        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
+        self::assertFalse($server->isReadyToShutdown());
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+        self::assertEquals(PeerTestMembership::change(3, new MembershipLeaving(null)), $frames[1]);
+        self::assertTrue($server->isReadyToShutdown());
+    }
+
+    /**
+     * @param bool $snapshot Whether a snapshot or a change waits behind the RT write
+     * @param bool $stopFirst Whether the Stop was issued before the topic frame
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testTopicFramesAndStopsKeepTheirOrderBehindRtWrites(bool $snapshot, bool $stopFirst): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -164,10 +196,12 @@ final class ProtectedModePeerFrameTest extends TestCase
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
         $query = new PeerPlacementQueryDTO('authority', 8);
         $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
-        $release = new PeerPlacementReleaseDTO();
-        $server->sendToNode('follower', $query);
-        $server->sendToNode('follower', $stop);
-        $server->broadcastToNodes($release);
+        $claim = new MembershipLeadershipClaim(8, false);
+        $release = $snapshot ? PeerTestMembership::snapshot(leadership: $claim) : PeerTestMembership::change(2, $claim);
+        $ordered = $stopFirst ? [$query, $stop, $release] : [$release, $stop, $query];
+        foreach ($ordered as $frame) {
+            $server->sendToNode('follower', $frame);
+        }
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
         self::assertSame([], $frames);
@@ -175,7 +209,97 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$query, $stop, $release], $frames);
+        self::assertEquals($ordered, $frames);
+    }
+
+    /** @param bool $replaceLink Whether the writer changes while the request waits for the snapshot */
+    #[TestWith([false], 'superseding request')]
+    #[TestWith([true], 'replacement writer')]
+    public function testFreezeSyncBehindAMembershipSnapshotKeepsItsOriginalRequestAndWriter(bool $replaceLink): void
+    {
+        $leadership = $this->createStub(Leadership::class);
+        $leadership->method('leaderId')->willReturn('node-a');
+        Hilos::$cluster->registerLeadership($leadership);
+        $server = $this->protectedModePeerServer();
+        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+        $this->protectedModePeerFrames($peer);
+        $stream = $peer[0]->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $direct = new PeerProtectedModeSyncDTO('direct', ProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []);
+        $server->sendProtectedModeSync('follower', $direct);
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
+        self::assertEquals([$direct], $frames);
+
+        $snapshot = PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true));
+        $server->sendToNode('follower', $snapshot);
+        $server->sendProtectedModeSync('follower',
+            new PeerProtectedModeSyncDTO('pending', ProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []));
+        self::assertSame([], $this->protectedModePeerFrames($peer));
+        $expected = [$snapshot];
+        if ($replaceLink) {
+            $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+            $this->protectedModePeerFrames($peer);
+        } else {
+            $next = new PeerProtectedModeSyncDTO('current', ProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []);
+            $server->sendProtectedModeSync('follower', $next);
+            $expected[] = $next;
+        }
+        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
+        self::assertEquals($expected, $frames);
+    }
+
+    /** @param string $change Which part of the leader's runtime target changes while its request waits */
+    #[TestWith(['phase'])]
+    #[TestWith(['generation'])]
+    #[TestWith(['unchanged'])]
+    public function testWaitingFreezeSyncUsesThePublishedPhaseAndGeneration(string $change): void
+    {
+        $leadership = $this->createStub(Leadership::class);
+        $leadership->method('leaderId')->willReturn('node-a');
+        Hilos::$cluster->registerLeadership($leadership);
+        $server = $this->protectedModePeerServer();
+        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+        $this->protectedModePeerFrames($peer);
+        $stream = $peer[0]->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $claim = PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true));
+        $server->sendToNode('follower', $claim);
+
+        $previousRuntime = Hilos::$rt;
+        Hilos::$rt = new ProtectedModePeerFrameTestRtContext();
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            Hilos::$rt->mountFeatureRuntime([]);
+            $actions = Hilos::$rt->hilosProtectedModeRuntime->actions;
+            $freeze = new ProtectedModeQuiesceData('restore', 'backup', null, 'node-a', null, 'first');
+            $actions->enterActivating($freeze, null);
+            $actions->enterActive();
+            $sync = new PeerProtectedModeSyncDTO('pending', ProtectedModeRuntime::PHASE_ACTIVE,
+                ProtectedModeRuntime::ENTRY_MODE_FREEZE, $freeze, true, [], [], 0, []);
+            $server->sendProtectedModeSync('follower', $sync);
+            $frames = $this->protectedModePeerFrames($peer);
+            self::assertCount(1, $frames);
+            self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+            if ($change === 'phase') {
+                $actions->enterVerifying();
+            } elseif ($change === 'generation') {
+                $actions->enterInactive();
+                $actions->enterActivating($freeze->withFreezeId('next'), null);
+                $actions->enterActive();
+            }
+            $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
+            $frames = $this->protectedModePeerFrames($peer);
+            self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
+            self::assertEquals($change === 'unchanged' ? [$claim, $sync] : [$claim], $frames);
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+            Hilos::$rt = $previousRuntime;
+        }
     }
 
     public function testStopQueryRepeatsTheOrderOnTheSuccessorAfterDonorEof(): void
@@ -556,16 +680,13 @@ final class ProtectedModePeerFrameTest extends TestCase
         $previousRuntime = Hilos::$rt;
         Hilos::$rt = new ProtectedModePeerFrameTestRtContext();
         Hilos::$rt->mountFeatureRuntime([]);
-        $server = $this->protectedModePeerServer(NodeRole::Slave);
-        $placement = new ClusterPlacement('node-a', $server, $this->createStub(PlacementExecutor::class));
-        Closure::bind(static function () use ($server, $placement): void {
-            $server->placement = $placement;
-        }, null, PeerServer::class)();
+        $server = $this->startSlavePeer();
         $port = $this->createMock(ProtectedModeCoordinator::class);
         $port->expects($this->never())->method('onSync');
         $server->registerProtectedMode($port);
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
+        socket_write($leader[1], $this->peerSession->lines($leader[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
         $leader[0]->read();
         $this->protectedModePeerFrames($leader);
         $before = Hilos::$rt->hilosProtectedModeRuntime->toArray();
@@ -656,17 +777,14 @@ final class ProtectedModePeerFrameTest extends TestCase
 
     public function testSyncDispatchRequiresASlaveAndItsCurrentLeaderOnTheInstalledAuthenticatedLink(): void
     {
-        $server = $this->protectedModePeerServer(NodeRole::Slave);
-        $placement = new ClusterPlacement('node-a', $server, $this->createStub(PlacementExecutor::class));
-        Closure::bind(static function () use ($server, $placement): void {
-            $server->placement = $placement;
-        }, null, PeerServer::class)();
+        $server = $this->startSlavePeer();
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $slave = $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
         $candidate = $this->protectedModePeerLink($server, 'candidate', NodeRole::Master, hello: false);
         $held = $this->protectedModeHeldCandidate($server, 'held', NodeRole::Master);
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
+        socket_write($leader[1], $this->peerSession->lines($leader[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
         $leader[0]->read();
         $port = $this->createMock(ProtectedModeCoordinator::class);
         $port->expects($this->once())->method('onSync')->with('leader', $this->isInstanceOf(PeerProtectedModeSyncDTO::class));
@@ -689,6 +807,15 @@ final class ProtectedModePeerFrameTest extends TestCase
         $masterPort->expects($this->never())->method('onSync');
         $masterServer->registerProtectedMode($masterPort);
         $masterServer->onProtectedModeSyncReceived($remote[0], $frame);
+    }
+
+    /** @return PeerServer Slave with the real membership and placement readers for freeze requests */
+    private function startSlavePeer(): PeerServer
+    {
+        $server = $this->protectedModePeerServer(NodeRole::Slave);
+        Hilos::$cluster->registerPlacementExecutor($this->createStub(PlacementExecutor::class));
+        new ReflectionMethod($server, 'onStart')->invoke($server);
+        return $server;
     }
 
     public function testSyncedDispatchRequiresCurrentLeadershipSlaveRequestAndTheExactActiveConnection(): void

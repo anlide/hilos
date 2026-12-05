@@ -32,13 +32,13 @@ use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\PlacementVerdictSink;
-use Hilos\Cluster\PendingLeadership;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Cluster\Placement\PlacementDuty;
 use Hilos\Tests\Fixtures\TimerRegistrationFixture;
 use Hilos\Core\EventLoop\EventLoop;
 use RuntimeException;
 use Hilos\Hilos;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -66,6 +66,8 @@ use WeakReference;
  */
 final class ClusterPlacementRequestTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private const string SELF = 'node-a';
 
     /** @var string Capacity tag a node that takes placed work declares: the slot each placed agent takes (HIL-447) */
@@ -617,20 +619,21 @@ final class ClusterPlacementRequestTest extends TestCase
         $this->assertSame([], $mesh->sent);
     }
 
-    /** A slave requests delivery-pool placement from the leader that already placed its library. */
-    public function testASlaveAsksTheLeaderThatPlacedItsWork(): void
+    /** A slave requests delivery-pool placement in its membership leader's term. */
+    public function testASlaveAsksItsMembershipLeaderForPlacement(): void
     {
         $mesh = $this->hostingMesh();
         $placement = $this->follower($mesh, leaderId: null);
-        Hilos::$cluster->registerLeadership(new PendingLeadership());
         $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
         $mesh->sent = [];
 
+        $this->observeMaster('node-c', 4);
         $placement->requirePlacement('mail', '1');
 
         [$nodeId, $frame] = $this->lastSent($mesh);
-        $this->assertSame('node-b', $nodeId);
+        $this->assertSame('node-c', $nodeId);
         $this->assertInstanceOf(PeerPlacementRequestDTO::class, $frame);
+        $this->assertSame(4, $frame->authorityTerm);
         $this->assertSame('mail', $frame->agentType);
         $this->assertSame('1', $frame->agentIndex);
     }

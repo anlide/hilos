@@ -8,7 +8,6 @@ use Closure;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
@@ -128,7 +127,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame([['b'], ['b']], $atClose);
         self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
         self::assertContains('a closed p1', $this->network->journal());
-        self::assertContains('p2 a>b peer_roster', $this->network->journal());
+        self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
         self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
         self::assertSame([
             ['noteNodeUnreachable', 'b'], ['noteNodeReachable', 'b'], ['handOverRtSnapshots', 'b'], ['askRtSnapshotsFromNode', 'b'],
@@ -162,7 +161,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['b'], $this->network->membership('a')->joined);
         self::assertSame([['answerSourceInterest', 'b', [], 0]], $this->calls);
         foreach (['p2', 'p3'] as $pipe) {
-            self::assertNotContains("{$pipe} a>b peer_roster", $this->network->journal());
+            self::assertNotContains("{$pipe} a>b peer_topic_snapshot", $this->network->journal());
             self::assertNotContains("{$pipe} a>b peer_placement_query", $this->network->journal());
         }
     }
@@ -201,7 +200,8 @@ final class PeerServerRestartTest extends TestCase
         $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->write());
         $this->network->within('a', fn () => $this->endpoint($pipe, 'a')->read());
         self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
-        self::assertSame(2, $this->network->server('a')->sessionClaimFor('b')->receivedThrough, 'b\'s roster and the interest behind it');
+        self::assertSame(3, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
+            'Snapshot, node change and interest');
     }
 
     /**
@@ -329,7 +329,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['b'], $membership->left);
         self::assertSame(['b', 'b'], $membership->joined);
         self::assertContains("p2 {$acceptor}>{$dialer} peer_welcome", $this->network->journal());
-        self::assertContains('p2 a>b peer_roster', $this->network->journal());
+        self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
         self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
         self::assertSame(
             $departRaises ? [$departureFailure, $closeFailure] : [$closeFailure],
@@ -408,7 +408,7 @@ final class PeerServerRestartTest extends TestCase
             self::assertSame(['b'], $membership->left);
             self::assertSame(['b', 'b'], $membership->joined);
             self::assertContains("p2 {$acceptor}>{$dialer} peer_welcome", $this->network->journal());
-            self::assertContains('p2 a>b peer_roster', $this->network->journal());
+            self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
             self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
         }
     }
@@ -491,7 +491,7 @@ final class PeerServerRestartTest extends TestCase
         $this->network->run();
         $this->network->within('b', function () use ($first): void {
             $sender = $this->endpoint($first, 'b');
-            $sender->sendFrame(new PeerAnnounceDTO(new PeerNodeEntry('b', 'Previous name', NodeRole::Master, [], null)));
+            $sender->sendFrame(PeerTestMembership::change(3, new PeerNodeEntry('b', 'Previous name', NodeRole::Master, [], null)));
             $sender->write();
         });
         $second = $this->network->link('a', 'b');

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
@@ -16,7 +17,6 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
@@ -45,6 +45,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Placement\PlacementObserver;
 use RuntimeException;
 use ReflectionProperty;
+use ReflectionMethod;
 use WeakReference;
 
 /** Actual native deadlines and guarded portions; no production span is waited out. */
@@ -1006,13 +1007,14 @@ final class ClusterPlacementEventLoopTest extends TestCase
 
     public function testSynchronousTakeoverDuringLeadershipReleaseCannotBeForgottenByTheOlderQuorumLoss(): void
     {
-        [$placement, $mesh] = $this->leader();
+        [$placement] = $this->leader();
         $placement->placeAgentOnNode('render', '1', 'leader');
-        $mesh->broadcasting = static function (PeerDTO $frame) use ($placement): void {
-            if ($frame instanceof PeerPlacementReleaseDTO) {
-                $placement->onPlacementQuery('new', new PeerPlacementQueryDTO('query', 2));
-            }
-        };
+        $reply = new PeerRequestReply(static function () use ($placement): void {
+            $placement->onPlacementQuery('new', new PeerPlacementQueryDTO('query', 2));
+        });
+        $reply->defer();
+        $reply->returned();
+        new ReflectionMethod($placement, 'rememberPlacementAsker')->invoke($placement, 'render:2', $reply);
         $placement->attachEventLoop($this->loop);
         $placement->noteQuorumLost(hrtime(true) / 1e9 - 100.0);
         $this->loop->tick();

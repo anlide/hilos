@@ -16,7 +16,6 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
-use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecovery;
@@ -103,6 +102,10 @@ use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerBusy;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -115,6 +118,8 @@ use WeakReference;
 
 final class WorkerServerSilentWorkerTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private ?ClusterContext $previousCluster;
     private string $previousApp;
     private ?EnvAccessor $previousEnv;
@@ -1583,6 +1588,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($accepted) {
                 $mesh->answerRequest($asks()[1], $refusal);
             } else {
+                $this->observeMaster('leader', 8);
                 $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 8));
                 $older = new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 6, 1), workerStarted: true);
@@ -1633,6 +1639,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         if ($ending === 'new authority') {
             $mesh->answerRequest($asks()[1], $refusal);
             $mesh->linked[] = 'next';
+            $this->observeMaster('next', 8);
             $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('next-term', 8));
             $master->dispatch();
             self::assertSame([], $this->server->outcomes);
@@ -1764,6 +1771,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             }
             if ($ending === 'announced authority changes') {
                 $mesh->linked[] = 'next';
+                $this->observeMaster('next', 8);
                 $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('rebuild', 8));
                 $master->dispatch();
                 self::assertSame(8, $asks()[2]->authorityTerm);
@@ -2398,6 +2406,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             }
         }
         $mesh->linked[] = 'next';
+        $this->observeMaster('next', 8);
         $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('adopt', 8));
         self::assertNull($placement->confirmedLocalWorkerOrder('policy'));
         if (str_ends_with($turn, 'in gap')) {
@@ -2496,6 +2505,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertNull($placement->onDemandRetryAt('policy:room'));
             $placement->onLostLeadership();
             $mesh->linked[] = 'next';
+            $this->observeMaster('next', 9);
             $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-leader', 9));
             $asks = static fn (): array => array_values(array_filter($mesh->sent,
                 static fn ($sent) => $sent[1] instanceof PeerPlacementRequestDTO && $sent[1]->agentIndex === 'room'));
@@ -2941,6 +2951,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $clock->setValue($placement, $now);
             $unknown = new PeerRequestOutcome(DeliveryOutcome::Unknown);
             if ($wake === 'old outcome before visit' || $wake === 'old outcome after visit') {
+                $this->observeMaster('leader', 10);
                 $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
                 if ($wake === 'old outcome after visit') {
                     $master->dispatch();
@@ -2951,6 +2962,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             } elseif ($wake === 'facts around current outcome') {
                 $mesh->completeRequest($first, $unknown);
                 self::assertSame($now + 5.0, $placement->onDemandRetryAt('policy:room'));
+                $this->observeMaster('leader', 10);
                 $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
             } else {
                 $mesh->completeRequest($first, $unknown);
@@ -2971,6 +2983,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                     $timer->armAt(0.0);
                     $this->loop->tick();
                 } else {
+                    $this->observeMaster('leader', 10);
                     $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
                 }
             }
@@ -3050,6 +3063,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $mesh->completeRequest($first, new PeerRequestOutcome(DeliveryOutcome::Unknown));
             self::assertSame($now + 5.0, $placement->onDemandRetryAt('policy:room'));
             if ($turn === 'new term after outcome') {
+                $this->observeMaster('leader', 10);
                 $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
             } elseif (!$pause) {
                 $fact($secondAddressed);
@@ -3155,6 +3169,47 @@ final class WorkerServerSilentWorkerTest extends TestCase
         while ($work !== []) {
             foreach (array_shift($work) as $_) {
             }
+        }
+    }
+
+    /** A parked subscription gets its first placement request on the membership change itself. */
+    public function testMembershipWakesAParkedSubscriptionBeforeItsPlacementRetry(): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, SilentWorkerTestHilos::class);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('master');
+            $network->addNode('slave', NodeRole::Slave, router: Hilos::$sr);
+            $network->within('slave', function () use ($network): void {
+                Hilos::$cluster->registerPlacementExecutor($this->server);
+                $slave = $network->server('slave');
+                new ReflectionMethod($slave, 'onStart')->invoke($slave);
+                $pipe = $network->link('master', 'slave');
+                $network->run();
+
+                $manager = $this->deliveryMaster();
+                $placement = Hilos::$cluster->placement();
+                $now = hrtime(true) / 1e9;
+                new ReflectionProperty($placement, 'tickNow')->setValue($placement, $now);
+                Hilos::$sr->queueSignal(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                    new SignalName('policy-page'), new WebSocketPageSubscribeSignalDTO('tab', 'policy-page'));
+                $manager->dispatch();
+                self::assertSame(1, $manager->agentSignalHolds()->getParkedCount());
+                self::assertSame($now + 5.0, $placement->onDemandRetryAt('policy'));
+
+                $master = $network->server('master');
+                $network->within('master', static fn () => $master->publishLeadership(3, true));
+                $network->run();
+                $manager->dispatch();
+                $network->run();
+                $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('slave'));
+                $asks = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementRequestDTO));
+                self::assertCount(1, $asks);
+                self::assertSame('policy', $asks[0]->agentType);
+                self::assertSame(3, $asks[0]->authorityTerm);
+            });
+        } finally {
+            $network->close();
         }
     }
 
@@ -3372,7 +3427,11 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $mesh = new FakePlacementMesh([$node => ['slots=10']], linked: $follower ? ['leader'] : [], online: [$node]);
         $placement = new ClusterPlacement($node, $mesh, $this->server);
         Hilos::$cluster = new ClusterContext();
-        Hilos::$cluster->registerLeadership($follower ? new PendingLeadership() : new StandaloneLeadership());
+        if ($follower) {
+            $this->observeMaster('leader', 7);
+        } else {
+            Hilos::$cluster->registerLeadership(new StandaloneLeadership());
+        }
         Hilos::$cluster->registerPlacement($placement);
         Hilos::$cluster->registerWorkerPlacement($placement);
         $master = $this->deliveryMaster();

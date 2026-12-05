@@ -120,7 +120,7 @@ final class PeerLinkCertificateNameTest extends TestCase
     }
 
     /**
-     * No roster follows the renamed node's handshake, so only that frame can preserve its name.
+     * The receiver learns the renamed node's name before reading the membership snapshot.
      *
      * @param bool $dialer Whether this node sends hello rather than welcome
      * @param bool $pending Whether the link exists before reload accepts the new name
@@ -142,7 +142,7 @@ final class PeerLinkCertificateNameTest extends TestCase
 
         $frame = $this->readLocalHandshake($link, $far, $dialer);
         $this->assertSame('Renamed node', $frame->name);
-        $this->assertPeerRetainsNameWithoutRoster($frame);
+        $this->assertPeerRetainsNameBeforeSnapshot($frame);
     }
 
     /** @return iterable<string, array{bool, string}> Invalid names on both handshake directions */
@@ -208,7 +208,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
             $wire = [
                 'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
-                'protocolVersion' => 33,
+                'protocolVersion' => $withSession ? 37 : 33,
                 'nodeId' => self::REMOTE_NODE,
                 'name' => 'Remote node',
                 'role' => NodeRole::Master->value,
@@ -233,7 +233,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         }
         $reason = $withSession
-            ? sprintf('Incompatible peer protocol version 33, expected %d', PeerProtocol::VERSION)
+            ? sprintf('Incompatible peer protocol version 37, expected %d', PeerProtocol::VERSION)
             : 'Peer handshake is missing the session field';
         $this->assertSame(2, substr_count($this->log(), "Peer link dropped: {$reason}\n"));
     }
@@ -450,7 +450,7 @@ final class PeerLinkCertificateNameTest extends TestCase
      *
      * @param PeerHelloDTO|PeerWelcomeDTO $frame Actual serialized handshake of the renamed node
      */
-    private function assertPeerRetainsNameWithoutRoster(PeerHelloDTO|PeerWelcomeDTO $frame): void
+    private function assertPeerRetainsNameBeforeSnapshot(PeerHelloDTO|PeerWelcomeDTO $frame): void
     {
         $peerIdentity = NodeIdentity::of(self::REMOTE_NODE, 'Remote node', NodeRole::Master, []);
         $peerContext = new ClusterContext();

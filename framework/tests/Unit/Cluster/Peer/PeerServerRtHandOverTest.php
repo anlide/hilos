@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
 use Generator;
@@ -13,7 +14,6 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
-use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -526,7 +526,8 @@ final class PeerServerRtHandOverTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
-        $server->onNodeLeaving(new PeerNodeLeavingDTO('node-b', false, null));
+        $server->onTopicSnapshotReceived($link, PeerTestMembership::snapshot());
+        $server->onTopicChangeReceived($link, PeerTestMembership::change(2, new MembershipLeaving(null)));
         $sink->frozen = [];
 
         $server->onLinkClosed($link);

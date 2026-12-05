@@ -408,8 +408,7 @@ Rules:
   `leaderId()` / `hasQuorum()`) is backed by the consensus coordinator (HIL-339,
   see [Consensus coordinator](#consensus-coordinator-hil-339)), so a master moves
   between `MasterNoQuorum`, `MasterFollowerOrCandidate`, and `MasterLeader` as it
-  gains quorum and wins or loses elections. A slave never consults leadership and
-  always runs `onTickSlave()`.
+  gains quorum and wins or loses elections. A slave always runs `onTickSlave()`.
 - All four `onTick*` hooks must obey the **< 0.1s** rule — they run on the master
   loop. A failure reading the phase is contained: it logs and falls back to
   `Standalone` rather than tearing down the loop.
@@ -506,17 +505,17 @@ membership polling; transitions are pushed to the observer.
 
 Liveness is born of this node's own link and of nothing else (HIL-1059): its own
 handshake with a node puts it online (`onNodeJoined`), and the end of its session with
-the node or the leave frame the node sends about itself puts it offline
+the node or a membership `leaving` change from that node puts it offline
 (`onNodeLeft`). A cut link alone puts nothing offline: the session waits for the node
-to resume ([transport.md](transport.md#the-node-session)). `peer_roster` and
-`peer_announce` carry membership only — id, role, capabilities, address — so a node
+to resume ([transport.md](transport.md#the-node-session)). The membership topic carries node entries with id,
+name, role, capabilities and address. A node
 heard of only from a neighbour lies in the registry offline, known and not yet seen,
 until its own handshake. `onNodeJoined` also fires on a membership change of a node
 that is online here: the node announced its own new capability, and a leader retries
 what it could not place.
 
 If a node announced its leave while its old link was still open, the handshake on the
-replacement link is a first handshake and brings it back online.
+replacement link brings it back online. A resumed session keeps its membership copy.
 
 ### Leadership hooks
 
@@ -654,22 +653,26 @@ port could introduce itself as any node — a master of `CLUSTER_MASTER_SET` inc
 vote, and receive every RT and DB sync frame; the hello/welcome frames carry only
 self-declared fields, including the readable node name, and no secret. A holder of a
 valid node certificate is a member:
-names inside frames after the handshake (a `voterId` in a vote, nodes in a roster or an
-announce) are **not** checked against the link's name.
+a vote can name a voter and a membership picture can describe other nodes. The session
+identifies the topic owner. Only a node's own entry on its current session can replace
+its first-hand record, including the identity supplied on a replacement handshake.
+Third-party entries can introduce offline nodes and stop at the receiving registry.
 
 **Node name.** `CLUSTER_NODE_NAME` is required on every daemon, including standalone.
 A missing or empty value stops startup and names the key. `NodeName` trims it and accepts
 one line of at most 64 Unicode characters with no control characters. It is a plain,
 untranslated display label, not a secret or personal-data field; duplicate names are
 allowed, and the per-node environment value is not compared across nodes for mismatch.
-In cluster mode, `NodeIdentity` reads the value; hello/welcome and roster/announce carry it
+In cluster mode, `NodeIdentity` reads the value; hello/welcome and membership entries carry it
 as `name`, and the registry publishes it through the `hilosClusterNodes` runtime
-collection to page data. This is peer protocol 25; version 24 added the clock-probe frames.
+collection to page data. The readable name was introduced in peer protocol 25.
 
 To rename a clustered node, edit its environment and run `cluster:reload`. A rejected
 value leaves the current identity in place; the existing node revision carries a valid
 rename to the Daemon section, and other pages pick it up on their next update or opening.
 A standalone rename takes effect on restart.
+`CLUSTER_NODE_ROLE` takes effect at startup. If the configured role changes, the daemon
+rejects the entire reload before updating its identity or announcing a membership change.
 
 **Trust.** One authority per cluster, one certificate per node, and the certificate's
 common name (CN) is the node id. A neighbour is accepted only when its certificate is
@@ -1241,9 +1244,9 @@ Placement is resource accounting, not a pick by labels and head count.
   no view, even after its final report, until the tick settles it; it cannot replace a
   retained complete copy with a new partial or empty original.
   A view is accepted only from its named leader on the authenticated peer link. Masters
-  confirm both leader and term against their existing consensus knowledge; slaves use the
-  leader that placed or queried them, without acquiring consensus. A frame that precedes
-  that knowledge remains a candidate and is confirmed on a later tick. Accepted versions
+  confirm both leader and term against consensus. Slaves confirm them against the masters'
+  own membership claims. An early view remains a candidate. Learning its leader and term
+  wakes placement to confirm that same view. Accepted versions
   advance by term, then by revision within the same leader/term. Different leaders in one
   term are a logged conflict, never a comparison of bare revisions.
   Every node retains its last confirmed immutable copy without a current leader. A departing
@@ -1410,36 +1413,35 @@ survivors keep working under the new leader.
   leader answers to nobody. Scenario 24 on the online-testing stand proves both halves on
   the logs. A slave knows nothing of a quorum; it is told by its leader (*Released by its
   leader* below).
-- **Released by its leader (HIL-1287).** A node that stops leading — quorum lost, a newer
-  term seen, a second leader in its own term; all three reach
-  `ClusterPlacement::onLostLeadership()` — sends `peer_placement_release` to every linked
-  node. A node that answered to it forgets it and, hosting placed work, arms the self-fence
+- **Released by its leader (HIL-1287).** After placement has handled a loss of leadership,
+  the master publishes its term and `leads=false` to every recipient session. A node
+  that answered to it forgets it and, hosting placed work, arms the self-fence
   (`Self-fence armed: placing leader '<L>' stopped leading, …` then `Self-fence: placing
   leader '<L>' stopped leading, stopping N placed agent(s)`); a leader that takes the
   placements over, or the node winning a term, calls it off, and that leader's return does
-  not. A release from a node it does not answer to changes nothing. The frame is lost only
-  with its session, and the end of the leader's session arms the isolation fence anyway. Scenario 36
+  not. A release from a node it does not answer to changes nothing. A first snapshot on a fresh session with `leads=false`
+  applies the same fence. The end of the leader's session arms the isolation fence. Scenario 36
   on the binance-btc-tracker stand cuts the leader off together with a slave carrying fleet
   members (the harness levers `cut`/`mend`) and proves on the logs that the slave stops them
-  before the majority starts any. Peer protocol 18.
+  before the majority starts any.
 - **Resume.** No new hook — the project resurrects through the existing
   `onQuorumGained()` / `onBecameSingletonHost()` (leader) and the slave work-grant.
-- **Graceful-leave.** A planned stop broadcasts a `PeerNodeLeavingDTO` on the peer mesh
-  (a crash is silence), so peers tell an orderly departure from a failure. A leaving
-  **leader** names its most-recently-heard follower as the `designatedSuccessor`, which
-  campaigns immediately on receipt (`ClusterCoordinator::triggerDesignatedElection()`,
-  raft TimeoutNow-style) while the other followers keep waiting their randomized timeout
-  — leadership transfers with no election-timeout wait and no split vote. Fire-and-forget:
-  the ordinary election is the fallback if the successor never takes over. A leaving
-  **non-leader** names no successor and peers just update membership.
+- **Graceful-leave.** A planned stop publishes a membership `leaving` change. Peers
+  mark its owner offline immediately. A departing leader names its most recently heard
+  online master as `successor`. That master campaigns on receipt
+  (`ClusterCoordinator::triggerDesignatedElection()`). The ordinary election remains
+  the fallback. Other departing nodes name no successor. A snapshot can carry an earlier
+  departure without triggering an election or taking its owner offline. Within the
+  existing shutdown deadline the sender waits for the change's RT turn, its numbered
+  position to reach each live writer, and pending socket output to drain.
 - **Slave grace.** On a leader change a slave keeps working (if it was) until a bounded
   grace deadline (`CLUSTER_SLAVE_WORK_GRACE_MS`) while it awaits the new leader's
   work-decision, so an isolated slave does not run forever. Now consumed by the self-fence
   below (HIL-183), or when its leader tells it that it stopped leading (HIL-1287). The new
-  leader's `peer_placement_query` is that decision (HIL-440): a slave answers to whichever
-  leader placed its work or rebuilt its picture from it, so after a re-election it answers
-  to the new one, and a fence it had armed against the old one is called off (`Self-fence
-  called off: leader '<new>' took over this node's placements from '<old>'`).
+  leader still sends `peer_placement_query` at handshake to learn what the slave hosts
+  and take over that work (HIL-440). A slave learns the leader from membership even when
+  it hosts nothing. Accepting a placement order or rebuild query makes it answer to that
+  leader for hosted work and calls off a fence armed against the old placer.
 
 ## Node health and failover (HIL-183)
 
@@ -1481,8 +1483,8 @@ equal agents does not pile onto one node.
   (capability gate only). A node back before its grace cancels its own failover: only the
   leader's own handshake can put a node back online, the registry reports that return every
   time, and `noteNodeOnline()` calls the failover off and logs
-  `Failover of <n> agent(s) on '<node>' called off` (HIL-1059; a slave's self-fence against
-  its placing leader the same way). The deadline carries the node whose loss armed it, and
+  `Failover of <n> agent(s) on '<node>' called off` (HIL-1059).
+  The deadline carries the node whose loss armed it, and
   firing it re-places only an agent the registry still puts there: inside one grace period the
   fleet's own supervisor may restart the agent on a neighbour, and a deadline outliving that
   move would start a second copy on the node it names — which that re-check against the
@@ -1529,6 +1531,13 @@ equal agents does not pile onto one node.
   to (*Placed work in a minority* above). The self-fence
   grace is held **at or below** the failover
   grace, so the old copy of a truth source is stopped before the leader starts a new one.
+  A rejoining master's handshake leaves the slave's isolation deadline running. A fresh
+  claim from that master's session that it still leads in the term holding the work
+  cancels the fence if it arrives before the deadline. A release keeps the original
+  deadline and cause. Taking the work over in a new term still requires a placement order
+  or a rebuild query. Until takeover, release, session loss or fencing, a higher term
+  observed from another master leaves an accepted start and its status reports with the
+  master that holds the work.
   On rejoin the node reports what it still hosts (`PeerPlacementReportDTO`) and the leader
   reconciles against its view in both directions. The report is a COMPLETE snapshot and goes
   out on every new link, empty set included, and again whenever the leader's published view

@@ -64,6 +64,7 @@ final class PeerSessionInspectionTest extends TestCase
         self::assertSame($sessionId, $this->liveRow($receiver)[ClusterCommandConstants::FIELD_SESSION_ID]);
 
         $coordinator = $this->followLeader($sender);
+        $this->network->run();
         $delivered = [];
         $sink = $this->createStub(DbSyncSink::class);
         $sink->method('applyRemoteDbSync')->willReturnCallback(
@@ -75,6 +76,11 @@ final class PeerSessionInspectionTest extends TestCase
         $first->hold('a');
         $bytesBeforeSend = $first->movedBytes();
         $ids = ['one', 'two'];
+        $beforeDbSync = $this->liveRow($sender);
+        self::assertSame(
+            $beforeDbSync[ClusterCommandConstants::FIELD_SESSION_SENT],
+            $beforeDbSync[ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED],
+        );
         $this->network->within('a', static function () use ($sender, $ids): void {
             foreach ($ids as $id) {
                 self::assertTrue($sender->sendToNode('b', new PeerDbSyncDTO('a', SignalTypeConstants::DB_SYNC_UPDATED, new SignalDTO(
@@ -89,11 +95,11 @@ final class PeerSessionInspectionTest extends TestCase
         $outstanding = $this->liveRow($sender);
         self::assertGreaterThan($bytesBeforeSend, $first->movedBytes());
         self::assertSame(
-            $before[ClusterCommandConstants::FIELD_SESSION_SENT] + count($ids),
+            $beforeDbSync[ClusterCommandConstants::FIELD_SESSION_SENT] + count($ids),
             $outstanding[ClusterCommandConstants::FIELD_SESSION_SENT],
         );
         self::assertSame(
-            $before[ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED],
+            $beforeDbSync[ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED],
             $outstanding[ClusterCommandConstants::FIELD_SESSION_ACKNOWLEDGED],
         );
         self::assertSame([], $delivered);

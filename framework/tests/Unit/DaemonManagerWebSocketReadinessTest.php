@@ -604,6 +604,14 @@ final class ReadinessTestMesh implements ConsensusMesh
         return ['m1', 'm2', 'm3'];
     }
 
+    /**
+     * @param int $term Local term ignored by this fixture
+     * @param bool $leads Local claim ignored by this fixture
+     */
+    public function publishLeadership(int $term, bool $leads): void
+    {
+    }
+
     /** @param PeerDTO $frame Frame to record when it is a heartbeat */
     public function broadcastToMasters(PeerDTO $frame): void
     {

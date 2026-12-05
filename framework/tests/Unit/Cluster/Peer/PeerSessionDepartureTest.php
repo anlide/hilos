@@ -164,7 +164,7 @@ final class PeerSessionDepartureTest extends TestCase
         self::assertSame(['Peer restarted: b', 'Peer left: b (new_start)', 'Peer joined: b role=master'], $matches[0]);
     }
 
-    public function testALeaveFrameThenTheCloseEndsTheSessionAtOnceAsALeaveAndTellsTheObserversOnce(): void
+    public function testALeavingChangeThenTheCloseEndsTheSessionAtOnceAndTellsTheObserversOnce(): void
     {
         $pipe = $this->network->link('b', 'a');
         $this->network->run();
@@ -174,7 +174,7 @@ final class PeerSessionDepartureTest extends TestCase
         $server = $this->network->server('b');
         $this->network->within('b', static fn () => $server->prepareShutdown());
         $this->network->run();
-        self::assertSame(['b'], $this->network->membership('a')->left, 'The leave frame departs the node');
+        self::assertSame(['b'], $this->network->membership('a')->left, 'The leaving change departs the node');
         self::assertNull($held->session->endReason(), 'Its session lives on, and the frames behind the leave are read');
         self::assertStringNotContainsString('Peer left', $this->logged());
 
@@ -198,6 +198,7 @@ final class PeerSessionDepartureTest extends TestCase
         $pipe->cut();
         $this->network->run();
 
+        self::assertTrue($server->isReadyToShutdown(), 'A cut writer cannot delay the local stop');
         self::assertNull($held->disconnectDeadline, 'The stop waits for no session');
         self::assertNull($held->session->endReason());
         self::assertSame([], $this->network->membership('a')->left);

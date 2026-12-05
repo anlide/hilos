@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Consensus;
 
+use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
@@ -13,6 +14,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -27,6 +29,67 @@ final class ClusterCoordinatorTest extends TestCase
 {
     /** @var list<string> The three-master expected set: quorum is 2. */
     private const array MASTER_SET = ['a', 'b', 'c'];
+
+    /** @param ?int $heartbeatTerm Term announced by another leader, or null for a voting peer's departure */
+    #[DataProvider('leadershipLosses')]
+    public function testTheMeshSeesTheWinBeforeTheObserverAndTheLossAfterIt(?int $heartbeatTerm): void
+    {
+        $mesh = $this->mesh(['a', 'b']);
+        $observer = new RecordingLeadershipObserver();
+        $publications = [];
+        $mesh->onPublication = static function (int $term, bool $leads) use ($observer, &$publications): void {
+            $publications[] = [$term, $leads, $observer->becameLeader, $observer->lostLeadership];
+        };
+        $coordinator = $this->electedLeader($mesh, $observer);
+        self::assertSame([[0, false, [], []], [1, false, [], []], [1, true, [], []]], $publications);
+        self::assertSame([1], $observer->becameLeader);
+
+        $publications = [];
+        if ($heartbeatTerm === null) {
+            $mesh->online = ['a'];
+            $coordinator->noteMembershipChanged();
+            self::assertSame([[1, true, [1], []], [1, false, [1], [1]]], $publications);
+            self::assertSame(1, $observer->quorumLost);
+        } else {
+            $coordinator->onHeartbeat(new PeerHeartbeatDTO($heartbeatTerm, 'b', false));
+            $loss = [$heartbeatTerm, false, [1], [1]];
+            // Adopting a higher term and then learning its leader change the epoch separately.
+            self::assertSame($heartbeatTerm === 1 ? [$loss] : [$loss, $loss], $publications);
+        }
+    }
+
+    /** @return iterable<string, array{?int}> Three paths by which a leader gives up its claim */
+    public static function leadershipLosses(): iterable
+    {
+        yield 'quorum loss' => [null];
+        yield 'same-term heartbeat' => [1];
+        yield 'higher-term heartbeat' => [2];
+    }
+
+    /** The outbound mesh can report a departure before it returns to the election winner. */
+    public function testVotingPeerLeavingDuringPublicationRetiresTheWinBeforePlacementStarts(): void
+    {
+        $mesh = $this->mesh(['a', 'b']);
+        $observer = new RecordingLeadershipObserver();
+        $coordinator = new ClusterCoordinator($this->config(), $mesh, $observer);
+        $coordinator->tick(0.0);
+        $coordinator->tick(1.0);
+        $publications = [];
+        $mesh->onPublication = static function (int $term, bool $leads) use ($mesh, $coordinator, &$publications): void {
+            $publications[] = [$term, $leads];
+            if ($leads && $mesh->online === ['a', 'b']) {
+                $mesh->online = ['a'];
+                $coordinator->noteMembershipChanged();
+            }
+        };
+        $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
+
+        self::assertSame([[1, true], [1, true], [1, false]], $publications);
+        self::assertSame(ConsensusRole::Follower, $coordinator->consensusRole());
+        self::assertSame(1, $observer->quorumLost);
+        self::assertSame([1], $observer->lostLeadership);
+        self::assertSame([], $observer->becameLeader);
+    }
 
     public function testEpochFactsFollowEffectiveConsensusMutationsAndIgnoreOrdinaryActivity(): void
     {
@@ -549,9 +612,21 @@ final class FakeConsensusMesh implements ConsensusMesh
     /** @var list<array{nodeId: string, frame: PeerDTO}> Frames unicast to a single master */
     public array $unicasts = [];
 
+    /** @var ?Closure(int, bool): void Records or reacts to the local leadership claim */
+    public ?Closure $onPublication = null;
+
     public function onlineMasterIds(): array
     {
         return $this->online;
+    }
+
+    /**
+     * @param int $term Term passed to the test's publication callback
+     * @param bool $leads Local claim at this epoch
+     */
+    public function publishLeadership(int $term, bool $leads): void
+    {
+        $this->onPublication?->__invoke($term, $leads);
     }
 
     public function broadcastToMasters(PeerDTO $frame): void

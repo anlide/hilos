@@ -29,7 +29,6 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
@@ -37,8 +36,9 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Leadership;
-use Hilos\Cluster\PendingLeadership;
+use Hilos\Cluster\LeadershipTerm;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentRegistry;
@@ -345,15 +345,14 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, PlacementRecovery|WeakReference<PlacementRecovery>> Local replays and any remaining holds after proof */
     private array $placementRecoveries = [];
 
-    /** @var ?PeerPlacementViewDTO Latest view awaiting confirmation by consensus or the slave's placing leader */
+    /** @var ?PeerPlacementViewDTO Latest view awaiting confirmation from local leadership knowledge */
     private ?PeerPlacementViewDTO $candidateView = null;
 
     /**
      * Node id of the leader this node answers to: the one that placed its hosted agents or took
      * them over with a rebuild query; null on a leader, after a self-fence, after a lost quorum
      * and after its leader's release. Stop reports go to it, the self-fence is armed against it,
-     * and a slave uses it to address leader-hosted agents because it does not run consensus
-     * (HIL-1304).
+     * and a new leader takes over this work through a placement order or rebuild query.
      *
      * @var ?string
      */
@@ -663,7 +662,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $leadership = Hilos::$cluster?->leadership();
-        $term = $leadership instanceof ConsensusInspection ? $leadership->term() : null;
+        $term = $leadership instanceof LeadershipTerm ? $leadership->term() : null;
         $leaderId = $leadership?->leaderId();
         if ($this->observedLeadership?->get() !== $leadership || $this->observedTerm !== $term
             || $this->observedLeaderId !== $leaderId) {
@@ -672,6 +671,16 @@ final class ClusterPlacement implements WorkerPlacement
             $this->observedLeaderId = $leaderId;
             $this->markPlacementReady();
         }
+    }
+
+    /**
+     * A new membership leader or term can confirm an early view and unblock held requests.
+     * @throws EnvException When the cluster leadership configuration cannot be read
+     */
+    public function onMembershipLeadershipChanged(): void
+    {
+        $this->reconcileAuthority();
+        $this->holdWake?->__invoke(null);
     }
 
     /**
@@ -835,14 +844,12 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @return ?string Leader this node knows, including the placing leader on a slave
+     * @return ?string Leader identified by consensus on a master or membership on a slave
      * @throws EnvException When cluster mode cannot be read
      */
     public function knownLeaderId(): ?string
     {
-        $leadership = Hilos::$cluster?->leadership();
-
-        return $leadership instanceof PendingLeadership ? $this->placingLeaderId : $leadership?->leaderId();
+        return Hilos::$cluster?->leadership()->leaderId();
     }
 
     /**
@@ -856,8 +863,8 @@ final class ClusterPlacement implements WorkerPlacement
      *   record is expected for it at all;
      * - {@see AgentScope::CLUSTER} + {@see AgentPlacement::LEADER} — it runs wherever leadership
      *   sits, which the placement view never carries because a leader-hosted singleton does not
-     *   start through placement. Masters ask consensus directly; a slave has no coordinator and
-     *   uses the leader that placed its own work. Before one is known the answer is unknown;
+     *   start through placement. Masters read consensus and slaves read membership. Before
+     *   a leader is known the answer is unknown;
      * - {@see AgentScope::CLUSTER} + {@see AgentPlacement::POLICY} — the placement view answers,
      *   and a view with no entry for it is the honest "nobody has placed it, or nobody has told
      *   me yet".
@@ -878,12 +885,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         if (AgentRegistry::placement($registryEntry) === AgentPlacement::LEADER) {
-            $leadership = Hilos::$cluster?->leadership();
-            $leaderId = $leadership instanceof PendingLeadership
-                ? $this->placingLeaderId
-                : $leadership?->leaderId();
-
-            return $this->locationOfNode($leaderId);
+            return $this->locationOfNode($this->knownLeaderId());
         }
 
         return $this->locationOfNode($this->hostingNode($this->agentId($agentType, $agentIndex)));
@@ -1363,9 +1365,7 @@ final class ClusterPlacement implements WorkerPlacement
     private function onDemandAuthority(): array
     {
         $leadership = Hilos::$cluster?->leadership();
-        $leaderId = ($leadership instanceof PendingLeadership || $leadership === null)
-            ? $this->placingLeaderId
-            : $leadership->leaderId();
+        $leaderId = $leadership?->leaderId();
         $term = $leaderId === null ? null : $this->commandAuthorityTerm($leadership);
         return $this->releasedAuthorityTerm !== null && $term !== null && $term <= $this->releasedAuthorityTerm
             ? [null, null] : [$leaderId, $term];
@@ -2021,7 +2021,7 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->registry->forget($agentId);
                 unset($this->lastPlacementRefusals[$agentId]);
                 unset($this->retryAt[$agentId], $this->retryTriggers[$agentId]);
-            } elseif ($leader !== null && $term !== null && $this->acceptsLeaderCommand($leader, $term)) {
+            } elseif ($leader !== null && $term !== null && $this->retainsPlacingAuthority($leader, $term, stopReport: true)) {
                 $this->mesh->sendToNode($leader, PeerAgentStatusDTO::stopped(
                     $order->agentType, $order->agentIndex, $order->placementId, $order->placementId === null ? null : $term,
                 ));
@@ -2325,7 +2325,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         if ($this->placingLeaderId === null || $this->placingAuthorityTerm === null || $this->selfFenceDeadline !== null
-            || !$this->acceptsAuthority($this->placingLeaderId, $this->placingAuthorityTerm)) {
+            || !$this->retainsPlacingAuthority($this->placingLeaderId, $this->placingAuthorityTerm)) {
             return false;
         }
 
@@ -2629,9 +2629,17 @@ final class ClusterPlacement implements WorkerPlacement
             $this->placementAttempts[$agentId] = ++$this->placementAttemptSequence;
         }
         $attempt = $this->placementAttempts[$agentId] ?? null;
-        $answer = function () use ($fromNodeId, $frame, $agentId, $attempt): void {
-            if (($this->placementAttempts[$agentId] ?? null) === $attempt
-                && $this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)) {
+        // A Stop in a new leader's rebuild prefix can arrive before its Query takes over.
+        $placingGeneration = $this->isPlacingAuthority($fromNodeId, $frame->authorityTerm) && $this->usesMembershipLeadership()
+            ? $this->authorityGeneration : null;
+        $answer = function () use ($fromNodeId, $frame, $agentId, $attempt, $placingGeneration): void {
+            if (($this->placementAttempts[$agentId] ?? null) !== $attempt) {
+                return;
+            }
+            $canAnswer = $placingGeneration === null
+                ? $this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)
+                : $this->isCurrentPass($placingGeneration) && $this->retainsPlacingAuthority($fromNodeId, $frame->authorityTerm, stopReport: true);
+            if ($canAnswer) {
                 $this->mesh->sendToNode($fromNodeId, $frame->stoppedStatus());
             }
         };
@@ -3083,11 +3091,19 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $generation = $this->authorityGeneration;
-        $answer = function () use ($fromNodeId, $frame, $generation): void {
-            if (!$this->isCurrentPass($generation) || (!$this->isLeader
-                && ($this->placingLeaderId !== $fromNodeId || $this->placingAuthorityTerm !== $frame->authorityTerm
-                    || !$this->acceptsAuthority($fromNodeId, $frame->authorityTerm)))) {
+        $acceptedWithMembership = !$this->isLeader && $this->usesMembershipLeadership();
+        $answer = function () use ($fromNodeId, $frame, $generation, $acceptedWithMembership): void {
+            if (!$this->isCurrentPass($generation)) {
                 return;
+            }
+            if (!$this->isLeader) {
+                $canAnswer = $acceptedWithMembership
+                    ? $this->canReportToPlacingLeader($fromNodeId, $frame->authorityTerm)
+                    : $this->isPlacingAuthority($fromNodeId, $frame->authorityTerm)
+                        && $this->acceptsAuthority($fromNodeId, $frame->authorityTerm);
+                if (!$canAnswer) {
+                    return;
+                }
             }
             $this->mesh->sendToNode(
                 $fromNodeId, new PeerPlacementReportDTO($this->hostedEntries(), $this->placementSnapshot(), $frame->queryId),
@@ -3145,6 +3161,53 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * Membership directs new commands. An accepted order still answers to the master that holds it.
+     *
+     * @param string $nodeId Placing master captured with the order
+     * @param int $term Authority under which it holds the work
+     * @param bool $stopReport Whether a settled stop needs a reachable recipient
+     * @return bool Whether the captured placement authority still applies
+     */
+    private function retainsPlacingAuthority(string $nodeId, int $term, bool $stopReport = false): bool
+    {
+        if ($this->usesMembershipLeadership()) {
+            return $stopReport ? $this->canReportToPlacingLeader($nodeId, $term) : $this->isPlacingAuthority($nodeId, $term);
+        }
+        return $stopReport ? $this->acceptsLeaderCommand($nodeId, $term) : $this->acceptsAuthority($nodeId, $term);
+    }
+
+    /**
+     * @param string $nodeId Master whose placement was accepted
+     * @param int $term Term in which it holds the work
+     * @return bool Whether the slave still answers to that master for this term
+     */
+    private function isPlacingAuthority(string $nodeId, int $term): bool
+    {
+        return $this->placingLeaderId === $nodeId && $this->placingAuthorityTerm === $term;
+    }
+
+    /**
+     * @param string $nodeId Master expecting the result of accepted work
+     * @param int $term Placement term captured on acceptance
+     * @return bool Whether the same placing master remains reachable outside a self-fence
+     */
+    private function canReportToPlacingLeader(string $nodeId, int $term): bool
+    {
+        return $this->isPlacingAuthority($nodeId, $term) && $this->selfFenceDeadline === null && !isset($this->offlineSince[$nodeId]);
+    }
+
+    /** @return bool Whether a slave's membership reader has been installed */
+    private function usesMembershipLeadership(): bool
+    {
+        try {
+            return Hilos::$cluster?->leadership() instanceof MembershipLeadership;
+        } catch (EnvException) {
+            // With no installed reader, the original placement checks apply.
+            return false;
+        }
+    }
+
+    /**
      * @param string $nodeId Sender claiming this term's existing authority
      * @param int $term Term carried by the incoming frame
      * @return bool Whether the sender already owns that term
@@ -3162,7 +3225,7 @@ final class ClusterPlacement implements WorkerPlacement
             Logger::warning("Cannot confirm placement command authority: {$failure->getMessage()}");
             return false;
         }
-        if ($leadership instanceof ConsensusInspection) {
+        if ($leadership instanceof LeadershipTerm) {
             return $leadership->leaderId() === $nodeId && $leadership->term() === $term;
         }
 
@@ -3175,7 +3238,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function commandAuthorityTerm(?Leadership $leadership): ?int
     {
-        return $leadership instanceof ConsensusInspection ? $leadership->term() : $this->placingAuthorityTerm;
+        return $leadership instanceof LeadershipTerm ? $leadership->term() : $this->placingAuthorityTerm;
     }
 
     /**
@@ -3194,7 +3257,7 @@ final class ClusterPlacement implements WorkerPlacement
             Logger::warning("Cannot confirm placement authority: {$failure->getMessage()}");
             return false;
         }
-        if ($leadership instanceof ConsensusInspection && ($term < $leadership->term()
+        if ($leadership instanceof LeadershipTerm && ($term < $leadership->term()
             || ($term === $leadership->term() && $leadership->leaderId() !== null && $leadership->leaderId() !== $nodeId))) {
             return false;
         }
@@ -3465,8 +3528,8 @@ final class ClusterPlacement implements WorkerPlacement
      * {@see onPlacementReport()} applies in the other direction.
      *
      * The sender, outer leader and snapshot leader must agree. Masters confirm leader and term
-     * against consensus; slaves confirm the placing leader without running consensus. A frame
-     * ahead of that knowledge stays a candidate and is checked again on ticks. Confirmed copies
+     * against consensus and slaves confirm them against membership. An early frame stays
+     * a candidate until placement rechecks its authority. Confirmed copies
      * advance monotonically by term and, within one leader/term, revision. Conflicting leaders
      * at one term are logged and cannot overwrite the accepted copy.
      *
@@ -3547,7 +3610,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $leadership = Hilos::$cluster?->leadership();
-        if ($leadership instanceof ConsensusInspection) {
+        if ($leadership instanceof LeadershipTerm) {
             if ($frame->placementSnapshot->term < $leadership->term()
                 || ($frame->placementSnapshot->term === $leadership->term()
                     && $leadership->leaderId() !== null && $leadership->leaderId() !== $frame->leaderNodeId)) {
@@ -3581,15 +3644,11 @@ final class ClusterPlacement implements WorkerPlacement
             return false;
         }
         $leadership = Hilos::$cluster?->leadership();
-        if ($leadership instanceof ConsensusInspection) {
+        if ($leadership instanceof LeadershipTerm) {
             return $leadership->leaderId() === $snapshot->leaderNodeId && $leadership->term() === $snapshot->term;
         }
 
-        if ($leadership instanceof PendingLeadership || $leadership === null) {
-            return $this->placingLeaderId === $snapshot->leaderNodeId && $this->placingAuthorityTerm === $snapshot->term;
-        }
-
-        return $leadership->leaderId() === $snapshot->leaderNodeId;
+        return $leadership?->leaderId() === $snapshot->leaderNodeId;
     }
 
     /**
@@ -4049,9 +4108,8 @@ final class ClusterPlacement implements WorkerPlacement
      * re-derives them from its own rebuilt placements. When each node went away is kept: it is
      * what this node needs should it win the next term.
      *
-     * A node that led tells every linked node it leads no more, so a node that answered to it - a
-     * slave cut off with it from the majority knows nothing of a quorum - fences its placed work
-     * instead of running it beside the copy the majority's leader starts (HIL-1287).
+     * The coordinator publishes the loss in membership after placement has released its duties.
+     * Nodes that took work from this leader fence it when they receive its claim (HIL-1287).
      * The last complete original is retained before clearing; an unfinished rebuild does not
      * replace the previously retained complete copy.
      *
@@ -4059,8 +4117,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function onLostLeadership(): void
     {
-        $wasLeader = $this->isLeader;
-        if ($wasLeader) {
+        if ($this->isLeader) {
             $this->retainedSnapshot = $this->placementSnapshot();
             ++$this->authorityGeneration;
             $this->retirePlacementProofs();
@@ -4091,10 +4148,6 @@ final class ClusterPlacement implements WorkerPlacement
         $this->heldNamedPlacements = [];
         // Publishing stops; the complete copy stays available to inspect and hosted reports.
         $this->publishedViewRevision = null;
-        if ($wasLeader) {
-            Logger::info('Placement release: this node no longer leads, telling every linked node');
-            $this->mesh->broadcastToNodes(new PeerPlacementReleaseDTO());
-        }
     }
 
     /**
@@ -4239,8 +4292,8 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * Reacts to a node coming online: cancels a stale failover/self-fence and wakes waiting work.
      *
-     * Node side — if the returning node is the placing leader, the isolation is over, so the
-     * self-fence is disarmed. Leader side — a flapped node back before its grace keeps its
+     * A slave with membership waits for the placing master's fresh claim in its original term.
+     * On a leader, a flapped node back before its grace keeps its
      * agents, so its pending failover is canceled; and since a capable node may now be
      * available, Unplaced records become eligible for the bounded retry in tick. This callback
      * places nothing, and Failed records keep their five-second interval.
@@ -4261,31 +4314,40 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $this->callOffLossOf($nodeId);
-
         if ($this->isLeader) {
             $this->wakeUnplaced($now, self::RETRY_NODE_ONLINE);
         }
     }
 
     /**
-     * Calls off what the loss of a node armed here, now that the node is back.
+     * A fresh claim can end isolation from the master that still holds this slave's work.
      *
-     * Node side, the self-fence armed against the placing leader; leader side, the failover of
-     * every agent the node hosts. Both are left alone when nothing was armed.
-     *
-     * @param string $nodeId Node id that is back
+     * @param string $nodeId Master whose current session reports it leads
+     * @param int $term Term in that master's claim
      */
+    public function onPlacingLeaderReturn(string $nodeId, int $term): void
+    {
+        if ($this->selfFenceDeadline !== null && $nodeId === $this->placingLeaderId && $term === $this->placingAuthorityTerm
+            && $this->placementTime() < $this->selfFenceDeadline) {
+            $this->disarmIsolation($nodeId);
+        }
+    }
+
+    /** @param string $nodeId Placing master whose timely return ended isolation */
+    private function disarmIsolation(string $nodeId): void
+    {
+        Logger::info("Self-fence disarmed: placing leader '{$nodeId}' is back before the grace elapsed");
+        $this->selfFenceDeadline = null;
+        $this->cancelTimer(PlacementDuty::SelfFence, $this->selfNodeId);
+        $this->selfFenceCause = null;
+    }
+
+    /** @param string $nodeId Returning host whose loss armed isolation or failover */
     private function callOffLossOf(string $nodeId): void
     {
-        if ($nodeId === $this->placingLeaderId) {
-            if ($this->selfFenceDeadline !== null) {
-                Logger::info("Self-fence disarmed: placing leader '{$nodeId}' is back before the grace elapsed");
-            }
-            $this->selfFenceDeadline = null;
-            $this->cancelTimer(PlacementDuty::SelfFence, $this->selfNodeId);
-            $this->selfFenceCause = null;
+        if ($this->selfFenceDeadline !== null && $nodeId === $this->placingLeaderId && !$this->usesMembershipLeadership()) {
+            $this->disarmIsolation($nodeId);
         }
-
         if (!$this->isLeader) {
             return;
         }
@@ -5197,8 +5259,7 @@ final class ClusterPlacement implements WorkerPlacement
      * that linked into a quiet cluster would learn nothing until something moved.
      *
      * The leader also asks for the hosted set, taking over the node through the ordinary query
-     * handler. An idle slave missed the election query and receives no place frame, so the view
-     * alone leaves it unable to address leader-hosted agents (HIL-1367).
+     * handler even when it hosts nothing. Membership supplies the leader id independently.
      *
      * What the peer's departure armed here - the self-fence, the failover - is called off by
      * {@see noteNodeOnline()}, not here. A cut link is no departure, so the handshake that resumes

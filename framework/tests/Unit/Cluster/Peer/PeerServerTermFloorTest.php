@@ -4,15 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -142,7 +143,7 @@ final class PeerServerTermFloorTest extends TestCase
         $this->tickElection($coordinator, $now);
         self::assertTrue($coordinator->amLeader());
         // The election's rebuild query waits in the disconnected session behind the full replay.
-        self::assertSame($last + 1, $sender->session->counters()->sent);
+        self::assertSame($last + 3, $sender->session->counters()->sent);
         $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
         $this->network->run();
 
@@ -152,9 +153,45 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertSame($sender, $this->session('a', 's'));
         self::assertFalse($second->isCut());
         $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
-            PeerPlacementQueryDTO::MESSAGE_TYPE, 'peer_roster', PeerPlacementReleaseDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementQueryDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
         ]);
-        self::assertContains((new PeerSessionAckDTO($last + 4))->toJson(), $second->deliveredFrames('s'));
+        self::assertContains((new PeerSessionAckDTO($last + 5))->toJson(), $second->deliveredFrames('s'));
+    }
+
+    public function testReplacingAnOfflinePeersWriterRestoresMembershipWithoutAdoptingItsTerm(): void
+    {
+        $now = 1000.0;
+        $lostTerms = [];
+        $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
+        $reReads = $this->createMock(DbSyncSink::class);
+        $reReads->expects(self::once())->method('reReadOnNewSession')->with('s');
+        $this->network->within('a', static fn () => Hilos::$cluster->registerDbSyncSink($reReads));
+        $first = $this->network->link('s', 'a');
+        $this->network->run();
+        $held = $this->session('a', 's');
+        self::assertFalse($held->owesDbReRead());
+
+        $slavePlacement = $this->installPlacement('s');
+        $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
+        $this->network->within('s', function () use ($slavePlacement, $order): void {
+            $slavePlacement->onPlaceAgent('old', $order);
+            $this->network->server('s')->prepareShutdown();
+        });
+        $this->network->run();
+        $registry = $this->network->within('a', static fn () => Hilos::$cluster->registry());
+        self::assertFalse($registry->isOnline('s'));
+        self::assertNotNull($held->writer());
+
+        $this->network->link('s', 'a');
+        $this->network->run();
+
+        self::assertTrue($first->isCut());
+        self::assertSame($held, $this->session('a', 's'));
+        self::assertTrue($registry->isOnline('s'));
+        self::assertSame(5, $held->writer()?->remoteKnownTerm());
+        self::assertSame(0, $coordinator->term());
+        self::assertContains('p2 a>s ' . PeerPlacementReportDTO::MESSAGE_TYPE, $this->network->journal());
     }
 
     /** Give the slave enough advertised capacity for the order from its former leader. */

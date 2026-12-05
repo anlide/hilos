@@ -1,0 +1,54 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Peer\Topic;
+
+use Hilos\BaseDTO;
+use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Core\Exception\InvalidFormatException;
+
+/** The single membership fact replaced at one version. */
+final class MembershipChange extends BaseDTO
+{
+    public const string FIELD_KIND = 'kind';
+    public const string FIELD_NODE = 'node';
+    public const string KIND_NODE = 'node';
+    public const string KIND_LEADERSHIP = 'leadership';
+    public const string KIND_LEAVING = 'leaving';
+
+    /** @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value New value of the fact */
+    public function __construct(public readonly PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value)
+    {
+    }
+
+    /** @return array<string, mixed> Change tagged with the kind of fact it carries */
+    public function toArray(): array
+    {
+        return match (true) {
+            $this->value instanceof PeerNodeEntry => [self::FIELD_KIND => self::KIND_NODE, self::FIELD_NODE => $this->value->toArray()],
+            $this->value instanceof MembershipLeadershipClaim => [self::FIELD_KIND => self::KIND_LEADERSHIP] + $this->value->toArray(),
+            $this->value instanceof MembershipLeaving => [self::FIELD_KIND => self::KIND_LEAVING] + $this->value->toArray(),
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $data Change from the owner
+     * @return static The fact being changed
+     * @throws PeerTransportException When the kind is unknown or its payload is malformed
+     */
+    public static function fromArray(array $data): static
+    {
+        try {
+            return new static(match (self::requireString($data, self::FIELD_KIND)) {
+                self::KIND_NODE => PeerNodeEntry::fromArray(self::requireArray($data, self::FIELD_NODE)),
+                self::KIND_LEADERSHIP => MembershipLeadershipClaim::fromArray($data),
+                self::KIND_LEAVING => MembershipLeaving::fromArray($data),
+                default => throw new PeerTransportException('Unknown membership change kind'),
+            });
+        } catch (InvalidFormatException $e) {
+            throw new PeerTransportException($e->getMessage(), previous: $e);
+        }
+    }
+}

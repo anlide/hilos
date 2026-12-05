@@ -6,8 +6,7 @@ namespace Hilos\Cluster\Consensus;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Leadership;
-use Hilos\Cluster\PendingLeadership;
-use Hilos\Cluster\StandaloneLeadership;
+use Hilos\Cluster\LeadershipTerm;
 
 /**
  * Read-only window into a consensus coordinator's term and role.
@@ -18,15 +17,10 @@ use Hilos\Cluster\StandaloneLeadership;
  * {@see ConsensusRole}, and the static master's quorum view. Only a
  * {@see ClusterCoordinator} carries them, so
  * {@see ClusterContext::inspect()} reports them as null on a node whose leadership
- * seam is an inert {@see PendingLeadership} or {@see StandaloneLeadership}.
+ * seam does not run consensus.
  */
-interface ConsensusInspection
+interface ConsensusInspection extends LeadershipTerm
 {
-    /**
-     * @return int Current election term (monotonic, in-memory only)
-     */
-    public function term(): int;
-
     /**
      * @return ConsensusRole Current consensus role of the local node
      */

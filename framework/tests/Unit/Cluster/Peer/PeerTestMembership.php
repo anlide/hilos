@@ -1,0 +1,38 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
+use Hilos\Cluster\Peer\Topic\MembershipPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+
+/** Versioned membership frames for a simulated peer. */
+final class PeerTestMembership
+{
+    /**
+     * @param list<PeerNodeEntry> $nodes Node entries present at the start of the session
+     * @param ?MembershipLeadershipClaim $leadership Initial claim of the simulated peer
+     * @return PeerTopicSnapshotDTO First version offered by the peer
+     */
+    public static function snapshot(array $nodes = [], ?MembershipLeadershipClaim $leadership = null): PeerTopicSnapshotDTO
+    {
+        return new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture($nodes, $leadership, null));
+    }
+
+    /**
+     * @param int $version Version assigned by the simulated peer
+     * @param PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value Fact supplied by the topic owner
+     * @return PeerTopicChangeDTO Numbered membership change
+     */
+    public static function change(int $version, PeerNodeEntry|MembershipLeadershipClaim|MembershipLeaving $value): PeerTopicChangeDTO
+    {
+        return new PeerTopicChangeDTO(PeerTopicName::Membership, $version, new MembershipChange($value));
+    }
+}

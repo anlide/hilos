@@ -633,6 +633,14 @@ final class LeaderPageRecoveryMesh implements ConsensusMesh
         return $this->online;
     }
 
+    /**
+     * @param int $term Local term ignored by this fixture
+     * @param bool $leads Local claim ignored by this fixture
+     */
+    public function publishLeadership(int $term, bool $leads): void
+    {
+    }
+
     /** @param PeerDTO $frame Consensus frame with no transport in this fixture */
     public function broadcastToMasters(PeerDTO $frame): void
     {

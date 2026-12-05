@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Socket\DeliveryClass;
@@ -20,7 +24,6 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -185,7 +188,7 @@ final class PeerBroadcastEncodingTest extends TestCase
     /**
      * The other side of the same trade: a saving must not turn into "we send the wrong thing".
      *
-     * A real {@see PeerAnnounceDTO} rather than the counting frame, because the restore is the
+     * A real {@see PeerTopicSnapshotDTO} rather than the counting frame, because the restore is the
      * point here and {@see PeerDTO::fromWire()} would refuse a type it does not know - which is
      * also the reason the counting frame can never travel anywhere but these cases.
      *
@@ -203,21 +206,21 @@ final class PeerBroadcastEncodingTest extends TestCase
         $this->clearQueued($first, $second);
         $entry = new PeerNodeEntry('node-d', 'Node node-d', NodeRole::Slave, ['storage'], null);
 
-        $incoming = '{"seq":1,"ack":0,' . substr((new PeerAnnounceDTO($entry))->toJson(), 1);
+        $incoming = '{"seq":1,"ack":0,' . substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1);
         socket_write($first[1], $incoming . "\n");
         $first[0]->read();
         $this->clearQueued($first);
-        $server->broadcastToNodes(new PeerAnnounceDTO($entry));
+        $server->broadcastToNodes(PeerTestMembership::snapshot([$entry]));
 
         $toFirst = $this->sentTo($first);
-        $payload = substr((new PeerAnnounceDTO($entry))->toJson(), 1) . "\n";
-        $this->assertSame('{"seq":3,"ack":1,' . $payload, $toFirst);
-        $this->assertSame('{"seq":2,"ack":0,' . $payload, $this->sentTo($second));
+        $payload = substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1) . "\n";
+        $this->assertSame('{"seq":4,"ack":1,' . $payload, $toFirst);
+        $this->assertSame('{"seq":3,"ack":0,' . $payload, $this->sentTo($second));
         $restored = PeerDTO::fromWire(trim($toFirst));
-        $this->assertInstanceOf(PeerAnnounceDTO::class, $restored);
-        $this->assertSame('node-d', $restored->node->nodeId);
-        $this->assertSame(NodeRole::Slave, $restored->node->role);
-        $this->assertSame(['storage'], $restored->node->capabilities);
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $restored);
+        $this->assertSame('node-d', $restored->picture->nodes[0]->nodeId);
+        $this->assertSame(NodeRole::Slave, $restored->picture->nodes[0]->role);
+        $this->assertSame(['storage'], $restored->picture->nodes[0]->capabilities);
     }
 
     /**
@@ -246,15 +249,14 @@ final class PeerBroadcastEncodingTest extends TestCase
     }
 
     /**
-     * The source filter, which is what keeps membership gossip from echoing back where it came
-     * from: the link whose handshake caused the announcement is the one link that already knows.
+     * Every session receives each new version, including the node this version describes.
      *
      * @throws EnvException When a link cannot read its socket and keepalive settings
      * @throws HilosException When a queued frame refuses to become wire input
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair under test refuses the queued frames
      */
-    public function testAnAnnouncementIsNotSentBackToTheLinkItCameFrom(): void
+    public function testTheJoiningNodeReceivesItsOwnMembershipChange(): void
     {
         $server = $this->makeServer();
         $standing = $this->linkTo($server, 'node-b', NodeRole::Master);
@@ -264,22 +266,22 @@ final class PeerBroadcastEncodingTest extends TestCase
 
         $toStanding = $this->sentTo($standing);
         $this->assertSame(
-            [PeerAnnounceDTO::MESSAGE_TYPE],
+            [PeerTopicChangeDTO::MESSAGE_TYPE],
             $this->frameTypesOf($toStanding),
             'The peer that was already there hears who joined',
         );
         $announced = json_decode(trim($toStanding), true);
         $this->assertIsArray($announced);
-        $this->assertIsArray($announced[PeerAnnounceDTO::FIELD_NODE] ?? null);
+        $this->assertIsArray($announced[PeerTopicChangeDTO::FIELD_CHANGE][MembershipChange::FIELD_NODE] ?? null);
         $this->assertArrayNotHasKey(
             'online',
-            $announced[PeerAnnounceDTO::FIELD_NODE],
+            $announced[PeerTopicChangeDTO::FIELD_CHANGE][MembershipChange::FIELD_NODE],
             'It hears who joined and what that node is made of - whether it is alive, it sees for itself (HIL-1059)',
         );
-        $this->assertNotContains(
-            PeerAnnounceDTO::MESSAGE_TYPE,
+        $this->assertSame(
+            [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE],
             $this->frameTypesOf($this->sentTo($joining)),
-            'And the joiner is not told about itself',
+            'The joining peer takes the same membership version after its snapshot',
         );
     }
 

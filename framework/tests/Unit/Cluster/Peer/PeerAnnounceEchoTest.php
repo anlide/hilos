@@ -7,7 +7,6 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
@@ -92,7 +91,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // node-b retells node-c's make-up while this node holds its own link to node-c.
-        $server->onAnnounceReceived($linkB, new PeerAnnounceDTO($this->entry('node-c', ['gpu-local'])));
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-c', ['gpu-local'])));
 
         $this->assertSame([], $server->nodeCapabilities('node-c'), 'A linked node told its make-up itself');
         $this->assertSame([], $observer->joined);
@@ -106,7 +106,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // A peer speaks authoritatively about itself, so its own new make-up is merged.
-        $server->onAnnounceReceived($linkB, new PeerAnnounceDTO($this->entry('node-b', ['gpu-local'])));
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-b', ['gpu-local'])));
 
         $this->assertSame(['gpu-local'], $server->nodeCapabilities('node-b'));
         $this->assertSame(['node-b'], $observer->joined, 'A peer online here announcing its own make-up is heard');
@@ -122,7 +123,8 @@ final class PeerAnnounceEchoTest extends TestCase
         $observer->joined = [];
 
         // node-d is unknown and unlinked, so the entry merges - and must stop there.
-        $server->onAnnounceReceived($linkB, new PeerAnnounceDTO($this->entry('node-d')));
+        $server->onTopicSnapshotReceived($linkB, PeerTestMembership::snapshot());
+        $server->onTopicChangeReceived($linkB, PeerTestMembership::change(2, $this->entry('node-d')));
 
         $this->assertTrue($server->nodeHasLeftTheMesh('node-d'), 'An announcement about an unknown node is merged, offline');
         $this->assertSame([], $observer->joined, 'Known is not seen');

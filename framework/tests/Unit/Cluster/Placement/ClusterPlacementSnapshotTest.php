@@ -26,6 +26,7 @@ use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Hilos;
 use Hilos\Utils\Logger;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -33,6 +34,8 @@ use ReflectionProperty;
 /** Complete snapshots, fenced mirrors and inheritance through the real rebuild barrier. */
 final class ClusterPlacementSnapshotTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private ?ClusterContext $previousCluster;
 
     private string $boundAppClass;
@@ -163,6 +166,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
             $placement->onBecameLeader(1000.0, 7);
             $placement->onLostLeadership();
         }
+        $this->observeMaster('next', 8);
         $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('query', 8));
         $view = new PeerPlacementViewDTO('next', ['fresh-host' => [new PeerPlacedAgentEntry('render', '9')]], new PlacementSnapshot(
             'next', 8, 1, [new PlacementRecord('render', '9', 'fresh-host', PlacementState::Started)],
@@ -221,6 +225,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         $placement->onLostLeadership();
         $retained = $placement->placementSnapshot();
         if ($leaderKnown) {
+            $this->observeMaster('next', 8);
             $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('query', 8));
             $view = new PeerPlacementViewDTO('next', ['fresh-host' => [new PeerPlacedAgentEntry('render', '9')]], new PlacementSnapshot(
                 'next', 8, 1, [new PlacementRecord('render', '9', 'fresh-host', PlacementState::Started)],
@@ -276,7 +281,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertSame([], $mesh->sent[0][1]->agents);
     }
 
-    public function testSlaveConfirmsEarlyViewAfterAQueryAndReportsHostedAgentsBesideItsMirror(): void
+    public function testSlaveConfirmsEarlyViewFromMembershipAndReportsHostedAgentsBesideItsMirror(): void
     {
         $mesh = new FakePlacementMesh(['follower' => ['slots=10']]);
         $placement = new ClusterPlacement('follower', $mesh, new FakePlacementExecutor());
@@ -284,6 +289,8 @@ final class ClusterPlacementSnapshotTest extends TestCase
         $placement->onPlacementView('leader', $view);
         self::assertNull($placement->placementSnapshot(), 'The frame cannot name its own authority');
         $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 7));
+        self::assertNull($placement->placementSnapshot());
+        $this->observeMaster('leader', 7);
         $placement->tick(1000.0);
         self::assertSame($view->placementSnapshot, $placement->placementSnapshot(), 'The early view is not lost');
         self::assertSame([], $placement->registry()->all(), 'A mirror never writes the original');
@@ -301,6 +308,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
                 $report->agents,
             );
         }
+        $this->observeMaster('leader', 7, false);
         $placement->onPlacementRelease('leader', 1000.0);
         self::assertNull($placement->knownLeaderId());
         self::assertSame($view->placementSnapshot, $placement->placementSnapshot(), 'No current leader does not erase history');
@@ -421,10 +429,12 @@ final class ClusterPlacementSnapshotTest extends TestCase
     public function testSlaveRequiresItsKnownLeaderAndFencesTermsAcrossLeaderChanges(): void
     {
         $placement = new ClusterPlacement('follower', new FakePlacementMesh([]), new FakePlacementExecutor());
+        $this->observeMaster('leader', 7);
         $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 7));
         $accepted = $this->view('leader', 7, 10);
         $placement->onPlacementView('leader', $accepted);
         $placement->onPlacementView('leader', $this->view('leader', 7, 9));
+        $this->observeMaster('new-leader', 8);
         $placement->onPlacementQuery('new-leader', new PeerPlacementQueryDTO('query', 8));
         $placement->onPlacementView('new-leader', $this->view('new-leader', 6, 999));
         $placement->onPlacementView('new-leader', $this->view('new-leader', 7, 999));
@@ -778,6 +788,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertTrue($recovery->precedesRemoteOrder($started->placementId), 'The real new start advances the order known to the source');
 
         $follower = new ClusterPlacement('host', new FakePlacementMesh([], linked: ['leader']), new FakePlacementExecutor());
+        $this->observeMaster('leader', 7);
         $follower->onPlacementQuery('leader', new PeerPlacementQueryDTO('rebuild', 7));
         $follower->onPlacementView('leader', $view);
         self::assertSame('leader', $follower->startedPlacementRecovery('render:9', $recovery)?->nodeId);

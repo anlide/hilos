@@ -9,7 +9,6 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
@@ -93,7 +92,7 @@ final class ScriptedPeerNetworkTest extends TestCase
     {
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
-        $announce = new PeerAnnounceDTO(new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
+        $announce = PeerTestMembership::change(3, new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
         $next = $this->network->server('b')->sessionClaimFor('a')->receivedThrough + 1;
         $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($next, 0, $announce->toJson()));
         $pipe->dialerEnd()->write(str_repeat(new PeerPongDTO()->toJson() . "\n", 192) . $line . "\n");
@@ -117,10 +116,10 @@ final class ScriptedPeerNetworkTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
         $before = count($this->network->journal());
-        $announce = new PeerAnnounceDTO(new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
+        $announce = PeerTestMembership::change(3, new PeerNodeEntry('c', 'Node c', NodeRole::Master, [], null));
         $next = $this->network->server('b')->sessionClaimFor('a')->receivedThrough + 1;
         $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($next, 0, $announce->toJson()));
-        $missingNode = PeerSessionWire::line(PeerSessionEnvelope::numbered($next + 1, 0, '{"type":"peer_announce"}'));
+        $missingNode = PeerSessionWire::line(PeerSessionEnvelope::numbered($next + 1, 0, '{"type":"peer_topic_change"}'));
         $pipe->dialerEnd()->write($line . "\n" . $missingNode . "\n");
         $this->network->run();
         $this->network->outlast('a', 'b');
@@ -130,7 +129,7 @@ final class ScriptedPeerNetworkTest extends TestCase
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame(['a'], $this->network->membership('b')->left);
         self::assertSame(
-            ['p1 a>b peer_announce', 'p1 a>b peer_announce', 'p1 cut', 'b closed p1', 'a closed p1'],
+            ['p1 a>b peer_topic_change', 'p1 a>b peer_topic_change', 'p1 cut', 'b closed p1', 'a closed p1'],
             array_slice($this->network->journal(), $before),
         );
     }

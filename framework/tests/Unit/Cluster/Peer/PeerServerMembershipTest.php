@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\NullLeadershipObserver;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
@@ -21,15 +25,12 @@ use ReflectionProperty;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
-use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
-use Hilos\Cluster\Peer\DTO\PeerRosterDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -45,6 +46,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\SocketException;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use Socket;
@@ -237,7 +239,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertEquals(new PeerSourceInterestDTO('node-a', ['readRt'], ['readDb'], 1), $newFrames[2]);
         $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[3]);
         $this->assertCount(4, $newFrames, 'An online duplicate sends one targeted reader repair without a full hand-over');
-        $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool => $frame instanceof PeerRosterDTO));
+        $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
 
         $this->closeLink($server, $old);
         $this->assertSame(['node-0'], $server->linkedNodeIds());
@@ -304,7 +306,7 @@ final class PeerServerMembershipTest extends TestCase
         $server->announceSourceInterest(['readRt'], ['readDb'], 1);
         [$old, $oldFar] = $this->welcomedTo($server, 'node-b');
         $this->drain($old, $oldFar);
-        $this->feed($old, $oldFar, new PeerNodeLeavingDTO('node-b', false, null));
+        $this->feed($old, $oldFar, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
 
         [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-b');
         $candidateFrames = $this->framesOf($this->drain($candidate, $candidateFar));
@@ -319,7 +321,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame(['node-b'], $observer->left);
         $this->assertTrue($server->sendToNode('node-b', new PeerSourceInterestDTO('node-a', [], [], 1)));
-        $this->assertEquals([new PeerSessionAckDTO(1), new PeerSourceInterestDTO('node-a', [], [], 1)],
+        $this->assertEquals([new PeerSessionAckDTO(2), new PeerSourceInterestDTO('node-a', [], [], 1)],
             $this->framesOf($this->drain($old, $oldFar)));
     }
 
@@ -440,7 +442,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $observer->left);
 
         // C still links to B and says so in the roster its next handshake hands over.
-        $this->feed($linkC, $farC, new PeerRosterDTO([
+        $this->feed($linkC, $farC, PeerTestMembership::snapshot([
             $this->entry('node-a'),
             $this->entry('node-b'),
             $this->entry('node-c'),
@@ -471,7 +473,7 @@ final class PeerServerMembershipTest extends TestCase
         $observer->joined = [];
         $this->drain($linkC, $farC);
 
-        $this->feed($linkB, $farB, new PeerAnnounceDTO($this->entry('node-d')));
+        $this->feed($linkB, $farB, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $this->entry('node-d')));
 
         $this->assertTrue($server->nodeHasLeftTheMesh('node-d'), 'Known, not yet seen');
         $this->assertNotContains('node-d', $server->onlineNodeIds());
@@ -488,7 +490,7 @@ final class PeerServerMembershipTest extends TestCase
      * @throws RandomException When the secure random source refuses a handshake secret
      * @throws SocketException When a pair under test refuses a frame
      */
-    public function testARosterSpreadsAnUnknownNodesMembershipButNotItsLiveness(): void
+    public function testASnapshotIntroducesAnOfflineNodeWithoutRelayingIt(): void
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
@@ -497,15 +499,13 @@ final class PeerServerMembershipTest extends TestCase
         $observer->joined = [];
         $this->drain($linkC, $farC);
 
-        $this->feed($linkB, $farB, new PeerRosterDTO([$this->entry('node-b'), $this->entry('node-d')]));
+        $this->feed($linkB, $farB, PeerTestMembership::snapshot([$this->entry('node-b'), $this->entry('node-d')]));
 
         $this->assertTrue($server->nodeHasLeftTheMesh('node-d'), 'Known, not yet seen');
         $this->assertNotContains('node-d', $server->onlineNodeIds());
         $this->assertSame([], $observer->joined);
         $frames = $this->framesOf($this->drain($linkC, $farC));
-        $this->assertCount(1, $frames, 'C hears of D, and of nothing that did not change');
-        $this->assertInstanceOf(PeerAnnounceDTO::class, $frames[0]);
-        $this->assertSame('node-d', $frames[0]->node->nodeId);
+        $this->assertSame([], $frames, 'A third-party entry stops at this registry');
     }
 
     public function testANodeAnnouncingItsOwnNewNameUpdatesMembership(): void
@@ -517,7 +517,7 @@ final class PeerServerMembershipTest extends TestCase
         $renamed = new PeerNodeEntry('node-b', 'Renamed peer', NodeRole::Master, [], null);
         $version = Hilos::$cluster->registry()->version();
 
-        $this->feed($link, $far, new PeerAnnounceDTO($renamed));
+        $this->feed($link, $far, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $renamed));
 
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame($version + 1, Hilos::$cluster->registry()->version());
@@ -525,7 +525,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame('Renamed peer', $nodes['node-b']->name);
         $this->assertTrue($nodes['node-b']->online);
         $observer->joined = [];
-        $this->feed($link, $far, new PeerAnnounceDTO($renamed));
+        $this->feed($link, $far, PeerTestMembership::change(3, $renamed));
         $this->assertSame([], $observer->joined);
         $this->assertSame($version + 1, Hilos::$cluster->registry()->version());
     }
@@ -543,7 +543,7 @@ final class PeerServerMembershipTest extends TestCase
         [$linkB, $farB] = $this->linkTo($server, 'node-b');
         $observer->joined = [];
 
-        $this->feed($linkB, $farB, new PeerAnnounceDTO($this->entry('node-b', ['gpu-local'])));
+        $this->feed($linkB, $farB, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $this->entry('node-b', ['gpu-local'])));
 
         $this->assertSame(['node-b'], $observer->joined, 'The leader retries what it could not place');
         $this->assertSame(['gpu-local'], $server->nodeCapabilities('node-b'));
@@ -563,7 +563,7 @@ final class PeerServerMembershipTest extends TestCase
         [$linkC, $farC] = $this->linkTo($server, 'node-c');
         $observer->joined = [];
 
-        $this->feed($linkC, $farC, new PeerAnnounceDTO($this->entry('node-b', ['gpu-local'])));
+        $this->feed($linkC, $farC, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $this->entry('node-b', ['gpu-local'])));
 
         $this->assertSame([], $observer->joined);
         $this->assertSame([], $server->nodeCapabilities('node-b'), 'B told its make-up itself, on its handshake');
@@ -587,7 +587,7 @@ final class PeerServerMembershipTest extends TestCase
         [$linkD] = $this->linkTo($server, 'node-d');
         $this->drain($linkC, $farC);
 
-        $this->feed($linkB, $farB, new PeerNodeLeavingDTO('node-b', false, null));
+        $this->feed($linkB, $farB, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
         $this->closeLink($server, $linkB);
         $this->closeLink($server, $linkD);
         PeerTestSession::outlast($server, 'node-d');
@@ -606,7 +606,7 @@ final class PeerServerMembershipTest extends TestCase
         $revision = $coordinator->epochRevision();
         $deadline = $this->roleTimer($coordinator)->getDeadline();
 
-        $this->feed($old, $far, new PeerNodeLeavingDTO('node-b', false, null));
+        $this->feed($old, $far, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
         $this->assertFalse($coordinator->hasQuorum(), 'the actual leave observes loss before the next owner pass');
         $this->linkTo($server, 'node-b');
         $this->assertTrue($coordinator->hasQuorum(), 'the actual replacement handshake observes return');
@@ -628,23 +628,79 @@ final class PeerServerMembershipTest extends TestCase
         $coordinator->dispatchReady();
         $deadline = $this->roleTimer($coordinator)->getDeadline();
         $revision = $coordinator->epochRevision();
-        $this->feed($link, $far, new PeerAnnounceDTO($this->entry('node-c')));
-        $this->feed($link, $far, new PeerAnnounceDTO(new PeerNodeEntry('node-b', 'Renamed', NodeRole::Master, ['gpu'], null)));
+        $this->feed($link, $far, PeerTestMembership::snapshot(), PeerTestMembership::change(2, $this->entry('node-c')));
+        $this->feed($link, $far, PeerTestMembership::change(3, new PeerNodeEntry('node-b', 'Renamed', NodeRole::Master, ['gpu'], null)));
         $this->assertSame(2, $coordinator->onlineMasterCount(), 'third-party gossip does not make a node online');
         $this->assertSame($revision, $coordinator->epochRevision());
         $this->assertSame($deadline, $this->roleTimer($coordinator)->getDeadline());
         $this->assertFalse($coordinator->hasReadyWork(), 'name and capacity edits are not election resets');
-        $this->feed($link, $far, new PeerAnnounceDTO(new PeerNodeEntry('node-b', 'Renamed', NodeRole::Slave, ['gpu'], null)));
+        $this->feed($link, $far, PeerTestMembership::change(4, new PeerNodeEntry('node-b', 'Renamed', NodeRole::Slave, ['gpu'], null)));
         $this->assertFalse($coordinator->hasQuorum());
-        $this->feed($link, $far, new PeerAnnounceDTO($this->entry('node-b')));
+        $this->feed($link, $far, PeerTestMembership::change(5, $this->entry('node-b')));
         $this->assertTrue($coordinator->hasQuorum());
         $this->assertSame($revision + 2, $coordinator->epochRevision());
         $coordinator->dispatchReady();
         $this->assertSame($deadline, $this->roleTimer($coordinator)->getDeadline());
 
-        Hilos::$cluster->registry()->merge(NodeIdentity::of('node-a', 'Local', NodeRole::Slave, []), true, microtime(true));
-        $server->announceLocalNode();
-        $this->assertFalse($coordinator->hasQuorum(), 'local reload is a membership source too');
+        Hilos::$cluster->registerLocalAnnouncer($server);
+        putenv('CLUSTER_NODE_ROLE=slave');
+        try {
+            Hilos::$cluster->reload();
+            $this->fail('Changing the node role must refuse reload');
+        } catch (ClusterConfigurationException $exception) {
+            $this->assertSame('роль меняется перезапуском узла', $exception->getMessage());
+        }
+
+        $this->assertSame(NodeRole::Master, $server->localHandshakeEntry()->role);
+        $this->assertSame(2, $coordinator->onlineMasterCount());
+        $this->assertTrue($coordinator->hasQuorum());
+        $this->assertSame($revision + 2, $coordinator->epochRevision());
+    }
+
+    /**
+     * An already online peer supplies an updated self entry on its replacing writer.
+     *
+     * @param bool $superseded Whether a newer registry observation arrives before the membership hook
+     */
+    #[TestWith([false], 'accepted entry stays current')]
+    #[TestWith([true], 'newer observation supersedes the entry')]
+    public function testOnlineReplacementObservesTheChangedEntryAfterAWriterCut(bool $superseded): void
+    {
+        $server = $this->makeServer();
+        [$old, $far] = $this->linkTo($server, 'node-b');
+        $held = $old->nodeSession();
+        self::assertNotNull($held);
+        self::assertFalse($held->owesDbReRead());
+        $this->feed($old, $far, PeerTestMembership::snapshot(),
+            PeerTestMembership::change(2, new PeerNodeEntry('node-b', 'Renamed', NodeRole::Slave, [], null)));
+        $registry = Hilos::$cluster->registry();
+        self::assertTrue($registry->isOnline('node-b'));
+
+        $events = [];
+        $membership = $this->createStub(MembershipObserver::class);
+        $membership->method('onNodeJoined')->willReturnCallback(static function (ClusterNode $node) use (&$events): void {
+            $events[] = $node->name;
+        });
+        Hilos::$cluster->registerMembershipObserver($membership);
+        $observer = $this->createStub(LeadershipObserver::class);
+        $observer->method('onQuorumGained')->willReturnCallback(static function () use ($server, $held, $superseded, $registry): void {
+            self::assertSame($held->id, $server->cutPeerLink('node-b'));
+            if ($superseded) {
+                $registry->mergeMembership(NodeIdentity::of('node-b', 'Newer name', NodeRole::Master, []), microtime(true));
+            }
+        });
+        $coordinator = $this->installNativeConsensus($server, $observer);
+        $coordinator->dispatchReady();
+        self::assertFalse($coordinator->hasQuorum());
+
+        [$replacement] = $this->linkTo($server, 'node-b');
+
+        self::assertSame($held, $replacement->nodeSession());
+        self::assertNull($held->writer());
+        self::assertNull($held->session->endReason());
+        self::assertTrue($registry->isOnline('node-b'));
+        self::assertTrue($coordinator->hasQuorum());
+        self::assertSame($superseded ? [] : ['Node node-b'], $events);
     }
 
     public function testNativeQuorumObserversPrecedeMembershipHooksWithoutADaemonParentCall(): void
@@ -667,8 +723,9 @@ final class PeerServerMembershipTest extends TestCase
             $events[] = $coordinator->hasQuorum() ? 'membershipWithQuorum' : 'membershipWithoutQuorum';
         });
         Hilos::$cluster->registerMembershipObserver($membership);
-        $this->feed($link, $far, new PeerAnnounceDTO(new PeerNodeEntry('node-b', 'Remote', NodeRole::Slave, [], null)));
-        $this->feed($link, $far, new PeerAnnounceDTO($this->entry('node-b')));
+        $this->feed($link, $far, PeerTestMembership::snapshot(),
+            PeerTestMembership::change(2, new PeerNodeEntry('node-b', 'Remote', NodeRole::Slave, [], null)));
+        $this->feed($link, $far, PeerTestMembership::change(3, $this->entry('node-b')));
         $this->assertSame(['quorumLost', 'membershipWithoutQuorum', 'quorumGained', 'membershipWithQuorum'], $events);
     }
 
@@ -782,7 +839,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertTrue($server->hasConsensusReadyWork(), 'preparation must retain the live consensus duty');
         $server->onTick();
         $frames = $this->framesOf($this->drain($link, $far));
-        $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool => $frame instanceof PeerNodeLeavingDTO));
+        $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool =>
+            $frame instanceof PeerTopicChangeDTO && $frame->change->value instanceof MembershipLeaving));
         $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool => $frame instanceof PeerHeartbeatDTO));
         $this->assertTrue($server->isReadyToShutdown());
         $this->closeLink($server, $link);
@@ -843,7 +901,7 @@ final class PeerServerMembershipTest extends TestCase
             [$old, $oldFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->linkTo($server, 'node-0');
             $this->drain($old, $oldFar);
 
-            $this->feed($old, $oldFar, new PeerNodeLeavingDTO('node-0', false, null));
+            $this->feed($old, $oldFar, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
             $this->assertFalse(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertSame(['node-0'], $observer->left);
             $this->assertSame(['node-0'], $server->linkedNodeIds());
@@ -859,14 +917,14 @@ final class PeerServerMembershipTest extends TestCase
                 $this->assertTrue($newFrames[0]->keepNew);
                 array_shift($newFrames);
             }
-            $this->assertSame([PeerRosterDTO::MESSAGE_TYPE, PeerSourceInterestDTO::MESSAGE_TYPE], array_map(
+            $this->assertSame([PeerSourceInterestDTO::MESSAGE_TYPE], array_map(
                 static fn(PeerDTO $frame): string => $frame->getType(),
                 $newFrames,
             ));
-            $this->assertInstanceOf(PeerSourceInterestDTO::class, $newFrames[1]);
-            $this->assertSame('node-a', $newFrames[1]->nodeId);
-            $this->assertSame(['readRt'], $newFrames[1]->rtCollections);
-            $this->assertSame(['readDb'], $newFrames[1]->dbCollections);
+            $this->assertInstanceOf(PeerSourceInterestDTO::class, $newFrames[0]);
+            $this->assertSame('node-a', $newFrames[0]->nodeId);
+            $this->assertSame(['readRt'], $newFrames[0]->rtCollections);
+            $this->assertSame(['readDb'], $newFrames[0]->dbCollections);
             $this->assertSame('node-0', $candidate->remoteIdentity()?->nodeId);
             $this->assertTrue(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertSame(['node-0', 'node-0'], $observer->joined);

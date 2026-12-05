@@ -301,6 +301,14 @@ final class ConsensusLogTestMesh implements ConsensusMesh
         return $this->online;
     }
 
+    /**
+     * @param int $term Local term ignored by this fixture
+     * @param bool $leads Local claim ignored by this fixture
+     */
+    public function publishLeadership(int $term, bool $leads): void
+    {
+    }
+
     public function broadcastToMasters(PeerDTO $frame): void
     {
         $this->broadcasts[] = $frame;

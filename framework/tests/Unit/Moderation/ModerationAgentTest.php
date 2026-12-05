@@ -332,6 +332,8 @@ final class ModerationAgentTest extends TestCase
         $this->upload('photo', 'пейзаж.png', 'image/png', strlen($original), tmpIndex: $index);
         $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::PHOTO, 'copy', clientUploadId: 'photo', imageCopy: true);
 
+        // Release allocator pages from earlier tests before the copy lowers the process memory limit.
+        gc_mem_caches();
         $memoryLimit = ini_get('memory_limit');
         $this->agent->onTick();
 
@@ -359,6 +361,8 @@ final class ModerationAgentTest extends TestCase
         $this->upload('photo', 'bad.png', 'image/png', 12, tmpIndex: $index);
         $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::PHOTO, 'unreadable', clientUploadId: 'photo', imageCopy: true);
 
+        // Release allocator pages from earlier tests before the copy lowers the process memory limit.
+        gc_mem_caches();
         $this->agent->onTick();
 
         self::assertSame([], $this->agent->clients);

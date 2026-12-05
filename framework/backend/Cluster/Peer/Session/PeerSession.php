@@ -11,6 +11,7 @@ use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Throwable;
+use Random\RandomException;
 
 /**
  * Numbers reliable peer payloads and replays outstanding writes across connections. The owner chooses
@@ -159,7 +160,8 @@ final class PeerSession
      * behind it - ends the session with {@see PeerSessionEndReason::ResendBufferFull} inside this call, once the
      * writer was offered what did fit: the payload at the boundary is retained for its outcome, and the rest is
      * refused. The sender did not end the session by intent, and the end is reported to the owner on the sender's
-     * stack all the same ({@see self::end()}); a failure of the offer is raised behind that report.
+     * stack all the same ({@see self::end()}). Both callbacks keep their own exception contracts.
+     * If both fail, the offer's exception reaches the caller unless the end raised a {@see RandomException}.
      *
      * @param PeerPayloadSpan $span Validated consecutive payloads of one ordered turn
      * @param ?Closure(int, int, int, ?int): void $reserve Writer reserving interleaved lines at the exact admission boundary
@@ -206,14 +208,17 @@ final class PeerSession
         } catch (Throwable $raised) {
             $failure = $raised;
         }
-        try {
-            if ($overflow) {
+        if ($overflow) {
+            try {
                 $this->end(PeerSessionEndReason::ResendBufferFull);
+            } catch (Throwable $endFailure) {
+                if ($failure === null || $endFailure instanceof RandomException) {
+                    $failure = $endFailure;
+                }
             }
-        } finally {
-            if ($failure !== null) {
-                throw $failure;
-            }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
         return $admission;
     }

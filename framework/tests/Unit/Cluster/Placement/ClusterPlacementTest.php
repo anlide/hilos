@@ -23,7 +23,6 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use WeakReference;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
@@ -2211,40 +2210,17 @@ final class ClusterPlacementTest extends TestCase
         $this->assertSame([], $report->agents, 'The fenced node runs nothing, and says so');
     }
 
-    /**
-     * A leader that stops leading says so to every linked node: a slave cut off with it from the
-     * majority knows nothing of a quorum, and would otherwise run its work beside the copy the
-     * majority's leader starts (HIL-1287).
-     */
-    public function testALeaderThatStopsLeadingReleasesEveryLinkedNode(): void
+    public function testPlacementStopsBroadcastingWhenLeadershipEnds(): void
     {
-        $logFile = $this->captureLog();
         $mesh = new FakePlacementMesh([], linked: ['slave']);
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor());
         $placement->onBecameLeader(1000.0);
+        $before = $mesh->broadcast;
 
         $placement->onLostLeadership();
-
-        $this->assertInstanceOf(PeerPlacementReleaseDTO::class, $mesh->broadcast[array_key_last($mesh->broadcast)] ?? null);
-        $this->assertStringContainsString(
-            'Placement release: this node no longer leads, telling every linked node',
-            (string)file_get_contents($logFile),
-        );
-        unlink($logFile);
-    }
-
-    public function testANodeThatDidNotLeadReleasesNobody(): void
-    {
-        $mesh = new FakePlacementMesh([], linked: ['leader']);
-        $placement = new ClusterPlacement('master', $mesh, new FakePlacementExecutor());
-
+        $this->assertSame($before, $mesh->broadcast);
         $placement->onLostLeadership();
-
-        $this->assertSame(
-            [],
-            array_filter($mesh->broadcast, static fn(PeerDTO $frame): bool => $frame instanceof PeerPlacementReleaseDTO),
-            'Only a node that led has anything to release',
-        );
+        $this->assertSame($before, $mesh->broadcast);
     }
 
     public function testASlaveReleasedByItsLeaderFencesItsWork(): void

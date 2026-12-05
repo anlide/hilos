@@ -19,19 +19,16 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  *
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};
- * the membership-gossip frames ({@see PeerRosterDTO}, {@see PeerAnnounceDTO})
- * carry node entries; the consensus frames ({@see PeerRequestVoteDTO},
+ * the topic frames ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO})
+ * carry membership entries, leadership and planned departure; the consensus frames ({@see PeerRequestVoteDTO},
  * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
- * graceful-leave frame ({@see PeerNodeLeavingDTO}) announces a planned departure;
- * the placement frames ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO},
+ * placement frames ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO},
  * {@see PeerAgentStatusDTO}, {@see PeerPlacementQueryDTO}, {@see PeerPlacementReportDTO},
  * {@see PeerPlacementViewDTO}) launch, stop, and track agents placed on a named node, the last
  * of them handing the leader's whole picture back down so any node can tell where an agent
  * runs, and the request frame ({@see PeerPlacementRequestDTO}) travels the other way, a node
  * asking the leader to place an agent somebody just addressed, and the verdict frame
- * ({@see PeerPlacementVerdictDTO}) is the leader's answer to that ask, and the release frame
- * ({@see PeerPlacementReleaseDTO}) is a former leader telling the nodes that answered to it that
- * it leads no more; the signal-forward frame
+ * ({@see PeerPlacementVerdictDTO}) is the leader's answer to that ask; the signal-forward frame
  * ({@see PeerSignalDTO}) carries one resolved signal to an agent on another node; the
  * RT replication frame ({@see PeerRtSyncStreamDTO}) carries one RT sync fact, and the snapshot of
  * a collection to a node that just joined, from the node that owns it to the other nodes'
@@ -131,17 +128,15 @@ abstract class PeerDTO extends BaseDTO
             PeerHelloDTO::MESSAGE_TYPE => PeerHelloDTO::fromArray($data),
             PeerWelcomeDTO::MESSAGE_TYPE => PeerWelcomeDTO::fromArray($data),
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
-            PeerRosterDTO::MESSAGE_TYPE => PeerRosterDTO::fromArray($data),
-            PeerAnnounceDTO::MESSAGE_TYPE => PeerAnnounceDTO::fromArray($data),
+            PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data),
+            PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),
             PeerVoteReplyDTO::MESSAGE_TYPE => PeerVoteReplyDTO::fromArray($data),
             PeerHeartbeatDTO::MESSAGE_TYPE => PeerHeartbeatDTO::fromArray($data),
-            PeerNodeLeavingDTO::MESSAGE_TYPE => PeerNodeLeavingDTO::fromArray($data),
             PeerPlaceAgentDTO::MESSAGE_TYPE => PeerPlaceAgentDTO::fromArray($data),
             PeerStopAgentDTO::MESSAGE_TYPE => PeerStopAgentDTO::fromArray($data),
             PeerAgentStatusDTO::MESSAGE_TYPE => PeerAgentStatusDTO::fromArray($data),
             PeerPlacementQueryDTO::MESSAGE_TYPE => PeerPlacementQueryDTO::fromArray($data),
-            PeerPlacementReleaseDTO::MESSAGE_TYPE => PeerPlacementReleaseDTO::fromArray($data),
             PeerPlacementReportDTO::MESSAGE_TYPE => PeerPlacementReportDTO::fromArray($data),
             PeerPlacementViewDTO::MESSAGE_TYPE => PeerPlacementViewDTO::fromArray($data),
             PeerPlacementRequestDTO::MESSAGE_TYPE => PeerPlacementRequestDTO::fromArray($data),

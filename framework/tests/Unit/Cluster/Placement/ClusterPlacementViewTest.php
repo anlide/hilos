@@ -28,6 +28,7 @@ use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Hilos;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -48,6 +49,8 @@ use ReflectionProperty;
  */
 final class ClusterPlacementViewTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private const string SELF = 'node-a';
 
     /** @var class-string<Hilos> App class bound before this test touched it */
@@ -226,6 +229,7 @@ final class ClusterPlacementViewTest extends TestCase
         $this->assertCount(7, $view->placementSnapshot->records, 'Every hosted, waiting and canceled record survives the full projection');
         $this->assertSame('running', $view->agents['node-b'][0]->agentIndex);
         $follower = new ClusterPlacement('observer', new PlacementViewTestMesh(), new PlacementViewTestExecutor());
+        $this->observeMaster(self::SELF, 0);
         $follower->onPlacementQuery(self::SELF, new PeerPlacementQueryDTO('query', 0));
         $follower->onPlacementView(self::SELF, $view);
         $this->assertSame('node-b', $follower->locate('render', 'running')->nodeId);
@@ -433,6 +437,7 @@ final class ClusterPlacementViewTest extends TestCase
     private function follower(): ClusterPlacement
     {
         $placement = new ClusterPlacement(self::SELF, new PlacementViewTestMesh(), new PlacementViewTestExecutor());
+        $this->observeMaster('leader', 1);
         $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 1));
 
         return $placement;
@@ -449,6 +454,7 @@ final class ClusterPlacementViewTest extends TestCase
     private function hosting(PlacementViewTestMesh $mesh, array ...$agents): ClusterPlacement
     {
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->observeMaster('leader', 1);
         foreach ($agents as [$agentType, $agentIndex]) {
             $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO($agentType, $agentIndex, new PlacementId('leader', 1, count($mesh->sent) + 1)));
         }

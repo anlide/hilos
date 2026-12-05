@@ -16,8 +16,7 @@ use Hilos\Socket\DeliveryClass;
  * The reply to a {@see PeerPlacementQueryDTO}: on a leadership change the fresh leader
  * broadcasts a query and each node answers with this frame, letting the leader rebuild
  * its placement view from the live mesh rather than from persisted state. A node also
- * sends it unprompted on every new link, which is the rejoin path. Mirrors
- * {@see PeerRosterDTO}'s role for membership.
+ * sends it unprompted on every new link, which is the rejoin path.
  *
  * The frame is a COMPLETE snapshot of the agents the sending node hosts at the moment it
  * is sent, and an empty list is a statement rather than a lack of one: an agent the frame

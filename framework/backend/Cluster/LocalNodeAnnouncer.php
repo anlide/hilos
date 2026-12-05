@@ -6,6 +6,7 @@ namespace Hilos\Cluster;
 
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\HilosException;
+use Random\RandomException;
 
 /**
  * Seam that re-announces the local node's membership record to the peer mesh.
@@ -23,6 +24,7 @@ interface LocalNodeAnnouncer
      * Announces the local node's current registry record to every connected peer.
      *
      * @throws HilosException When a changed local membership fails its quorum duties
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function announceLocalNode(): void;
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Error;
 use Event;
 use Hilos\Cluster\ClusterContext;
@@ -11,7 +12,6 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\ConnectionPolicy;
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
@@ -155,7 +155,7 @@ final class PeerServerDialEventLoopTest extends TestCase
         $identity = NodeIdentity::of('node-b', 'Remote', NodeRole::Master, [], $oldAddress);
         Hilos::$cluster->registry()->mergeMembership($identity, microtime(true));
         $server = $this->makeServer([]);
-        $source = $this->plainLink();
+        $source = $this->membershipSource($server);
         $server->attachEventLoop($this->loop);
         $this->loop->tick();
         $this->loop->tick();
@@ -164,9 +164,9 @@ final class PeerServerDialEventLoopTest extends TestCase
         $oldReady = $this->writeReady($dial);
         $oldTimer = $dial->timer;
         $oldReady->markReady();
-        $server->onAnnounceReceived($source, new PeerAnnounceDTO(new PeerNodeEntry(
+        $server->onTopicSnapshotReceived($source, PeerTestMembership::snapshot([new PeerNodeEntry(
             'node-b', 'Remote', NodeRole::Master, [], $newAddress,
-        )));
+        )]));
         $this->assertTrue($oldReady->isClosed());
         $this->assertNull($oldTimer->getDeadline());
         $this->assertNull($dial->socket);
@@ -307,14 +307,14 @@ final class PeerServerDialEventLoopTest extends TestCase
         }
         $policy = new PeerServerDialCountingPolicy();
         $server = $this->makeServer([], $policy);
-        $source = $this->plainLink();
+        $source = $this->membershipSource($server);
         $server->attachEventLoop($this->loop);
         $this->loop->tick();
         $this->assertCount(1, $policy->weighed);
         $this->assertTrue($this->loop->hasReadyWork());
-        $server->onAnnounceReceived($source, new PeerAnnounceDTO(new PeerNodeEntry(
+        $server->onTopicSnapshotReceived($source, PeerTestMembership::snapshot([new PeerNodeEntry(
             'node-c', 'Remote', NodeRole::Master, [], $newAddress,
-        )));
+        )]));
         $this->assertSame(['node-a', 'node-c'], array_keys($policy->weighed));
         $this->assertSame($newAddress->toString(), $policy->weighed['node-c']);
         $this->loop->tick();
@@ -516,6 +516,19 @@ final class PeerServerDialEventLoopTest extends TestCase
     private function inFlight(PeerDial $dial): bool
     {
         return $dial->connecting || $dial->link !== null;
+    }
+
+    /**
+     * @param PeerServer $server Owner of the receiving session
+     * @return PeerLink Isolated membership source outside the dial policy's registry walk
+     */
+    private function membershipSource(PeerServer $server): PeerLink
+    {
+        $source = $this->plainLink();
+        $source->activate(NodeIdentity::of('source', 'Source', NodeRole::Master, []));
+        new ReflectionMethod($server, 'applySession')->invoke($server, $source, 'source', PeerTestStart::SAME,
+            PeerSessionPlan::fresh(PeerTestSession::fresh()->id));
+        return $source;
     }
 
     /** @return PeerLink Bare source for membership facts; authentication is covered by the peer TLS cases */

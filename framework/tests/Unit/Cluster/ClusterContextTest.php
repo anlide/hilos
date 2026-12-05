@@ -48,6 +48,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -57,6 +58,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class ClusterContextTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private ?EnvAccessor $previousEnv = null;
 
     /** @var array<string, string|false> Cluster variables before the test */
@@ -359,7 +362,7 @@ final class ClusterContextTest extends TestCase
         $this->assertFalse($context->reload());
     }
 
-    public function testReloadAnnouncesOnlyWhenTheLocalNodeChanged(): void
+    public function testReloadAnnouncesARenameAndRefusesAChangeToTheStartupRole(): void
     {
         putenv('CLUSTER_ENABLED=true');
         putenv('CLUSTER_NODE_ID=node-a');
@@ -383,9 +386,27 @@ final class ClusterContextTest extends TestCase
         $context->reload();
         $this->assertSame(0, $announcer->announced);
 
-        putenv('CLUSTER_NODE_NAME=Local node');
+        putenv('CLUSTER_NODE_NAME=Renamed node');
+        $this->assertTrue($context->reload());
+        $this->assertSame(1, $announcer->announced);
+        $previousIdentity = $context->identity();
+        $previousNode = $context->registry()->snapshot()[0];
+        $revision = $context->registry()->version();
+        $observer = $this->createMock(MembershipObserver::class);
+        $observer->expects($this->never())->method('onNodeJoined');
+        $context->registerMembershipObserver($observer);
+
         putenv('CLUSTER_NODE_ROLE=slave');
-        $context->reload();
+        try {
+            $context->reload();
+            $this->fail('Changing the node role must refuse reload');
+        } catch (ClusterConfigurationException $exception) {
+            $this->assertSame('роль меняется перезапуском узла', $exception->getMessage());
+        }
+
+        $this->assertSame($previousIdentity, $context->identity());
+        $this->assertSame($previousNode, $context->registry()->snapshot()[0]);
+        $this->assertSame($revision, $context->registry()->version());
         $this->assertSame(1, $announcer->announced);
     }
 
@@ -848,11 +869,13 @@ final class ClusterContextTest extends TestCase
     public function testInspectRetainsTheFollowersMirrorWithoutACurrentLeader(): void
     {
         $this->enableClusterNode();
+        putenv('CLUSTER_NODE_ROLE=slave');
         $previousCluster = Hilos::$cluster;
         try {
             Hilos::$cluster = $context = new ClusterContext();
             $placement = new ClusterPlacement('node-a', new FakePlacementMesh([]), new FakePlacementExecutor());
             $context->registerPlacement($placement);
+            $this->observeMaster('leader', 7);
             $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 7));
             $snapshot = new PlacementSnapshot('leader', 7, 19, [
                 new PlacementRecord('render', 'waiting', null, PlacementState::Unplaced, 'no room'),
@@ -860,11 +883,14 @@ final class ClusterContextTest extends TestCase
             ]);
             $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], $snapshot));
             $before = $context->inspect();
+            self::assertSame('leader', $before[ClusterCommandConstants::FIELD_LEADER_ID]);
+            self::assertNull($before[ClusterCommandConstants::FIELD_TERM]);
+            $this->observeMaster('leader', 7, false);
             $placement->onPlacementRelease('leader', 1000.0);
             $after = $context->inspect();
             self::assertNull($after[ClusterCommandConstants::FIELD_LEADER_ID]);
             self::assertSame($snapshot->toArray(), $before[ClusterCommandConstants::FIELD_PLACEMENT_SNAPSHOT]);
-            self::assertSame($before, $after);
+            self::assertSame([...$before, ClusterCommandConstants::FIELD_LEADER_ID => null], $after);
             self::assertSame($after, $context->inspect());
             self::assertSame([], $after[ClusterCommandConstants::FIELD_PLACEMENTS]);
             self::assertSame([], $after[ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS_SNAPSHOT]);

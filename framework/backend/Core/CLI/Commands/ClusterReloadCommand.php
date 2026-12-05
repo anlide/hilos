@@ -65,12 +65,11 @@ class ClusterReloadCommand implements CommandInterface
 Command: cluster:reload
 
 Description:
-  Ask the running daemon to re-read its cluster configuration, rebuild the local
-  node's role, capabilities, and advertised address, refresh the membership
-  registry, and re-announce the local node to the peer mesh. Use it to apply
-  capability or role edits without restarting the daemon. It does not rebind the
-  peer listener, re-dial new seeds, or change the node id; those still need a
-  restart. Fails when cluster mode is disabled.
+  Apply changes to the local node's name, capabilities, and advertised address.
+  The daemon updates the membership registry and announces the changes to peers.
+  If CLUSTER_NODE_ROLE changes, the daemon refuses the entire reload. Restart
+  the node to apply its new role. Changes to the peer listener, seeds, or node
+  id also require a restart. Cluster mode must be enabled.
 
 Usage:
   php cli.php cluster:reload

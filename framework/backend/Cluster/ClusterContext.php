@@ -45,6 +45,7 @@ use Hilos\ProtectedMode\ProtectedModeSettingsSink;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
 use Hilos\ProtectedMode\StandaloneProtectedMode;
 use Hilos\Runtime\State\Item\HilosClusterNode;
+use Random\RandomException;
 
 /**
  * Facade context for cluster mode and the local node identity.
@@ -275,9 +276,8 @@ final class ClusterContext
      * cluster mode is off: a standalone daemon gets a {@see StandaloneLeadership}
      * (its own leader, trivial quorum), and a clustered node gets a
      * {@see PendingLeadership} (no leader, no quorum) until the peer transport
-     * registers the consensus coordinator through {@see registerLeadership()}. The
-     * instance is memoized so callers keep observing one seam across the process
-     * lifetime.
+     * registers consensus on a master or membership leadership on a slave through
+     * {@see registerLeadership()}.
      *
      * @return Leadership Local node's leadership seam
      * @throws EnvException When the cluster-enabled flag value is invalid
@@ -306,12 +306,7 @@ final class ClusterContext
     }
 
     /**
-     * Installs the consensus coordinator as the local node's leadership seam.
-     *
-     * The peer transport builds the {@see ClusterCoordinator}
-     * for a clustered master at start and registers it here, replacing the inert
-     * {@see PendingLeadership} so {@see leadership()} — and thus
-     * {@see lifecycleState()} — start reflecting real election and quorum results.
+     * Installs the local source of leadership knowledge when the peer transport starts.
      *
      * @param Leadership $leadership Leadership seam to install
      */
@@ -1059,24 +1054,18 @@ final class ClusterContext
     /**
      * Re-reads cluster configuration and refreshes the local node in the registry.
      *
-     * Reloads the environment source, rebuilds the local identity from it (so an
-     * operator's name/role/capability/address edits are picked up without a restart),
-     * and merges the new record into the master registry. When the record changed
-     * meaningfully, the local node is re-announced to the peer mesh so peers
-     * converge on it. The node id is treated as stable: changing it requires a
-     * restart rather than a reload.
-     *
-     * The re-read record is announced to the membership observer as well, not only to the
-     * mesh (HIL-337). A reload is the one way the registry moves without anybody being told,
-     * and an observer keeping its own view of membership - the runtime roster the master
-     * publishes for its workers - would part company with the registry exactly here: quietly,
-     * and for as long as the node runs.
+     * If the configured role differs from the startup role, the daemon rejects the entire
+     * reload before replacing the local identity. Accepted edits to the name, capabilities
+     * or advertised address update the registry. The peer mesh and the membership observer
+     * receive the changed record so peers and the workers' runtime roster see the edit.
+     * The node id is treated as stable and requires a restart to change.
      *
      * @return bool True when the local node record changed meaningfully
      * @throws ClusterDisabledException When cluster mode is disabled
-     * @throws ClusterConfigurationException When the reloaded node config is missing or invalid
+     * @throws ClusterConfigurationException When the node config is missing, invalid or changes the startup role
      * @throws EnvException When a cluster env value cannot be read
      * @throws HilosException When the reloaded membership fails its quorum duties
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function reload(): bool
     {
@@ -1087,12 +1076,16 @@ final class ClusterContext
         Hilos::$env->reload();
         // Load the mode fallback during reload even if rebuilding the identity fails.
         Hilos::$env->resolutionFor(EnvConstants::CLUSTER_ENABLED);
-        $this->identity = NodeIdentity::fromEnv();
+        $candidate = NodeIdentity::fromEnv();
+        if ($this->identity !== null && $candidate->role !== $this->identity->role) {
+            throw new ClusterConfigurationException('роль меняется перезапуском узла');
+        }
 
-        $changed = $this->registry()->merge($this->identity, true, microtime(true));
+        $this->identity = $candidate;
+        $changed = $this->registry()->merge($candidate, true, microtime(true));
         if ($changed) {
             $this->localAnnouncer?->announceLocalNode();
-            $this->notifyNodeJoined(ClusterNode::fromIdentity($this->identity, true, microtime(true)));
+            $this->notifyNodeJoined(ClusterNode::fromIdentity($candidate, true, microtime(true)));
         }
 
         return $changed;

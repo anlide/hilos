@@ -31,6 +31,19 @@ trait PeerResendWindowScenario
      */
     private function cutWithFullResendWindow(ScriptedPeerPipe $pipe, string $peer): array
     {
+        $ids = $this->fillResendWindow($pipe, $peer);
+        $pipe->cut();
+        $this->network->run();
+        return $ids;
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Working connection to fill
+     * @param string $peer Receiving node
+     * @return list<string> Row ids held on the pipe after the sending socket drained its full window
+     */
+    private function fillResendWindow(ScriptedPeerPipe $pipe, string $peer): array
+    {
         $pipe->hold('a');
         $server = $this->network->server('a');
         $writer = $this->session('a', $peer)->link();
@@ -48,8 +61,6 @@ trait PeerResendWindowScenario
             $ids[] = $id;
             $remaining -= $size;
         }
-        $pipe->cut();
-        $this->network->run();
         return $ids;
     }
 

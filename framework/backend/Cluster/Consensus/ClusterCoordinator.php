@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Consensus;
 
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -13,13 +14,13 @@ use WeakReference;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Constants\TimeConstants;
 use Hilos\HilosException;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 
 /**
  * Self-written raft-like consensus for the master set: leader election and
@@ -284,6 +285,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
 
     /**
      * @throws HilosException When native arming or the project's leadership duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function dispatchReady(): void
     {
@@ -300,6 +302,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * No election or heartbeat is sent here; quorum loss can only retire a role.
      *
      * @throws HilosException When a quorum or leadership-loss observer fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function noteMembershipChanged(): void
     {
@@ -327,6 +330,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param float $now Caller-selected process-clock seconds
      * @throws HilosException When native arming or the project's leadership duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function tick(float $now): void
     {
@@ -343,6 +347,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param PeerRequestVoteDTO $frame Incoming request-vote frame
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function onRequestVote(PeerRequestVoteDTO $frame): void
     {
@@ -380,6 +386,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param PeerVoteReplyDTO $frame Incoming vote-reply frame
      * @throws HilosException When this node's leadership duties fail while gaining or losing a term
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function onVoteReply(PeerVoteReplyDTO $frame): void
     {
@@ -415,6 +422,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param PeerHeartbeatDTO $frame Incoming heartbeat frame
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function onHeartbeat(PeerHeartbeatDTO $frame): void
     {
@@ -456,6 +465,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param int $term Highest term the peer knows
      * @param string $fromNodeId Id of the peer reporting the term
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function noteTermSeen(int $term, string $fromNodeId): void
     {
@@ -475,6 +486,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * an election (still gated on a quorum), rather than waiting out the timeout.
      *
      * @param string $nodeId Node id the transport just marked offline
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function noteNodeOffline(string $nodeId): void
     {
@@ -494,12 +507,15 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * Immediate-election trigger for a designated successor (raft TimeoutNow-style).
      *
      * A gracefully-leaving leader names its most-recently-heard follower in the
-     * {@see PeerNodeLeavingDTO} frame; that follower calls this
+     * membership leaving change; that follower calls this
      * to campaign at once, bypassing its randomized election timeout, while the other
      * followers keep waiting theirs. Only the successor short-circuits its timer, so it
      * wins cleanly with no split vote — the delay a broadcast-and-race would reintroduce.
      * Still gated on a live quorum by {@see tickFollower()}, so a successor stranded in a
      * minority never inflates the term. A no-op unless this node is a follower.
+     *
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function triggerDesignatedElection(): void
     {
@@ -524,6 +540,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param float $now Process-clock seconds for this role portion
      * @param bool $observeMembership Initial binding or explicit deterministic observation
      * @throws HilosException When native arming or the project's leadership duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function advanceRole(float $now, bool $observeMembership): void
     {
@@ -549,6 +566,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param bool $cueRole True for a source mutation, before invoking reentrant observers
      * @return int Count observed before any observer changes membership again
      * @throws HilosException When the quorum observer fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function refreshQuorum(bool $cueRole = false): int
     {
@@ -580,6 +598,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param bool $hasQuorum Freshly computed quorum state
      * @param int $onlineCount Master-set members online this tick, the count the quorum state was computed from
      * @throws HilosException When the quorum observer fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function applyQuorumTransition(bool $hasQuorum, int $onlineCount): void
     {
@@ -608,6 +627,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
+     * @throws HilosException When publishing leadership or the election winner's duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function tickFollower(float $now, bool $hasQuorum): void
     {
@@ -628,6 +649,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
+     * @throws HilosException When publishing leadership or the election winner's duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function tickCandidate(float $now, bool $hasQuorum): void
     {
@@ -652,6 +675,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param float $now Current process-clock seconds
      * @param bool $hasQuorum Whether the master set forms a quorum this tick
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function tickLeader(float $now, bool $hasQuorum): void
     {
@@ -688,6 +713,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      *
      * @param float $now Current process-clock seconds
      * @param string $reason Why this election starts when no forcing path left a reason of its own
+     * @throws HilosException When publishing leadership or the election winner's duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function startElection(float $now, string $reason): void
     {
@@ -702,7 +729,7 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         }
 
         $previousTerm = $this->currentTerm;
-        $this->currentTerm++;
+        $campaignTerm = ++$this->currentTerm;
         Logger::info("Consensus: becoming candidate in term {$this->currentTerm} (was {$previousTerm}): "
             . ($this->pendingElectionReason ?? $reason));
         $this->pendingElectionReason = null;
@@ -714,7 +741,11 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->readinessWake?->__invoke();
         $this->publishEpochChange();
 
-        $this->mesh->broadcastToMasters(new PeerRequestVoteDTO($this->currentTerm, $this->config->selfNodeId));
+        // Admitting the candidacy can end a voting session or let a newer campaign take over.
+        if ($this->role !== ConsensusRole::Candidate || $this->currentTerm !== $campaignTerm || !$this->lastQuorum) {
+            return;
+        }
+        $this->mesh->broadcastToMasters(new PeerRequestVoteDTO($campaignTerm, $this->config->selfNodeId));
 
         if (count($this->votesReceived) >= $this->config->quorumSize) {
             $this->becomeLeader();
@@ -723,15 +754,23 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
 
     /**
      * Promotes this node to leader and schedules an immediate heartbeat.
+     *
+     * @throws HilosException When publishing leadership or the election winner's duties fail
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function becomeLeader(): void
     {
+        $wonTerm = $this->currentTerm;
         $this->role = ConsensusRole::Leader;
         $this->currentLeaderId = $this->config->selfNodeId;
         $this->heartbeatDueAt = 0.0;
         $this->markRoleReady();
         $this->readinessWake?->__invoke();
         $this->publishEpochChange();
+        // Publishing the claim can end a voting peer's session and cost us the quorum.
+        if ($this->role !== ConsensusRole::Leader || $this->currentTerm !== $wonTerm) {
+            return;
+        }
         Logger::info("Consensus: won term {$this->currentTerm} with " . count($this->votesReceived) . ' votes of the '
             . count($this->config->masterSet) . "-node master set (quorum {$this->config->quorumSize}), now leader");
         $this->observer->onBecameLeader($this->currentTerm);
@@ -747,6 +786,8 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
      * @param int $newTerm Newer term observed on the wire
      * @param string $fromNodeId Node id of the frame that carried the newer term
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     private function stepDownToFollower(int $newTerm, string $fromNodeId): void
     {
@@ -771,11 +812,17 @@ final class ClusterCoordinator implements Leadership, ConsensusInspection
         $this->publishEpochChange();
     }
 
-    /** Publishes only mutations of leader, term or quorum; ordinary heartbeat activity is silent. */
+    /**
+     * Publishes only mutations of leader, term or quorum; ordinary heartbeat activity is silent.
+     *
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
     private function publishEpochChange(): void
     {
         ++$this->epochRevision;
         $this->epochWake?->__invoke();
+        $this->mesh->publishLeadership($this->currentTerm, $this->role === ConsensusRole::Leader);
     }
 
     /**

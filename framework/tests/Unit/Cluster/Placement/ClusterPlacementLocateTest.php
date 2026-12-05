@@ -18,11 +18,11 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\PlacementSnapshot;
-use Hilos\Cluster\PendingLeadership;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Hilos;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -41,6 +41,8 @@ use ReflectionProperty;
  */
 final class ClusterPlacementLocateTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private const string SELF = 'node-a';
 
     /** @var string Capacity tag this node declares so a place frame passes its own gate (HIL-447) */
@@ -99,16 +101,17 @@ final class ClusterPlacementLocateTest extends TestCase
         $this->assertSame(AgentLocationKind::Here, $placement->locate('chat', null)->kind);
     }
 
-    /** A slave follows the leader that placed its work, without a consensus coordinator. */
-    public function testASlaveRoutesToTheLeaderThatPlacedItsAgent(): void
+    /** A slave routes a leader singleton using the master's own membership claim. */
+    public function testASlaveRoutesToItsMembershipLeader(): void
     {
         $placement = $this->follower(leaderId: null);
-        Hilos::$cluster?->registerLeadership(new PendingLeadership());
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('chat', null)->kind);
 
         $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
-        $this->assertSame('node-b', $placement->locate('chat', null)->nodeId);
+        $this->assertSame(AgentLocationKind::Unknown, $placement->locate('chat', null)->kind);
+        $this->observeMaster('node-c', 1);
+        $this->assertSame('node-c', $placement->locate('chat', null)->nodeId);
     }
 
     /**
@@ -125,7 +128,6 @@ final class ClusterPlacementLocateTest extends TestCase
         $leaderMesh->broadcast = [];
 
         $slave = $this->follower(leaderId: null);
-        Hilos::$cluster?->registerLeadership(new PendingLeadership());
         $this->assertSame(AgentLocationKind::Unknown, $slave->locate('chat', null)->kind);
 
         $leader->onPeerHandshaked(self::SELF);
@@ -140,21 +142,23 @@ final class ClusterPlacementLocateTest extends TestCase
         }
 
         $this->assertSame([], $leaderMesh->broadcast, 'No new term or placement change announces the leader');
+        $this->assertNull($slave->knownLeaderId());
+        $this->observeMaster('node-b', 1);
         $this->assertSame('node-b', $slave->knownLeaderId());
         $this->assertSame(AgentLocationKind::Node, $slave->locate('chat', null)->kind);
         $this->assertSame('node-b', $slave->locate('chat', null)->nodeId);
     }
 
     /**
-     * A slave released by its leader forgets it: that leader leads no more and holds no
-     * leader-hosted agent, and the slave knows no other until a new leader takes it over (HIL-1287).
+     * The master's withdrawal leaves the slave without a route until another master leads.
      */
     public function testASlaveReleasedByItsLeaderNoLongerRoutesToIt(): void
     {
         $placement = $this->follower(leaderId: null);
-        Hilos::$cluster?->registerLeadership(new PendingLeadership());
+        $this->observeMaster('node-b', 0);
         $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
+        $this->observeMaster('node-b', 0, false);
         $placement->onPlacementRelease('node-b', 1000.0);
 
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('chat', null)->kind);
@@ -163,7 +167,7 @@ final class ClusterPlacementLocateTest extends TestCase
     public function testAReleaseFromAnotherNodeKeepsTheRoute(): void
     {
         $placement = $this->follower(leaderId: null);
-        Hilos::$cluster?->registerLeadership(new PendingLeadership());
+        $this->observeMaster('node-b', 0);
         $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
         $placement->onPlacementRelease('node-c', 1000.0);

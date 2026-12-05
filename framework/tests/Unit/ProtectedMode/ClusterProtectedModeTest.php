@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Closure;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Database\ReHydrateRound;
@@ -20,7 +22,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
@@ -72,6 +73,7 @@ use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use WeakReference;
 use Hilos\Constants\TimeConstants;
+use ReflectionMethod;
 use ReflectionProperty;
 
 /**
@@ -1289,16 +1291,17 @@ final class ClusterProtectedModeTest extends TestCase
         });
     }
 
-    public function testSlaveInitiatorAddressesItsPlacementLeaderForEveryFreezeRequest(): void
+    public function testSlaveInitiatorAddressesItsMembershipLeaderForEveryFreezeRequest(): void
     {
         $server = $this->usePlacementPeerMesh();
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
+        socket_write($leader[1], $this->peerSession->lines($leader[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
         $leader[0]->read();
         $this->protectedModePeerFrames($leader);
         $this->protectedModePeerFrames($other);
-        $this->assertNull(Hilos::$cluster->leadership()->leaderId());
+        $this->assertSame('leader', Hilos::$cluster->leadership()->leaderId());
         $this->assertSame('leader', $server->leaderNodeId());
 
         $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
@@ -1350,27 +1353,29 @@ final class ClusterProtectedModeTest extends TestCase
         ], $this->relay->refusedCalls);
     }
 
-    public function testSlaveForgetsReleasedLeaderAndAddressesThePlacementSuccessor(): void
+    public function testSlaveForgetsTheMasterThatWithdrewItsClaimAndAddressesTheSuccessor(): void
     {
         $server = $this->usePlacementPeerMesh();
         $old = $this->protectedModePeerLink($server, 'old', NodeRole::Master);
         $next = $this->protectedModePeerLink($server, 'next', NodeRole::Master);
-        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementQueryDTO('query', 0)));
+        socket_write($old[1], $this->peerSession->lines($old[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
         $old[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
-        socket_write($next[1], $this->peerSession->lines($next[0], new PeerPlacementReleaseDTO()));
+        socket_write($next[1], $this->peerSession->lines($next[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(0, false))));
         $next[0]->read();
         $this->assertSame('old', $server->leaderNodeId());
 
-        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementReleaseDTO()));
+        socket_write($old[1], $this->peerSession->lines($old[0], PeerTestMembership::change(2, new MembershipLeadershipClaim(1, false))));
         $old[0]->read();
         $this->assertNull($server->leaderNodeId());
         $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
         $this->assertSame(ProtectedModeRefusalCopy::NO_LEADER, $this->relay->refusedCalls[0]['reason']);
 
-        socket_write($next[1], $this->peerSession->lines($next[0], new PeerPlacementQueryDTO('query', 1)));
+        socket_write($next[1], $this->peerSession->lines($next[0], PeerTestMembership::change(2, new MembershipLeadershipClaim(2, true))));
         $next[0]->read();
-        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlacementReleaseDTO()));
+        socket_write($old[1], $this->peerSession->lines($old[0], PeerTestMembership::change(3, new MembershipLeadershipClaim(1, false))));
         $old[0]->read();
         $this->protectedModePeerFrames($old);
         $this->protectedModePeerFrames($next);
@@ -1383,12 +1388,13 @@ final class ClusterProtectedModeTest extends TestCase
         $this->assertInstanceOf(PeerProtectedModeEnableDTO::class, $frames[0]);
     }
 
-    public function testSlaveDoesNotAddressAPlacementLeaderWhoseWorkingLinkWasLost(): void
+    public function testSlaveDoesNotAddressAMembershipLeaderWhoseWorkingLinkWasLost(): void
     {
         $server = $this->usePlacementPeerMesh();
         $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $other = $this->protectedModePeerLink($server, 'other', NodeRole::Master);
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerPlacementQueryDTO('query', 0)));
+        socket_write($leader[1], $this->peerSession->lines($leader[0],
+            PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true))));
         $leader[0]->read();
         $this->assertSame('leader', $server->leaderNodeId());
         $this->protectedModePeerFrames($leader);
@@ -1422,6 +1428,9 @@ final class ClusterProtectedModeTest extends TestCase
         Hilos::$cluster->registerLeadership($consensus);
         $consensus->onHeartbeat(new PeerHeartbeatDTO(1, 'leader', false));
 
+        $claim = PeerTestMembership::change(4, new MembershipLeadershipClaim(1, false));
+        $this->assertEquals([$claim], $this->protectedModePeerFrames($placing));
+        $this->assertEquals([$claim], $this->protectedModePeerFrames($leader));
         $this->assertSame('leader', $server->leaderNodeId());
         $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
         $frames = $this->protectedModePeerFrames($leader);
@@ -3804,6 +3813,9 @@ final class ClusterProtectedModeTest extends TestCase
     private function usePlacementPeerMesh(NodeRole $role = NodeRole::Slave): PeerServer
     {
         $server = $this->protectedModePeerServer($role);
+        if ($role === NodeRole::Slave) {
+            new ReflectionMethod($server, 'onStart')->invoke($server);
+        }
         $placement = new ClusterPlacement(self::SELF, $server, $this->createStub(PlacementExecutor::class));
         Closure::bind(static function () use ($server, $placement): void {
             $server->placement = $placement;

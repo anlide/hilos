@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Consensus;
 
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Random\RandomException;
 
 /**
  * Outbound port the coordinator uses to reach the master peers and read liveness.
@@ -27,6 +29,14 @@ interface ConsensusMesh
      * @return list<string> Online master node ids, including the local node
      */
     public function onlineMasterIds(): array;
+
+    /**
+     * @param int $term Current term of the local coordinator
+     * @param bool $leads Whether this node leads in that term
+     * @throws ClusterException When the local leadership claim cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishLeadership(int $term, bool $leads): void;
 
     /**
      * Delivers a consensus frame to every connected master peer.

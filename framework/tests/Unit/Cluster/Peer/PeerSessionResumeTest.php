@@ -120,6 +120,7 @@ final class PeerSessionResumeTest extends TestCase
 
     public function testRedialReplaysOnlyTheMissingSuffixBeforeBootstrap(): void
     {
+        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
         $first = $this->network->link('a', 'b');
         $this->network->run();
         $first->cutAfter('a', count($first->deliveredFrames('a')) + 2);
@@ -143,7 +144,7 @@ final class PeerSessionResumeTest extends TestCase
         }
         self::assertSame(['1', '2', '3', '4', '5'], $this->delivered);
         $lines = $second->deliveredFrames('a');
-        self::assertSame(['peer_hello', 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_roster'],
+        self::assertSame(['peer_hello', 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_source_interest'],
             array_map(ScriptedPeerTransport::frameType(...), array_slice($lines, 0, 5)));
         $replayed = [];
         foreach ($lines as $line) {
@@ -155,8 +156,9 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame(['3', '4', '5'], $replayed);
     }
 
-    public function testAdmittedFullWindowSurvivesTheAcceptorsAutomaticRoster(): void
+    public function testAcceptorResumesAFullWindowAcrossTwoWriterCuts(): void
     {
+        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
         $first = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
         $this->network->run();
         $sender = $this->session('a', 'b');
@@ -166,7 +168,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($last, $sender->session->writtenThrough());
         self::assertSame($prefix, $sender->session->counters()->acknowledged);
 
-        // Lose the replacement after A queued its automatic roster but before B can acknowledge the replay.
+        // Lose the replacement before B can acknowledge the replay.
         $second = $this->network->link('b', 'a');
         $second->cutAfterFirst('a', PeerWelcomeDTO::MESSAGE_TYPE);
         $this->network->run();
@@ -183,7 +185,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($sender, $this->session('a', 'b'));
         self::assertFalse($third->isCut());
         self::assertSame($ids, $this->delivered);
-        $this->assertWindowAndBootstrap($third, $prefix, count($ids), ['peer_roster', 'peer_roster']);
+        $this->assertWindowAndBootstrap($third, $prefix, count($ids), ['peer_source_interest', 'peer_source_interest']);
     }
 
     public function testDialerWithAFullResendWindowCanAnswerThePeerBootstrap(): void
@@ -210,11 +212,11 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->run();
 
         $last = $prefix + count($ids);
-        self::assertSame([[$prefix, $last, $last + 2]], $answers);
+        self::assertSame([[$prefix, $last, $last + 1]], $answers);
         self::assertNull($sender->session->endReason());
         self::assertFalse($second->isCut());
         self::assertSame($ids, $this->delivered);
-        $this->assertWindowAndBootstrap($second, $prefix, count($ids), ['peer_roster', 'peer_source_interest_answered']);
+        $this->assertWindowAndBootstrap($second, $prefix, count($ids), ['peer_source_interest_answered']);
     }
 
     public function testOneReceiptReleasesMoreThanASocketOfWaitingFramesOnTheSameWriter(): void
@@ -268,6 +270,7 @@ final class PeerSessionResumeTest extends TestCase
     /** The numbered wire suffix crosses the FIFO cap while the raw payloads leave bootstrap room. */
     public function testReplayAcrossTheNativeBufferLimitDrainsBeforeBootstrap(): void
     {
+        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
         $frames = $this->sessionFrameBudget() * 4;
         $freeBytes = 2048;
         $first = $this->network->link('a', 'b', $this->socketBufferLimit());
@@ -344,7 +347,8 @@ final class PeerSessionResumeTest extends TestCase
         $types = array_map(ScriptedPeerTransport::frameType(...), $second->deliveredFrames('a'));
         self::assertSame('peer_welcome', $types[0]);
         self::assertSame(array_fill(0, $frames, PeerDbSyncDTO::MESSAGE_TYPE), array_slice($types, 1, $frames));
-        self::assertContains('peer_roster', array_slice($types, 1 + $frames));
+        self::assertContains('peer_source_interest', array_slice($types, 1 + $frames));
+        self::assertNotContains('peer_topic_snapshot', $types);
         self::assertSame($sender->session->writtenThrough(), $sender->session->counters()->acknowledged);
     }
 
@@ -1067,20 +1071,27 @@ final class PeerSessionResumeTest extends TestCase
     #[TestWith([false, true])]
     #[TestWith([true, true])]
     #[TestWith([true, false])]
-    public function testNestedAttachmentDuringOverflowKeepsBothExistingBindings(bool $retire, bool $throws): void
+    #[TestWith([false, true, true], 'session end encounters an entropy refusal after the writer fails')]
+    public function testNestedAttachmentDuringOverflowKeepsBothExistingBindings(bool $retire, bool $throws, bool $endLacksEntropy = false): void
     {
         $this->network->link('b', 'a');
         $this->network->run();
         $writer = $this->session('a', 'b')->link();
         $other = $this->session('b', 'a');
         $candidate = $other->link();
+        $fatal = $endLacksEntropy ? new RandomException('Entropy unavailable at session end') : null;
         $ends = 0;
         $remainder = null;
         $node = new PeerNodeSession($this->network->server('a'), 'b', 'overflow', 'start',
-            static function (PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $left) use (&$ends, &$remainder): void {
+            static function (PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $left) use (
+                &$ends, &$remainder, $fatal,
+            ): void {
                 ++$ends;
                 self::assertSame(PeerSessionEndReason::ResendBufferFull, $reason);
                 $remainder = $left;
+                if ($fatal !== null) {
+                    throw $fatal;
+                }
             });
         $node->attachTo($writer, 0);
         $large = str_repeat('x', PeerSession::RESEND_LIMIT_BYTES);
@@ -1100,7 +1111,10 @@ final class PeerSessionResumeTest extends TestCase
                 }
             });
             self::assertFalse($throws);
+        } catch (RandomException $raised) {
+            self::assertSame($fatal, $raised);
         } catch (RuntimeException $raised) {
+            self::assertNull($fatal, 'An ordinary writer failure cannot mask the refusal from the ending session');
             self::assertTrue($throws);
             self::assertSame($failure, $raised);
         }

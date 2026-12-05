@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
-use Hilos\Cluster\Peer\DTO\PeerAnnounceDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -103,7 +103,7 @@ final class ScriptedPeerPipeTest extends TestCase
     public static function rejectedFrames(): array
     {
         return [
-            'missing node' => [PeerAnnounceDTO::MESSAGE_TYPE, '{"type":"peer_announce"}'],
+            'missing node' => [PeerTopicChangeDTO::MESSAGE_TYPE, '{"type":"peer_topic_change"}'],
             'unknown type' => ['future_frame', '{"type":"future_frame"}'],
         ];
     }

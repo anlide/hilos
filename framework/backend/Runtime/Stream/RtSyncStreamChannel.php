@@ -17,6 +17,7 @@ use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
 use LogicException;
+use Random\RandomException;
 use SplQueue;
 use Throwable;
 
@@ -891,7 +892,8 @@ final class RtSyncStreamChannel
 
     /**
      * Writes the frames of another kind whose turn came: every operation taken before each of them
-     * is out to its final part, or dropped. They go in the order the host wrote them.
+     * is out to its final part, or dropped. Ready callbacks run in the order the host wrote them.
+     * Afterward, rethrows the first RandomException if one was raised, otherwise the first callback failure.
      */
     private function writeBehind(): void
     {
@@ -901,14 +903,18 @@ final class RtSyncStreamChannel
             default => $this->revision + 1,
         };
         $failure = null;
+        $randomFailure = null;
         while (!$this->behind->isEmpty() && $this->behind->bottom()[0] < $unsent) {
             [, $write] = $this->behind->dequeue();
             try {
                 $write();
+            } catch (RandomException $raised) {
+                $randomFailure ??= $raised;
             } catch (Throwable $raised) {
                 $failure ??= $raised;
             }
         }
+        $failure = $randomFailure ?? $failure;
         if ($failure !== null) {
             throw $failure;
         }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
@@ -13,7 +14,6 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerRosterDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
@@ -47,6 +47,8 @@ use WeakReference;
 /** Peer request decisions cross the real numbered sessions on the scripted network. */
 final class PeerRequestOutcomeTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     use PeerResendWindowScenario;
 
     private ScriptedPeerNetwork $network;
@@ -321,6 +323,7 @@ final class PeerRequestOutcomeTest extends TestCase
         });
         try {
             $this->network->within('a', function () use ($placement, $server, $loop, $held, &$proofs): void {
+                $this->observeMaster('b', 7);
                 $placement->onPlacementQuery('b', new PeerPlacementQueryDTO('rebuild', 7));
                 $server->attachEventLoop($loop);
                 $order = new PlacementId('b', 7, 1);
@@ -517,8 +520,8 @@ final class PeerRequestOutcomeTest extends TestCase
             self::assertSame($held, $this->session('b', 'a'));
             self::assertSame($sender, $this->session('a', 'b'));
             $bootstrap = array_map(ScriptedPeerTransport::frameType(...), $this->pipe->deliveredFrames('b'));
-            self::assertContains(PeerRosterDTO::MESSAGE_TYPE, $bootstrap);
-            self::assertSame($before + 1, $held->session->counters()->sent);
+            self::assertNotContains(PeerTopicSnapshotDTO::MESSAGE_TYPE, $bootstrap);
+            self::assertSame($before, $held->session->counters()->sent);
             self::assertSame([], $this->outcomes);
             self::assertSame([], $reverse);
         }

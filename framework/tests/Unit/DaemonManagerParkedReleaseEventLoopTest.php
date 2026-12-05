@@ -6,12 +6,11 @@ namespace Hilos\Tests\Unit;
 
 use Generator;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Constants\TimeConstants;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\PendingLeadership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
@@ -39,6 +38,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementViewTestMesh;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -50,6 +50,8 @@ require_once __DIR__ . '/Cluster/Placement/ClusterPlacementViewTest.php';
 /** Actual owner facts and due-now native deadlines, with no worker processes or production-clock waits. */
 final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private HeldAgentSignalTestManager $manager;
     private EventLoop $loop;
     private ClusterPlacement $placement;
@@ -66,7 +68,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->previousApp = Hilos::appClass();
         new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, ParkedReleaseTestHilos::class);
         Hilos::$cluster = new ClusterContext();
-        Hilos::$cluster->registerLeadership(new PendingLeadership());
+        Hilos::$cluster->registerLeadership(new MembershipLeadership());
         $this->mesh = new PlacementViewTestMesh();
         $this->placement = new ClusterPlacement('here', $this->mesh, new PlacementViewTestExecutor());
         Hilos::$cluster->registerPlacement($this->placement);
@@ -87,8 +89,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testAnOpenRequestHasNoTimerAndItsOutcomeArmsTheHeldSignalsRetry(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $this->queue();
         $this->settle();
         self::assertCount(1, $this->manager->heldFrames());
@@ -129,8 +130,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertNotNull($this->timer()->getDeadline());
         self::assertFalse($this->loop->hasReadyWork());
 
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $this->settle();
         self::assertCount(1, $this->mesh->sent);
         self::assertSame('leader', $this->mesh->sent[0][0]);
@@ -159,8 +159,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     public function testPlacementDiscoveryRetriesOnlyForAFactAfterTheOutcome(string $turn): void
     {
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $this->queue();
         $this->settle();
         self::assertCount(1, $this->mesh->sent);
@@ -208,8 +207,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     public function testASelectedFactCannotRetryForAReplacementHoldAtTheSameAddress(bool $alreadyAwaitingStart): void
     {
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $holds = $this->manager->agentSignalHolds();
         if ($alreadyAwaitingStart) {
             $waiting = new SignalDTO(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
@@ -248,8 +246,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     #[TestWith(['same cohort'])]
     public function testTheOriginalDeliveryMustStillApplyWhenTheSelectedFactAsks(string $turn): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
         $current = true;
         Hilos::$sr->queueGuardedSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
@@ -307,8 +304,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
     #[TestWith(['timer', true])]
     public function testLeavingTheGroupAfterSelectionEndsItsPlacementDemand(string $turn, bool $withCommand = false): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
         $group = HeldAgentSignalTestRouter::COLD_PUSH;
         Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO('tab', $group));
@@ -404,7 +400,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testStartedPlacementVerdictReleasesOnlyTheHeldDestinationWithoutAnotherInput(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->observeMaster('leader', 0);
         $this->queue(HeldAgentSignalTestRouter::SHARED_PUSH);
         $this->settle();
         self::assertCount(1, $this->manager->heldFrames());
@@ -424,8 +420,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testRebindCancelsOldDueWorkAndKeepsTheOutcomeDeadline(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $this->queue();
         $this->settle();
         $this->mesh->completeRequest($this->mesh->sent[0][1], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
@@ -452,8 +447,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testADepartingDispatcherLeavesTheReplacementRetryWakeInstalled(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         $this->queue();
         $this->settle();
         $paused = [];
@@ -488,7 +482,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testLocalPlacementProgressBecomesARealStartWaitWithoutAnotherPlacementTimer(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->observeMaster('leader', 0);
         $this->queue();
         $this->settle();
         $this->mesh->answerRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1], PeerPlacementVerdictDTO::placed(
@@ -511,7 +505,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testAForwardedHoldChecksAnAlreadyKnownRemoteAddressOnceAtAdmission(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
+        $this->observeMaster('leader', 0);
         $this->placement->requirePlacement(HeldAgentSignalTestRouter::COLD_AGENT, null);
         $this->mesh->answerRequest($this->mesh->sent[array_key_last($this->mesh->sent)][1], PeerPlacementVerdictDTO::placed(
             HeldAgentSignalTestRouter::COLD_AGENT, null, 'elsewhere',
@@ -528,8 +522,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
 
     public function testAbandoningTheLastPlacementCallerCancelsItsOldNativeRetry(): void
     {
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        $this->mesh->sent = [];
+        $this->observeMaster('leader', 0);
         Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
             new SignalName(HeldAgentSignalTestRouter::COLD_COMMAND),
             new CommandRequestDTO('departed', HeldAgentSignalTestRouter::COLD_COMMAND));

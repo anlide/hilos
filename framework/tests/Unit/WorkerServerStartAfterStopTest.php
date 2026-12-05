@@ -19,6 +19,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementSnapshot;
@@ -54,6 +55,7 @@ use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use LogicException;
+use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -65,6 +67,8 @@ use ReflectionProperty;
  */
 final class WorkerServerStartAfterStopTest extends TestCase
 {
+    use MembershipLeadershipFixture;
+
     private const string AGENT_TYPE = 'unit_start_after_stop';
 
     private const int ORIGINAL_WORKER = 17;
@@ -793,6 +797,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertNull($placement->localPlacementId(self::AGENT_TYPE));
         self::assertSame([self::AGENT_TYPE], $worker->startedAgentTypes);
 
+        $this->observeMaster('successor', 8);
         $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('query-in-new-term', 8));
         self::assertSame([], $mesh->sent);
         $mesh->releaseRtWritesAnswered();
@@ -830,6 +835,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $server->rosterStepPublic();
         $recovery = $placement->placementRecovery(self::AGENT_TYPE);
         self::assertNotNull($recovery);
+        $this->observeMaster('successor', 8);
         $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('takeover', 8));
         $new = new PlacementId('successor', 8, 1);
         $next = new PlacementRecord(self::AGENT_TYPE, null, 'other', $state, placementId: $new);
@@ -869,6 +875,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $server->rosterStepPublic();
         $placement->onPlacementRelease('leader', 1000.0);
         $mesh->sent = [];
+        $this->observeMaster('successor', 8);
         $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('rebuild', 8));
         $report = $mesh->sent[0][1];
         self::assertInstanceOf(PeerPlacementReportDTO::class, $report);
@@ -965,6 +972,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertSame([], $sink->startedAgentIds);
         self::assertSame([], $mesh->sent);
         $mesh->holdRtWritesAnswered = true;
+        $this->observeMaster('successor', 8);
         $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('query-in-new-term', 8));
         self::assertNull($placement->startedPlacementRecovery(self::AGENT_TYPE, $recovery));
         self::assertTrue($worker->awaitsStopReport(self::AGENT_TYPE));
@@ -1110,7 +1118,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $mesh = new FakePlacementMesh(['follower' => ['slots=10']], linked: ['leader']);
         $placement = new ClusterPlacement('follower', $mesh, $server);
         Hilos::$cluster = new ClusterContext();
-        Hilos::$cluster->registerLeadership(new PendingLeadership());
+        Hilos::$cluster->registerLeadership(new MembershipLeadership());
+        $this->observeMaster('leader', 7);
         Hilos::$cluster->registerPlacement($placement);
         $this->mountProtectedMode();
         $id = new PlacementId('leader', 7, 1);

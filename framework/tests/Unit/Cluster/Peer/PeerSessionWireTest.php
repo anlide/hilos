@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerNodeLeavingDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -18,7 +18,7 @@ final class PeerSessionWireTest extends TestCase
 {
     public function testNumberedLinePreservesTheFrameAndBothPositions(): void
     {
-        $frame = new PeerNodeLeavingDTO('node-a', true, 'node-b');
+        $frame = PeerTestMembership::change(2, new MembershipLeaving('node-b'));
         $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(12, 0, $frame->toJson()));
 
         self::assertStringStartsWith('{"seq":12,"ack":0,', $line);
@@ -67,7 +67,7 @@ final class PeerSessionWireTest extends TestCase
 
     public function testOrdinaryFrameWithoutASequenceHasNoEnvelope(): void
     {
-        $frame = new PeerNodeLeavingDTO('node-a', false, null);
+        $frame = PeerTestMembership::change(2, new MembershipLeaving(null));
         self::assertNull(PeerSessionWire::envelopeOf($frame->toArray(), $frame->toJson()));
     }
 }

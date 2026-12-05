@@ -12,7 +12,6 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
@@ -482,15 +481,6 @@ final class PeerPlacementDTOTest extends TestCase
         $this->assertInstanceOf(PeerPlacementQueryDTO::class, $parsed);
         self::assertSame('query', $parsed->queryId);
         self::assertSame(8, $parsed->authorityTerm);
-    }
-
-    /** The release carries nothing but its type: the link it arrives on names the sender (HIL-1287). */
-    public function testPlacementReleaseRoundTrips(): void
-    {
-        $parsed = PeerDTO::fromWire(new PeerPlacementReleaseDTO()->toJson());
-
-        $this->assertInstanceOf(PeerPlacementReleaseDTO::class, $parsed);
-        $this->assertSame([PeerDTO::TYPE], array_keys($parsed->toArray()));
     }
 
     /**

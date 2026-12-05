@@ -1,0 +1,175 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Peer\Topic;
+
+use Closure;
+use Hilos\Cluster\Exception\ClusterException;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Throwable;
+use Random\RandomException;
+
+/** The membership picture this node publishes and the independent copies it keeps from its peers. */
+final class MembershipTopic
+{
+    public readonly PeerTopicPublisher $publisher;
+    private readonly string $localNodeId;
+    /** @var array<string, PeerNodeEntry> Last entry each node supplied about itself */
+    private array $firstHand;
+    /** @var array<string, PeerTopicCopy> Last complete picture of each owner, retained across sessions */
+    private array $copies = [];
+
+    /**
+     * @param PeerNodeEntry $local Local identity at startup
+     * @param Closure(PeerNodeSession): bool $isCurrent Checks the peer server's live session for this owner
+     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): bool $send Admits a publication to its exact session
+     */
+    public function __construct(PeerNodeEntry $local, private readonly Closure $isCurrent, Closure $send)
+    {
+        $this->localNodeId = $local->nodeId;
+        $this->firstHand = [$local->nodeId => $local];
+        $leadership = $local->role === NodeRole::Master ? new MembershipLeadershipClaim(0, false) : null;
+        $this->publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([$local], $leadership, null), $send);
+    }
+
+    /** @return PeerNodeEntry The local record a fresh or replacement writer can advertise in its handshake */
+    public function localEntry(): PeerNodeEntry
+    {
+        return $this->firstHand[$this->localNodeId];
+    }
+
+    /**
+     * @param PeerNodeEntry $entry Local registry record after a reload
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function recordLocal(PeerNodeEntry $entry): void
+    {
+        if ($entry->nodeId === $this->localNodeId) {
+            $this->publishNode($entry);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $source Session that supplied the entry
+     * @param PeerNodeEntry $entry A node described by the peer
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function recordFirstHand(PeerNodeSession $source, PeerNodeEntry $entry): void
+    {
+        if ($entry->nodeId === $source->nodeId && ($this->isCurrent)($source)) {
+            $this->publishNode($entry);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $source Session carrying an incoming topic frame
+     * @return ?PeerTopicCopy Owner's copy, or null when the source session has ended or been replaced
+     */
+    public function copyFor(PeerNodeSession $source): ?PeerTopicCopy
+    {
+        if (!($this->isCurrent)($source)) {
+            return null;
+        }
+        return $this->copies[$source->nodeId] ??= new PeerTopicCopy(PeerTopicName::Membership, $source->nodeId);
+    }
+
+    /**
+     * @param array<string, PeerNodeSession> $sessions Current generations held by the peer server
+     * @return iterable<string, MembershipLeadershipClaim> Fresh claims from their owning masters
+     */
+    public function freshMasterClaims(array $sessions): iterable
+    {
+        foreach ($sessions as $owner) {
+            $copy = $this->copies[$owner->nodeId] ?? null;
+            if ($owner->identity?->role === NodeRole::Master && $copy?->fresh && $copy->picture->leadership !== null) {
+                yield $owner->nodeId => $copy->picture->leadership;
+            }
+        }
+    }
+
+    /** @param PeerNodeSession $source Session whose membership copy is to be retired by the transport */
+    public function markStale(PeerNodeSession $source): void
+    {
+        ($this->copies[$source->nodeId] ?? null)?->markStale($source);
+    }
+
+    /**
+     * @param PeerNodeSession $source Fresh session to receive the current picture and subsequent changes
+     * @throws ClusterException When the snapshot cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function subscribe(PeerNodeSession $source): void
+    {
+        try {
+            $this->publisher->subscribe($source);
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not publish membership to {$source->nodeId}: {$failure->getMessage()}", previous: $failure);
+        }
+    }
+
+    /**
+     * @param ?string $successor Master chosen to campaign on departure
+     * @throws ClusterException When the membership departure cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishLeaving(?string $successor): void
+    {
+        $this->publish(new MembershipChange(new MembershipLeaving($successor)));
+    }
+
+    /**
+     * @param int $term Current term of the local consensus coordinator
+     * @param bool $leads Whether the coordinator leads in that term
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function publishLeadership(int $term, bool $leads): void
+    {
+        $current = $this->publisher->snapshot()->picture->leadership;
+        if ($current === null || ($current->term === $term && $current->leads === $leads)) {
+            return;
+        }
+        $this->publish(new MembershipChange(new MembershipLeadershipClaim($term, $leads)));
+    }
+
+    /**
+     * @param PeerNodeEntry $entry Entry received directly from its owner or the local registry
+     * @throws ClusterException When the membership change cannot be published
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function publishNode(PeerNodeEntry $entry): void
+    {
+        $previous = $this->firstHand[$entry->nodeId] ?? null;
+        if ($previous !== null && $previous->name === $entry->name && $previous->role === $entry->role
+            && $previous->capabilities === $entry->capabilities && $previous->address?->toString() === $entry->address?->toString()) {
+            return;
+        }
+        $this->firstHand[$entry->nodeId] = $entry;
+        $this->publish(new MembershipChange($entry));
+    }
+
+    /**
+     * @param MembershipChange $change Local fact to publish at the next version
+     * @throws ClusterException When the publisher or its sender fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function publish(MembershipChange $change): void
+    {
+        try {
+            $this->publisher->change($change);
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not publish membership for {$this->localNodeId}: {$failure->getMessage()}", previous: $failure);
+        }
+    }
+}

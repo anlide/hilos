@@ -77,9 +77,11 @@ final class PeerNodeSession
      * and a silence that runs out ends it as a leave. A writer that takes the session again brings the node back.
      */
     public bool $announcedLeave = false;
+    /** Local leaving change: null before shutdown, zero while awaiting its RT turn, then its numbered position. */
+    public ?int $leavingPosition = null;
     /**
-     * This node owes a re-read of its database copies from the start of the session. The first writer to complete
-     * the handshake hand-overs takes it ({@see PeerServer::finishActivation()}). The debt expires if the session ends first.
+     * The session owes a re-read of its database copies until its first full hand-over completes
+     * ({@see PeerServer::onHandshakeComplete()}). The debt expires if the session ends first.
      */
     private bool $dbReReadOwed = true;
     private ?PeerLink $link = null;
@@ -103,7 +105,7 @@ final class PeerNodeSession
     private array $rtSnapshotsContested = [];
     /** @var array<string, int> Frames naming each agent that wait for their turn behind the stream's writes, until written */
     private array $waitingInTurn = [];
-    /** Placement announcements that a following Stop must not overtake. */
+    /** Placement queries and topic frames that a following Stop must not overtake. */
     private int $waitingPlacementTurns = 0;
 
     /**
@@ -171,6 +173,12 @@ final class PeerNodeSession
     public function link(): ?PeerLink
     {
         return $this->link;
+    }
+
+    /** @return bool Whether the first full hand-over and its database re-read are still owed */
+    public function owesDbReRead(): bool
+    {
+        return $this->dbReReadOwed;
     }
 
     /** @return bool Whether this activation took the session's one database re-read */
@@ -323,7 +331,7 @@ final class PeerNodeSession
         return $agentId !== null && isset($this->waitingInTurn[$agentId]);
     }
 
-    /** @return bool Whether a placement query or release still waits for its turn behind the stream's writes */
+    /** @return bool Whether a placement query or topic frame still waits for its turn behind the stream's writes */
     public function waitsForPlacementTurn(): bool
     {
         return $this->waitingPlacementTurns > 0;
