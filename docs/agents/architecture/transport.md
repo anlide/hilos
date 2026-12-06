@@ -49,9 +49,6 @@ This page replaces "best-effort" with one rule, in three parts:
   is the sender's decision, made from the outcome it was told:
   - the resends a subsystem makes after a replaced link are gone
     (not in the code yet — HIL-2370);
-  - a leader no longer asks again on its own clock: the sixteen-second
-    acknowledgment deadline and its one follow-up question go away
-    (not in the code yet — HIL-2372);
   - an agent's signal is sent again only by the agent, from its outcome
     (not in the code yet — HIL-2364).
 
@@ -233,9 +230,12 @@ targets. Preparation and release of retained pictures use the same bounded
 steps as review and application. A step releases at most one received row key
 or decision entry. Each dependent order checks the session, leave generation,
 term and current decision. An independent order classified after preparation
-continues on its original session and leave generation. If a held in-place
-Restart loses its placing leader before release, its refusal keeps the
-original caller's return session.
+continues on its original session and leave generation. A held Stop or Restart
+keeps its original request answer across writer replacement and checks its
+deadline again at handoff. A live request whose authority is lost receives
+`refused/not_leader`. Failed preparation receives `refused/handler_failed`.
+Once a Restart is admitted, its separate command result uses the original
+return route of the operator.
 A withdrawal clears the former decision from the applied history even when
 the publisher has announced its leave before that withdrawal is processed.
 An empty list clears the term's applied decisions, and a new term retires
@@ -494,12 +494,10 @@ A fresh session offered by the other peer records an end that happened there.
   master restores routes from the fresh connections copy and queues the
   fresh claims in source order using the current term and session. It also
   restores an eligible addressed refusal picture from the same session.
-  Leaving withdraws the orders held at its announcement. A Restart refusal
-  and an executed Restart's outcome both retain the caller's original return
-  session. A separate origin session can still carry the refusal after the
-  publisher's session ends. If the original return session has ended, a
-  Restart already handed to the writer follows the existing caller timeout. An ordinary writer cut preserves the
-  held orders until the session resumes or ends.
+  Leaving withdraws the orders held at its announcement. Once the source
+  session ends, withdrawal is silent and the sender settles its outstanding
+  requests through the usual session-end classification. An ordinary writer
+  cut preserves the held orders until the session resumes or ends.
 - A master preparing to stop waits for no session: its own closes arm no
   deadline and end no session, `Left` included, and the sessions its terminal
   cleanup disposes of depart nobody. A session ended for another cause while
@@ -793,12 +791,17 @@ lets it conclude something different:
 | `expired` | the recipient did not carry it out before its deadline and will not | today on the peer channel |
 
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
-The recipient sends `peer_request_outcome` with the same `requestId`. A
-placement handler returns `done` with its typed `peer_placement_verdict` in
-`reply`, or the request ends as `refused` or `expired`. A confirmed agent
-signal can return all five outcomes. Its refusal carries `reason` and, for
-`busy`, the worker's `until` in UTC epoch milliseconds. Other signal outcomes
-carry only the request ID and outcome.
+The recipient sends `peer_request_outcome` with the same `requestId`. The
+`peer_place_agent`, `peer_stop_agent`, and `peer_agent_restart` frames are
+numbered requests with a deadline. A `peer_place_agent` `done` reply carries the first
+`started` or `failed` status for that exact order. A `peer_stop_agent` reply
+carries `stopped` after the worker and its RT writes have finished. A restart's
+`done` means the handler accepted the handoff; its command result returns
+separately in `peer_command_reply`. A `peer_placement_request` returns its typed
+`peer_placement_verdict` in `reply`. A confirmed agent signal can return all
+five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
+`until` in UTC epoch milliseconds. Other signal outcomes carry only the
+request ID and outcome.
 
 A master that relays a held signal to its new placement opens a request to
 that node and returns its outcome to the original session, preserving the
@@ -890,9 +893,9 @@ existing application channel. A still-current subscribe gets
 The master checks the exact attempt again at delivery, including whether it
 already entered recovery. A granted handoff can refuse only its subscription.
 A refused handoff, probe or unsubscribe has no waiting reply. Commands receive
-their correlated error, parked HTTP requests receive 503, and restarts return
-the error to the original command node. An `unknown` position leaves the
-application wait open.
+their correlated error and parked HTTP requests receive 503. An `unknown`
+position leaves those application waits open. Restart requests send any
+negative peer outcome to the original command node as a correlated error.
 
 **Refusal reasons.** The list is the framework's and it is closed:
 
@@ -903,10 +906,13 @@ application wait open.
 | `start_refused` | the agent had to be started for the message, and its start was refused, failed or was lost with its worker | returned through local and peer delivery |
 | `hold_full` | the master already holds 1,000 frames for this address before their first worker byte | returned through local and peer delivery |
 | `busy`, with `until` | the addressed worker's current declaration gives an `until` at or after the unwritten signal's deadline | returned through local and peer delivery |
-| `not_leader` | the recipient does not lead placement in the term named by the request | today |
+| `not_leader` | a placement request reaches a node that is not leader for its term or is unavailable; a place/stop host is shutting down, rejects the command's authority/term, or has lost authority for accepted work; an in-place restart sender differs from the host's known leader (restart carries no term) | today |
 | `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
 | `too_large` | the signal to an agent exceeds the allowed size | supported by the peer outcome frame |
+
+The placement and restart cases in `not_leader` do not change the closed
+refusal set for a confirmed `peer_signal`.
 
 - When a handler throws, the outcome is `refused` with `handler_failed`, and
   what the handler wrote before the exception stays written.
@@ -1141,9 +1147,8 @@ follows is what a leader may conclude about a node.
 - The only verdict on a node is the end of its session: no missing report and
   no late answer makes a node gone. Its own membership `leaving` change takes it offline at once.
   A snapshot can describe an earlier departure without triggering it again.
-- An order to place, stop or restart an agent is a request with an outcome, and
-  the single question the leader asks after sixteen seconds goes away
-  (not in the code yet — HIL-2372).
+- Placement orders use request outcomes. An `unknown` outcome is settled by a
+  report when the node rejoins or by the ordinary failover after its session ends.
 - What a node hosts is a state topic, kept by every master that has a session
   with the node, so a newly elected leader has the picture at once
   (not in the code yet — HIL-2375).
@@ -1175,7 +1180,6 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 | default peer request deadline | 30 s | `PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS`, overridable by `requestDeadlineMs` | today |
 | confirmed master-to-worker signal deadline | 30 s | `WorkerServer::AGENT_DELIVERY_TIMEOUT_MS` | today |
 | worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | `MasterHeartbeat::STALE_SECONDS`, `MasterHeartbeat::STOP_GRACE_SECONDS` | today |
-| placement acknowledgment | 16 s | `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` | today |
 
 For rows configured through environment variables, `framework/backend/Environment/EnvCatalogStub.php`
 sets the defaults and `framework/backend/Constants/EnvConstants.php` documents the variable names.
@@ -1183,9 +1187,6 @@ sets the defaults and `framework/backend/Constants/EnvConstants.php` documents t
 - The order the ladder keeps, counted from the last input between the two
   nodes: a session ends at 5 s, a slave fences itself at 11 s, the leader moves
   the node's agents at 13 s.
-- The placement acknowledgment leaves the ladder when a placement order
-  becomes a request
-  (not in the code yet — HIL-2372).
 
 A timer added to the transport takes its row in this table, and a value that
 changes is checked against its neighbors.
@@ -1255,10 +1256,11 @@ How a row is read:
 Today the order behind RT writes is two lists in `PeerLink`:
 `readsBehindRtWrites()` names the nine types in the **`after`** column,
 `peer_placement_query`, and `peer_request_outcome` when it carries a
-`peer_placement_verdict` reply. Topic frames use their topic's after-write
+`peer_placement_verdict` or `peer_agent_status` reply. Topic frames use their topic's after-write
 declaration, with membership also waiting behind RT writes on the current queue.
 `agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
-Restart, placement requests and placement replies. An RT refusal snapshot
+Restart, placement requests and placement replies. An outcome with a typed
+reply inherits that reply's after-write order and agent keys. An RT refusal snapshot
 or change holds the order of every agent in its list. Both refusal frames
 follow preceding RT writes and the membership for their term. The order
 holds while the session has no writer. If a refusal misses its position
@@ -1287,10 +1289,10 @@ queries and membership on their session.
 | `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
 | `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
 | **Placement** | | | | | | |
-| `peer_place_agent` | the leader asks the node once after 16 s what it hosts, and places the agent again | `request` | `control` | yes | `agent`, `placement` | (not in the code yet — HIL-2372) |
-| `peer_stop_agent` | the leader sends the stop once more after 16 s, and again when the node rejoins | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
-| `peer_agent_restart` | an unwritten position answers the original command. After a writer handoff the caller may time out | `request` | `control` | no | `agent`, `placement` | (not in the code yet — HIL-2372) |
-| `peer_agent_status` | an answer to an order is found by the leader's one question after 16 s; a report that an agent stopped by itself is not, and the leader keeps it as started | `request` — the outcome of an order; an agent's own stop moves into the topic of what a node hosts | `control` | yes | `agent` | the outcome (not in the code yet — HIL-2372); the topic (not in the code yet — HIL-2375) |
+| `peer_place_agent` | a numbered request with a deadline; `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
+| `peer_stop_agent` | a numbered request with a deadline; `done` carries `stopped` after worker and RT writes finish. A rejoin stop remains a separate prefix line | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_agent_restart` | a numbered request with a deadline; `done` means handoff, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_agent_status` | `PeerAgentStatusDTO::delivery()` declares `request`, but a standalone status is not an application request envelope. A place/stop outcome may carry the status as its nested reply. An unsolicited self-stop remains standalone until hosted-agent state moves into a topic | `request` | `control` | yes | `agent` | today; the topic (not in the code yet — HIL-2375) |
 | `peer_placement_query` | asked again only when the node rejoins or the leader changes; on a live link nothing repeats it | `request`, until it leaves | `control` | no | `placement` | leaves with the topic of what a node hosts (not in the code yet — HIL-2375) |
 | `peer_placement_report` | as `peer_placement_query`: the leader's wait for it has no deadline | `state` — what a node hosts | `control` | yes | — | (not in the code yet — HIL-2375) |
 | `peer_placement_view` | the node routes by a stale picture until the picture changes again or the link is dialed anew | `state` — the placement picture | `control` | no | — | (not in the code yet — HIL-2375) |

@@ -115,6 +115,7 @@ use ReflectionProperty;
 use Socket;
 use Throwable;
 use WeakReference;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 final class WorkerServerSilentWorkerTest extends TestCase
 {
@@ -1173,7 +1174,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $asks = array_values(array_filter(array_column($mesh->sent, 1), static fn ($frame) => $frame instanceof PeerPlacementRequestDTO));
             self::assertCount(1, $asks);
             self::assertNull($this->roster->getAgent('policy'));
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 2)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 2)));
             socket_write($peer, (new WorkerAgentStartedDTO('policy', 'policy'))->toJson() . "\n");
             $replacement->read();
             $master->dispatch();
@@ -1274,7 +1275,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             }
             self::assertCount(2, $asks());
             self::assertNotSame($asks()[0], $asks()[1]);
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 2)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 2)));
             socket_write($peer, (new WorkerAgentStartedDTO('policy', 'policy'))->toJson() . "\n");
             $replacement->read();
             for ($i = 0; $i < 4; ++$i) {
@@ -1355,7 +1356,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 return;
             }
             $order = new PlacementId('leader', 7, 2);
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, $order));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, $order));
             $master->dispatch();
             $replacement->write();
             $prefix = socket_read($peer, 8192);
@@ -1733,7 +1734,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 return;
             }
             if ($ending === 'announced order replaced') {
-                $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, $remote));
+                PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, $remote));
                 self::assertFalse($placement->awaitsAnnouncedSignalStart('policy', $localOrder));
                 return;
             }
@@ -1810,7 +1811,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($ending === 'new local order') {
                 $mesh->answerRequest($asks()[1], $refusal);
             }
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 3)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 3)));
             Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                 new SignalName('routed-policy'), new AgentSignalData(new SystemSignalDTO('C')));
             $master->dispatch();
@@ -1853,7 +1854,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         self::assertLessThan(64, $settled);
         self::assertSame(range(1, $settled), array_column($this->server->outcomes, 0));
         self::assertSame(array_fill(0, $settled, 'not_delivered'), array_column($this->server->outcomes, 3));
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 3)));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 3)));
         socket_write($thirdPeer, (new WorkerAgentStartedDTO('policy', 'policy'))->toJson() . "\n");
         $third->read();
         $received = [];
@@ -1878,7 +1879,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     public function testLocalPeerSignalWaitsForTheStoppedWorkersWritesBeforeAsking(): void
     {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
         $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName('note'), new AgentSignalData(new SystemSignalDTO('note')));
         $master->deliverSignalToAgent('policy', 'room', $signal);
@@ -1913,7 +1914,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
         $order = new PlacementId('leader', 7, 2);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', $order));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', $order));
         $this->arrive(new WorkerAgentStartedDTO('policy:room', 'policy', 'room'));
         if ($firstVisit !== null) {
             $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Started, placementId: $order, workerStarted: true);
@@ -2019,7 +2020,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     ): void {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
         $order = new PlacementId('leader', 7, 2);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', $order));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', $order));
         $this->arrive(new WorkerAgentStartedDTO('policy:room', 'policy', 'room'));
         $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Started, placementId: $order, workerStarted: true);
         $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
@@ -2220,7 +2221,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $this->pump();
         [$worker, $peer] = $this->registerWorker();
         try {
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 3)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 3)));
             self::assertSame(AgentLocationKind::Here, $placement->locate('policy', 'room')->kind);
             self::assertTrue($master->isAgentStartUnderWay($this->server, 'policy:room'));
             $master->dispatch();
@@ -2489,7 +2490,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     private function openRoomPlacementForIpc(bool $ordinaryFirst = false): array
     {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
         $this->arrive(new WorkerAgentStartedDTO('policy:room', 'policy', 'room'));
         $master->sendToAgent('policy', 'room', 'A', new SystemSignalDTO('A'));
         self::assertTrue($this->server->hasPendingAgentOutcomes());
@@ -2621,7 +2622,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 return;
             }
             [$leader, $ask] = $asks()[1];
-            $placement->onPlaceAgent($leader, new PeerPlaceAgentDTO('policy', 'room', new PlacementId($leader, $ask->authorityTerm, 1)));
+            $order = new PlacementId($leader, $ask->authorityTerm, 1);
+            PlaceRequestFixture::receive($placement, $leader, new PeerPlaceAgentDTO('policy', 'room', $order));
             $replacement->write();
             socket_read($peer, 8192);
             socket_write($peer, (new WorkerAgentStartedDTO('policy:room', 'policy', 'room'))->toJson() . "\n");
@@ -2994,7 +2996,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $sameAuthority = in_array($wake, ['retry timer', 'address fact', 'fact before current outcome'], true);
             self::assertSame($sameAuthority ? 'next' : 'leader', $leader);
             self::assertSame($sameAuthority ? 9 : 10, $second->authorityTerm);
-            $placement->onPlaceAgent($leader, new PeerPlaceAgentDTO('policy', 'room', new PlacementId($leader, $second->authorityTerm, 1)));
+            $order = new PlacementId($leader, $second->authorityTerm, 1);
+            PlaceRequestFixture::receive($placement, $leader, new PeerPlaceAgentDTO('policy', 'room', $order));
             socket_write($peer, (new WorkerAgentStartedDTO('policy:room', 'policy', 'room'))->toJson() . "\n");
             $replacement->read();
             $master->dispatch();
@@ -3106,7 +3109,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertCount(2, $asks());
 
             $this->server->setDeliveryCleanup(SignalDispatcherFixture::owner($master)->workerDeliveryCleanup());
-            $placement->onPlaceAgent($leader, new PeerPlaceAgentDTO('policy', 'room', new PlacementId($leader, $second->authorityTerm, 1)));
+            $order = new PlacementId($leader, $second->authorityTerm, 1);
+            PlaceRequestFixture::receive($placement, $leader, new PeerPlaceAgentDTO('policy', 'room', $order));
             socket_write($peer, (new WorkerAgentStartedDTO('policy:room', 'policy', 'room'))->toJson() . "\n");
             $replacement->read();
             self::assertArrayNotHasKey('policy:room', new ReflectionProperty(WorkerServer::class, 'agentAdmissions')->getValue($this->server));
@@ -3261,7 +3265,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $mesh->holdRtWritesAnswered = true;
             $mesh->answerRequest($asks()[0], PeerPlacementVerdictDTO::placed('policy', 'room', 'follower'));
             $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [])));
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
             self::assertNotNull($this->roster->getAgent('policy:room'));
             self::assertFalse($this->roster->isAgentStarted('policy:room'));
             $this->roster->queueLastWorkerWrite();
@@ -3437,7 +3441,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $master = $this->deliveryMaster();
         Hilos::$cluster->registerPlacementVerdictSink($master);
         if ($follower) {
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1)));
         } else {
             $placement->onBecameLeader(1000.0, 7);
             $placement->placeAgentOnNode('policy', null, 'leader');

@@ -6,8 +6,10 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Closure;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -17,17 +19,31 @@ use WeakMap;
 /** Supplies the transport ends of placement requests in isolated coordinator tests. */
 trait PlacementRequestFixture
 {
-    /** @var ?WeakMap<PeerDTO, Closure(PeerRequestOutcome): void> Sender callbacks by original request */
+    /** @var ?WeakMap<PeerDTO, list<Closure(PeerRequestOutcome): void>> Sender callbacks in submission order for each frame */
     private ?WeakMap $requestHandlers = null;
 
     /** @var list<array{string, PeerRequestOutcome}> Remote requests answered by the coordinator */
     public array $outcomes = [];
 
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
-    {
+    /** @var list<array{string, PeerRequestOutcome}> Place orders answered by this host */
+    public array $placeOutcomes = [];
+
+    public function request(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+    ): void {
+        if ($mayAdmit !== null && !$mayAdmit()) {
+            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            return;
+        }
         $this->requestHandlers ??= new WeakMap();
-        $this->requestHandlers[$frame] = $onOutcome;
-        $this->sendToNode($nodeId, $frame);
+        $handlers = $this->requestHandlers[$frame] ?? [];
+        $handlers[] = $onOutcome;
+        $this->requestHandlers[$frame] = $handlers;
+        if ($this->sendToNode($nodeId, $frame)) {
+            $positionAssigned?->__invoke();
+        } elseif ($frame instanceof PeerPlaceAgentDTO) {
+            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        }
     }
 
     /** Return a verdict on a particular outgoing request, including a deliberately late one. */
@@ -37,21 +53,47 @@ trait PlacementRequestFixture
     }
 
     /** Deliver the transport's result to the handler installed for this request. */
-    public function completeRequest(PeerPlacementRequestDTO $request, PeerRequestOutcome $outcome): void
+    public function completeRequest(PeerDTO $request, PeerRequestOutcome $outcome, int $attempt = 0): void
     {
-        ($this->requestHandlers[$request])($outcome);
+        ($this->requestHandlers[$request][$attempt])($outcome);
+    }
+
+    /** Records the reply and preserves the fixture's single ordered log of status facts. */
+    public function receivePlaceRequest(ClusterPlacement $placement, string $nodeId, PeerPlaceAgentDTO $frame): void
+    {
+        $reply = new PeerRequestReply(function (PeerRequestOutcome $outcome) use ($nodeId): void {
+            $this->placeOutcomes[] = [$nodeId, $outcome];
+            if ($outcome->reply !== null) {
+                $this->sendToNode($nodeId, $outcome->reply);
+            }
+        });
+        PlaceRequestFixture::receive($placement, $nodeId, $frame, $reply);
+    }
+
+    /** Admit a stop with its own reply handle and record its nested status alongside other placement facts. */
+    public function receiveStopRequest(
+        ClusterPlacement $placement, string $nodeId, PeerStopAgentDTO $frame, bool $recordReplyAsFrame = true,
+    ): void {
+        $reply = $this->recordRequestReply($nodeId, $recordReplyAsFrame);
+        $placement->onStopAgent($nodeId, $frame, $reply);
+        $reply->returned();
     }
 
     /** Give the leader a separate answer handle per incoming request and record the replies in send order. */
     public function receivePlacementRequest(ClusterPlacement $placement, string $nodeId, PeerPlacementRequestDTO $frame): void
     {
-        $reply = new PeerRequestReply(function (PeerRequestOutcome $outcome) use ($nodeId): void {
+        $reply = $this->recordRequestReply($nodeId, true);
+        $placement->onPlacementRequest($nodeId, $frame, $reply);
+        $reply->returned();
+    }
+
+    private function recordRequestReply(string $nodeId, bool $recordReplyAsFrame): PeerRequestReply
+    {
+        return new PeerRequestReply(function (PeerRequestOutcome $outcome) use ($nodeId, $recordReplyAsFrame): void {
             $this->outcomes[] = [$nodeId, $outcome];
-            if ($outcome->reply !== null) {
+            if ($recordReplyAsFrame && $outcome->reply !== null) {
                 $this->sendToNode($nodeId, $outcome->reply);
             }
         });
-        $placement->onPlacementRequest($nodeId, $frame, $reply);
-        $reply->returned();
     }
 }

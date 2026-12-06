@@ -8,6 +8,7 @@ use Hilos\BaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\Session\PeerPayloadBlocks;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 
 /** One host's eligible Stop orders, in the insertion order of the leader's obligations. */
@@ -23,6 +24,31 @@ final class PlacementStopIndex
     /** @param PeerCleanup $cleanup Master that owns retired snapshots */
     public function __construct(private readonly PeerCleanup $cleanup)
     {
+    }
+
+    /**
+     * The handshake already selects the exact orders when an index edit has yet to run.
+     * A restored obligation may have moved in the host map while keeping its ordinal.
+     * Use the same ordinal order as the working index so point withdrawals can find it.
+     *
+     * @param PeerCleanup $cleanup Master that owns retired snapshots
+     * @param list<PlacementStop> $stops Selected obligations in their current map order
+     * @return self Ready snapshot of the selected obligations
+     */
+    public static function fromStops(PeerCleanup $cleanup, array $stops): self
+    {
+        usort($stops, static fn (PlacementStop $first, PlacementStop $second): int => $first->ordinal <=> $second->ordinal);
+        $snapshot = new self($cleanup);
+        $orders = new PeerPayloadBlocks();
+        $ordinals = new PeerPayloadBlocks();
+        foreach ($stops as $stop) {
+            $orders->append($stop->packedOrder, PeerStopAgentDTO::MESSAGE_TYPE);
+            $ordinals->append((string)$stop->ordinal, null);
+            $snapshot->invalid += (int)($stop->packedOrder === BaseDTO::JSON_ENCODING_FAILURE);
+        }
+        $snapshot->orders = $orders->freeze();
+        $snapshot->ordinals = $ordinals->freeze();
+        return $snapshot;
     }
 
     /**
@@ -48,6 +74,21 @@ final class PlacementStopIndex
     {
         $ordinal = array_key_last($this->pending);
         $order = array_pop($this->pending);
+        $this->apply($ordinal, $order);
+    }
+
+    /** @param int $ordinal Captured Stop no longer eligible for this unnumbered snapshot */
+    public function withdraw(int $ordinal): void
+    {
+        $this->apply($ordinal, null);
+    }
+
+    /**
+     * @param int $ordinal Original position in placement order
+     * @param ?string $order Packed replacement or removal of this position
+     */
+    private function apply(int $ordinal, ?string $order): void
+    {
         $low = 0;
         $high = $this->ordinals?->frames ?? 0;
         while ($low < $high) {
@@ -99,7 +140,9 @@ final class PlacementStopIndex
     /** @param PeerPlacementPrefix $prefix Authority announcement to precede this snapshot */
     public function appendTo(PeerPlacementPrefix $prefix): void
     {
-        $prefix->appendSpan($this->orders, $this->invalid === 0);
+        if ($this->orders !== null) {
+            $prefix->appendSpan($this->orders, $this->invalid === 0);
+        }
     }
 
     /** Leadership can retire all obligations before the next ready turn. */

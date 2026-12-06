@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
@@ -20,6 +23,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
@@ -207,14 +211,81 @@ final class PeerRequestOutcomeFrameTest extends TestCase
             PeerPlacementRequestDTO::FIELD_AUTHORITY_TERM => 8,
         ], $fields);
         $this->assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
-        $this->assertNull(PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlaceAgentDTO::MESSAGE_TYPE]));
+        $this->assertNull(PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerStopAgentDTO::MESSAGE_TYPE]));
         $this->assertNull(PeerRequestWire::envelopeOf(new PeerRequestOutcomeDTO(17, DeliveryOutcome::Expired)->toArray()));
     }
 
-    public function testAnUnmigratedRequestCannotCarryRequestCoordinates(): void
+    public function testStopCoordinatesRoundTripAlongsideThePrefixForm(): void
+    {
+        $stop = new PeerStopAgentDTO('chat', '7', 8, 'stop');
+        $coordinates = new PeerRequestWire(17, 1_764_600_030_000);
+        $fields = json_decode($coordinates->line($stop), true, flags: JSON_THROW_ON_ERROR);
+        self::assertEquals($stop, PeerDTO::fromWire($coordinates->line($stop)));
+        self::assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
+        self::assertNull(PeerRequestWire::envelopeOf($stop->toArray()));
+    }
+
+    #[TestWith([PeerRequestWire::FIELD_REQUEST_ID])]
+    #[TestWith([PeerRequestWire::FIELD_DEADLINE_AT_MS])]
+    public function testAStopRequestWithAnOmittedCoordinateIsIncomplete(string $omitted): void
+    {
+        $stop = new PeerStopAgentDTO('chat', '7', 8, 'stop');
+        $fields = json_decode(new PeerRequestWire(17, 1_764_600_030_000)->line($stop), true, flags: JSON_THROW_ON_ERROR);
+        unset($fields[$omitted]);
+
+        $this->expectException(PeerTransportException::class);
+        PeerRequestWire::envelopeOf($fields);
+    }
+
+    public function testRestartCoordinatesRoundTripInsideSessionNumbering(): void
+    {
+        $frame = new PeerAgentRestartDTO('command-7', 'origin', 'chat', '42', 'host', true);
+        $coordinates = new PeerRequestWire(17, 1_764_600_030_000);
+        $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(41, 12, $coordinates->line($frame)));
+        $fields = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame([
+            PeerSessionWire::FIELD_SEQUENCE => 41,
+            PeerSessionWire::FIELD_ACKNOWLEDGED => 12,
+            PeerDTO::TYPE => PeerAgentRestartDTO::MESSAGE_TYPE,
+            'requestId' => 17,
+            'deadlineAtMs' => 1_764_600_030_000,
+        ] + $frame->toArray(), $fields);
+        $this->assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
+        $this->assertEquals($frame, PeerDTO::fromWire($line));
+    }
+
+    public function testPlaceCoordinatesRoundTripInsideSessionNumbering(): void
+    {
+        $frame = new PeerPlaceAgentDTO('chat', '7', new PlacementId('leader', 8, 1));
+        $coordinates = new PeerRequestWire(17, 1_764_600_030_000);
+        $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(41, 12, $coordinates->line($frame)));
+        $fields = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame([
+            PeerSessionWire::FIELD_SEQUENCE => 41,
+            PeerSessionWire::FIELD_ACKNOWLEDGED => 12,
+            PeerDTO::TYPE => PeerPlaceAgentDTO::MESSAGE_TYPE,
+            'requestId' => 17,
+            'deadlineAtMs' => 1_764_600_030_000,
+        ] + $frame->toArray(), $fields);
+        self::assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
+        self::assertEquals($frame, PeerDTO::fromWire($line));
+    }
+
+    /** @param array<string, int> $coordinates Coordinates supplied by the sender */
+    #[TestWith([[]])]
+    #[TestWith([['requestId' => 17]])]
+    #[TestWith([['deadlineAtMs' => 123]])]
+    public function testPlaceRequiresBothRequestCoordinates(array $coordinates): void
+    {
+        $frame = new PeerPlaceAgentDTO('chat', '7', new PlacementId('leader', 8, 1));
+        $this->expectException(PeerTransportException::class);
+        PeerRequestWire::envelopeOf($frame->toArray() + $coordinates);
+    }
+
+    public function testAPlacementQueryCannotCarryRequestCoordinates(): void
     {
         $this->expectException(PeerTransportException::class);
-        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlaceAgentDTO::MESSAGE_TYPE, 'requestId' => 17, 'deadlineAtMs' => 123]);
+        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlacementQueryDTO::MESSAGE_TYPE, 'requestId' => 17, 'deadlineAtMs' => 123]);
     }
 
     /** @param array<string, mixed> $fields Partial request coordinates */
@@ -234,6 +305,14 @@ final class PeerRequestOutcomeFrameTest extends TestCase
     {
         $this->expectException(PeerTransportException::class);
         PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlacementRequestDTO::MESSAGE_TYPE] + $fields);
+    }
+
+    /** @param array<string, mixed> $fields Request coordinates as received */
+    #[DataProvider('invalidCoordinates')]
+    public function testRestartRequiresBothPositiveIntegerCoordinates(array $fields): void
+    {
+        $this->expectException(PeerTransportException::class);
+        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerAgentRestartDTO::MESSAGE_TYPE] + $fields);
     }
 
     /** @return iterable<string, array{array<string, mixed>}> */

@@ -26,9 +26,14 @@ final class PeerPlacementPrefix
 
     /**
      * @param PeerCleanup $cleanup Master's release queue
+     * @param ?Closure(): ?self $prepare Current prefix at admission, or null when the turn is no longer authorized
+     * @param ?Closure(): void $positionAssigned Told once the whole turn takes its session position
      */
-    public function __construct(private readonly PeerCleanup $cleanup)
-    {
+    public function __construct(
+        private readonly PeerCleanup $cleanup,
+        private readonly ?Closure $prepare = null,
+        public readonly ?Closure $positionAssigned = null,
+    ) {
     }
 
     /** A branch shares the immutable prefix and takes its own copy of the unfinished builder. */
@@ -83,12 +88,25 @@ final class PeerPlacementPrefix
      */
     public function withQuery(string $query, string|PeerFrameReply $slot): self
     {
+        if ($this->prepare !== null) {
+            $prepare = $this->prepare;
+            return new self($this->cleanup, static function () use ($prepare, $query, $slot): ?self {
+                $prefix = $prepare();
+                return $prefix?->valid ? $prefix->withQuery($query, $slot) : null;
+            });
+        }
         $this->cleanup->reuse(strlen($query), PeerSession::RESEND_LIMIT_BYTES);
         $turn = new self($this->cleanup);
         $this->freezeBlocks();
         $turn->root = PeerPayloadSpan::join($this->root, PeerPayloadSpan::single($query, $slot));
         $turn->indexedBytes = $this->indexedBytes;
         return $turn;
+    }
+
+    /** @return ?self Numbered turn ready for the session, or null when withdrawn */
+    public function forAdmission(): ?self
+    {
+        return $this->prepare === null ? $this : ($this->prepare)();
     }
 
     /**

@@ -65,6 +65,25 @@ final readonly class PeerPackedTurn
     }
 
     /**
+     * Keep the original turn alive through numbering and its position callback.
+     * It owns the snapshot used to prepare a deferred prefix.
+     *
+     * @return ?self Packed turn authorized to take positions now, or null for a withdrawn turn
+     */
+    public function forAdmission(): ?self
+    {
+        if (!$this->batch instanceof PeerPlacementPrefix) {
+            return $this;
+        }
+        $batch = $this->batch->forAdmission();
+        return match ($batch) {
+            null => null,
+            $this->batch => $this,
+            default => new self($this->json, $this->slot, $batch, $this->request),
+        };
+    }
+
+    /**
      * @param PeerSession $session Exact generation taking the numbered subsequence in wire order
      * @return PeerSendAdmission Disposition of the main frame
      * @throws InvalidArgumentException When a retained position cannot form its envelope

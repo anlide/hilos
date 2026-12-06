@@ -18,16 +18,16 @@ final class PeerPayloadBlocks
     private int $bytes = 0;
     private int $frames = 0;
     private int $largestPayload = 0;
-    /** @var list<string|PeerFrameReply> Slots of the current payload block */
+    /** @var list<string|PeerFrameReply|null> Slots of the current payload block */
     private array $types = [];
     /** @var array<int, PeerFrameIndex> Completed power-of-two runs of blocks, oldest first */
     private array $typeRuns = [];
 
     /**
      * @param string $payload Frame from the producer's packing pass
-     * @param string|PeerFrameReply $slot Packed type or compact reply at the same position
+     * @param string|PeerFrameReply|null $slot Packed type or compact reply, absent for raw positions
      */
-    public function append(string $payload, string|PeerFrameReply $slot): void
+    public function append(string $payload, string|PeerFrameReply|null $slot): void
     {
         $block = intdiv($this->frames, PeerPayloadSpan::BLOCK_FRAMES);
         $this->offsets[$block] ??= $this->bytes;

@@ -17,6 +17,8 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
@@ -28,9 +30,13 @@ use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\PlacementVerdictSink;
 use Hilos\Hilos;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use RuntimeException;
 
 /** Cancellation races shorter than a stand tick, driven without processes or wall-clock waits. */
 final class ClusterPlacementCancellationTest extends TestCase
@@ -156,6 +162,56 @@ final class ClusterPlacementCancellationTest extends TestCase
         $this->assertCount(1, $mesh->frames(PeerPlacementVerdictDTO::class));
     }
 
+    #[TestWith(['leader', true])]
+    #[TestWith(['old', true])]
+    #[TestWith(['old', false])]
+    public function testTheAcceptedCancellationFinishesItsOtherPortsAfterAnError(string $node, bool $sinkThrows): void
+    {
+        [$placement, $mesh, $executor] = $this->leader();
+        $executor->waiting = true;
+        $placement->placeAgentOnNode('render', '7', $node);
+        $order = $placement->registry()->get('render:7')->placementId;
+        $placement->requirePlacement('render', '7');
+        $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', '7', 0));
+        $first = new RuntimeException('First cancellation port failed');
+        $replies = [];
+        $reply = static function (?string $host, ?string $reason) use (&$replies, $first, $sinkThrows): never {
+            $replies[] = [$host, $reason];
+            throw $sinkThrows ? new RuntimeException('Later operator reply failed') : $first;
+        };
+        if ($node === 'leader') {
+            $placement->beginInPlaceRestart('render', '7', $reply);
+        } else {
+            $placement->restartElsewhere('render', '7', $node, 'new', reply: $reply);
+        }
+        $sink = $this->createMock(PlacementVerdictSink::class);
+        $sink->expects($this->once())->method('onAgentNotPlaced')->willReturnCallback(static function () use ($first, $sinkThrows): void {
+            if ($sinkThrows) {
+                throw $first;
+            }
+        });
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$cluster->registerPlacementVerdictSink($sink);
+        $mesh->sent = [];
+        try {
+            $placement->stopAgentOnNode('render', '7', $node);
+            self::fail('Cancellation reports the first port error');
+        } catch (RuntimeException $error) {
+            self::assertSame($first, $error);
+        }
+        self::assertSame([[null, 'placement canceled']], $replies);
+        self::assertSame('placement canceled', $mesh->outcomes[0][1]->reply->reason);
+        if ($node === 'leader') {
+            self::assertSame([['render', '7']], $executor->revoked);
+        } else {
+            $stops = $mesh->frames(PeerStopAgentDTO::class);
+            self::assertCount(1, $stops);
+            self::assertSame($order, $stops[0]->placementId);
+            $placement->onAgentStatus($node, $stops[0]->stoppedStatus());
+        }
+        $this->assertTombstone($placement, order: $order);
+    }
+
     public function testCancelingRebuildHeldDemandAnswersItAndDoesNotStartItWhenRebuildSettles(): void
     {
         [$placement, $mesh, , $sink] = $this->leader(settled: false);
@@ -207,7 +263,7 @@ final class ClusterPlacementCancellationTest extends TestCase
         $this->assertSame(['new-asker', $verdicts[0]], $mesh->sent[array_key_last($mesh->sent)]);
     }
 
-    public function testNewWaitersStillGetAFailedVerdictIfNothingFitsAfterAcknowledgement(): void
+    public function testNewWaitersGetAFailedVerdictIfNothingFitsAfterTheStopSettlesOnRejoin(): void
     {
         [$placement, $mesh] = $this->leader();
         $placement->placeAgentOnNode('render', '7', 'old');
@@ -215,13 +271,14 @@ final class ClusterPlacementCancellationTest extends TestCase
         $placement->stopAgentOnNode('render', '7', 'old');
         $mesh->receivePlacementRequest($placement, 'same-asker', new PeerPlacementRequestDTO('render', '7', 0));
         $mesh->capabilities = ['leader' => [], 'old' => [], 'new' => []];
-        $mesh->onSend = static function (string $nodeId, PeerDTO $frame) use ($placement): void {
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                FakePlacementMesh::status($placement, $nodeId, PeerAgentStatusDTO::stopped('render', '7'));
-            }
-        };
         $placement->tick(1001.0);
-        $placement->tick(1017.0);
+        $placement->onPeerHandshaked('old');
+        $query = $mesh->takeFixtureQuery('old');
+        self::assertInstanceOf(PeerPlacementPrefix::class, $query?->orderedPrefix);
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 1002.0);
+        $placement->onPlacementReport('old', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        $clock->setValue($placement, null);
 
         $verdicts = $mesh->frames(PeerPlacementVerdictDTO::class);
         $this->assertCount(2, $verdicts);
@@ -232,15 +289,15 @@ final class ClusterPlacementCancellationTest extends TestCase
         $waiting = $placement->registry()->get('render:7');
         $diagnosis = $placement->placementRefusals();
         $revision = $placement->registry()->revision();
-        $placement->tick(1018.0);
+        $placement->tick(1003.0);
         FakePlacementMesh::status($placement, 'old', PeerAgentStatusDTO::stopped('render', '7'));
         $this->assertSame($waiting, $placement->registry()->get('render:7'));
         $this->assertSame($diagnosis, $placement->placementRefusals());
         $this->assertSame($revision, $placement->registry()->revision());
         $mesh->capabilities['leader'] = ['slots=10'];
-        $placement->tick(1021.999);
+        $placement->tick(1006.999);
         $this->assertSame($waiting, $placement->registry()->get('render:7'));
-        $placement->tick(1022.0);
+        $placement->tick(1007.0);
         $this->assertSame(PlacementState::Started, $placement->registry()->get('render:7')?->state);
         $this->assertSame([], $placement->placementRefusals());
     }
@@ -364,23 +421,30 @@ final class ClusterPlacementCancellationTest extends TestCase
         $this->assertSame([], $mesh->frames(PeerPlaceAgentDTO::class));
     }
 
-    public function testOnlyAnAskedEmptyReportCanConfirmAMissingStopAcknowledgement(): void
+    public function testOnlyTheMatchingRejoinReportCanConfirmAnUnknownStop(): void
     {
         [$placement, $mesh] = $this->leader();
         $placement->placeAgentOnNode('render', '7', 'old');
         $order = $placement->registry()->get('render:7')->placementId;
         $placement->stopAgentOnNode('render', '7', 'old');
+        $stop = $mesh->frames(PeerStopAgentDTO::class)[0];
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Unknown));
         $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', '7', 0));
         FakePlacementMesh::reply($placement, 'old', new PeerPlacementReportDTO([]));
         $this->assertTombstone($placement, 'old', order: $order);
         $mesh->sent = [];
-        $placement->tick(1001.0);
-        $placement->tick(1017.0);
+        $placement->noteNodeOffline('old', 1001.0);
+        $placement->noteNodeOnline('old', 1002.0);
+        $placement->onPeerHandshaked('old');
         $this->assertCount(1, $mesh->frames(PeerPlacementQueryDTO::class));
         $this->assertSame([], $mesh->frames(PeerPlaceAgentDTO::class));
-        FakePlacementMesh::reply($placement, 'new', new PeerPlacementReportDTO([]));
+        $query = $mesh->takeFixtureQuery('old');
+        self::assertInstanceOf(PeerPlacementPrefix::class, $query?->orderedPrefix);
+        self::assertSame($stop->toJson(), $query->orderedPrefix->span()->payload(1));
+        $report = new PeerPlacementReportDTO([], queryId: $query->queryId);
+        $placement->onPlacementReport('new', $report);
         $this->assertTombstone($placement, 'old', order: $order);
-        FakePlacementMesh::reply($placement, 'old', new PeerPlacementReportDTO([]));
+        $placement->onPlacementReport('old', $report);
         $this->assertSame(PlacementState::Placing, $placement->registry()->get('render:7')?->state);
         $this->assertCount(1, $mesh->frames(PeerPlaceAgentDTO::class));
     }
@@ -409,6 +473,40 @@ final class ClusterPlacementCancellationTest extends TestCase
             $this->assertSame('new', $placement->registry()->get('render:7')?->nodeId);
             $this->assertCount(1, $mesh->frames(PeerPlaceAgentDTO::class));
         }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCanceledHostKeepsItsExactStopThroughANewDeparture(bool $sameTime): void
+    {
+        [$placement, $mesh] = $this->leader();
+        $placement->placeAgentOnNode('render', '7', 'old');
+        $order = $placement->registry()->get('render:7')->placementId;
+        $placement->stopAgentOnNode('render', '7', 'old');
+        $placement->noteNodeOffline('old', 1001.0);
+        $placement->placeAgentOnNode('render', '7', 'new');
+        $leftAt = $sameTime ? 1001.0 : 1009.0;
+        $placement->setHoldWake(static function (?string $id) use ($placement, $leftAt): void {
+            if ($id === 'render:7' && $placement->registry()->get($id)?->nodeId === null) {
+                $placement->setHoldWake(null);
+                $placement->noteNodeOnline('old', $leftAt);
+                $placement->noteNodeOffline('old', $leftAt);
+            }
+        });
+        $duties = new ReflectionProperty($placement, 'failoverDeadlines');
+        $first = $duties->getValue($placement)['render:7'];
+        $mesh->sent = [];
+        $placement->tick(1009.0);
+        $second = $duties->getValue($placement)['render:7'] ?? null;
+        self::assertNotNull($second);
+        self::assertNotSame($first->departure, $second->departure);
+        self::assertSame($first->stop, $second->stop);
+        self::assertSame($leftAt + 8.0, $second->deadline);
+        self::assertSame([], $mesh->frames(PeerPlaceAgentDTO::class));
+        $this->assertTombstone($placement, 'old', $order);
+        $placement->tick($leftAt + 8.0);
+        self::assertSame('new', $placement->registry()->get('render:7')?->nodeId);
+        self::assertCount(1, $mesh->frames(PeerPlaceAgentDTO::class));
     }
 
     public function testReturningBeforeGraceStillRequiresTheExactCanceledStop(): void
@@ -539,16 +637,10 @@ final class CancellationMesh implements PlacementMesh
     /** @var list<array{string, PeerDTO}> Addressed frames in send order */
     public array $sent = [];
 
-    /** @var ?Closure Synchronous peer reply driven inside the coordinator's tick */
-    public ?Closure $onSend = null;
-
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $this->sent[] = [$nodeId, $frame];
         $this->captureFixtureQuery($frame, $nodeId);
-        if ($this->onSend !== null) {
-            ($this->onSend)($nodeId, $frame);
-        }
         return true;
     }
 

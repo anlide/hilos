@@ -5,14 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer;
 
 use Closure;
+use Generator;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Daemon\SignalHoldIndex;
 
 /** Dependent orders of one leave generation, with admission cutoffs for each FIFO entry. */
 final class RtClaimRefusalWork
 {
-    /** @var array<int, array{PeerStopAgentDTO|PeerAgentRestartDTO, ?Closure(): bool}> Orders and their exact return routes */
+    /** @var array<int, array{PeerStopAgentDTO|PeerAgentRestartDTO, PeerRequestReply, ?Closure(): bool}> Orders and both return paths */
     public array $orders = [];
     public readonly SignalHoldIndex $orderIndex;
     public private(set) int $lastOrder = 0;
@@ -33,14 +35,15 @@ final class RtClaimRefusalWork
 
     /**
      * @param PeerStopAgentDTO|PeerAgentRestartDTO $order Dependent order in receipt order
+     * @param PeerRequestReply $reply Outcome before and at handoff
      * @param ?Closure(): bool $route Original restart return route, or null for a local caller
      * @return int Original position of this order
      */
-    public function hold(PeerStopAgentDTO|PeerAgentRestartDTO $order, ?Closure $route): int
+    public function hold(PeerStopAgentDTO|PeerAgentRestartDTO $order, PeerRequestReply $reply, ?Closure $route): int
     {
         $index = ++$this->lastOrder;
         $this->orderIndex->add($index);
-        $this->orders[$index] = [$order, $route];
+        $this->orders[$index] = [$order, $reply, $route];
         return $index;
     }
 
@@ -49,6 +52,16 @@ final class RtClaimRefusalWork
     {
         unset($this->orders[$index]);
         $this->orderIndex->remove($index);
+    }
+
+    /** @return Generator<int, void> Effect-free admission, then one retained order and its reply released per step */
+    public function release(): Generator
+    {
+        yield;
+        while (($index = $this->orderIndex->successor(null)) !== null) {
+            $this->remove($index);
+            yield;
+        }
     }
 
     /** @param RtClaimRefusalVersion $version New version in the same term and generation */

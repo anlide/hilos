@@ -303,14 +303,11 @@ final class ClusterPlacementRequestTest extends TestCase
         $mesh->method('onlineNodeIds')->willReturn(['host']);
         $mesh->method('nodeCapabilities')->willReturn(['worker', self::SLOTS]);
         $orders = [];
-        $mesh->method('sendToNode')->willReturnCallback(static function (string $node, PeerDTO $frame) use (&$orders, $stage): bool {
-            if ($frame instanceof PeerPlaceAgentDTO) {
-                $orders[] = $frame->agentIndex;
-                if ($stage === 'order' && $orders === ['first']) {
-                    throw new EventLoopException('Placement order could not be sent');
-                }
+        $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (&$orders, $stage): void {
+            $orders[] = $frame->agentIndex;
+            if ($stage === 'order' && $orders === ['first']) {
+                throw new EventLoopException('Placement order could not be sent');
             }
-            return true;
         });
         $executor = $this->createStub(PlacementExecutor::class);
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
@@ -624,7 +621,7 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->hostingMesh();
         $placement = $this->follower($mesh, leaderId: null);
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
         $mesh->sent = [];
 
         $this->observeMaster('node-c', 4);
@@ -643,7 +640,7 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->hostingMesh();
         $placement = $this->follower($mesh, leaderId: null);
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
         $mesh->sent = [];
 
         $placement->requirePlacement('mail', '1');
@@ -1025,7 +1022,7 @@ final class ClusterPlacementRequestTest extends TestCase
             $mesh->sent = [];
         }
         unset($order);
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 8)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 8)));
         foreach ($bases as $i => $basis) {
             self::assertFalse($basis->isCurrent());
             self::assertFalse(($sink->current[$i])());
@@ -1356,8 +1353,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $mesh = $this->mesh();
         $placement = $this->settledLeader($mesh);
         $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
-        $placement->tick(1001.0);
-        $placement->tick(1100.0);
+        $placement->onPeerHandshaked('node-b');
         $query = $mesh->takeFixtureQuery('node-b');
         self::assertNotNull($query);
         self::assertSame([], $mesh->outcomes);
@@ -1383,6 +1379,43 @@ final class ClusterPlacementRequestTest extends TestCase
         self::assertFalse($original->equals($fresh->placementId));
         self::assertSame([], $mesh->outcomes);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
+        self::assertCount(1, $mesh->outcomes);
+        self::assertSame(PlacementState::Started, $mesh->outcomes[0][1]->reply->state);
+    }
+
+    public function testAnIdleContinuationLeavesTheNestedOrderItsWaitingAskers(): void
+    {
+        $mesh = $this->mesh();
+        $executor = $this->createStub(PlacementExecutor::class);
+        $placement = new ClusterPlacement(self::SELF, $mesh, $executor);
+        $placingAfterIdle = false;
+        $executor->method('placementProfile')->willReturnCallback(static function () use ($placement, &$placingAfterIdle): ResourceProfile {
+            if ($placingAfterIdle) {
+                $placingAfterIdle = false;
+                $placement->placeAgentOnNode('render', '9', 'node-b');
+            }
+            return ResourceProfile::none();
+        });
+        $placement->onBecameLeader(1000.0);
+        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([]));
+        $placement->tick(1000.0);
+        $placement->placeAgentOnNode('render', '9', 'node-b');
+        $old = $placement->registry()->get('render:9')->placementId;
+        $mesh->receivePlacementRequest($placement, 'waiting', new PeerPlacementRequestDTO('render', '9', 0));
+
+        $placingAfterIdle = true;
+        $capacity = $placement->registry()->capacityReleaseRevision();
+        $placement->onAgentStatus('node-b', PeerAgentStatusDTO::stopped('render', '9', $old, 0));
+        $nested = $placement->registry()->get('render:9');
+        self::assertSame(PlacementState::Placing, $nested->state);
+        self::assertTrue($old->precedes($nested->placementId));
+        self::assertSame($capacity + 1, $placement->registry()->capacityReleaseRevision());
+        self::assertCount(2, $this->placeFrames($mesh));
+        self::assertSame([], $mesh->outcomes);
+
+        $started = PeerAgentStatusDTO::started('render', '9', 1, $nested->placementId, 0, workerStarted: true);
+        $placement->onAgentStatus('node-b', $started);
+        $placement->onAgentStatus('node-b', $started);
         self::assertCount(1, $mesh->outcomes);
         self::assertSame(PlacementState::Started, $mesh->outcomes[0][1]->reply->state);
     }
@@ -1428,7 +1461,7 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->hostingMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
 
         $placement->noteAgentStopped('render', '9');
 
@@ -1450,7 +1483,7 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->hostingMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
         $placement->onPlacementQuery('node-c', new PeerPlacementQueryDTO('query', 1));
 
         $placement->noteAgentStopped('render', '9');
@@ -1492,7 +1525,7 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->hostingMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
         $mesh->sent = [];
 
         $placement->noteAgentStopped('presence', null);

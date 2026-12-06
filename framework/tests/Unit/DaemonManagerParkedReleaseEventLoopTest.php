@@ -43,6 +43,7 @@ use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once __DIR__ . '/DaemonManagerHeldAgentSignalTest.php';
 require_once __DIR__ . '/Cluster/Placement/ClusterPlacementViewTest.php';
@@ -494,7 +495,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         self::assertSame([], $this->timers());
         self::assertFalse($this->loop->hasReadyWork());
         $order = new PlacementId('leader', 0, 1);
-        $this->placement->onPlaceAgent('leader', new PeerPlaceAgentDTO(HeldAgentSignalTestRouter::COLD_AGENT, null, $order));
+        PlaceRequestFixture::receive($this->placement, 'leader', new PeerPlaceAgentDTO(HeldAgentSignalTestRouter::COLD_AGENT, null, $order));
         $this->manager->workerServer->reportPlacementWorkerStarted(HeldAgentSignalTestRouter::COLD_AGENT, $order);
         $this->manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
         $this->settle();

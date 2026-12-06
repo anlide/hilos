@@ -133,15 +133,27 @@ the receiving node does not route it again. Refusals written by the answering da
 take the same path. The origin entry leaves when the reply is sent, when the requesting
 node leaves the cluster, or after `CommandChannelWindows::CHANNEL_HELD_SECONDS`.
 
-For `agent:restart`, the accepting master sends `peer_agent_restart` to a remote
-replica's master or to a remote leader for a cluster-scoped agent. For an
-in-place POLICY restart, the leader may send the same frame to the current
-host. The master that finishes the restart returns its result by the existing
-`peer_command_reply` path to the held connection. The restart frame requires
-peer protocol version 19. If a session ends with the restart still unwritten,
-the forwarding master returns an error using the original correlation and
-origin node. The error names the destination as the unreachable leader when
-it led at session end, or as a silent node otherwise.
+For `agent:restart`, the accepting master sends a `peer_agent_restart` request
+to a remote replica's master or to the leader for a cluster-scoped agent. For
+an in-place POLICY restart, the leader may send the same request to the current
+host. The receiving master returns `peer_request_outcome` after handing the
+request to its restart handler. On `done`, the command continues to wait for
+the master that finishes the restart to send `peer_command_reply`. A negative
+peer outcome is turned into a correlated command error by the sender of that
+hop, using the original node and correlation id. This includes `unknown` when
+a request handed to a writer outlives its session. The caller receives the
+error over the sender's route to the original node.
+
+The CLI waits 15 seconds for the command reply and prints its usual timeout if
+the window closes first. The server holds the command channel for 30 seconds,
+and starting the agent has its own 13-second window. The peer request carries
+a separate 30-second deadline. The receiving node checks it at admission,
+including on release from the RT claim refusal queue, and returns `expired`
+if it is due. The forwarding master logs
+one warning before sending the command error, even if the caller has left.
+The warning records the agent, correlation, original command node, destination
+and in-place flag. The command channel logs a reply for which it no longer has
+a waiting client.
 
 `peer_command_reply` is reliable. During a link cut, the original node session
 holds the reply and sends it when that session resumes. A replacement writer

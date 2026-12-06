@@ -203,6 +203,7 @@ use ReflectionProperty;
 use RuntimeException;
 use Socket;
 use Throwable;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once dirname(__DIR__) . '/Unit/Cluster/Placement/ClusterPlacementSnapshotTest.php';
 require_once dirname(__DIR__) . '/Unit/DaemonManagerPerInstanceSubscriptionTest.php';
@@ -5542,7 +5543,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $placement = new ClusterPlacement($node, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
         $placement->onPlacementQuery($order->leaderNodeId, new PeerPlacementQueryDTO('query', $order->term));
-        $placement->onPlaceAgent($order->leaderNodeId, new PeerPlaceAgentDTO($type, $index, $order));
+        PlaceRequestFixture::receive($placement, $order->leaderNodeId, new PeerPlaceAgentDTO($type, $index, $order));
         $placement->noteAgentStarted($type, $index, placementId: $order);
         return $placement;
     }
@@ -5644,7 +5645,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         Hilos::$cluster->registerPlacement($placement);
         $order = new PlacementId('socket', 1, 1);
         $placement->onPlacementQuery('socket', new PeerPlacementQueryDTO('query', 1));
-        $placement->onPlaceAgent('socket', new PeerPlaceAgentDTO($type, $index, $order));
+        PlaceRequestFixture::receive($placement, 'socket', new PeerPlaceAgentDTO($type, $index, $order));
         $agentId = $index === null ? $type : $type . ':' . $index;
         $placement->beginLocalPlacementRecovery($agentId, $order);
         self::assertNotNull($placement->placementRecovery($agentId));

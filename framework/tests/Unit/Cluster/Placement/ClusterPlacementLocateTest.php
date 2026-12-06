@@ -107,7 +107,7 @@ final class ClusterPlacementLocateTest extends TestCase
         $placement = $this->follower(leaderId: null);
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('chat', null)->kind);
 
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
+        PlaceRequestFixture::receive($placement, 'node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('chat', null)->kind);
         $this->observeMaster('node-c', 1);
@@ -156,7 +156,7 @@ final class ClusterPlacementLocateTest extends TestCase
     {
         $placement = $this->follower(leaderId: null);
         $this->observeMaster('node-b', 0);
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
+        PlaceRequestFixture::receive($placement, 'node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
         $this->observeMaster('node-b', 0, false);
         $placement->onPlacementRelease('node-b', 1000.0);
@@ -168,7 +168,7 @@ final class ClusterPlacementLocateTest extends TestCase
     {
         $placement = $this->follower(leaderId: null);
         $this->observeMaster('node-b', 0);
-        $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
+        PlaceRequestFixture::receive($placement, 'node-b', new PeerPlaceAgentDTO('library', null, new PlacementId('node-b', 0, 1)));
 
         $placement->onPlacementRelease('node-c', 1000.0);
 

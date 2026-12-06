@@ -11,6 +11,7 @@ use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CliCommands;
@@ -27,6 +28,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
@@ -41,11 +43,14 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\Command\CommandReplyOrigins;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Utils\Logger;
 use LogicException;
 use Throwable;
 use WeakMap;
+use WeakReference;
 
 /** Master-owned open agent restarts and their command-channel waiters. */
 final class AgentRestarts
@@ -60,6 +65,17 @@ final class AgentRestarts
 
     private ?EventLoopTimer $deadlineTimer = null;
 
+    /** @var ?Closure(): void The bound master's guarded deadline cue */
+    private ?Closure $wakeDeadline = null;
+
+    /** The guarded command phase owes an arm for the callers left by an accepted placement outcome. */
+    private bool $deadlineRecoveryPending = false;
+
+    private bool $runningPeerPlacementDuty = false;
+
+    /** @var array<int, bool> Active numbered inputs and whether their own final reply was queued */
+    private array $peerReplies = [];
+
     /** @var WeakMap<CommandRequestDTO, Closure(): bool> Original return sessions for released peer work */
     private readonly WeakMap $peerReturnRoutes;
 
@@ -68,7 +84,7 @@ final class AgentRestarts
      * @param Closure(): ?WorkerServer $workerServer Current local worker server
      * @param CommandReplyOrigins $replyOrigins Return path for a request from another node
      * @param ?Closure(): ?PeerServer $peerServer Current peer transport, null in unit tests
-     * @param ?Closure(string, PeerAgentRestartDTO): bool $sendRestartFrame Test port for peer delivery
+     * @param ?Closure(string, PeerAgentRestartDTO, Closure(PeerRequestOutcome): void): void $sendRestartFrame Test port for peer requests
      */
     public function __construct(
         private readonly AgentManagerDaemon $agents,
@@ -91,14 +107,37 @@ final class AgentRestarts
     {
         $this->detachEventLoop();
         $this->deadlineTimer = $loop->createTimer($wake);
+        $this->wakeDeadline = $wake;
         $this->rearmDeadlineTimer();
+        if ($this->deadlineRecoveryPending) {
+            $wake();
+        }
     }
 
-    /** Releases this binding's native and queued work, preserving live callers for rebind. */
+    /** Releases this binding's native and queued work, preserving live callers and pending recovery for rebind. */
     public function detachEventLoop(): void
     {
         $this->deadlineTimer?->close();
         $this->deadlineTimer = null;
+        $this->wakeDeadline = null;
+    }
+
+    /**
+     * Gives native placement work the guarded recovery path for an accepted command outcome.
+     *
+     * @internal Used by this master's peer server for placement ticks and standalone status and report frames.
+     * @param Closure(): void $operation Current native peer placement operation
+     * @throws Throwable When the operation fails outside the first deadline arm of an accepted outcome
+     */
+    public function runPeerPlacementDuty(Closure $operation): void
+    {
+        $outer = $this->runningPeerPlacementDuty;
+        $this->runningPeerPlacementDuty = true;
+        try {
+            $operation();
+        } finally {
+            $this->runningPeerPlacementDuty = $outer;
+        }
     }
 
     /** @return int Open-restart revision */
@@ -246,7 +285,7 @@ final class AgentRestarts
     }
 
     /**
-     * An authenticated peer request is a final destination: never route it to another peer.
+     * The receiving master handles the restart locally or, as leader, orders an in-place restart on its current host.
      *
      * @param PeerAgentRestartDTO $frame Peer request with the caller's return address
      * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
@@ -267,29 +306,27 @@ final class AgentRestarts
         if ($returnRoute !== null) {
             $this->peerReturnRoutes[$request] = $returnRoute;
         }
+        $entry = spl_object_id($request);
+        $this->peerReplies[$entry] = false;
         try {
             $this->fromPeerChecked($request, $frame);
-        } catch (EventLoopException $failure) {
+        } catch (EventLoopPollException $failure) {
             throw $failure;
         } catch (Throwable $failure) {
+            if ($this->peerReplies[$entry]) {
+                Logger::error('Peer agent restart failed after its command reply: ' . $failure->getMessage());
+                return;
+            }
+            if ($failure instanceof EventLoopException) {
+                throw $failure;
+            }
             Logger::error('Peer agent restart request failed before stop: ' . $failure->getMessage());
             $this->reply($request, CommandReplyDTO::error($frame->correlationId, sprintf(
                 'No node can take %s now; it was not stopped', $frame->agentType,
             )));
+        } finally {
+            unset($this->peerReplies[$entry]);
         }
-    }
-
-    /**
-     * @param PeerAgentRestartDTO $frame Held peer restart no longer eligible to execute
-     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
-     */
-    public function refuseFromPeer(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
-    {
-        $id = $frame->agentIndex === null
-            ? $frame->agentType : $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex;
-        $this->replyTo($frame->originNodeId, CommandReplyDTO::error($frame->correlationId, sprintf(
-            'The placing leader changed or became unreachable before %s could be restarted', $id,
-        )), peerRefusal: true, returnRoute: $returnRoute);
     }
 
     /**
@@ -365,7 +402,11 @@ final class AgentRestarts
      * @param string $target Receiving node
      * @param bool $inPlace Whether the leader sanctioned an in-place restart
      * @param bool $toLeader Whether this is the initial route to the cluster leader
+     * @throws ClusterConfigurationException When the forwarding node's identity cannot be read
+     * @throws ClusterDisabledException When the cluster refuses the forwarding node's identity
+     * @throws EnvException When the forwarding node's settings cannot be read
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the destination label cannot be read for an immediate refusal
      */
     private function forward(
         CommandRequestDTO $request,
@@ -376,36 +417,67 @@ final class AgentRestarts
         bool $toLeader,
     ): void
     {
+        $localNodeId = Hilos::$cluster->localNodeId();
         $frame = new PeerAgentRestartDTO(
             $request->correlationId,
-            $request->originNodeId ?? Hilos::$cluster->localNodeId(),
+            $request->originNodeId ?? $localNodeId,
             $type,
             $index,
             $inPlace ? $target : ($request->payload[CommandConstants::FIELD_NODE_ID] ?? null),
             $inPlace,
         );
-        $sent = $this->sendRestartFrame !== null
-            ? ($this->sendRestartFrame)($target, $frame)
-            : ($this->peerServer !== null && ($this->peerServer)()?->sendToNode($target, $frame) === true);
-        if (!$sent) {
-            $message = $toLeader ? sprintf('The leader %s is unreachable', $target)
-                : sprintf('Node %s is silent', NodeName::label($target, Hilos::$rt?->hilosClusterNodes[$target]?->name));
-            $this->reply($request, CommandReplyDTO::error($request->correlationId, $message));
+        $onOutcome = fn (PeerRequestOutcome $outcome) => $this->onForwardOutcome($frame, $target, $localNodeId, $toLeader, $outcome);
+        if ($this->sendRestartFrame !== null) {
+            ($this->sendRestartFrame)($target, $frame, $onOutcome);
+            return;
         }
+        $peer = $this->peerServer?->__invoke();
+        if ($peer === null) {
+            $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            return;
+        }
+        $peer->request($target, $frame, $onOutcome);
     }
 
     /**
-     * @param string $correlationId Original restart request
-     * @param string $originNodeId Node holding the command connection
-     * @return Closure(string, ?string): void Refusal using the destination and leadership at the end of the session
+     * The receiving master sends the command result separately after accepting the restart.
+     *
+     * @param PeerAgentRestartDTO $frame Forwarded restart with the original command address
+     * @param string $target Destination of this hop
+     * @param string $localNodeId Sender of this hop
+     * @param bool $toLeader Whether this hop was addressed to the leader
+     * @param PeerRequestOutcome $outcome Result of this peer request
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the cluster roster cannot supply a node label
      */
-    public function preparePeerRefusal(string $correlationId, string $originNodeId): Closure
+    private function onForwardOutcome(
+        PeerAgentRestartDTO $frame, string $target, string $localNodeId, bool $toLeader, PeerRequestOutcome $outcome,
+    ): void
     {
-        return function (string $target, ?string $leaderId) use ($correlationId, $originNodeId): void {
-            $label = NodeName::label($target, Hilos::$rt?->hilosClusterNodes[$target]?->name);
-            $message = sprintf($target === $leaderId ? 'The leader %s is unreachable' : 'Node %s is silent', $label);
-            $this->replyTo($originNodeId, CommandReplyDTO::error($correlationId, $message), peerRefusal: true);
+        if ($outcome->outcome === DeliveryOutcome::Done) {
+            return;
+        }
+        if ($outcome->outcome === DeliveryOutcome::Expired) {
+            Logger::warning('Peer agent restart expired before it could run', [
+                'agentId' => $frame->agentIndex === null
+                    ? $frame->agentType
+                    : $frame->agentType . AgentConstants::ID_SEPARATOR . $frame->agentIndex,
+                'correlationId' => $frame->correlationId,
+                'originNodeId' => $frame->originNodeId,
+                'targetNodeId' => $target,
+                'inPlace' => $frame->inPlace,
+            ]);
+        }
+        $message = match ($outcome->outcome) {
+            DeliveryOutcome::NotDelivered => $toLeader ? sprintf('The leader %s is unreachable', $target)
+                : sprintf('Node %s is silent', NodeName::label($target, Hilos::$rt?->hilosClusterNodes[$target]?->name)),
+            DeliveryOutcome::Unknown => sprintf('%s left before answering; the restart may have happened', $target),
+            DeliveryOutcome::Expired => sprintf('%s received the restart too late; it was not run', $target),
+            DeliveryOutcome::Refused => $outcome->reason === DeliveryRefusalReason::NotLeader
+                ? sprintf('%s does not take this restart from %s', $target, $localNodeId)
+                : sprintf('The restart failed on %s', $target),
         };
+        $this->replyTo($frame->originNodeId, CommandReplyDTO::error($frame->correlationId, $message), peerRefusal: true);
     }
 
     /**
@@ -512,9 +584,12 @@ final class AgentRestarts
         }
         $run = $this->runs[$id] = new AgentRestartRun($id, $type, $index, $record->nodeId, true, true);
         $this->revision++;
-        $this->addWaiter($run, $request, $now);
+        $this->addWaiter($run, $request, $now, opening: true);
+        if (($this->runs[$id] ?? null) !== $run) {
+            return;
+        }
         try {
-            $placement->restartElsewhere($type, $index, $record->nodeId, $target);
+            $placement->restartElsewhere($type, $index, $record->nodeId, $target, reply: $this->placementReply($run));
         } catch (EventLoopException $failure) {
             throw $failure;
         } catch (Throwable $failure) {
@@ -530,18 +605,22 @@ final class AgentRestarts
      * @param string $type Agent type
      * @param ?string $index Agent index
      * @param string $nodeId New host
+     * @param ?AgentRestartRun $expected Original operator run when placement crossed a reply port
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
      */
-    public function onRestartPlaced(string $type, ?string $index, string $nodeId): void
+    public function onRestartPlaced(string $type, ?string $index, string $nodeId, ?AgentRestartRun $expected = null): void
     {
         $id = $index === null ? $type : $type . AgentConstants::ID_SEPARATOR . $index;
+        if ($expected !== null && ($this->runs[$id] ?? null) !== $expected) {
+            return;
+        }
         $this->finish($id, CommandReplyDTO::ok('', [
             CommandConstants::FIELD_AGENT_ID => $id,
             CommandConstants::FIELD_NODE_ID => $nodeId,
             CommandConstants::FIELD_NODE_NAME => Hilos::$rt?->hilosClusterNodes[$nodeId]?->name,
-        ]));
+        ]), $expected);
     }
 
     /**
@@ -550,12 +629,33 @@ final class AgentRestarts
      * @param string $type Agent type
      * @param ?string $index Agent index
      * @param string $reason Refusal reason
+     * @param ?AgentRestartRun $expected Original operator run when placement crossed a reply port
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
-    public function onRestartNotPlaced(string $type, ?string $index, string $reason): void
+    public function onRestartNotPlaced(string $type, ?string $index, string $reason, ?AgentRestartRun $expected = null): void
     {
         $id = $index === null ? $type : $type . AgentConstants::ID_SEPARATOR . $index;
-        $this->finish($id, CommandReplyDTO::error('', sprintf('Agent %s did not start again: %s', $id, $reason)));
+        $this->finish($id, CommandReplyDTO::error('', sprintf('Agent %s did not start again: %s', $id, $reason)), $expected);
+    }
+
+    /**
+     * @param AgentRestartRun $run Original operator run
+     * @return Closure(?string, ?string): void Delivers the outcome only for that run
+     */
+    private function placementReply(AgentRestartRun $run): Closure
+    {
+        $original = WeakReference::create($run);
+        return function (?string $nodeId, ?string $failure) use ($original): void {
+            $run = $original->get();
+            if ($run === null) {
+                return;
+            }
+            if ($failure !== null) {
+                $this->onRestartNotPlaced($run->type, $run->index, $failure, $run);
+            } elseif ($nodeId !== null) {
+                $this->onRestartPlaced($run->type, $run->index, $nodeId, $run);
+            }
+        };
     }
 
     /**
@@ -624,12 +724,19 @@ final class AgentRestarts
         $registry = Hilos::appClass()::AGENTS[$type];
         $placedByLeader = AgentRegistry::placement($registry) === AgentPlacement::POLICY;
         $inPlacePlacement = $placedByLeader && Hilos::$cluster?->placement() !== null;
-        $run = $this->runs[$id] = new AgentRestartRun($id, $type, $index, $nodeId, $leaderDependent, false, $inPlacePlacement);
+        $run = $this->runs[$id] = new AgentRestartRun($id, $type, $index, $nodeId, $leaderDependent);
         $this->revision++;
-        $this->addWaiter($run, $request, $now);
+        $this->addWaiter($run, $request, $now, opening: true);
+        if (($this->runs[$id] ?? null) !== $run) {
+            return;
+        }
         try {
             if ($inPlacePlacement) {
-                Hilos::$cluster->placement()->beginInPlaceRestart($type, $index);
+                $run->placementReply = $this->placementReply($run);
+                Hilos::$cluster->placement()->beginInPlaceRestart($type, $index, $run->placementReply);
+                if (($this->runs[$id] ?? null) !== $run) {
+                    return;
+                }
             }
             $worker->restartAgentHere($type, $index, $placedByLeader);
             if (
@@ -690,7 +797,7 @@ final class AgentRestarts
             CommandConstants::FIELD_AGENT_ID => $agentId,
             CommandConstants::FIELD_NODE_ID => $run->nodeId,
             CommandConstants::FIELD_NODE_NAME => Hilos::$rt?->hilosClusterNodes[$run->nodeId]?->name,
-        ]));
+        ]), $run);
     }
 
     /**
@@ -758,6 +865,8 @@ final class AgentRestarts
     }
 
     /**
+     * Placement owns the result of a move even when its old host leaves.
+     *
      * @param string $nodeId Node that left the mesh
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
@@ -780,8 +889,7 @@ final class AgentRestarts
             if ($removed) {
                 $this->rearmDeadlineTimer();
             }
-            $placementNodeId = Hilos::$cluster?->placement()?->registry()->get($id)?->nodeId;
-            if ($run->nodeId === $nodeId && (!$run->placementMove || $placementNodeId === $nodeId)) {
+            if ($run->nodeId === $nodeId && !$run->placementMove) {
                 $this->finish($id, CommandReplyDTO::error('', sprintf(
                     'Node %s went silent during the restart of %s',
                     NodeName::label($nodeId, Hilos::$rt?->hilosClusterNodes[$nodeId]?->name), $id,
@@ -797,12 +905,30 @@ final class AgentRestarts
      */
     public function onLostLeadership(): void
     {
+        $failure = null;
         foreach ($this->runs as $id => $run) {
             if ($run->leaderDependent) {
-                $this->finish($id, CommandReplyDTO::error('', sprintf(
-                    'Leadership changed during the restart of %s', $id,
-                )), $run);
+                try {
+                    $this->finish($id, CommandReplyDTO::error('', sprintf(
+                        'Leadership changed during the restart of %s', $id,
+                    )), $run, rearm: false);
+                } catch (EventLoopPollException $raised) {
+                    throw $raised;
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
             }
+        }
+        try {
+            $this->rearmDeadlineTimer(recover: true);
+        } catch (EventLoopPollException $raised) {
+            throw $raised;
+        } catch (EventLoopException $raised) {
+            // Return to the role transition before the guarded deadline phase retries the arm.
+            Logger::error('Agent restart deadline could not be armed after leadership loss: ' . $raised->getMessage());
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -813,8 +939,9 @@ final class AgentRestarts
     public function tick(?float $now = null): void
     {
         $now ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        $this->deadlineRecoveryPending = false;
         if ($now < $this->nextWaitDeadline) {
-            $this->deadlineTimer?->armAt(is_finite($this->nextWaitDeadline) ? $this->nextWaitDeadline : null);
+            $this->armNextWaitDeadline();
             return;
         }
         $expired = [];
@@ -827,7 +954,6 @@ final class AgentRestarts
                 $expired[] = [$run->id, $waiter];
             }
         }
-        $this->rearmDeadlineTimer();
         foreach ($expired as [$id, $waiter]) {
             $this->reply($waiter->request, CommandReplyDTO::error($waiter->request->correlationId, sprintf(
                 'Agent %s is not up yet after %ds; the restart goes on',
@@ -835,25 +961,49 @@ final class AgentRestarts
                 (int)CommandChannelWindows::AGENT_WAIT_SECONDS,
             )));
         }
+        $this->rearmDeadlineTimer();
     }
 
     /**
      * @param AgentRestartRun $run Existing restart receiving one caller
      * @param CommandRequestDTO $request Caller and return address
      * @param float $now Monotonic seconds when the caller joined
+     * @param bool $opening This caller created the run and has yet to hand it off
      * @throws EventLoopException When the nearest live caller deadline cannot be armed
      */
-    private function addWaiter(AgentRestartRun $run, CommandRequestDTO $request, float $now): void
+    private function addWaiter(AgentRestartRun $run, CommandRequestDTO $request, float $now, bool $opening = false): void
     {
         if (isset($run->waiters[$request->correlationId])) {
             return;
         }
-        $run->waiters[$request->correlationId] = new AgentRestartWaiter($request, $now);
-        $this->rearmDeadlineTimer();
+        $previousDeadline = $this->nextWaitDeadline;
+        $run->waiters[$request->correlationId] = $waiter = new AgentRestartWaiter($request, $now);
+        $this->recomputeWaitDeadline();
+        if ($this->deadlineRecoveryPending && $this->nextWaitDeadline >= $previousDeadline) {
+            return;
+        }
+
+        // A new earliest deadline belongs to this admission, before it hands off work.
+        try {
+            $this->armNextWaitDeadline();
+        } catch (EventLoopException $failure) {
+            if (($run->waiters[$request->correlationId] ?? null) === $waiter) {
+                unset($run->waiters[$request->correlationId]);
+            }
+            if ($opening && ($this->runs[$run->id] ?? null) === $run) {
+                unset($this->runs[$run->id]);
+                $this->revision++;
+            }
+            $this->recomputeWaitDeadline();
+            if (!$failure instanceof EventLoopPollException && !$this->deadlineRecoveryPending && is_finite($this->nextWaitDeadline)) {
+                ($this->wakeDeadline)?->__invoke();
+            }
+            throw $failure;
+        }
     }
 
-    /** @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled */
-    private function rearmDeadlineTimer(): void
+    /** Recomputes the absolute minimum of the callers still held by their runs. */
+    private function recomputeWaitDeadline(): void
     {
         $this->nextWaitDeadline = INF;
         foreach ($this->runs as $run) {
@@ -861,36 +1011,90 @@ final class AgentRestarts
                 $this->nextWaitDeadline = min($this->nextWaitDeadline, $waiter->askedAt + CommandChannelWindows::AGENT_WAIT_SECONDS);
             }
         }
+    }
+
+    /** @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled */
+    private function armNextWaitDeadline(): void
+    {
         $this->deadlineTimer?->armAt(is_finite($this->nextWaitDeadline) ? $this->nextWaitDeadline : null);
+    }
+
+    /**
+     * @param bool $recover Whether a completed outcome leaves one guarded registration attempt
+     * @param bool $peerOutcome Whether the accepted outcome's other effects succeeded
+     * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
+     */
+    private function rearmDeadlineTimer(bool $recover = false, bool $peerOutcome = false): void
+    {
+        $this->recomputeWaitDeadline();
+        if ($this->deadlineRecoveryPending) {
+            return;
+        }
+        try {
+            $this->armNextWaitDeadline();
+        } catch (EventLoopException $failure) {
+            if ($recover && !$failure instanceof EventLoopPollException) {
+                if ($peerOutcome && $this->runningPeerPlacementDuty && $this->peerReplies === [] && $this->wakeDeadline !== null) {
+                    // Settle this failure before placement combines exceptions from its own effects.
+                    $this->deadlineRecoveryPending = true;
+                    ($this->wakeDeadline)();
+                    Logger::error('Agent restart deadline could not be armed after placement: ' . $failure->getMessage());
+                    return;
+                }
+                ($this->wakeDeadline)?->__invoke();
+            }
+            throw $failure;
+        }
     }
 
     /**
      * @param string $id Open restart id
      * @param CommandReplyDTO $outcome Result copied to all still waiting callers
      * @param ?AgentRestartRun $expectedRun Original run for a completion or cohort that may have reentered
+     * @param bool $rearm Whether to update the deadline here or at the end of the cohort
      * @throws EventLoopException When the nearest live caller deadline cannot be armed or canceled
      */
-    private function finish(string $id, CommandReplyDTO $outcome, ?AgentRestartRun $expectedRun = null): void
+    private function finish(string $id, CommandReplyDTO $outcome, ?AgentRestartRun $expectedRun = null, bool $rearm = true): void
     {
         $run = $this->runs[$id] ?? null;
         if ($run === null || ($expectedRun !== null && $run !== $expectedRun)) {
             return;
         }
-        if ($run->inPlacePlacement) {
-            $reason = $outcome->payload[CommandConstants::FIELD_MESSAGE] ?? 'restart failed';
-            Hilos::$cluster?->placement()?->endInPlaceRestart(
-                $run->type,
-                $run->index,
-                $outcome->isOk() || $this->agents->isAgentStarted($id),
-                is_string($reason) ? $reason : 'restart failed',
-            );
-        }
+        $waiters = $run->waiters;
         unset($this->runs[$id]);
         $this->revision++;
-        $this->rearmDeadlineTimer();
-        foreach ($run->waiters as $waiter) {
+        $failure = null;
+        try {
+            if ($run->placementReply !== null) {
+                $reason = $outcome->payload[CommandConstants::FIELD_MESSAGE] ?? 'restart failed';
+                Hilos::$cluster?->placement()?->endInPlaceRestart(
+                    $run->type,
+                    $run->index,
+                    $outcome->isOk() || $this->agents->isAgentStarted($id),
+                    is_string($reason) ? $reason : 'restart failed',
+                    $run->placementReply,
+                );
+            }
+        } catch (EventLoopPollException $raised) {
+            throw $raised;
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        foreach ($waiters as $waiter) {
             $reply = new CommandReplyDTO($waiter->request->correlationId, $outcome->status, $outcome->payload);
             $this->reply($waiter->request, $reply);
+        }
+        if ($rearm) {
+            try {
+                $this->rearmDeadlineTimer(recover: true, peerOutcome: $failure === null);
+            } catch (EventLoopPollException $raised) {
+                throw $raised;
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -900,17 +1104,24 @@ final class AgentRestarts
      */
     private function reply(CommandRequestDTO $request, CommandReplyDTO $reply): void
     {
-        $this->replyTo($request->originNodeId, $reply, returnRoute: $this->peerReturnRoutes[$request] ?? null);
+        $this->replyTo(
+            $request->originNodeId, $reply, request: $request, returnRoute: $this->peerReturnRoutes[$request] ?? null,
+        );
     }
 
     /**
      * @param ?string $originNodeId Node holding the original caller
      * @param CommandReplyDTO $reply Correlated result for the held connection
-     * @param bool $peerRefusal Whether the refusal carries its original address through dispatch
+     * @param bool $peerRefusal Whether this reply settles a negative peer request outcome using its captured address
+     * @param ?CommandRequestDTO $request Exact local request that may still be entering on the peer stack
      * @param ?Closure(): bool $returnRoute Whether the captured remote session still answers
      */
     private function replyTo(
-        ?string $originNodeId, CommandReplyDTO $reply, bool $peerRefusal = false, ?Closure $returnRoute = null,
+        ?string $originNodeId,
+        CommandReplyDTO $reply,
+        bool $peerRefusal = false,
+        ?CommandRequestDTO $request = null,
+        ?Closure $returnRoute = null,
     ): void {
         try {
             if ($reply->correlationId === '') {
@@ -928,6 +1139,9 @@ final class AgentRestarts
                 new SignalName($reply->correlationId),
                 $reply,
             );
+            if ($request !== null && isset($this->peerReplies[spl_object_id($request)])) {
+                $this->peerReplies[spl_object_id($request)] = true;
+            }
         } catch (Throwable $failure) {
             Logger::error('Agent restart reply could not be queued: ' . $failure->getMessage());
         }
@@ -940,6 +1154,9 @@ final class AgentRestartRun
     /** @var array<string, AgentRestartWaiter> */
     public array $waiters = [];
 
+    /** @var ?Closure(?string, ?string): void Reply identifying this run's in-place hold */
+    public ?Closure $placementReply = null;
+
     /**
      * @param string $id Agent id
      * @param string $type Agent type
@@ -947,7 +1164,6 @@ final class AgentRestartRun
      * @param string $nodeId Original hosting node
      * @param bool $leaderDependent Whether this master must still lead for the run
      * @param bool $placementMove Whether placement status supplies the final outcome
-     * @param bool $inPlacePlacement Whether POLICY placement is retained over the local stop
      */
     public function __construct(
         public readonly string $id,
@@ -956,7 +1172,6 @@ final class AgentRestartRun
         public readonly string $nodeId,
         public readonly bool $leaderDependent,
         public readonly bool $placementMove = false,
-        public readonly bool $inPlacePlacement = false,
     ) {
     }
 }

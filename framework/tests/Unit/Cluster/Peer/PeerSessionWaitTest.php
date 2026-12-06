@@ -17,6 +17,7 @@ use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\PlacementStopIndex;
@@ -340,10 +341,16 @@ final class PeerSessionWaitTest extends TestCase
         self::assertFalse($server->sendToNode('b', new PeerPingDTO('requires-link')));
         self::assertFalse($server->sendToNode('b', $upload));
         self::assertSame($before, $held->session->counters()->sent);
-        self::assertTrue($server->sendToNode('b', new PeerAgentRestartDTO('pending', 'a', 'reader', null, 'b', false)));
+        $outcomes = [];
+        $server->request('b', new PeerAgentRestartDTO('pending', 'a', 'reader', null, 'b', false),
+            static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome;
+            });
         self::assertSame($before + 1, $held->session->counters()->sent);
         $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
         self::assertFalse($server->sendToNode('b', $this->fact('ended')));
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $outcomes);
     }
 
     /** @param bool $prepared Whether the placement owner indexed the Stops before the cut */

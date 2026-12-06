@@ -683,28 +683,32 @@ final class PeerLink extends AbstractClient
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
         }
+        $ready = $turn->forAdmission();
+        if ($ready === null) {
+            return PeerSendAdmission::Accepted;
+        }
         $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
         try {
-            if ($turn->batch instanceof PeerMixedTurn) {
-                return $this->queueMixedTurn($turn->batch, $session);
+            if ($ready->batch instanceof PeerMixedTurn) {
+                return $this->queueMixedTurn($ready->batch, $session);
             }
-            if ($session !== null && $turn->slot !== null) {
+            if ($session !== null && $ready->slot !== null) {
                 if ($positionAssigned === null) {
-                    return $turn->sendTo($session);
+                    return $ready->sendTo($session);
                 }
                 $position = $session->nextPosition();
-                $admission = $turn->sendTo($session);
+                $admission = $ready->sendTo($session);
                 if ($admission === PeerSendAdmission::Accepted) {
                     $positionAssigned($session, $position);
                 }
                 return $admission;
             }
-            if ($turn->batch instanceof PeerPlacementPrefix) {
-                $span = $turn->batch->span();
+            if ($ready->batch instanceof PeerPlacementPrefix) {
+                $span = $ready->batch->span();
                 $end = $this->uploadQueuedPosition + $span->bytes + $span->frames;
                 $this->queueSegment(new PeerOutboundSegment('', $end, false, prefix: $span));
             } else {
-                $this->queueOutbound($turn->json, $budgeted);
+                $this->queueOutbound($ready->json, $budgeted);
             }
             return $this->shouldClose || $this->sessionEnded() ? PeerSendAdmission::Refused : PeerSendAdmission::Accepted;
         } catch (InvalidArgumentException | SessionLogicException $failure) {
@@ -1634,14 +1638,14 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerRequestVoteDTO => $this->onRequestVote($frame),
             $frame instanceof PeerVoteReplyDTO => $this->onVoteReply($frame),
             $frame instanceof PeerHeartbeatDTO => $this->onHeartbeat($frame),
-            $frame instanceof PeerPlaceAgentDTO => $this->onPlaceAgent($frame),
-            $frame instanceof PeerStopAgentDTO => $this->onStopAgent($frame),
+            $frame instanceof PeerPlaceAgentDTO => $this->onPlaceAgent($frame, $request),
+            $frame instanceof PeerStopAgentDTO => $this->onStopAgent($frame, $request),
             $frame instanceof PeerAgentStatusDTO => $this->onAgentStatus($frame),
             $frame instanceof PeerPlacementQueryDTO => $this->onPlacementQuery($frame),
             $frame instanceof PeerPlacementReportDTO => $this->onPlacementReport($frame),
             $frame instanceof PeerPlacementViewDTO => $this->onPlacementView($frame),
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequest($frame, $request),
-            $frame instanceof PeerAgentRestartDTO => $this->onAgentRestart($frame),
+            $frame instanceof PeerAgentRestartDTO => $this->onAgentRestart($frame, $request),
             $frame instanceof PeerRequestOutcomeDTO => $this->onRequestOutcome($frame),
             $frame instanceof PeerSignalDTO => $this->onSignal($frame, $request),
             $frame instanceof PeerUploadReserveDTO, $frame instanceof PeerUploadGrantedDTO,
@@ -1888,27 +1892,38 @@ final class PeerLink extends AbstractClient
      * Hands a received place-agent request to the server so this node launches it.
      *
      * @param PeerPlaceAgentDTO $frame Incoming place-agent frame
+     * @param PeerRequestWire $request Validated sender coordinates
      * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws InvalidFormatException When an abandoned start has an invalid stop completion address
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws EventLoopException When the existing executor cannot arm a stop deadline
      */
-    private function onPlaceAgent(PeerPlaceAgentDTO $frame): void
+    private function onPlaceAgent(PeerPlaceAgentDTO $frame, PeerRequestWire $request): void
     {
         $this->requireHandshaked('place agent');
-        $this->server->onPlaceAgentReceived($this, $frame);
+        $this->server->receiveRequest(
+            $this->nodeSession, $request,
+            fn (PeerRequestReply $reply) => $this->server->onPlaceAgentReceived($this, $frame, $reply),
+        );
     }
 
     /**
      * Hands a received stop-agent request to the server so this node stops it.
      *
      * @param PeerStopAgentDTO $frame Incoming stop-agent frame
+     * @param ?PeerRequestWire $request Validated sender coordinates, absent in a query prefix
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws InvalidFormatException When a prefixed stop has an invalid completion address
+     * @throws EventLoopException When the executor cannot arm a prefixed stop's deadline
      */
-    private function onStopAgent(PeerStopAgentDTO $frame): void
+    private function onStopAgent(PeerStopAgentDTO $frame, ?PeerRequestWire $request): void
     {
         $this->requireHandshaked('stop agent');
-        $this->server->onStopAgentReceived($this, $frame);
+        if ($request === null) {
+            $this->server->onStopAgentReceived($this, $frame, null);
+            return;
+        }
+        $this->server->receiveRequest(
+            $this->nodeSession, $request,
+            fn (PeerRequestReply $reply) => $this->server->onStopAgentReceived($this, $frame, $reply),
+        );
     }
 
     /**
@@ -1955,15 +1970,16 @@ final class PeerLink extends AbstractClient
 
     /**
      * @param PeerAgentRestartDTO $frame Incoming restart request
+     * @param PeerRequestWire $request Validated sender coordinates
      * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EnvException When this node cannot read its leader id
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
      */
-    private function onAgentRestart(PeerAgentRestartDTO $frame): void
+    private function onAgentRestart(PeerAgentRestartDTO $frame, PeerRequestWire $request): void
     {
         $this->requireHandshaked('agent restart');
-        $this->server->onAgentRestartReceived($this, $frame);
+        $this->server->receiveRequest(
+            $this->nodeSession, $request,
+            fn (PeerRequestReply $reply) => $this->server->onAgentRestartReceived($this, $frame, $reply),
+        );
     }
 
     /**

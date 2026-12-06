@@ -26,6 +26,7 @@ use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
 use Socket;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once dirname(__DIR__) . '/Placement/ClusterPlacementEventLoopTest.php';
 
@@ -163,7 +164,7 @@ final class PeerServerPlacementEventLoopTest extends TestCase
     private function host(?NativePlacementExecutor $executor = null): ClusterPlacement
     {
         $placement = new ClusterPlacement('host', new NativePlacementMesh(), $executor ?? new NativePlacementExecutor());
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', '1', new PlacementId('leader', 0, 1)));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('render', '1', new PlacementId('leader', 0, 1)));
         $this->owners[] = $placement;
 
         return $placement;

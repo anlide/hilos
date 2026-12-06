@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
 
 /** Retains the real query IDs even when a test clears its outgoing frame history. */
 trait PlacementQueryFixture
@@ -21,8 +22,9 @@ trait PlacementQueryFixture
     /**
      * @param PeerDTO $frame Frame observed on the test mesh
      * @param ?string $nodeId Destination of an addressed query
+     * @param bool $positioned Whether the synchronous mesh delivered the addressed frame
      */
-    private function captureFixtureQuery(PeerDTO $frame, ?string $nodeId = null): void
+    private function captureFixtureQuery(PeerDTO $frame, ?string $nodeId = null, bool $positioned = true): void
     {
         if ($frame instanceof PeerPlacementQueryDTO) {
             if ($nodeId === null) {
@@ -30,6 +32,9 @@ trait PlacementQueryFixture
                 $this->answeredBroadcast = [];
             } else {
                 $this->targetedQueries[$nodeId] = $frame;
+                if ($positioned && $frame->orderedPrefix instanceof PeerPlacementPrefix) {
+                    $frame->orderedPrefix->positionAssigned?->__invoke();
+                }
             }
         }
     }

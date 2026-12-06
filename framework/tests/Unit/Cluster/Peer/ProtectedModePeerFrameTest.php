@@ -39,6 +39,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -83,6 +84,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once dirname(__DIR__) . '/Placement/ClusterPlacementTest.php';
 
@@ -124,9 +126,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stop = new PeerStopAgentDTO('render', '9', 1, 'stop', $order->placementId);
         $refused = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 1);
         $rejoin = new PeerPlacementQueryDTO('rejoin', 1);
-        self::assertTrue($server->sendToNode('follower', $order));
+        $server->request('follower', $order, static function (): void {});
         $server->publishRtClaimRefusals('follower', [$refused]);
-        self::assertTrue($server->sendToNode('follower', $stop));
+        $server->request('follower', $stop, static function (): void {});
         self::assertTrue($server->sendToNode('follower', $rejoin));
 
         $frames = $this->protectedModePeerFrames($peer);
@@ -157,7 +159,7 @@ final class ProtectedModePeerFrameTest extends TestCase
             $this->protectedModePeerFrames($peer);
         }
         $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
-        self::assertTrue($server->sendToNode('follower', $stop));
+        $server->request('follower', $stop, static function (): void {});
         self::assertSame([], $this->protectedModePeerFrames($peer));
         $stream = $peer[0]->rtSyncStream();
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
@@ -209,7 +211,11 @@ final class ProtectedModePeerFrameTest extends TestCase
         $release = $snapshot ? PeerTestMembership::snapshot(leadership: $claim) : PeerTestMembership::change(2, $claim);
         $ordered = $stopFirst ? [$query, $stop, $release] : [$release, $stop, $query];
         foreach ($ordered as $frame) {
-            $server->sendToNode('follower', $frame);
+            if ($frame instanceof PeerStopAgentDTO) {
+                $server->request('follower', $frame, static function (): void {});
+            } else {
+                $server->sendToNode('follower', $frame);
+            }
         }
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
@@ -311,7 +317,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         }
     }
 
-    public function testStopQueryRepeatsTheOrderOnTheSuccessorAfterDonorEof(): void
+    public function testRejoinRepeatsTheStopOnTheSuccessorAfterDonorEof(): void
     {
         $server = $this->protectedModePeerServer();
         $placement = new ClusterPlacement('node-a', $server, $this->createMock(PlacementExecutor::class));
@@ -335,7 +341,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertTrue(socket_shutdown($old[1], STREAM_SHUT_WR));
         $old[0]->read();
         $this->dropProtectedModePeer($server, $old[0]);
-        $placement->tick(1017.0);
+        $placement->onPeerHandshaked('follower');
         $frames = array_values(array_filter(
             $this->protectedModePeerFrames($successor),
             static fn(PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO || $frame instanceof PeerPlacementQueryDTO,
@@ -349,7 +355,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $hostMesh = new FakePlacementMesh(['follower' => ['slots=10']], linked: ['node-a']);
         $executor = new FakePlacementExecutor(workerId: 5);
         $host = new ClusterPlacement('follower', $hostMesh, $executor);
-        $host->onPlaceAgent('node-a', new PeerPlaceAgentDTO('per_node', null, $id));
+        PlaceRequestFixture::receive($host, 'node-a', new PeerPlaceAgentDTO('per_node', null, $id));
         $host->discardLocalStart('per_node', $id);
         $hostMesh->sent = [];
         $host->onPlacementQuery('node-a', $authority);
@@ -357,7 +363,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertSame('follower', $placement->registry()->get('per_node')?->nodeId);
 
         $executor->holdStopped = $hostMesh->holdRtWritesAnswered = true;
-        $host->onStopAgent('node-a', $stop);
+        $host->onStopAgent('node-a', $stop, null);
         $host->onPlacementQuery('node-a', $query);
         $executor->releaseStopped();
         self::assertCount(1, $hostMesh->sent);
@@ -470,28 +476,33 @@ final class ProtectedModePeerFrameTest extends TestCase
         $new = $this->protectedModePeerLink($server, 'successor', NodeRole::Master);
         $first = new PlacementId('previous', 1, 1);
         $second = new PlacementId('successor', 2, 1);
-        socket_write($old[1], $this->peerSession->lines($old[0], new PeerPlaceAgentDTO('render', '9', $first)));
+        $firstRequest = new PeerRequestWire(1, PHP_INT_MAX);
+        $secondRequest = new PeerRequestWire(2, PHP_INT_MAX);
+        socket_write($old[1], $this->peerSession->requestLine($old[0], new PeerPlaceAgentDTO('render', '9', $first), $firstRequest));
         $old[0]->read();
         self::assertTrue($first->equals($placement->localPlacementId('render:9')));
         $oldStop = new PeerStopAgentDTO('render', '9', 1, 'old-stop', $first);
-        socket_write($old[1], $this->peerSession->lines($old[0], $oldStop));
+        socket_write($old[1], $this->peerSession->requestLine($old[0], $oldStop, $secondRequest));
         $old[0]->read();
 
-        socket_write($new[1], $this->peerSession->lines($new[0], new PeerPlaceAgentDTO('render', '9', $second)));
+        socket_write($new[1], $this->peerSession->requestLine($new[0], new PeerPlaceAgentDTO('render', '9', $second), $firstRequest));
         $new[0]->read();
         $placement->beginLocalPlacementRecovery('render:9', $second);
         $recovery = $placement->placementRecovery('render:9');
         self::assertNotNull($recovery);
         $stop = new PeerStopAgentDTO('render', '9', 2, 'new-stop', $second);
         $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$refused]));
-        socket_write($old[1], $this->peerSession->lines($old[0], $oldPicture, $stop));
+        $nextRequest = new PeerRequestWire(3, PHP_INT_MAX);
+        socket_write($old[1], $this->peerSession->lines($old[0], $oldPicture)
+            . $this->peerSession->requestLine($old[0], $stop, $nextRequest));
         $old[0]->read();
         self::assertTrue($second->equals($placement->localPlacementId('render:9')));
         self::assertFalse($recovery->canceled);
 
         $membership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
             new MembershipPicture([], new MembershipLeadershipClaim(2, true), null));
-        socket_write($new[1], $this->peerSession->lines($new[0], $membership, $oldPicture, $stop));
+        socket_write($new[1], $this->peerSession->lines($new[0], $membership, $oldPicture)
+            . $this->peerSession->requestLine($new[0], $stop, $secondRequest));
         $new[0]->read();
         self::assertNull($placement->localPlacementId('render:9'));
         self::assertTrue($recovery->canceled);
@@ -525,8 +536,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         $peer = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
         $order = new PlacementId('leader', 7, 1);
         $other = new PlacementId('leader', 7, 2);
-        socket_write($peer[1], $this->peerSession->lines($peer[0],
-            new PeerPlaceAgentDTO('render', '9', $order), new PeerPlaceAgentDTO('render', '10', $other)));
+        socket_write($peer[1], $this->peerSession->requestLine($peer[0], new PeerPlaceAgentDTO('render', '9', $order),
+            new PeerRequestWire(1, PHP_INT_MAX)) . $this->peerSession->requestLine($peer[0], new PeerPlaceAgentDTO('render', '10', $other),
+            new PeerRequestWire(2, PHP_INT_MAX)));
         $peer[0]->read();
         $placement->requirePlacement('lookup', null);
         $oldVerdict = new PeerRequestOutcomeDTO(
@@ -545,7 +557,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         $oldMembership = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1,
             new MembershipPicture([], new MembershipLeadershipClaim(7, true), null));
         $oldPicture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$oldRefusal]));
-        $stale = $this->peerSession->lines($source[0], $oldMembership, $oldPicture, $oldStop, $oldVerdict);
+        $stale = $this->peerSession->lines($source[0], $oldMembership, $oldPicture)
+            . $this->peerSession->requestLine($source[0], $oldStop, new PeerRequestWire(3, PHP_INT_MAX))
+            . $this->peerSession->lines($source[0], $oldVerdict);
         socket_write($source[1], $stale);
         $source[0]->read();
         if ($replaceLink) {
@@ -565,7 +579,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         );
         $membership = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(new MembershipLeadershipClaim(8, true)));
         $current = new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([$refusal]));
-        socket_write($peer[1], $this->peerSession->lines($peer[0], $membership, $current, $stop, $verdict));
+        socket_write($peer[1], $this->peerSession->lines($peer[0], $membership, $current)
+            . $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(4, PHP_INT_MAX))
+            . $this->peerSession->lines($peer[0], $verdict));
         $peer[0]->read();
         $server->onTick();
         self::assertNull($placement->localPlacementId('render:9'));
@@ -575,7 +591,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $term = 8;
 
         $stop = new PeerStopAgentDTO('render', '10', 8, 'after-query', $other);
-        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $current, $stop));
+        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $current)
+            . $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(5, PHP_INT_MAX)));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:10'));
     }

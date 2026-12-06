@@ -34,9 +34,11 @@ final class PeerRequestReply
     /**
      * @param Closure(PeerRequestOutcome): void $send Delivers to the original session while it lives
      * @param ?WeakMap<self, Closure(): void> $deferredReplies Withdrawals owned by the admitting session
+     * @param ?int $deadlineAtMs UTC deadline of the received request
      */
-    public function __construct(Closure $send, private readonly ?WeakMap $deferredReplies = null)
-    {
+    public function __construct(
+        Closure $send, private readonly ?WeakMap $deferredReplies = null, public readonly ?int $deadlineAtMs = null,
+    ) {
         $this->send = $send;
     }
 
@@ -146,6 +148,51 @@ final class PeerRequestReply
         return $this->prepared?->reply;
     }
 
+    /**
+     * @param DeliveryRefusalReason $reason Refusal expected by the active handler
+     * @return bool Whether that exact refusal is prepared for this request
+     */
+    public function hasPreparedRefusal(DeliveryRefusalReason $reason): bool
+    {
+        return $this->prepared?->outcome === DeliveryOutcome::Refused && $this->prepared->reason === $reason;
+    }
+
+    /** @return bool Whether a deferred handler can still prepare an answer */
+    public function isPendingDeferred(): bool
+    {
+        return $this->deferred && $this->send !== null && $this->prepared === null;
+    }
+
+    /** @return bool Whether the admitting session still owns this deferred answer */
+    public function isDeferredInSession(): bool
+    {
+        return $this->isPendingDeferred() && isset($this->deferredReplies[$this]);
+    }
+
+    /**
+     * @param Closure(self): void $handler Prepares an answer or keeps the request deferred
+     * @param bool $resume Whether the owner is handing a deferred request back to its handler
+     */
+    public function handle(Closure $handler, bool $resume = false): void
+    {
+        if ($resume && !$this->isPendingDeferred()) {
+            return;
+        }
+        // Inline release inside the receiving handler leaves publication to its outer return.
+        $publishOnReturn = !$resume || !$this->handling;
+        $this->handling = true;
+        try {
+            $handler($this);
+        } catch (Throwable $failure) {
+            Logger::warning("Peer request handler failed: {$failure->getMessage()}");
+            $this->handlerFailed();
+            return;
+        }
+        if ($publishOnReturn) {
+            $this->returned();
+        }
+    }
+
     /** A successful synchronous handler may leave its empty answer to the transport. */
     public function returned(): void
     {
@@ -161,6 +208,9 @@ final class PeerRequestReply
     public function handlerFailed(): void
     {
         $this->handling = false;
+        if ($this->send === null) {
+            return;
+        }
         if ($this->signalWithdrawn) {
             $this->returned();
             return;

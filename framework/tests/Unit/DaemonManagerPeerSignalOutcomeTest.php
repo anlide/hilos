@@ -83,6 +83,7 @@ use ReflectionProperty;
 use RuntimeException;
 use Socket;
 use WeakReference;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once __DIR__ . '/DaemonManagerHeldAgentSignalTest.php';
 require_once __DIR__ . '/WorkerServerSilentWorkerTest.php';
@@ -322,7 +323,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $server = $this->network->server('b');
         $this->network->within('b', function () use ($server, $placement): void {
             $server->attachEventLoop($this->loop);
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1)));
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1)));
         });
         $this->report(new WorkerAgentStartedDTO('policy', 'policy'));
         $mesh->holdRtWritesAnswered = true;
@@ -884,7 +885,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             $verdict = PeerPlacementVerdictDTO::placed('policy', null, 'b')->withAuthorityTerm(7);
             $attempts[3](new PeerRequestOutcome(DeliveryOutcome::Done, reply: $verdict));
             self::assertEquals(AgentLocation::here(), $placement->locate('policy', null));
-            $placement->onPlaceAgent('a', new PeerPlaceAgentDTO('policy', null, new PlacementId('a', 7, 1)));
+            PlaceRequestFixture::receive($placement, 'a', new PeerPlaceAgentDTO('policy', null, new PlacementId('a', 7, 1)));
         });
         $this->report(new WorkerAgentStartedDTO('policy', 'policy'));
         $this->dispatch();
@@ -1001,7 +1002,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         if ($started) {
             $this->network->within('b', static function () use ($placement): void {
                 $order = new PlacementId('leader', 7, 1);
-                $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('policy', null, $order));
+                PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, $order));
                 $record = new PlacementRecord('policy', null, 'b', PlacementState::Placing, placementId: $order);
                 $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['b' => [new PeerPlacedAgentEntry('policy', null)]],
                     new PlacementSnapshot('leader', 7, 1, [$record])));
@@ -1904,12 +1905,9 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $mesh->method('onlineNodeIds')->willReturn(['c']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
         $orders = [];
-        $mesh->method('sendToNode')->willReturnCallback(static function (string $node, PeerDTO $frame) use (
+        $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (
             &$placement, &$orders, $reported, $loopFailure,
-        ): bool {
-            if (!$frame instanceof PeerPlaceAgentDTO) {
-                return true;
-            }
+        ): void {
             $orders[] = $frame;
             if ($reported === null) {
                 if ($loopFailure) {
@@ -2055,10 +2053,9 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $mesh->method('onlineNodeIds')->willReturn(['c']);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
         $orders = [];
-        $mesh->method('sendToNode')->willReturnCallback(static function (string $node, PeerDTO $frame) use (&$orders, &$placement, $reported): bool {
-            if (!$frame instanceof PeerPlaceAgentDTO) {
-                return true;
-            }
+        $mesh->method('request')->willReturnCallback(static function (string $node, PeerPlaceAgentDTO $frame) use (
+            &$orders, &$placement, $reported,
+        ): void {
             $orders[] = $frame;
             if (count($orders) === 1) {
                 if ($reported === PlacementState::Started) {
@@ -2072,7 +2069,6 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             if ($reported === null && count($orders) === 3) {
                 throw new EventLoopException('Placement order still unavailable');
             }
-            return true;
         });
         $placement = $this->bindPolicyPlacement($mesh, new SnapshotTestLeadership('b', 7));
         new ReflectionProperty($placement, 'tickNow')->setValue($placement, 11.0);
@@ -2218,7 +2214,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             Hilos::$cluster->registerPlacementVerdictSink($this->master);
             $order = new PlacementId('a', 7, 1);
             $placement->onPlacementQuery('a', new PeerPlacementQueryDTO('query', 7));
-            $placement->onPlaceAgent('a', new PeerPlaceAgentDTO('hosted', null, $order));
+            PlaceRequestFixture::receive($placement, 'a', new PeerPlaceAgentDTO('hosted', null, $order));
             $placement->beginLocalPlacementRecovery('hosted', $order);
         });
         $sink = $this->createMock(AgentSignalSink::class);

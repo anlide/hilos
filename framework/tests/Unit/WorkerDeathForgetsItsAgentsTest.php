@@ -41,6 +41,7 @@ use ReflectionClass;
 use ReflectionProperty;
 use RuntimeException;
 use Throwable;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /**
  * An agent that went down with its worker leaves the master's roster too.
@@ -114,7 +115,7 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
             Hilos::$cluster = new ClusterContext();
             Hilos::$cluster->registerLeadership(new PendingLeadership());
             Hilos::$cluster->registerPlacement($placement);
-            $placement->onPlaceAgent(
+            PlaceRequestFixture::receive($placement,
                 self::LEADER_NODE,
                 new PeerPlaceAgentDTO(self::AGENT_TYPE, '1', new PlacementId(self::LEADER_NODE, 0, 1)),
             );
@@ -493,9 +494,12 @@ final class WorkerDeathTestPlacementMesh implements PlacementMesh
     /** @var list<array{string, ?PlacementState}> Node told, and the agent state it was told, in order */
     public array $told = [];
 
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
-    {
-        $this->sendToNode($nodeId, $frame);
+    public function request(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+    ): void {
+        if (($mayAdmit === null || $mayAdmit()) && $this->sendToNode($nodeId, $frame)) {
+            $positionAssigned?->__invoke();
+        }
     }
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool

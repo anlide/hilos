@@ -26,6 +26,7 @@ interface PlacementMesh
 {
     /**
      * Sends an addressed placement turn to the target node.
+     * A rejoin prefix may resolve its packed orders and receive a receipt when the turn is positioned.
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
@@ -37,8 +38,12 @@ interface PlacementMesh
      * @param string $nodeId Destination of the peer request
      * @param PeerDTO $frame Request payload
      * @param Closure(PeerRequestOutcome): void $onOutcome Completion on a later master turn
+     * @param ?Closure(): bool $mayAdmit Permission checked before the request takes its session position
+     * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      */
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void;
+    public function request(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+    ): void;
 
     /**
      * Delivers a placement frame to every handshaked peer.

@@ -1504,24 +1504,26 @@ equal agents does not pile onto one node.
   nothing off, and an agent asked for again lands back on it. A deadline left standing would
   fire at that fresh record, find no other node with room, mark the running agent unplaced,
   and the leader would count that node's slots short of what it holds.
-- **Placement-ack timeout (leader, HIL-930).** A record left `Placing` waits for a status that
-  may never come — the target node can be recreated before it answers, and a rejoin inside the
-  failover grace clears the failover deadline without anyone judging the `Placing`. So the wait
-  is bounded by `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` (default 16000, at or above two failover
-  graces, so an ordinary flap is settled by failover first), and what the timeout fires is a
-  QUESTION, not an action: one `peer_placement_query` per record, sent to the node the record
-  names. Three outcomes, all on paths that already existed: the node names the agent in its
-  snapshot and the record becomes `Started`; it does not name it and the record is forgotten and
-  re-placed best-fit; it answers nothing at all, which means the node is not heard, and the
-  end of its session turns that into the failover above. Re-placing on the timeout itself
-  was rejected: `onAgentStatus()` writes the record by SENDER, so a late `started` from the old
-  node would point the record back at it while the new copy runs unnamed. Guarding that is the
-  other half — a status from a node the record no longer names never moves the record; a late
-  `started` gets a `peer_stop_agent` back, a late `stopped` or `failed` is dropped in silence
-  (`onStopAgent()` answers `stopped` unconditionally, so a stop sent back at one would loop the
-  pair of nodes). Registry changes cue addressed reconciliation, which derives ACK waits from
-  the current record and arms their exact monotonic timers. An unchanged host/state keeps its
-  original deadline; the native path does not sweep the whole registry on every master pass.
+- **Placement request outcomes (leader).** A `peer_place_agent` request returns the first
+  `started` or `failed` status for its exact order. A `not_delivered`, `expired`, or pre-admission
+  `not_leader` outcome means that order was not admitted: the leader restores its previous
+  reservation and notifies the address without freeing capacity the order never took. A handler
+  failure is recorded against that host. `unknown` leaves the exact order `Placing`, because the
+  host may have carried it out. A result is applied only while the registry still names that
+  order and no worker-started proof or newer fact superseded it; a late start from an old host is
+  stopped instead of replacing the current fact. There is no separate placement-ack timer: a
+  rejoin report judges covered work, and loss of the host session follows the ordinary failover
+  grace above.
+- **Exact stop obligations.** An ordinary `peer_stop_agent` is a numbered request with a
+  deadline. If it expires, the leader sends a new request with the same `stopId`; `not_delivered`
+  and `unknown` keep the obligation for rejoin or failover. A repeated `stopId` on the host waits
+  on the existing `localStops`, and each live reply belongs to the session that asked. The host
+  returns `stopped` only after its worker and RT writes finish. At rejoin, each exact stop remains
+  a separate numbered row in the `peer_placement_query` prefix, without `requestId` or
+  `deadlineAtMs`, and returns its own standalone status. The host holds the report until its
+  `localStops` settle. A missing report settles a stop only when its `queryId` is the one that
+  carried that stop in the prefix. This prefix remains while hosted-agent state is not yet a node
+  topic (not in the code yet — HIL-2375).
 - **Self-fence (no double-run).** A node that does not lead — a slave, or a master carrying
   placed work — whose session ends with the leader it answers to — the one that placed its
   work, or the one that took it over with a `peer_placement_query` after a re-election
@@ -1544,15 +1546,17 @@ equal agents does not pile onto one node.
   gives an agent this node hosts to another node (HIL-976). For what it NAMES, leader = truth: a
   `peer_stop_agent` goes back for anything already re-placed elsewhere, so a returning node
   never resurrects a moved agent. For what it does NOT name, the node is truth: an agent the
-  leader still tracks `Started` there is running nowhere, so the record is forgotten and the
-  agent re-placed best-fit at once, with no grace waited out (HIL-719) — the emptied node is
-  the least loaded candidate, so its own fleet comes back to it. A container recreated faster
-  than the failover grace is exactly that case, and until it was made to speak up the leader
-  reported a dead fleet as started for the rest of the term. `Refused` (HIL-696), `Failed` and
-  `Unplaced` records are left alone, and so is a `Placing` one whose place frame may still be in
-  flight — but only until `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` elapses: a `Placing` the leader has
-  already asked this node about is judged by the snapshot exactly as a `Started` one, because
-  the snapshot is the answer to that question (HIL-930).
+  leader still tracks `Started` there, or a `Placing` order covered by the query's issuance
+  watermark, is running nowhere, so the record is forgotten and the agent re-placed best-fit at
+  once, with no grace waited out (HIL-719) — the emptied node is the least loaded candidate, so
+  its own fleet comes back to it. A container recreated faster than the failover grace is exactly
+  that case, and until it was made to speak up the leader reported a dead fleet as started for
+  the rest of the term. `Refused` (HIL-696), `Failed` and `Unplaced` records are left alone. A
+  `Placing` order is judged only when its sequence is at or below the rejoin query's captured
+  watermark; a newer order may still be in flight. An omitted placement is re-placed only after
+  that exact report judges it. A replacement assignment is judged only for the current leader and
+  term and within the watermark, and its completion still requires proof that the worker actually
+  started.
   A node that leads answers to nobody and never fences; one that wins with a fence armed calls
   it off (`Self-fence called off: this node leads now`). The same leader is the one told when a
   hosted agent stops on its own or goes down with its worker (`peer_agent_status` `stopped`,

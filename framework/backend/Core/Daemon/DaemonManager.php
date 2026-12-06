@@ -3655,6 +3655,7 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($server instanceof PeerServer) {
             $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
+            $server->setPlacementDuty($this->agentRestarts->runPeerPlacementDuty(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
             $server->setRtSyncStreamWake($this->wakeRtSyncStream(...));
@@ -4383,15 +4384,6 @@ abstract class DaemonManager extends BaseManager implements
     public function requestPeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
     {
         $this->agentRestarts->fromPeer($frame, $returnRoute);
-    }
-
-    /**
-     * @param PeerAgentRestartDTO $frame Held restart whose placement authority or route expired
-     * @param ?Closure(): bool $returnRoute Whether the original remote session still holds the reply route
-     */
-    public function refusePeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
-    {
-        $this->agentRestarts->refuseFromPeer($frame, $returnRoute);
     }
 
     /**
@@ -5685,6 +5677,7 @@ abstract class DaemonManager extends BaseManager implements
     private function dispatchCommandRequestDeadlines(): void
     {
         if ($this->agentRestartDeadlineDue) {
+            // The same cue also recovers a refused first arm against the current waiters.
             $this->agentRestartDeadlineDue = false;
             $this->agentRestarts->tick();
         }
@@ -9033,7 +9026,8 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?SignalDispatch $dispatch Effect that owns the Stop, absent on a direct local path
      * @param string $nodeId Recipient whose claim was refused
      * @param RtClaimRefusal $refusal New verdict for this recipient
-     * @param ?Closure(PeerStopAgentDTO, Closure(): void): void $sendStop Exact route for a remote Stop
+     * @param ?Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void $sendStop
+     *     Exact route for a remote Stop
      * @param ?Closure(): void $localStopAdmitted Marks transfer to the local placement executor
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
@@ -10907,9 +10901,6 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function preparePeerRefusal(PeerDTO $frame): ?Closure
     {
-        if ($frame instanceof PeerAgentRestartDTO) {
-            return $this->agentRestarts->preparePeerRefusal($frame->correlationId, $frame->originNodeId);
-        }
         if (!$frame instanceof PeerSignalDTO || $frame->uploadReservation !== null) {
             return null;
         }
@@ -15499,7 +15490,13 @@ abstract class DaemonManager extends BaseManager implements
         $this->probeFleetSupervisor->suspend();
         $this->markCronFrameDirty();
         $this->suspendCronSchedule();
-        $this->agentRestarts->onLostLeadership();
+        try {
+            $this->agentRestarts->onLostLeadership();
+        } catch (EventLoopPollException $failure) {
+            throw $failure;
+        } catch (Throwable $failure) {
+            Logger::error('Agent restart cleanup failed during leadership loss: ' . $failure->getMessage());
+        }
         $this->stopClusterSingletons();
 
         // Drop the leader-side placement view; the placed agents keep running (data-plane)

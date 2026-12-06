@@ -4,7 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Leadership;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\Placement\PlacementMesh;
+use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\ResourceProfile;
+use Hilos\Core\Agent\Config\AgentPlacement;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HttpConstants;
@@ -31,8 +42,11 @@ use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionProperty;
@@ -199,41 +213,96 @@ final class DaemonManagerCommandRefusalTest extends TestCase
         });
     }
 
-    public function testQueuedPeerRefusalsReachTheConsoleWhenItsSessionResumes(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testQueuedPeerRefusalsReachTheConsoleWhenItsSessionResumes(bool $callerLeft): void
     {
         $console = new DaemonManagerCommandRefusalTestManager();
+        if ($callerLeft) {
+            $console->leaveCommandUnheld('restart');
+        }
         $consoleRouter = Hilos::$sr;
         $relay = new DaemonManagerCommandRefusalTestManager();
-        PeerWaiterScenario::run($relay, static function (PeerWaiterScenario $peer) use ($console, $consoleRouter, $relay): void {
-            $peer->network->addNode('console', router: $consoleRouter);
-            $peer->network->within('console', static fn () => Hilos::$cluster->registerClientSignalSink($console));
-            $returnLink = $peer->network->link('console', 'a');
-            $peer->network->run();
-            $peer->cut();
-            $command = DaemonManagerCommandRefusalTestRouter::REMOTE_COMMAND;
-            $peer->send(new SignalDTO(
-                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
-                new SignalName($command), new CommandRequestDTO(self::CORRELATION_ID, $command, originNodeId: 'console'),
-            ));
-            self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('restart', 'console', 'reader', null, 'b', false)));
-            $peer->end();
-            $peer->network->run();
-            self::assertSame(2, Hilos::$sr->getQueuedSignalCount());
-            Hilos::$cluster->registerMembershipObserver($relay);
-            $returnLink->cut();
-            $peer->network->run();
-            $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($relay);
-            // The cut is no leave: the console's session waits, and so do its reply routes. The refusals do not need them.
-            self::assertSame('console', $origins->take(self::CORRELATION_ID, microtime(true)));
-            self::assertSame('console', $origins->take('restart', microtime(true)));
-            $relay->drainQueue();
-            self::assertSame([], $relay->deliveredCorrelationIds());
-            self::assertSame([], $console->deliveredCorrelationIds());
-            $peer->network->link('console', 'a');
-            $peer->network->run();
-            self::assertSame([self::CORRELATION_ID, 'restart'], $console->deliveredCorrelationIds());
-            self::assertSame('Node b is silent', $console->refusalMessage());
-        });
+        $previousApp = Hilos::appClass();
+        $appClass = new ReflectionProperty(Hilos::class, 'appClass');
+        $appClass->setValue(null, DaemonManagerCommandRefusalTestHilos::class);
+        $log = tempnam(sys_get_temp_dir(), 'command-restart');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            PeerWaiterScenario::run($relay, function (PeerWaiterScenario $peer) use ($console, $consoleRouter, $relay, $callerLeft, $log): void {
+                $peer->network->addNode('console', router: $consoleRouter);
+                $peer->network->within('console', static fn () => Hilos::$cluster->registerClientSignalSink($console));
+                $returnLink = $peer->network->link('console', 'a');
+                $peer->network->run();
+                $this->installRestartLeader($peer, $relay);
+                $peer->cut();
+                $command = DaemonManagerCommandRefusalTestRouter::REMOTE_COMMAND;
+                $peer->send(new SignalDTO(
+                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                    new SignalName($command), new CommandRequestDTO(self::CORRELATION_ID, $command, originNodeId: 'console'),
+                ));
+                $before = $peer->session->counters()->sent;
+                $outcomes = [];
+                $peer->network->within('console', static function () use ($peer, &$outcomes): void {
+                    $peer->network->server('console')->request('a', new PeerAgentRestartDTO('restart', 'console', 'reader', null, null, false),
+                        static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                            $outcomes[] = $outcome;
+                        });
+                });
+                $peer->network->run();
+                self::assertSame($before + 1, $peer->session->counters()->sent);
+                self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done)], $outcomes);
+                self::assertSame([], $console->deliveredCorrelationIds());
+                $peer->end();
+                $peer->network->run();
+                self::assertSame(2, Hilos::$sr->getQueuedSignalCount());
+                Hilos::$cluster->registerMembershipObserver($relay);
+                $returnLink->cut();
+                $peer->network->run();
+                $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($relay);
+                // The cut is no leave: the console's session waits, and so do its reply routes. The refusals do not need them.
+                self::assertSame('console', $origins->take(self::CORRELATION_ID, microtime(true)));
+                self::assertSame('console', $origins->take('restart', microtime(true)));
+                $relay->drainQueue();
+                self::assertSame([], $relay->deliveredCorrelationIds());
+                self::assertSame([], $console->deliveredCorrelationIds());
+                $peer->network->link('console', 'a');
+                $peer->network->run();
+                $lateReply = 'Command channel: reply to #restart arrived with nobody holding it';
+                self::assertSame($callerLeft ? 1 : 0, substr_count((string)file_get_contents($log), $lateReply));
+                self::assertSame($callerLeft ? [self::CORRELATION_ID] : [self::CORRELATION_ID, 'restart'], $console->deliveredCorrelationIds());
+                if (!$callerLeft) {
+                    self::assertEquals(CommandReplyDTO::error('restart', 'Node b is silent'), $console->lastReply());
+                }
+            });
+        } finally {
+            $appClass->setValue(null, $previousApp);
+            Logger::resetLogFile();
+            unlink($log);
+        }
+    }
+
+    /**
+     * @param PeerWaiterScenario $peer Network whose local master will forward the in-place restart
+     * @param DaemonManagerCommandRefusalTestManager $relay Master receiving the initial peer request
+     */
+    private function installRestartLeader(PeerWaiterScenario $peer, DaemonManagerCommandRefusalTestManager $relay): void
+    {
+        $leader = $this->createStub(Leadership::class);
+        $leader->method('amLeader')->willReturn(true);
+        $leader->method('leaderId')->willReturn('a');
+        Hilos::$cluster->registerLeadership($leader);
+        $mesh = $this->createStub(PlacementMesh::class);
+        $mesh->method('onlineNodeIds')->willReturn(['b']);
+        $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $executor = $this->createStub(PlacementExecutor::class);
+        $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+        $placement = new ClusterPlacement('a', $mesh, $executor);
+        $placement->registry()->put(new PlacementRecord('reader', null, 'b', PlacementState::Started));
+        Hilos::$cluster->registerPlacement($placement);
+        new ReflectionProperty(PeerServer::class, 'placement')->setValue($peer->server, $placement);
+        new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($peer->server, $relay);
     }
 
     public function testAForwardedCommandReplyWritesToTheLocalHeldConnection(): void
@@ -348,6 +417,12 @@ final class DaemonManagerCommandRefusalTest extends TestCase
     }
 }
 
+/** Agent catalog for the restart that the leader forwards to the current host. */
+abstract class DaemonManagerCommandRefusalTestHilos extends Hilos
+{
+    public const array AGENTS = ['reader' => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY]];
+}
+
 /**
  * Daemon manager carrying the two stand-in servers the drain needs: a worker server, without
  * which it returns before looking at the queue, and a command server, which is where a refusal
@@ -411,6 +486,12 @@ final class DaemonManagerCommandRefusalTestManager extends DaemonManager
     public function deliveredCorrelationIds(): array
     {
         return $this->commandServer->deliveredCorrelationIds;
+    }
+
+    /** @param string $correlationId Original command whose caller has left */
+    public function leaveCommandUnheld(string $correlationId): void
+    {
+        $this->commandServer->unheldCorrelationId = $correlationId;
     }
 
     /**
@@ -532,6 +613,8 @@ final class DaemonManagerCommandRefusalTestCommandServer extends CommandServer
     /** @var list<CommandReplyDTO> Replies the drain delivered, in order */
     public array $replies = [];
 
+    public ?string $unheldCorrelationId = null;
+
     public function __construct()
     {
     }
@@ -542,6 +625,10 @@ final class DaemonManagerCommandRefusalTestCommandServer extends CommandServer
      */
     public function deliver(string $correlationId, CommandReplyDTO $reply): void
     {
+        if ($correlationId === $this->unheldCorrelationId) {
+            parent::deliver($correlationId, $reply);
+            return;
+        }
         $this->deliveredCorrelationIds[] = $correlationId;
         $this->replies[] = $reply;
     }

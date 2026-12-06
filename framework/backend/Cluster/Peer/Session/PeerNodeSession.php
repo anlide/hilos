@@ -81,6 +81,8 @@ final class PeerNodeSession
     public int $announcedLeaves = 0;
     /** Local leaving change: null before shutdown, zero while awaiting its RT turn, then its numbered position. */
     public ?int $leavingPosition = null;
+    /** Placement finished the initial handshake on this session, including its leader's rejoin query. */
+    public bool $placementHandshakeComplete = false;
     /**
      * The session owes a re-read of its database copies until its first full hand-over completes
      * ({@see PeerServer::onHandshakeComplete()}). The debt expires if the session ends first.

@@ -752,7 +752,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $server->rosterStepPublic();
         $this->lift($server);
         $server->rosterStepPublic();
-        $placement->onStopAgent('leader', new PeerStopAgentDTO(self::AGENT_TYPE, null, 7, 'stop', $placement->localPlacementId(self::AGENT_TYPE)));
+        $stop = new PeerStopAgentDTO(self::AGENT_TYPE, null, 7, 'stop', $placement->localPlacementId(self::AGENT_TYPE));
+        $mesh->receiveStopRequest($placement, 'leader', $stop);
         $mesh->sent = [];
         $worker->reportStop();
         $server->advancePublic();
@@ -847,7 +848,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $worker->reportStop();
         $server->advancePublic();
         self::assertSame([self::AGENT_TYPE], $worker->startedAgentTypes);
-        $placement->onStopAgent('successor', new PeerStopAgentDTO(self::AGENT_TYPE, null, 8, 'stop', $order));
+        $mesh->receiveStopRequest($placement, 'successor', new PeerStopAgentDTO(self::AGENT_TYPE, null, 8, 'stop', $order));
         self::assertFalse($placement->isPlacementRecoveryCanceled(self::AGENT_TYPE, $recovery));
         self::assertNull($placement->startedPlacementRecovery(self::AGENT_TYPE, $recovery));
 
@@ -1016,7 +1017,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertTrue($worker->awaitsStopReport(self::AGENT_TYPE));
         self::assertTrue(new ReflectionMethod($server, 'rtClaimRefusesStart')->invoke($server, self::AGENT_TYPE, null));
         $stop = new PeerStopAgentDTO(self::AGENT_TYPE, null, 7, 'exact-stop', $order);
-        $placement->onStopAgent('leader', $stop);
+        $mesh->receiveStopRequest($placement, 'leader', $stop);
         $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('after-stop', 7));
         self::assertSame([], $mesh->sent);
         $worker->reportStop();
@@ -1124,7 +1125,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         Hilos::$cluster->registerPlacement($placement);
         $this->mountProtectedMode();
         $id = new PlacementId('leader', 7, 1);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO(self::AGENT_TYPE, null, $id));
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO(self::AGENT_TYPE, null, $id));
 
         return [$server, $manager, $worker, $placement, $mesh, $id];
     }

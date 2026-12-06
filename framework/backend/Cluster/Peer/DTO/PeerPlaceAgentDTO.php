@@ -14,10 +14,8 @@ use Hilos\Socket\DeliveryClass;
 /**
  * Placement frame a leader sends to ask a node to launch an agent of a given type.
  *
- * One-way request: the leader has already hard-checked the node's capabilities before
- * sending, so the recipient simply runs its local start path and answers with a
- * {@see PeerAgentStatusDTO} carrying the outcome. Node-selection policy that decides
- * which node receives this frame is HIL-182; this frame is the delivery mechanism.
+ * The recipient runs its local start path and answers the request with its first
+ * {@see PeerAgentStatusDTO}. Later statuses travel on their own.
  */
 final class PeerPlaceAgentDTO extends PeerDTO
 {

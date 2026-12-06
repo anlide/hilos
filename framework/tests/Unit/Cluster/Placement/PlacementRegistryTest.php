@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRegistry;
@@ -196,6 +197,50 @@ final class PlacementRegistryTest extends TestCase
         $this->assertSame(4, $registry->capacityReleaseRevision());
         $registry->clear();
         $this->assertSame(4, $registry->capacityReleaseRevision());
+    }
+
+    public function testDeclinedOrderOnlyNotifiesItsOwnAddress(): void
+    {
+        $changed = [];
+        $registry = new PlacementRegistry(static function (?string $agentId) use (&$changed): void {
+            $changed[] = $agentId;
+        });
+        $first = new PlacementRecord('worker', '1', 's1', PlacementState::Started, placementId: new PlacementId('leader', 1, 1),
+            workerStarted: true);
+        $pending = new PlacementRecord('worker', '1', 's1', PlacementState::Placing, placementId: new PlacementId('leader', 1, 2));
+        $registry->put($first);
+        $registry->put($pending);
+        $changed = [];
+        $capacity = $registry->capacityReleaseRevision();
+
+        $registry->restoreUnadmittedOrder($pending, $first);
+        $registry->restoreUnadmittedOrder($pending, null);
+
+        self::assertSame($first, $registry->get('worker:1'));
+        self::assertSame(['worker:1'], $changed);
+        self::assertSame($capacity, $registry->capacityReleaseRevision());
+    }
+
+    public function testDeclinedOrderWithALostReservationNotifiesCapacityOnce(): void
+    {
+        $changed = [];
+        $registry = new PlacementRegistry(static function (?string $agentId) use (&$changed): void {
+            $changed[] = $agentId;
+        });
+        $previous = new PlacementRecord('worker', '1', 's1', PlacementState::Started, placementId: new PlacementId('leader', 1, 1));
+        $pending = new PlacementRecord('worker', '1', 's1', PlacementState::Placing, placementId: new PlacementId('leader', 1, 2));
+        $failed = new PlacementRecord('worker', '1', 's1', PlacementState::Failed, 'admission expired', placementId: $pending->placementId);
+        $registry->put($previous);
+        $registry->put($pending);
+        $changed = [];
+        $capacity = $registry->capacityReleaseRevision();
+
+        $registry->restoreUnadmittedOrder($pending, $failed, reservationLost: true);
+        $registry->restoreUnadmittedOrder($pending, $failed, reservationLost: true);
+
+        self::assertSame($failed, $registry->get('worker:1'));
+        self::assertSame(['worker:1', null], $changed);
+        self::assertSame($capacity + 1, $registry->capacityReleaseRevision());
     }
 
     /**

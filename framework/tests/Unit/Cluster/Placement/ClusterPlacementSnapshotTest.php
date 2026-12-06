@@ -18,18 +18,23 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
 use Hilos\Utils\Logger;
 use Hilos\Tests\Unit\Cluster\Peer\MembershipLeadershipFixture;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use RuntimeException;
 
 /** Complete snapshots, fenced mirrors and inheritance through the real rebuild barrier. */
 final class ClusterPlacementSnapshotTest extends TestCase
@@ -161,7 +166,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
     {
         $mesh = new FakePlacementMesh(['follower' => ['slots=10']]);
         $placement = new ClusterPlacement('follower', $mesh, new FakePlacementExecutor());
-        $placement->onPlaceAgent('old', new PeerPlaceAgentDTO('render', 'actual', new PlacementId('old', 0, 1)));
+        $mesh->receivePlaceRequest($placement, 'old', new PeerPlaceAgentDTO('render', 'actual', new PlacementId('old', 0, 1)));
         if ($led) {
             $placement->onBecameLeader(1000.0, 7);
             $placement->onLostLeadership();
@@ -295,7 +300,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertSame($view->placementSnapshot, $placement->placementSnapshot(), 'The early view is not lost');
         self::assertSame([], $placement->registry()->all(), 'A mirror never writes the original');
 
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', 'actual', new PlacementId('leader', 7, 1)));
+        $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO('render', 'actual', new PlacementId('leader', 7, 1)));
         $mesh->sent = [];
         $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 7));
         $placement->onPeerHandshaked('other');
@@ -381,7 +386,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         $this->masterAuthority('leader', 7);
         $placement = new ClusterPlacement('follower', new FakePlacementMesh(['follower' => ['slots=10']]), new FakePlacementExecutor());
         $original = new PlacementId('leader', 7, 1);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', '9', $original));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('render', '9', $original));
         $placement->beginLocalPlacementRecovery('render:9', $original);
         $recovery = $placement->placementRecovery('render:9');
         self::assertInstanceOf(PlacementRecovery::class, $recovery);
@@ -393,7 +398,7 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertSame('node-b', $placement->startedPlacementRecovery('render:9', $recovery)?->nodeId);
 
         $localRetry = new PlacementId('leader', 7, 3);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', '9', $localRetry));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('render', '9', $localRetry));
         self::assertNull($placement->startedPlacementRecovery('render:9', $recovery));
         $placement->noteAgentStartFailed('render', '9', 'local retry failed', placementId: $localRetry);
         self::assertNull($placement->startedPlacementRecovery('render:9', $recovery));
@@ -839,17 +844,19 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertSame('leader', $placement->registry()->get('render:9')?->nodeId);
     }
 
-    public function testInheritedStopAckQueryPreservesTombstoneUntilANewRequest(): void
+    public function testInheritedStopSurvivesARejoinUntilANewRequest(): void
     {
         $mesh = new FakePlacementMesh(['leader' => ['slots=10']], linked: ['host'], online: ['leader', 'host']);
         $executor = new FakePlacementExecutor();
-        $placement = new ClusterPlacement('leader', $mesh, $executor, placementAckTimeoutMs: 500);
+        $placement = new ClusterPlacement('leader', $mesh, $executor);
         $snapshot = new PlacementSnapshot('previous', 7, 10, [new PlacementRecord('render', '9', null, PlacementState::Stopped)]);
         $placement->onBecameLeader(1000.0, 8);
         FakePlacementMesh::reply($placement, 'host', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '9')], $snapshot));
         $placement->tick(1000.0);
-        $placement->tick(1000.5);
-        FakePlacementMesh::reply($placement, 'host', new PeerPlacementReportDTO([], $snapshot));
+        $placement->onPeerHandshaked('host');
+        $query = $mesh->takeFixtureQuery('host');
+        self::assertInstanceOf(PeerPlacementPrefix::class, $query?->orderedPrefix);
+        $placement->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $query->queryId));
         self::assertSame(PlacementState::Stopped, $placement->registry()->get('render:9')?->state);
         self::assertNull($placement->registry()->get('render:9')?->nodeId);
         $placement->tick(1100.0);
@@ -858,13 +865,20 @@ final class ClusterPlacementSnapshotTest extends TestCase
         self::assertSame([['render', '9']], $executor->executed);
     }
 
-    public function testInheritedCancellationRevokesTheNewLeadersOwnHostedInstance(): void
+    #[TestWith([null])]
+    #[TestWith(['rebind'])]
+    #[TestWith(['failure'])]
+    #[TestWith(['replacement'])]
+    #[TestWith(['rebind-before-executor'])]
+    #[TestWith(['replacement-before-executor'])]
+    #[TestWith(['authority-before-executor'])]
+    public function testInheritedCancellationRevokesTheNewLeadersOwnHostedInstance(?string $duringPublication): void
     {
         $mesh = new FakePlacementMesh(['leader' => ['slots=10']], online: ['leader', 'donor']);
         $executor = new FakePlacementExecutor();
         $placement = new ClusterPlacement('leader', $mesh, $executor);
         $order = new PlacementId('previous', 7, 1);
-        $placement->onPlaceAgent('previous', new PeerPlaceAgentDTO('render', '9', $order));
+        $mesh->receivePlaceRequest($placement, 'previous', new PeerPlaceAgentDTO('render', '9', $order));
         $snapshot = new PlacementSnapshot('previous', 7, 10, [
             new PlacementRecord('render', '9', 'leader', PlacementState::Stopped, placementId: $order),
         ]);
@@ -872,15 +886,84 @@ final class ClusterPlacementSnapshotTest extends TestCase
         $mesh->holdRtWritesAnswered = true;
         $placement->onBecameLeader(1000.0, 8);
         FakePlacementMesh::reply($placement, 'donor', new PeerPlacementReportDTO([], $snapshot));
-        $placement->tick(1000.0);
-        self::assertSame([['render', '9']], $executor->revoked);
-        self::assertSame(PlacementState::Stopped, $placement->registry()->get('render:9')?->state);
-        self::assertSame('leader', $placement->registry()->get('render:9')?->nodeId);
-        $executor->releaseStopped();
-        self::assertSame('leader', $placement->registry()->get('render:9')?->nodeId);
-        $mesh->releaseRtWritesAnswered();
-        self::assertNull($placement->registry()->get('render:9')?->nodeId);
-        self::assertSame([], $placement->placementRefusals());
+        $loop = new EventLoop();
+        $failure = new RuntimeException('Imported tombstone notification failed');
+        if ($duringPublication === 'failure') {
+            $executor->raiseAfterRevoke = new InvalidFormatException('Worker did not confirm the Stop inline');
+        }
+        $next = new PlacementId('next', 9, 1);
+        $replace = static function () use ($placement, $mesh, $next): void {
+            $placement->onLostLeadership();
+            $mesh->receivePlaceRequest($placement, 'next', new PeerPlaceAgentDTO('render', '9', $next));
+        };
+        $placement->setHoldWake(static function (?string $id) use (
+            $placement, $loop, $failure, $replace, $duringPublication, $order,
+        ): void {
+            if ($id !== 'render:9' || $placement->registry()->get($id)?->state !== PlacementState::Stopped) {
+                return;
+            }
+            $placement->setHoldWake(null);
+            if ($duringPublication === 'rebind') {
+                $placement->attachEventLoop($loop);
+            } elseif ($duringPublication === 'failure') {
+                throw $failure;
+            } elseif ($duringPublication === 'replacement') {
+                $replace();
+            } elseif (in_array($duringPublication, ['rebind-before-executor', 'replacement-before-executor', 'authority-before-executor'], true)) {
+                // Deliver recovery at the publication boundary so its cancellation supplies the next synchronous wake.
+                new ReflectionProperty($placement, 'placementRecoveries')->setValue($placement, [$id => new PlacementRecovery($order)]);
+                $placement->setHoldWake(static function (?string $id) use ($placement, $loop, $replace, $duringPublication): void {
+                    if ($id === 'render:9') {
+                        $placement->setHoldWake(null);
+                        if ($duringPublication === 'rebind-before-executor') {
+                            $placement->attachEventLoop($loop);
+                        } elseif ($duringPublication === 'authority-before-executor') {
+                            $placement->onLostLeadership();
+                        } else {
+                            $replace();
+                        }
+                    }
+                });
+            }
+        });
+        try {
+            try {
+                $placement->tick(1000.0);
+                self::assertNotSame('failure', $duringPublication);
+            } catch (RuntimeException $raised) {
+                self::assertSame($failure, $raised);
+            }
+            if ($duringPublication === 'authority-before-executor') {
+                self::assertSame([], $executor->revoked);
+                self::assertSame($order, $placement->localPlacementId('render:9'));
+                self::assertFalse($placement->hasPendingLocalStop('render:9'));
+                return;
+            }
+            $revokes = [['render', '9']];
+            self::assertSame($revokes, $executor->revoked);
+            if ($duringPublication === 'replacement' || $duringPublication === 'replacement-before-executor') {
+                // The new Place owns its replacement stop. The importer owes no second revoke.
+                $executor->releaseStopped();
+                $mesh->releaseRtWritesAnswered();
+                self::assertSame($next, $placement->localPlacementId('render:9'));
+                self::assertSame($revokes, $executor->revoked);
+                self::assertFalse($placement->hasPendingLocalStop('render:9'));
+                return;
+            }
+            if ($duringPublication === 'rebind' || $duringPublication === 'rebind-before-executor') {
+                self::assertTrue(new ReflectionProperty($placement, 'rebuildPending')->getValue($placement));
+            }
+            self::assertSame(PlacementState::Stopped, $placement->registry()->get('render:9')?->state);
+            self::assertSame('leader', $placement->registry()->get('render:9')?->nodeId);
+            $executor->releaseStopped();
+            self::assertSame('leader', $placement->registry()->get('render:9')?->nodeId);
+            $mesh->releaseRtWritesAnswered();
+            self::assertNull($placement->registry()->get('render:9')?->nodeId);
+            self::assertSame([], $placement->placementRefusals());
+        } finally {
+            $placement->detachEventLoop();
+            $loop->close();
+        }
     }
 
     /**

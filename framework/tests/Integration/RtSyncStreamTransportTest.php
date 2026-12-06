@@ -34,6 +34,10 @@ use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -49,10 +53,13 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
@@ -1788,14 +1795,15 @@ final class RtSyncStreamTransportTest extends TestCase
      */
     public function testAStopOrRestartOfAnAgentWhoseSignalWaitsForAWriteLeavesANodeBehindTheSignal(): void
     {
-        [, $there, $socket] = $this->peerLinks();
+        [, $there, $socket, $remote] = $this->peerLinks();
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
         $there->sendFrame($this->signalToReader());
-        $there->sendFrame(new PeerAgentRestartDTO('cid-1', 'node-b', RtSyncStreamTransportTestAgent::AGENT_TYPE, null, null, false));
-        $there->sendFrame(new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-1'));
-        $there->sendFrame(new PeerStopAgentDTO('stream_bystander', null, 0, 'stop-2'));
+        $remote->request('node-a', new PeerAgentRestartDTO('cid-1', 'node-b', RtSyncStreamTransportTestAgent::AGENT_TYPE, null, null, false),
+            static function (): void {});
+        $remote->request('node-a', new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-1'), static function (): void {});
+        $remote->request('node-a', new PeerStopAgentDTO('stream_bystander', null, 0, 'stop-2'), static function (): void {});
         $there->write();
 
         $atOnce = $this->wireDtos($socket);
@@ -1818,13 +1826,14 @@ final class RtSyncStreamTransportTest extends TestCase
      */
     public function testAnOrderToPlaceAnAgentLeavesANodeOnlyBehindTheLastPartOfTheOldInstancesWrite(): void
     {
-        [, $there, $socket] = $this->peerLinks();
+        [, $there, $socket, $remote] = $this->peerLinks();
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
         $order = new PlacementId('node-b', 0, 1);
-        $there->sendFrame(new PeerPlaceAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, $order));
-        $there->sendFrame(new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-3', $order));
+        $remote->request('node-a', new PeerPlaceAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, $order), static function (): void {});
+        $remote->request('node-a', new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-3', $order),
+            static function (): void {});
         $there->sendFrame(new PeerPlacementQueryDTO('acknowledgement', 0));
         $there->write();
 
@@ -2521,7 +2530,9 @@ final class RtSyncStreamTransportTest extends TestCase
                 $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $order),
             ]);
             $stop = new PeerStopAgentDTO($agentType, null, 7, 'stop-1', $order);
-            $placement->onStopAgent('node-c', $stop);
+            $request = new PeerRequestWire(1, PHP_INT_MAX);
+            $b->receiveRequest($links['node-c']->nodeSession(), $request,
+                fn (PeerRequestReply $reply) => $placement->onStopAgent('node-c', $stop, $reply));
             $this->assertTrue($sourceLink->awaitsStopReport($agentType), 'The stop is sent to the worker hosting the instance');
 
             $stream = $old[1][0]->rtSyncStream();
@@ -2573,11 +2584,162 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertSame(['write last'], $this->reader->applied, 'The peer applied the write once, whichever link brought it');
             $this->assertCount(1, $this->reader->received, 'and its copy did not reach the worker');
             $this->assertCount(1, $heard, 'The leader hears of the stop once, behind the answer to the write');
-            $this->assertSame($stop->stoppedStatus()->toJson(), $heard[0]->toJson());
+            $expected = new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Done, reply: $stop->stoppedStatus());
+            $this->assertSame($expected->toJson(), $heard[0]->toJson());
             $this->assertTrue($stream->isIdle());
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
             $loop->close();
+        }
+    }
+
+    public function testAnImportedStopHandsTheLiveWorkerToTheReplacingOrderBeforeItCanStart(): void
+    {
+        $loop = new EventLoop();
+        $previousAppClass = Hilos::appClass();
+        $clusterSettings = [
+            'CLUSTER_ENABLED' => 'true',
+            'CLUSTER_NODE_ID' => 'node-b',
+            'CLUSTER_NODE_NAME' => 'Node B',
+            'CLUSTER_NODE_ROLE' => 'master',
+            'CLUSTER_NODE_CAPABILITIES' => 'slots=10',
+        ];
+        $previousSettings = [];
+        try {
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, RtSyncStreamTransportPlacementHilos::class);
+            foreach ($clusterSettings as $key => $value) {
+                $previousSettings[$key] = getenv($key);
+                putenv($key . '=' . $value);
+            }
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerRtSyncSink($this->master);
+            Hilos::$cluster->registry()->recordPeer(NodeIdentity::of('node-c', 'Node C', NodeRole::Master, []), 1000.0);
+            $peer = $this->replacementServer('node-b');
+            [$links, $farEnds] = $this->linksWithAWrite($peer, ['node-c' => 'Node C']);
+            $leaderLink = $links['node-c'];
+            $leaderSocket = $farEnds['node-c'];
+            $placement = new ClusterPlacement('node-b', $peer, $this->master->worker);
+            Hilos::$cluster->registerPlacement($placement);
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+
+            $agentType = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+            [$source, $sourceLink] = $this->link(1);
+            $agents = $this->master->getAgentManagerDaemon();
+            $agent = new RtSyncStreamTransportTestAgent();
+            $agent->setWorkerClient($sourceLink);
+            $agents->addAgent($agentType, $agent, 1, false);
+            $agents->handleAgentStarted(new WorkerAgentStartedDTO($agentType, $agentType));
+            // The neighboring instance makes this worker the busier one after the stop.
+            $neighbor = new RtSyncStreamTransportTestAgent();
+            $neighbor->setWorkerClient($sourceLink);
+            $agents->addAgent('stream_neighbour', $neighbor, 1, false);
+            $old = new PlacementId('node-c', 7, 1);
+            new ReflectionProperty(ClusterPlacement::class, 'hosted')->setValue($placement, [
+                $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $old, workerStarted: true),
+            ]);
+            $placement->onBecameLeader(1000.0, 8);
+            $query = new ReflectionProperty(ClusterPlacement::class, 'rebuildQueryId')->getValue($placement);
+            $snapshot = new PlacementSnapshot('node-c', 7, 10, [
+                new PlacementRecord($agentType, null, 'node-b', PlacementState::Stopped, placementId: $old),
+            ]);
+            $placement->onPlacementReport('node-c', new PeerPlacementReportDTO([], $snapshot, queryId: $query));
+            $this->writtenBy($leaderLink, $leaderSocket);
+
+            $next = new PlacementId('node-c', 9, 1);
+            $request = new PeerRequestWire(1, PHP_INT_MAX);
+            $placement->setHoldWake(function (?string $id) use (
+                $placement, $peer, $leaderLink, $agents, $agent, $agentType, $old, $next, $request, $sourceLink,
+            ): void {
+                if ($id !== $agentType || $placement->registry()->get($id)?->state !== PlacementState::Stopped) {
+                    return;
+                }
+                new ReflectionProperty(ClusterPlacement::class, 'placementRecoveries')->setValue($placement, [$id => new PlacementRecovery($old)]);
+                $placement->setHoldWake(function (?string $id) use (
+                    $placement, $peer, $leaderLink, $agents, $agent, $agentType, $next, $request, $sourceLink,
+                ): void {
+                    if ($id !== $agentType) {
+                        return;
+                    }
+                    $placement->setHoldWake(null);
+                    $this->assertSame($agent, $agents->getAgent($agentType));
+                    $this->assertSame($sourceLink, $agent->getWorkerClient());
+                    $this->assertFalse($sourceLink->awaitsStopReport($agentType));
+                    $placement->onLostLeadership();
+                    $peer->receiveRequest($leaderLink->nodeSession(), $request, fn (PeerRequestReply $reply) =>
+                        $placement->onPlaceAgent('node-c', new PeerPlaceAgentDTO($agentType, null, $next), $reply));
+                });
+            });
+            $this->reader->received = [];
+            $placement->tick(1000.0);
+            $sourceLink->write();
+            $source->read();
+            $this->assertSame([$agentType], $source->stopped);
+            $this->assertSame([], $this->reader->stopped);
+            $this->assertTrue($sourceLink->awaitsStopReport($agentType));
+            $this->assertTrue($this->master->worker->isAgentAwaitingStopReport($agentType));
+            $this->assertTrue($placement->isLocalPlacementCurrent($agentType, $next));
+            $reportQuery = new PeerPlacementQueryDTO('after-stop', 9);
+            $placement->onPlacementQuery('node-c', $reportQuery);
+            $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket), 'The old worker cannot answer the new Place');
+
+            $this->streamTwoPartWrite($source, $sourceLink);
+            $source->send(new WorkerAgentStoppedDTO($agentType));
+            $sourceLink->read();
+            $this->drain($sourceLink->rtSyncStream());
+            $sourceLink->read();
+            $this->assertFalse($sourceLink->awaitsStopReport($agentType));
+            $this->assertTrue($placement->isLocalPlacementCurrent($agentType, $next));
+            $this->assertTrue(Hilos::$sr->hasQueuedSignals());
+            $this->master->worker->advanceStartsAwaitingStopReport();
+            $this->deliverToReader();
+            $this->assertSame([], $this->reader->received, 'The replacement waits for the streamed write before it starts');
+
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+            for ($pass = 0; $pass < 64 && !in_array(AgentStartDTO::class, $this->reader->received, true); $pass++) {
+                $dispatch->invoke($this->master);
+                $this->master->worker->advanceStartsAwaitingStopReport();
+                $sourceLink->read();
+                $this->deliverToReader();
+            }
+            $this->assertFalse($this->master->worker->isAgentAwaitingStopReport($agentType), 'Local dispatch released the Worker wait');
+            $this->assertFalse($this->master->worker->isAgentAwaitingWorker($agentType));
+            $this->assertTrue($placement->isLocalPlacementCurrent($agentType, $next));
+            $this->assertNotNull($agents->getAgent($agentType), 'The current replacement obtained a roster entry');
+            $this->assertNotSame($agent, $agents->getAgent($agentType));
+            $this->assertSame($this->readerLink, $agents->getAgent($agentType)->getWorkerClient());
+            $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, AgentStartDTO::class], $this->reader->received);
+            $this->assertTrue($placement->hasPendingLocalStop($agentType), 'The peer still owes an RT answer for the Stop');
+            $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket));
+
+            $this->reader->send(new WorkerAgentStartedDTO($agentType, $agentType));
+            $this->readerLink->read();
+            $this->assertSame($next, $placement->localPlacementId($agentType));
+            $this->assertTrue($placement->hasPendingLocalStop($agentType));
+            $this->answerRtWrite($leaderLink);
+            $this->assertFalse($placement->hasPendingLocalStop($agentType));
+            $placement->tick(1000.0);
+            $frames = $this->writtenBy($leaderLink, $leaderSocket);
+            $outcomes = array_values(array_filter($frames,
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO));
+            $this->assertCount(1, $outcomes);
+            $this->assertEquals(new PeerRequestOutcomeDTO(
+                $request->requestId, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started($agentType, null, 2, $next, 9, workerStarted: true),
+            ), $outcomes[0]);
+            $report = array_find($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementReportDTO);
+            $this->assertSame($reportQuery->queryId, $report?->queryId);
+            $this->assertEquals($next, $report->agents[0]->placementId);
+            $this->assertTrue($report->agents[0]->workerStarted);
+            $sourceLink->write();
+            $source->read();
+            $this->assertSame([$agentType], $source->stopped);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+            new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, $previousAppClass);
+            foreach ($previousSettings as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
         }
     }
 
@@ -2647,9 +2809,9 @@ final class RtSyncStreamTransportTest extends TestCase
             $leader->publishRtClaimRefusals('node-b', [$refusal(8)]);
             $stop = new PeerStopAgentDTO($agentType, null, 8, 'stop-8', $order);
             $admitted = false;
-            $sendStop($stop, static function () use (&$admitted): void {
+            $sendStop($stop, static function (): void {}, static function () use (&$admitted): void {
                 $admitted = true;
-            });
+            }, static fn (): bool => true);
             $this->assertTrue($admitted);
             $frames = $this->relayReplacement($new[0], $new[1]);
             $this->assertEquals([
@@ -3494,5 +3656,16 @@ abstract class RtSyncStreamTransportTestHilos extends Hilos
 {
     public const array AGENTS = [
         RtSyncStreamTransportTestAgent::AGENT_TYPE => [AgentRegistryKey::SCOPE => AgentScope::NODE],
+    ];
+}
+
+/** Project declaration for the managed worker handoff. */
+abstract class RtSyncStreamTransportPlacementHilos extends Hilos
+{
+    public const array AGENTS = [
+        RtSyncStreamTransportTestAgent::AGENT_TYPE => [
+            AgentRegistryKey::SCOPE => AgentScope::CLUSTER,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
     ];
 }

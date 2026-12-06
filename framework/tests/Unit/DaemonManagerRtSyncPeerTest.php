@@ -114,6 +114,7 @@ use RuntimeException;
 use ReflectionMethod;
 use ReflectionProperty;
 use WeakReference;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /**
  * How an RT write travels between the nodes of a cluster (HIL-586).
@@ -152,8 +153,17 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
     /** @var string One-time rotation ticket the session cases hand around */
     public const string TICKET = 'ticket-1';
 
+    private ?ClusterContext $previousCluster;
+
+    protected function setUp(): void
+    {
+        $this->previousCluster = Hilos::$cluster;
+        Hilos::$cluster = null;
+    }
+
     protected function tearDown(): void
     {
+        Hilos::$cluster = $this->previousCluster;
         Hilos::$sr = null;
         Hilos::$rt = null;
         // Process-wide, so without this one case's frozen rows would be read by the next.
@@ -203,7 +213,8 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::ROWS]);
         $placementMesh = new DaemonManagerRtSyncPeerTestPlacementMesh($daemon->mesh);
         $placement = new ClusterPlacement(self::LOCAL_NODE, $placementMesh, new DaemonManagerRtSyncPeerTestPlacementExecutor());
-        $placement->onPlaceAgent(self::REMOTE_NODE, new PeerPlaceAgentDTO('rooms_agent', '9', new PlacementId(self::REMOTE_NODE, 0, 1)));
+        $order = new PlacementId(self::REMOTE_NODE, 0, 1);
+        PlaceRequestFixture::receive($placement, self::REMOTE_NODE, new PeerPlaceAgentDTO('rooms_agent', '9', $order));
         $cluster = new ClusterContext();
         $cluster->registerPlacement($placement);
         $previousCluster = Hilos::$cluster;
@@ -6208,9 +6219,12 @@ final class DaemonManagerRtSyncPeerTestPlacementMesh implements PlacementMesh
     {
     }
 
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
-    {
-        $this->sendToNode($nodeId, $frame);
+    public function request(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+    ): void {
+        if (($mayAdmit === null || $mayAdmit()) && $this->sendToNode($nodeId, $frame)) {
+            $positionAssigned?->__invoke();
+        }
     }
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool

@@ -37,13 +37,13 @@ final readonly class PeerFrameIndex
     }
 
     /**
-     * @param non-empty-list<string|PeerFrameReply> $slots Slots collected alongside one block of packed frames
+     * @param non-empty-list<string|PeerFrameReply|null> $slots Slots collected alongside one payload block
      * @return self A uniform run or the individual slots of a mixed block
      */
     public static function block(array $slots): self
     {
         $first = $slots[0];
-        return array_all($slots, static fn (string|PeerFrameReply $slot): bool => $slot === $first)
+        return array_all($slots, static fn (string|PeerFrameReply|null $slot): bool => $slot === $first)
             ? self::uniform(count($slots), $first)
             : new self(count($slots), null, $slots);
     }

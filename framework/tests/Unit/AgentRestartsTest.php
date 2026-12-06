@@ -5,23 +5,33 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementQueryFixture;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementRequestFixture;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
@@ -29,6 +39,8 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\PlacementDuty;
+use Hilos\Cluster\Placement\PlacementObserver;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Constants\CommandConstants;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -46,20 +58,28 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\CommandReplyOrigins;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Utils\Logger;
 use Closure;
 use EventBase;
 use Generator;
+use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\DaemonDeparture;
+use Hilos\Core\Daemon\Master\MasterFailureUnit;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Hilos\Core\EventLoop\Exception\EventLoopPollException;
+use Hilos\Tests\Fixtures\TimerRegistrationFixture;
 use LogicException;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Tests\Unit\Fixtures\LogsRuntimeFixture;
-use ReflectionClass;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
@@ -81,7 +101,7 @@ final class AgentRestartsTest extends TestCase
     private AgentRestartsTestAgents $agents;
     private AgentRestartsTestWorker $worker;
     private AgentRestarts $restarts;
-    /** @var list<array{string, PeerAgentRestartDTO}> */
+    /** @var list<array{string, PeerAgentRestartDTO, Closure(PeerRequestOutcome): void}> */
     private array $forwarded = [];
 
     protected function setUp(): void
@@ -466,6 +486,8 @@ final class AgentRestartsTest extends TestCase
         self::assertSame('leader-request', $this->forwarded[1][1]->correlationId);
         self::assertNull($this->forwarded[1][1]->nodeId);
         self::assertFalse($this->forwarded[1][1]->inPlace);
+        ($this->forwarded[0][2])(new PeerRequestOutcome(DeliveryOutcome::Done));
+        ($this->forwarded[1][2])(new PeerRequestOutcome(DeliveryOutcome::Done));
         self::assertNull(Hilos::$sr?->getNextQueuedSignal());
         self::assertSame([], $this->worker->restarted);
     }
@@ -473,25 +495,76 @@ final class AgentRestartsTest extends TestCase
     public function testKnownRemoteNodesWithRefusingLinksGiveDestinationSpecificErrors(): void
     {
         $this->installCluster(false, ['self' => ['slots=10'], 'remote' => ['slots=10'], 'leader' => ['slots=10']]);
-        $peer = new ReflectionClass(PeerServer::class)->newInstanceWithoutConstructor();
-        $this->restarts = new AgentRestarts(
-            $this->agents,
-            fn (): WorkerServer => $this->worker,
-            new CommandReplyOrigins(),
-            static fn (): PeerServer => $peer,
-        );
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('self', router: Hilos::$sr);
+            $this->restarts = new AgentRestarts(
+                $this->agents,
+                fn (): WorkerServer => $this->worker,
+                new CommandReplyOrigins(),
+                static fn (): PeerServer => $network->server('self'),
+            );
 
-        $this->restarts->request($this->request('replica', 'replica-request', 'remote'));
-        self::assertSame('Node remote is silent', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
-        $this->restarts->request($this->request('singleton', 'leader-request'));
-        self::assertSame('The leader leader is unreachable', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
-        self::assertFalse($peer->sendToNode('leader', new PeerAgentRestartDTO('probe', 'self', 'singleton', null, null, false)));
-        self::assertSame([], $this->worker->restarted);
+            $this->restarts->request($this->request('replica', 'replica-request', 'remote'));
+            $this->restarts->request($this->request('singleton', 'leader-request'));
+            self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+            $network->run();
+            self::assertEquals(CommandReplyDTO::error('replica-request', 'Node remote is silent'), $this->nextReply());
+            self::assertEquals(CommandReplyDTO::error('leader-request', 'The leader leader is unreachable'), $this->nextReply());
+            self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+            self::assertSame([], $this->worker->restarted);
+        } finally {
+            $network->close();
+        }
+    }
+
+    #[TestWith([DeliveryOutcome::Unknown, null, 'leader left before answering; the restart may have happened'])]
+    #[TestWith([DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed, 'The restart failed on leader'])]
+    #[TestWith([DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader, 'leader does not take this restart from self'])]
+    public function testAForwardedRestartReturnsThePeerError(
+        DeliveryOutcome $outcome, ?DeliveryRefusalReason $reason, string $message,
+    ): void {
+        $this->installCluster(false, ['self' => [], 'leader' => []]);
+        $this->restarts->request($this->request('singleton', 'restart'));
+        ($this->forwarded[0][2])(new PeerRequestOutcome($outcome, $reason));
+        self::assertEquals(CommandReplyDTO::error('restart', $message), $this->nextReply());
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    public function testExpiredRestartLogsOneWarningAndRepliesToTheOriginalCommand(): void
+    {
+        $this->installCluster(false, ['self' => [], 'leader' => []]);
+        $log = tempnam(sys_get_temp_dir(), 'restart-expired');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        try {
+            $logAtReply = null;
+            Hilos::$sr->setQueueWake(static function () use ($log, &$logAtReply): void {
+                $logAtReply = (string)file_get_contents($log);
+            });
+            $this->restarts->request($this->request('indexed:37', 'late-restart'));
+            ($this->forwarded[0][2])(new PeerRequestOutcome(DeliveryOutcome::Expired));
+            $contents = (string)file_get_contents($log);
+            $warning = 'Peer agent restart expired before it could run';
+            self::assertSame(1, substr_count($contents, $warning));
+            self::assertMatchesRegularExpression('/WARNING[^\n]*' . preg_quote($warning, '/') . '/', $contents);
+            self::assertStringContainsString(
+                $warning . ' {"agentId":"indexed:37","correlationId":"late-restart","originNodeId":"self","targetNodeId":"leader","inPlace":false}',
+                $logAtReply,
+            );
+            self::assertEquals(
+                CommandReplyDTO::error('late-restart', 'leader received the restart too late; it was not run'), $this->nextReply(),
+            );
+            self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+        } finally {
+            Logger::resetLogFile();
+            unlink($log);
+        }
     }
 
     #[TestWith([true, false])]
     #[TestWith([false, true])]
-    public function testUnwrittenRestartUsesTheOriginalCallerAndLeaderAtSessionEnd(bool $wasLeader, bool $overflow): void
+    public function testUnwrittenRestartUsesTheOriginalCallerAndDestinationRole(bool $toLeader, bool $overflow): void
     {
         $this->mountLogsRuntime();
         try {
@@ -500,25 +573,25 @@ final class AgentRestartsTest extends TestCase
             $runtime->method('__get')->willReturnMap([[HilosClusterNode::RT_COLLECTION, Hilos::$rt->hilosClusterNodes]]);
             Hilos::$rt = $runtime;
             $manager = new PageAgentRestartTestManager();
-            PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $wasLeader, $overflow): void {
+            PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $toLeader, $overflow): void {
                 $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($manager);
-                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $overflow && $wasLeader ? 'b' : 'c'));
+                $restarts = new ReflectionProperty(DaemonManager::class, 'agentRestarts')->getValue($manager);
+                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $toLeader ? 'b' : 'c'));
                 if ($overflow) {
                     $peer->fillWindows();
                 } else {
                     $peer->cut();
                 }
                 $before = $peer->session->counters()->sent;
-                self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('restart', 'console', 'reader', null, 'host', false)));
+                new ReflectionMethod(AgentRestarts::class, 'forward')->invoke(
+                    $restarts, new CommandRequestDTO('restart', 'agent:restart', originNodeId: 'console'), 'reader', null, 'b', false, $toLeader,
+                );
                 self::assertSame($before + 1, $peer->session->counters()->sent);
-                if (!$overflow) {
-                    Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $wasLeader ? 'b' : 'c'));
-                }
+                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $toLeader ? 'c' : 'b'));
                 $peer->end($overflow);
-                Hilos::$cluster->registerLeadership(new AgentRestartsTestLeadership(false, $wasLeader ? 'c' : 'b'));
                 self::assertNull($origins->take('restart', microtime(true)));
                 $peer->network->run();
-                $message = $wasLeader ? 'The leader East (b) is unreachable' : 'Node East (b) is silent';
+                $message = $toLeader ? 'The leader b is unreachable' : 'Node East (b) is silent';
                 $reply = Hilos::$sr->getNextQueuedSignal();
                 self::assertSame(SignalTypeConstants::COMMAND_REPLY, $reply?->signalType->getType());
                 self::assertSame('restart', $reply->signalName->getName());
@@ -531,17 +604,23 @@ final class AgentRestartsTest extends TestCase
         }
     }
 
-    public function testWrittenRestartDoesNotQueueARefusalOrRegisterAReturnPath(): void
+    public function testWrittenRestartWithoutAnAnswerReturnsOneUnknownError(): void
     {
         $manager = new PageAgentRestartTestManager();
         PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($manager): void {
-            self::assertTrue($peer->server->sendToNode('b', new PeerAgentRestartDTO('written', 'console', 'reader', null, null, false)));
+            $restarts = new ReflectionProperty(DaemonManager::class, 'agentRestarts')->getValue($manager);
+            new ReflectionMethod(AgentRestarts::class, 'forward')->invoke(
+                $restarts, new CommandRequestDTO('written', 'agent:restart', originNodeId: 'console'), 'reader', null, 'b', false, false,
+            );
             self::assertSame($peer->session->counters()->sent, $peer->session->writtenThrough());
             $peer->end();
             $peer->network->run();
+            self::assertEquals(
+                CommandReplyDTO::error('written', 'b left before answering; the restart may have happened'), Hilos::$sr->getNextQueuedSignal()?->data,
+            );
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
             $origins = new ReflectionProperty(DaemonManager::class, 'commandReplyOrigins')->getValue($manager);
-            self::assertNull($origins->take('written', microtime(true)));
+            self::assertSame('console', $origins->take('written', microtime(true)));
         });
     }
 
@@ -614,7 +693,8 @@ final class AgentRestartsTest extends TestCase
         self::assertSame(['policy'], array_column($this->restarts->restartingAgents(), 'id'));
         self::assertNull(Hilos::$sr?->getNextQueuedSignal());
 
-        $placement->onAgentStatus('remote', $mesh->sent[0][1]->stoppedStatus());
+        $stop = $mesh->sent[0][1];
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
         self::assertSame('target', $placement->registry()->get('policy')?->nodeId);
         $assignment = $placement->registry()->get('policy')?->placementId;
         self::assertNotNull($assignment);
@@ -626,6 +706,66 @@ final class AgentRestartsTest extends TestCase
         self::assertSame(CommandConstants::STATUS_OK, $reply->status);
         self::assertSame('target', $reply->payload[CommandConstants::FIELD_NODE_ID]);
         self::assertSame([], $this->restarts->restartingAgents());
+    }
+
+    public function testTheDaemonKeepsAMoveCallerWhenItsOldHostRejoinsBeforeGrace(): void
+    {
+        $manager = new class extends DaemonManager {
+            /** @return SignalRouter Router holding the local caller's reply */
+            protected function createSignalRouter(): SignalRouter
+            {
+                return new SignalRouter();
+            }
+
+            /** @return AgentManagerDaemon Agent roster for the daemon */
+            protected function createAgentManagerDaemon(): AgentManagerDaemon
+            {
+                return new AgentRestartsTestAgents();
+            }
+        };
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10']], $manager);
+        $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        $placement->onBecameLeader($now, 7);
+        FakePlacementMesh::reply($placement, 'remote', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::reply($placement, 'target', new PeerPlacementReportDTO([]));
+        $placement->tick($now);
+        $order = new PlacementId('self', 7, 1);
+        $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $order));
+        $this->restarts->request($this->request('policy', 'live-caller'), $now);
+        [$nodeId, $stop] = $mesh->sent[0];
+        self::assertSame('remote', $nodeId);
+        self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
+        self::assertSame($order, $stop->placementId);
+
+        $identity = NodeIdentity::of('remote', 'Node remote', NodeRole::Master, []);
+        self::assertTrue(Hilos::$cluster->registry()->markOffline('remote', $now));
+        $manager->onNodeLeft(ClusterNode::fromIdentity($identity, false, $now));
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Unknown));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame('remote', $placement->registry()->get('policy')?->nodeId);
+
+        Hilos::$cluster->registry()->recordPeer($identity, $now + 0.1);
+        $placement->noteNodeOnline('remote', $now + 0.1);
+        $placement->onPeerHandshaked('remote');
+        $query = $mesh->takeFixtureQuery('remote');
+        self::assertNotNull($query);
+        self::assertInstanceOf(PeerPlacementPrefix::class, $query->orderedPrefix);
+        self::assertEquals($stop, PeerDTO::fromWire($query->orderedPrefix->span()->payload(1)));
+        $placement->onPlacementReport('remote', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        $replacement = $placement->registry()->get('policy');
+        self::assertSame('target', $replacement?->nodeId);
+        self::assertTrue($order->precedes($replacement->placementId));
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $started = PeerAgentStatusDTO::started('policy', null, 1, $replacement->placementId, 7, workerStarted: true);
+        $placement->onAgentStatus('target', $started);
+        $placement->onAgentStatus('target', $started);
+        $reply = $this->nextReply();
+        self::assertSame('live-caller', $reply->correlationId);
+        self::assertSame(CommandConstants::STATUS_OK, $reply->status);
+        self::assertSame('target', $reply->payload[CommandConstants::FIELD_NODE_ID]);
+        self::assertSame([], $this->restarts->restartingAgents());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
     public function testNativeDeadlineOnlyCuesTheGuardAndLeavesTheRestartOpen(): void
@@ -813,6 +953,690 @@ final class AgentRestartsTest extends TestCase
         }
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAcceptedMoveRepliesToBothCallersBeforeRecoveringTheOtherDeadline(bool $failsAgain): void
+    {
+        [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10'], 'origin' => []]);
+        $placement->onBecameLeader(1000.0, 7);
+        foreach (['remote', 'target', 'origin'] as $peer) {
+            FakePlacementMesh::reply($placement, $peer, new PeerPlacementReportDTO([]));
+        }
+        $placement->tick(1000.0);
+        $old = new PlacementId('self', 7, 1);
+        $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $old));
+        $mesh->sent = [];
+        $loop = new EventLoop();
+        $arms = 0;
+        $first = new RuntimeException('First deadline registration failed');
+        $second = new RuntimeException('Second deadline registration failed');
+        $registration = TimerRegistrationFixture::loop(static function () use (&$arms, $first, $second, $failsAgain): void {
+            if (++$arms === 1) {
+                throw $first;
+            }
+            if ($failsAgain) {
+                throw $second;
+            }
+        });
+        $wakes = 0;
+        try {
+            $this->restarts->attachEventLoop($loop, static function () use (&$wakes): void {
+                ++$wakes;
+            });
+            $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+            $this->restarts->request($this->request('policy', 'local-move'), $now);
+            $this->restarts->fromPeer(new PeerAgentRestartDTO('remote-move', 'origin', 'policy', null, null, false));
+            $this->agents->started['replica'] = true;
+            $this->worker->linked['replica'] = true;
+            $this->restarts->request($this->request('replica', 'neighbor'), $now + 2.0);
+            $deadline = $now + 2.0 + CommandChannelWindows::AGENT_WAIT_SECONDS;
+            $order = $mesh->sent[0][1];
+            $mesh->completeRequest($order, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $order->stoppedStatus()));
+            $place = $mesh->sent[1][1];
+            $mesh->capabilities = [];
+            new ReflectionProperty(EventLoopTimer::class, 'loop')->setValue($this->timer(), $registration);
+
+            try {
+                $mesh->completeRequest($place, new PeerRequestOutcome(DeliveryOutcome::Expired));
+                self::fail('Expected the accepted outcome to preserve the registration failure');
+            } catch (EventLoopException $failure) {
+                self::assertSame($first, $failure->getPrevious());
+            }
+            self::assertSame('local-move', $this->nextReply()->correlationId);
+            self::assertSame('remote-move', $this->nextReply()->correlationId);
+            $origins = new ReflectionProperty(AgentRestarts::class, 'replyOrigins')->getValue($this->restarts);
+            self::assertNull($origins->take('local-move', microtime(true)));
+            self::assertSame('origin', $origins->take('remote-move', microtime(true)));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame(['replica'], array_column($this->restarts->restartingAgents(), 'id'));
+            self::assertSame(1, $wakes);
+
+            try {
+                $this->restarts->tick($now);
+                self::assertFalse($failsAgain);
+                self::assertSame($deadline, $this->timer()->getDeadline());
+            } catch (EventLoopException $failure) {
+                self::assertTrue($failsAgain);
+                self::assertSame($second, $failure->getPrevious());
+            }
+            self::assertSame(2, $arms);
+            self::assertSame(1, $wakes);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            if (!$failsAgain) {
+                $this->restarts->tick($deadline);
+                self::assertSame('neighbor', $this->nextReply()->correlationId);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            }
+        } finally {
+            $this->restarts->detachEventLoop();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testNumberedEntryReturnsNormallyOnlyAfterItsOwnSynchronousReply(bool $accepted): void
+    {
+        $loop = new EventLoop();
+        $raised = new RuntimeException('Native deadline registration failed');
+        $attempts = 0;
+        $registration = TimerRegistrationFixture::loop(static function () use (&$attempts, $raised): void {
+            if (++$attempts === 1) {
+                throw $raised;
+            }
+        });
+        try {
+            $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+            $this->restarts->attachEventLoop($loop, static function (): void {});
+            foreach (['replica', 'singleton'] as $id) {
+                $this->agents->started[$id] = true;
+                $this->worker->linked[$id] = true;
+            }
+            $this->restarts->executeHere($this->request('singleton', 'neighbor'), 'singleton', null, 'singleton', 'standalone', false, $now + 5.0);
+            $timerLoop = new ReflectionProperty(EventLoopTimer::class, 'loop');
+            if ($accepted) {
+                $this->worker->afterRestart = function () use ($timerLoop, $registration): void {
+                    $timerLoop->setValue($this->timer(), $registration);
+                    $this->restarts->onAgentStartFailed('replica', 'worker did not start');
+                };
+            } else {
+                $timerLoop->setValue($this->timer(), $registration);
+            }
+            try {
+                $this->restarts->fromPeer(new PeerAgentRestartDTO('numbered', 'origin', 'replica', null, 'standalone', false));
+                self::assertTrue($accepted);
+                $reply = $this->nextReply();
+                self::assertSame('numbered', $reply->correlationId);
+                self::assertSame('Agent replica did not start again: worker did not start', $reply->payload[CommandConstants::FIELD_MESSAGE]);
+                self::assertSame(['singleton'], array_column($this->restarts->restartingAgents(), 'id'));
+            } catch (EventLoopException $failure) {
+                self::assertFalse($accepted);
+                self::assertSame($raised, $failure->getPrevious());
+            }
+            self::assertSame(1, $attempts);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $this->restarts->detachEventLoop();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith(['grace', 1])]
+    #[TestWith(['grace', 2])]
+    #[TestWith(['status', 1])]
+    #[TestWith(['report', 1])]
+    #[TestWith(['report-missing', 1])]
+    #[TestWith(['grace', 1, 'observer'])]
+    #[TestWith(['grace', 0, 'observer'])]
+    #[TestWith(['grace', 1, 'direct'])]
+    #[TestWith(['grace', 1, 'poll'])]
+    #[TestWith(['report', 1, 'registry'])]
+    #[TestWith(['report', 1, 'pair'])]
+    #[TestWith(['report', 2, 'pair'])]
+    #[TestWith(['report', 1, 'changed'])]
+    #[TestWith(['report', 1, 'ready'])]
+    #[TestWith(['report', 1, 'rebind'])]
+    #[TestWith(['report', 1, 'empty'])]
+    #[TestWith(['grace', 1, 'pair'])]
+    #[TestWith(['report', 1, 'empty', 'open'])]
+    #[TestWith(['report', 2, 'empty', 'refuse-open'])]
+    #[TestWith(['report', 2, 'empty', 'refuse-join'])]
+    #[TestWith(['report', 2, 'pair', 'refuse-earlier'])]
+    #[TestWith(['report', 1, 'pair', 'later'])]
+    public function testNativePlacementOutcomeRecoversTheNextCommandDeadline(
+        string $entry,
+        int $armFailures,
+        ?string $scenario = null,
+        ?string $admission = null,
+    ): void {
+        $master = new AgentRestartsTestGuardedMaster();
+        $master->registerServer($this->worker);
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        $registrationFailure = new RuntimeException('Command deadline registration failed');
+        $arms = [];
+        $reportRead = false;
+        $registration = TimerRegistrationFixture::loop(static function () use (&$arms, &$reportRead, $armFailures, $registrationFailure): void {
+            $arms[] = $reportRead;
+            if (count($arms) <= $armFailures) {
+                throw $registrationFailure;
+            }
+        });
+        try {
+            $network->addNode('self', router: Hilos::$sr);
+            $network->addNode('target');
+            $network->addNode('origin');
+            $target = $network->link('self', 'target');
+            $origin = $network->link('self', 'origin');
+            $network->run();
+            $network->registerMaster('self', $master);
+            $network->within('self', function () use (
+                $master, $network, $target, $origin, $loop, $registration, $entry, $scenario, $admission, $armFailures, $registrationFailure,
+                &$arms, &$reportRead,
+            ): void {
+                $portFailure = match ($scenario) {
+                    'poll' => new EventLoopPollException('Placement observer could not poll'),
+                    'observer', 'direct', 'registry' => new RuntimeException('Placement publication failed'),
+                    default => null,
+                };
+                $observer = $this->createMock(PlacementObserver::class);
+                if ($entry === 'grace') {
+                    $observer->expects($scenario === 'pair' ? self::exactly(2) : self::once())->method('onPlacementDegraded')
+                        ->willReturnCallback(static function () use ($portFailure): void {
+                            if ($portFailure !== null) {
+                                throw $portFailure;
+                            }
+                        });
+                }
+                [$placement, $mesh] = $this->installCluster(
+                    true, ['self' => [], 'remote' => [], 'target' => ['slots=10'], 'origin' => []], $master, $observer,
+                );
+                $peer = $network->server('self');
+                new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($peer, $master);
+                new ReflectionProperty(PeerServer::class, 'placement')->setValue($peer, $placement);
+                $peer->setClientSocketAttacher(static function (): void {});
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($master, $loop);
+                new ReflectionMethod(DaemonManager::class, 'attachCommandRequestEventLoop')->invoke($master);
+                new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($master);
+                $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $placement->onBecameLeader($now, 7);
+                foreach (['remote', 'target', 'origin'] as $node) {
+                    FakePlacementMesh::reply($placement, $node, new PeerPlacementReportDTO([]));
+                }
+                $placement->tick($now);
+
+                $asked = match (true) {
+                    $scenario === 'ready' => $now - CommandChannelWindows::AGENT_WAIT_SECONDS - 2.0,
+                    $admission === 'later' => $now - 2.0,
+                    default => $now,
+                };
+                $old = new PlacementId('self', 7, 1);
+                $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $old));
+                $this->restarts->request($this->request('policy', 'first', originNodeId: 'origin'), $asked);
+                $this->restarts->request($this->request('policy', 'joined', originNodeId: 'origin'), $asked);
+                $stop = $mesh->sent[0][1];
+                $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
+                $order = $placement->registry()->get('policy')->placementId;
+                $entries = [new PeerPlacedAgentEntry('policy', null, $order, PlacementState::Started, workerStarted: true)];
+
+                if (in_array($scenario, ['pair', 'changed', 'ready', 'rebind', 'empty', 'registry'], true)) {
+                    $index = 'batch';
+                    $second = new PlacementId('self', 7, $order->sequence + 1);
+                    $placement->registry()->put(new PlacementRecord(
+                        'indexed-policy', $index, 'remote', PlacementState::Started, placementId: $second,
+                    ));
+                    $this->restarts->request($this->request("indexed-policy:$index", 'second', originNodeId: 'origin'), $now + 10.0);
+                    $stop = array_find(
+                        array_reverse($mesh->sent),
+                        static fn (array $sent): bool => $sent[1] instanceof PeerStopAgentDTO && $sent[1]->agentIndex === $index,
+                    )[1];
+                    $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
+                    $secondOrder = $placement->registry()->get("indexed-policy:$index")->placementId;
+                    $entries[] = new PeerPlacedAgentEntry('indexed-policy', $index, $secondOrder, PlacementState::Started, workerStarted: true);
+                    if ($scenario === 'registry') {
+                        $placement->setHoldWake(static function (?string $id) use ($portFailure, $index): void {
+                            if ($id === "indexed-policy:$index") {
+                                throw $portFailure;
+                            }
+                        });
+                    }
+                }
+
+                $deadline = null;
+                $readRuns = new ReflectionProperty(AgentRestarts::class, 'runs');
+                $outcomes = [];
+                $handoffDeadlines = [];
+                $sendRestart = function (string $correlation) use ($network, &$outcomes): void {
+                    $network->within('target', static function () use ($network, $correlation, &$outcomes): void {
+                        $sender = $network->server('target');
+                        $sender->request('self', new PeerAgentRestartDTO($correlation, 'target', 'replica', null, 'self', false),
+                            static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                                $outcomes[] = $outcome;
+                            });
+                        foreach ($sender->getClients() as $client) {
+                            $client->write();
+                        }
+                    });
+                };
+                if ($admission !== null) {
+                    foreach (['replica', 'singleton'] as $id) {
+                        $master->getAgentManagerDaemon()->started[$id] = true;
+                        $this->worker->linked[$id] = true;
+                    }
+                    if ($admission === 'refuse-join') {
+                        $this->restarts->request($this->request('replica', 'abandoned'), $now + 5.0);
+                        $this->restarts->onCommandAbandoned('abandoned');
+                    }
+                    if ($scenario === 'pair') {
+                        $neighborAsked = $now + ($admission === 'later' ? -1.0 : 5.0);
+                        $this->restarts->executeHere(
+                            $this->request('singleton', 'neighbor'), 'singleton', null, 'singleton', 'self', false, $neighborAsked,
+                        );
+                        $deadline = $neighborAsked + CommandChannelWindows::AGENT_WAIT_SECONDS;
+                    }
+                    $this->worker->afterRestart = function () use (&$handoffDeadlines): void {
+                        $handoffDeadlines[] = $this->timer()->getDeadline();
+                    };
+                } elseif ($scenario !== 'empty') {
+                    $master->getAgentManagerDaemon()->started['replica'] = true;
+                    $this->worker->linked['replica'] = true;
+                    $neighborAsked = $now + ($scenario === 'changed' ? 15.0 : 5.0);
+                    if ($scenario === 'ready') {
+                        $this->restarts->request($this->request('replica', 'expired', originNodeId: 'origin'), $asked + 1.0);
+                    }
+                    $this->restarts->request($this->request('replica', 'neighbor', originNodeId: 'origin'), $neighborAsked);
+                    $deadline = $neighborAsked + CommandChannelWindows::AGENT_WAIT_SECONDS;
+                }
+                $neighborRun = $readRuns->getValue($this->restarts)['singleton'] ?? null;
+                $joinRun = $readRuns->getValue($this->restarts)['replica'] ?? null;
+                $handoffs = $this->worker->restarted;
+
+                $peer->attachEventLoop($loop);
+                $targetLink = array_find($peer->getClients(), static fn (PeerLink $link): bool => $link->remoteIdentity()?->nodeId === 'target');
+                self::assertNotNull($targetLink);
+                if ($entry === 'grace') {
+                    $placement->noteNodeOffline('target', 0.0);
+                    $mesh->capabilities = [];
+                } else {
+                    if ($entry === 'report' || $entry === 'report-missing') {
+                        $placement->onPeerHandshaked('target');
+                        $query = $mesh->takeFixtureQuery('target');
+                        $frame = new PeerPlacementReportDTO($entry === 'report-missing' ? [] : $entries, queryId: $query->queryId);
+                    } else {
+                        $frame = PeerAgentStatusDTO::started('policy', null, 1, $order, 7, workerStarted: true);
+                    }
+                    $network->within('target', static function () use ($network, $frame): void {
+                        $sender = $network->server('target');
+                        self::assertTrue($sender->sendToNode('self', $frame));
+                        foreach ($sender->getClients() as $client) {
+                            $client->write();
+                        }
+                    });
+                    if ($admission !== null) {
+                        $sendRestart('numbered');
+                    }
+                    $read = $loop->createReadyWork(function () use ($master, $peer, $targetLink, $scenario, $registration, &$reportRead): void {
+                        $master->readPeer($peer, $targetLink);
+                        if ($scenario === 'rebind') {
+                            $due = new ReflectionProperty(DaemonManager::class, 'agentRestartDeadlineDue');
+                            $due->setValue($master, false);
+                            $this->restarts->attachEventLoop($registration, static function () use ($master, $due): void {
+                                $due->setValue($master, true);
+                            });
+                        }
+                        $reportRead = true;
+                    });
+                    $read->markReady();
+                }
+
+                new ReflectionProperty(EventLoopTimer::class, 'loop')->setValue($this->timer(), $registration);
+                if ($scenario === 'direct') {
+                    try {
+                        $placement->tick($now);
+                        self::fail('The direct caller must receive the first exception');
+                    } catch (EventLoopException $failure) {
+                        self::assertSame($registrationFailure, $failure->getPrevious());
+                    }
+                } else {
+                    new ReflectionMethod(DaemonManager::class, 'runGuardedIteration')->invoke($master, $now);
+                }
+
+                if ($entry === 'grace') {
+                    $unplaced = $placement->registry()->get('policy');
+                    self::assertSame(PlacementState::Unplaced, $unplaced?->state);
+                    self::assertSame($unplaced->reason, $placement->placementRefusals()[0]->reason);
+                    $timers = new ReflectionProperty(ClusterPlacement::class, 'timers')->getValue($placement);
+                    self::assertArrayHasKey('policy', $timers[PlacementDuty::Retry->value]);
+                    if ($scenario === 'pair') {
+                        self::assertSame(PlacementState::Unplaced, $placement->registry()->get('indexed-policy:batch')?->state);
+                        self::assertArrayHasKey('indexed-policy:batch', $timers[PlacementDuty::Retry->value]);
+                    }
+                }
+                $expectedRuns = match (true) {
+                    $admission === 'open', $admission === 'refuse-join' => ['replica'],
+                    $admission === 'refuse-earlier' => ['singleton'],
+                    $admission === 'later' => ['replica', 'singleton'],
+                    $scenario === 'registry' => ['indexed-policy:batch', 'replica'],
+                    $scenario === 'empty' => [],
+                    default => ['replica'],
+                };
+                self::assertSame($expectedRuns, array_column($this->restarts->restartingAgents(), 'id'));
+                $replyIds = ['first', 'joined'];
+                if (count($entries) === 2 && $scenario !== 'registry') {
+                    $replyIds[] = 'second';
+                }
+
+                $departure = new ReflectionProperty(DaemonManager::class, 'departure')->getValue($master);
+                if (($entry === 'grace' && $portFailure !== null) || ($admission === null && $armFailures === 2)) {
+                    if ($scenario === 'direct') {
+                        self::assertSame([], $master->failures);
+                        self::assertSame([false], $arms);
+                    } else {
+                        self::assertSame(DaemonDeparture::Failed, $departure);
+                        self::assertCount(1, $master->failures);
+                        self::assertSame(MasterFailureUnit::LOOP_ITERATION, $master->failures[0]->unit);
+                        if ($portFailure !== null) {
+                            self::assertSame($portFailure, $master->failures[0]->failure);
+                            self::assertSame([false], $arms);
+                        } else {
+                            self::assertSame($registrationFailure, $master->failures[0]->failure->getPrevious());
+                            self::assertSame([false, $entry === 'report'], $arms);
+                            self::assertNull(new ReflectionProperty(AgentRestarts::class, 'deadlineTimer')->getValue($this->restarts));
+                        }
+                    }
+                    foreach ($replyIds as $correlationId) {
+                        $reply = $this->nextReply();
+                        self::assertSame($correlationId, $reply->correlationId);
+                        self::assertSame($entry === 'grace' ? CommandConstants::STATUS_ERROR : CommandConstants::STATUS_OK, $reply->status);
+                    }
+                    self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                    return;
+                }
+                self::assertNotSame(DaemonDeparture::Failed, $departure);
+                self::assertSame($scenario !== 'registry', $peer->hasActiveLinkToNode('target'));
+                if ($scenario === 'registry') {
+                    self::assertCount(1, $master->failures);
+                    self::assertSame(MasterFailureUnit::CONNECTION, $master->failures[0]->unit);
+                    self::assertSame($portFailure, $master->failures[0]->failure);
+                } else {
+                    self::assertSame([], $master->failures);
+                }
+                self::assertFalse(new ReflectionProperty(DaemonManager::class, 'agentRestartDeadlineDue')->getValue($master));
+                if ($admission !== null) {
+                    $runs = $readRuns->getValue($this->restarts);
+                    self::assertSame($neighborRun, $runs['singleton'] ?? null);
+                    $refused = $armFailures === 2;
+                    self::assertSame($refused ? $handoffs : [...$handoffs, ['replica', false]], $this->worker->restarted);
+                    self::assertSame(match ($admission) {
+                        'later' => [false, true],
+                        'refuse-earlier' => [false, false, true],
+                        default => [false, false],
+                    }, $arms);
+                    if ($refused) {
+                        self::assertSame($joinRun, $runs['replica'] ?? null);
+                        self::assertSame([], $joinRun?->waiters ?? []);
+                        self::assertSame([], $handoffDeadlines);
+                    } else {
+                        $admittedDeadline = $runs['replica']->waiters['numbered']->askedAt + CommandChannelWindows::AGENT_WAIT_SECONDS;
+                        self::assertSame([$admission === 'later' ? null : $admittedDeadline], $handoffDeadlines);
+                        $deadline ??= $admittedDeadline;
+                    }
+                }
+                self::assertSame($deadline, $this->timer()->getDeadline());
+                if ($admission === null) {
+                    self::assertSame($scenario === 'empty' ? [false] : [false, $entry !== 'grace'], $arms);
+                }
+                if ($entry === 'report-missing') {
+                    $replacement = $placement->registry()->get('policy');
+                    self::assertSame(PlacementState::Placing, $replacement?->state);
+                    self::assertTrue($order->precedes($replacement->placementId));
+                }
+                foreach ($peer->getClients() as $client) {
+                    $client->write();
+                }
+                $network->within('origin', $network->server('origin')->onTick(...));
+                $replies = [];
+                foreach ($origin->deliveredFrames('self') as $line) {
+                    $reply = PeerDTO::fromWire($line);
+                    if ($reply instanceof PeerCommandReplyDTO) {
+                        $replies[] = $reply->signal->data;
+                    }
+                }
+                if ($scenario === 'ready') {
+                    $replyIds[] = 'expired';
+                }
+                self::assertSame($replyIds, array_column($replies, 'correlationId'));
+                foreach ($replies as $reply) {
+                    if ($reply->correlationId === 'expired') {
+                        self::assertStringContainsString('is not up yet after 13s', $reply->payload[CommandConstants::FIELD_MESSAGE]);
+                    } else {
+                        self::assertSame(
+                            in_array($entry, ['grace', 'report-missing'], true) ? CommandConstants::STATUS_ERROR : CommandConstants::STATUS_OK,
+                            $reply->status,
+                        );
+                    }
+                }
+                if ($admission === null) {
+                    return;
+                }
+
+                $sender = $network->server('target');
+                $network->within('target', $sender->onTick(...));
+                $requestIds = [];
+                $returned = [];
+                foreach ($target->deliveredFrames('target') as $line) {
+                    $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                    if ($data[PeerDTO::TYPE] === PeerAgentRestartDTO::MESSAGE_TYPE) {
+                        $requestIds[] = PeerRequestWire::envelopeOf($data)->requestId;
+                    }
+                }
+                foreach ($target->deliveredFrames('self') as $line) {
+                    $outcome = PeerDTO::fromWire($line);
+                    if ($outcome instanceof PeerRequestOutcomeDTO) {
+                        $returned[] = [$outcome->requestId, $outcome->outcome, $outcome->reason];
+                    }
+                    self::assertNotInstanceOf(PeerCommandReplyDTO::class, $outcome);
+                }
+                self::assertCount(1, $requestIds);
+                $expected = $armFailures === 2
+                    ? new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)
+                    : new PeerRequestOutcome(DeliveryOutcome::Done);
+                self::assertSame([[$requestIds[0], $expected->outcome, $expected->reason]], $returned);
+                self::assertEquals([$expected], $outcomes);
+
+                $correlation = 'numbered';
+                if ($armFailures === 2) {
+                    $correlation = $admission === 'refuse-join' ? 'numbered' : 'retry';
+                    $sendRestart($correlation);
+                    $master->readPeer($peer, $targetLink);
+                    $targetLink->write();
+                    $network->within('target', $sender->onTick(...));
+                    self::assertEquals([$expected, new PeerRequestOutcome(DeliveryOutcome::Done)], $outcomes);
+                    self::assertSame(
+                        $admission === 'refuse-join' ? $handoffs : [...$handoffs, ['replica', false]],
+                        $this->worker->restarted,
+                    );
+                    $runs = $readRuns->getValue($this->restarts);
+                    self::assertSame($neighborRun, $runs['singleton'] ?? null);
+                    if ($joinRun !== null) {
+                        self::assertSame($joinRun, $runs['replica']);
+                    }
+                    self::assertSame([$correlation], array_keys($runs['replica']->waiters));
+                    self::assertSame(
+                        $runs['replica']->waiters[$correlation]->askedAt + CommandChannelWindows::AGENT_WAIT_SECONDS,
+                        $this->timer()->getDeadline(),
+                    );
+                }
+                $this->restarts->onAgentStarted('replica');
+                self::assertSame($correlation, $this->nextReply()->correlationId);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            });
+        } finally {
+            $this->restarts->detachEventLoop();
+            $network->server('self')->detachEventLoop();
+            $network->close();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
+    public function testTheNextNumberedRequestCanTakeWorkTheFirstArmRefused(): void
+    {
+        $master = new AgentRestartsTestGuardedMaster();
+        $master->registerServer($this->worker);
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        $arms = 0;
+        $registration = TimerRegistrationFixture::loop(static function () use (&$arms): void {
+            if (++$arms === 1) {
+                throw new RuntimeException('First arm refused before the Worker received the restart');
+            }
+        });
+        try {
+            $network->addNode('self', router: Hilos::$sr);
+            $network->addNode('origin');
+            $network->link('self', 'origin');
+            $network->run();
+            $network->registerMaster('self', $master);
+            $network->within('self', function () use ($master, $network, $loop, $registration): void {
+                [$placement] = $this->installCluster(true, ['self' => [], 'origin' => []], $master);
+                $receiver = $network->server('self');
+                $sender = $network->server('origin');
+                new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($receiver, $master);
+                new ReflectionProperty(PeerServer::class, 'placement')->setValue($receiver, $placement);
+                new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($master, $loop);
+                new ReflectionMethod(DaemonManager::class, 'attachCommandRequestEventLoop')->invoke($master);
+                foreach (['replica', 'singleton'] as $id) {
+                    $master->getAgentManagerDaemon()->started[$id] = true;
+                    $this->worker->linked[$id] = true;
+                }
+                $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $this->restarts->executeHere($this->request('singleton', 'neighbor'), 'singleton', null, 'singleton', 'self', false, $now + 5.0);
+                $neighbor = $this->timer()->getDeadline();
+                new ReflectionProperty(EventLoopTimer::class, 'loop')->setValue($this->timer(), $registration);
+
+                $outcomes = [];
+                $send = static function (string $correlation) use ($network, $sender, $receiver, &$outcomes): void {
+                    $network->within('origin', static function () use ($sender, $correlation, &$outcomes): void {
+                        $sender->request('self', new PeerAgentRestartDTO($correlation, 'origin', 'replica', null, 'self', false),
+                            static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                                $outcomes[] = $outcome;
+                            });
+                        $sender->onTick();
+                    });
+                    $receiver->onTick();
+                    $network->within('origin', $sender->onTick(...));
+                };
+                $send('refused');
+                self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $outcomes);
+                self::assertSame([['singleton', false]], $this->worker->restarted);
+                self::assertSame(['singleton'], array_column($this->restarts->restartingAgents(), 'id'));
+                new ReflectionMethod(DaemonManager::class, 'dispatchCommandRequestDeadlines')->invoke($master);
+                self::assertSame($neighbor, $this->timer()->getDeadline());
+
+                $send('accepted');
+                self::assertEquals(new PeerRequestOutcome(DeliveryOutcome::Done), $outcomes[1]);
+                self::assertSame([['singleton', false], ['replica', false]], $this->worker->restarted);
+                $this->restarts->onAgentStarted('replica');
+                self::assertSame('accepted', $this->nextReply()->correlationId);
+                self::assertSame($neighbor, $this->timer()->getDeadline());
+                $this->restarts->onAgentStarted('singleton');
+                self::assertSame('neighbor', $this->nextReply()->correlationId);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            });
+        } finally {
+            $this->restarts->detachEventLoop();
+            $network->close();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
+    public function testAnUnarmedJoinLeavesTheExistingRunAndItsReadyCallerWithTheirOwner(): void
+    {
+        $loop = new EventLoop();
+        $raised = new RuntimeException('Join deadline registration failed');
+        $registration = TimerRegistrationFixture::loop(static fn () => throw $raised);
+        $wakes = 0;
+        try {
+            $this->restarts->attachEventLoop($loop, static function () use (&$wakes): void { ++$wakes; });
+            foreach (['replica', 'singleton'] as $id) {
+                $this->agents->started[$id] = true;
+                $this->worker->linked[$id] = true;
+            }
+            $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+            $this->restarts->request($this->request('singleton', 'neighbor'), $now + 3.0);
+            $this->restarts->request($this->request('replica', 'first'), $now - CommandChannelWindows::AGENT_WAIT_SECONDS);
+            $timer = $this->timer();
+            $timerLoop = new ReflectionProperty(EventLoopTimer::class, 'loop');
+            $timerLoop->setValue($timer, $registration);
+            $this->restarts->request($this->request('replica', 'equal'), $now - CommandChannelWindows::AGENT_WAIT_SECONDS);
+            $this->restarts->request($this->request('replica', 'first'), 0.0);
+            $loop->getEventBase()->loop(EventBase::LOOP_NONBLOCK);
+            self::assertNull($timer->getDeadline());
+            try {
+                $this->restarts->request($this->request('replica', 'refused'), $now);
+                self::fail('The join must preserve its registration error');
+            } catch (EventLoopException $failure) {
+                self::assertSame($raised, $failure->getPrevious());
+            }
+            self::assertSame(1, $wakes);
+            self::assertSame([['singleton', false], ['replica', false]], $this->worker->restarted);
+            $timerLoop->setValue($timer, $loop);
+            $this->restarts->tick($now);
+            self::assertSame('first', $this->nextReply()->correlationId);
+            self::assertSame('equal', $this->nextReply()->correlationId);
+            self::assertSame($now + 3.0 + CommandChannelWindows::AGENT_WAIT_SECONDS, $timer->getDeadline());
+            $this->restarts->onAgentStarted('replica');
+            self::assertSame(['singleton'], array_column($this->restarts->restartingAgents(), 'id'));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $this->restarts->detachEventLoop();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
+    public function testLeadershipLossFinishesItsCohortBeforeRecoveringTheIndependentDeadline(): void
+    {
+        $loop = new EventLoop();
+        $arms = 0;
+        $registration = TimerRegistrationFixture::loop(static function () use (&$arms): void {
+            if (++$arms === 1) {
+                throw new RuntimeException('Independent deadline registration failed');
+            }
+        });
+        $wakes = 0;
+        try {
+            $this->restarts->attachEventLoop($loop, static function () use (&$wakes): void {
+                ++$wakes;
+            });
+            $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+            foreach (['replica', 'singleton', 'indexed:7'] as $offset => $id) {
+                [$type, $index] = array_pad(explode(':', $id), 2, null);
+                $this->agents->started[$id] = true;
+                $this->worker->linked[$id] = true;
+                $this->restarts->executeHere($this->request($id, $id), $type, $index, $id, 'standalone', $index === null, $now + $offset);
+            }
+            new ReflectionProperty(EventLoopTimer::class, 'loop')->setValue($this->timer(), $registration);
+            $this->restarts->onLostLeadership();
+            self::assertSame('Leadership changed during the restart of replica', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
+            self::assertSame('Leadership changed during the restart of singleton', $this->nextReply()->payload[CommandConstants::FIELD_MESSAGE]);
+            self::assertSame(['indexed:7'], array_column($this->restarts->restartingAgents(), 'id'));
+            self::assertSame(1, $wakes);
+            $this->restarts->tick($now);
+            self::assertSame($now + 2.0 + CommandChannelWindows::AGENT_WAIT_SECONDS, $this->timer()->getDeadline());
+            self::assertSame(2, $arms);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            $this->restarts->detachEventLoop();
+            $registration->close();
+            $loop->close();
+        }
+    }
+
     public function testPolicyJoinExpiresOnlyItsFirstCallerAndLeadershipLossKeepsLocalWork(): void
     {
         [$placement] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10']]);
@@ -978,10 +1802,13 @@ final class AgentRestartsTest extends TestCase
     /**
      * @param bool $leader Whether this node holds leadership
      * @param array<string, list<string>> $capabilities Capabilities of online nodes
+     * @param ?DaemonManager $manager Live daemon when the membership hooks are exercised
+     * @param ?PlacementObserver $observer Observes placement degradation
      * @return array{ClusterPlacement, AgentRestartsTestMesh} Cluster placement and its peer port
      */
-    private function installCluster(bool $leader, array $capabilities): array
-    {
+    private function installCluster(
+        bool $leader, array $capabilities, ?DaemonManager $manager = null, ?PlacementObserver $observer = null,
+    ): array {
         putenv('CLUSTER_ENABLED=true');
         putenv('CLUSTER_NODE_ID=self');
         putenv('CLUSTER_NODE_NAME=Local node');
@@ -997,15 +1824,18 @@ final class AgentRestartsTest extends TestCase
         }
         $mesh = new AgentRestartsTestMesh($capabilities);
         $sink = new AgentRestartsTestRestartSink();
-        $placement = new ClusterPlacement('self', $mesh, new AgentRestartsTestExecutor(), restartSink: $sink);
+        $placement = new ClusterPlacement('self', $mesh, new AgentRestartsTestExecutor(), observer: $observer, restartSink: $manager ?? $sink);
         $context->registerPlacement($placement);
+        if ($manager !== null) {
+            $this->restarts = new ReflectionProperty(DaemonManager::class, 'agentRestarts')->getValue($manager);
+            return [$placement, $mesh];
+        }
         $this->restarts = new AgentRestarts(
             $this->agents,
             fn (): WorkerServer => $this->worker,
             new CommandReplyOrigins(),
-            sendRestartFrame: function (string $nodeId, PeerAgentRestartDTO $frame): bool {
-                $this->forwarded[] = [$nodeId, $frame];
-                return true;
+            sendRestartFrame: function (string $nodeId, PeerAgentRestartDTO $frame, Closure $onOutcome): void {
+                $this->forwarded[] = [$nodeId, $frame, $onOutcome];
             },
         );
         $sink->restarts = $this->restarts;
@@ -1017,16 +1847,17 @@ final class AgentRestartsTest extends TestCase
      * @param string $id Agent id
      * @param string $correlationId Command id
      * @param ?string $nodeId Requested node
+     * @param ?string $originNodeId Node holding the command connection
      * @return CommandRequestDTO Parsed request
      */
-    private function request(string $id, string $correlationId = 'c1', ?string $nodeId = null): CommandRequestDTO
+    private function request(string $id, string $correlationId = 'c1', ?string $nodeId = null, ?string $originNodeId = null): CommandRequestDTO
     {
         [$type, $index] = array_pad(explode(':', $id, 2), 2, null);
         return new CommandRequestDTO($correlationId, 'agent:restart', [
             CommandConstants::FIELD_AGENT_TYPE => $type,
             CommandConstants::FIELD_AGENT_INDEX => $index,
             CommandConstants::FIELD_NODE_ID => $nodeId,
-        ]);
+        ], $originNodeId);
     }
 
     /** @return CommandReplyDTO Next queued command outcome */
@@ -1118,6 +1949,37 @@ final class AgentRestartsTestWorker extends WorkerServer
     }
 }
 
+final class AgentRestartsTestGuardedMaster extends DaemonManager
+{
+    /** @var list<ContainedFailure> */
+    public array $failures = [];
+
+    protected function onContainedFailure(ContainedFailure $failure): void
+    {
+        $this->failures[] = $failure;
+    }
+
+    protected function createSignalRouter(): SignalRouter
+    {
+        return new SignalRouter();
+    }
+
+    protected function createAgentManagerDaemon(): AgentManagerDaemon
+    {
+        return new AgentRestartsTestAgents();
+    }
+
+    protected function startServers(): void
+    {
+        // The scripted network supplies its linked sockets before the guarded iteration.
+    }
+
+    public function readPeer(PeerServer $server, PeerLink $link): void
+    {
+        $this->onClientRead($server, $link);
+    }
+}
+
 /** Mounted freeze row for the pre-stop guard. */
 final class AgentRestartsFreezeRt extends RtContext
 {
@@ -1165,18 +2027,14 @@ final class AgentRestartsTestLeadership implements Leadership
 final class AgentRestartsTestMesh implements PlacementMesh
 {
     use PlacementQueryFixture;
+    use PlacementRequestFixture;
 
     /** @var list<array{string, PeerDTO}> */
     public array $sent = [];
 
     /** @param array<string, list<string>> $capabilities Capabilities by online node */
-    public function __construct(private readonly array $capabilities)
+    public function __construct(public array $capabilities)
     {
-    }
-
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome): void
-    {
-        $this->sendToNode($nodeId, $frame);
     }
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
@@ -1276,6 +2134,7 @@ abstract class AgentRestartsTestHilos extends Hilos
         'replica' => [AgentRegistryKey::SCOPE => AgentScope::NODE],
         'singleton' => [],
         'policy' => [AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
+        'indexed-policy' => [AgentRegistryKey::INDEXED => true, AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY],
         'indexed' => [AgentRegistryKey::INDEXED => true],
         'lazy' => [AgentRegistryKey::INDEXED => true, AgentRegistryKey::IDLE_TIMEOUT => 240],
         'monopoly' => [],

@@ -143,14 +143,6 @@ final class AgentRestartTestDoor implements AgentRestartDoor
     public function requestPeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
     {
     }
-
-    /**
-     * @param PeerAgentRestartDTO $frame Expired peer restart request
-     * @param ?Closure(): bool $returnRoute Original reply route
-     */
-    public function refusePeerAgentRestart(PeerAgentRestartDTO $frame, ?Closure $returnRoute = null): void
-    {
-    }
 }
 
 /** Exposes only the command parser and its queued reply lines. */

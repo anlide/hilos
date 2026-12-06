@@ -10,10 +10,9 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
  * Lifecycle state of a placed agent as the leader tracks it.
  *
  * {@see Placing}, {@see Unplaced} and {@see Refused} are leader-local: {@see Placing} means the
- * placement frame was sent to the target node but no status has come back yet — a wait that is
- * no longer open-ended, since `CLUSTER_PLACEMENT_ACK_TIMEOUT_MS` makes the leader ask the node
- * what it hosts (HIL-930) — {@see Unplaced} means no capable+online node could host new or lost
- * work. Failed and Unplaced share the leader's bounded retry queue (HIL-446), with joins and
+ * leader has an outstanding assignment to the target node. A request outcome can settle it,
+ * or an unknown outcome leaves it to failover or a correlated rejoin report. {@see Unplaced}
+ * means no capable+online node could host new or lost work. Failed and Unplaced share the leader's bounded retry queue (HIL-446), with joins and
  * released reservations waking only Unplaced. Refused means the agent claimed the right to
  * write an RT collection another node already holds (HIL-696). These three are not node status
  * reports. The other three are the states a node reports back in a {@see PeerAgentStatusDTO}:

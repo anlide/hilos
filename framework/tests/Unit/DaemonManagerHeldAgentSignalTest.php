@@ -21,6 +21,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
@@ -118,6 +119,7 @@ use ReflectionProperty;
 use RuntimeException;
 use Socket;
 use WeakReference;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /**
  * A frame addressed to an agent that is not up yet waits for it in the master (HIL-629).
@@ -809,7 +811,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         self::assertSame([], $manager->workerServer->deliveries);
 
         $retry = new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 2);
-        $placement->onPlaceAgent(self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $retry));
+        PlaceRequestFixture::receive($placement, self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $retry));
         $manager->workerServer->seatAgentUnderWay($agent);
         $manager->reportStarted($agent);
         $manager->workerServer->reportPlacementWorkerStarted($agent, $original);
@@ -1104,7 +1106,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $authority->leader = self::NEXT_PLACING_LEADER;
         $term = ++$authority->currentTerm;
         $current = new PlacementId(self::NEXT_PLACING_LEADER, $term, 1);
-        $placement->onPlaceAgent(self::NEXT_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $current));
+        PlaceRequestFixture::receive($placement, self::NEXT_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $current));
         $placement->requirePlacement($agent, null);
         $manager->sendToAgent($agent, null, self::MASTER_SIGNAL, new SignalData());
         $manager->drainQueue();
@@ -1200,7 +1202,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
 
             if ($younger) {
                 $next = new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 2);
-                $placement->onPlaceAgent(self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $next));
+                PlaceRequestFixture::receive($placement, self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $next));
                 $placement->beginLocalPlacementRecovery($agent, $next);
                 $client->update($page, ['version' => 2]);
                 $manager->drainQueue();
@@ -1265,7 +1267,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         self::assertCount(1, $manager->heldFrames());
         self::assertSame([], $manager->workerServer->deliveries);
 
-        $placement->onStopAgent(self::FIRST_PLACING_LEADER, new PeerStopAgentDTO($agent, null, self::REPLAY_TERM, 'stop', $order));
+        $stop = new PeerStopAgentDTO($agent, null, self::REPLAY_TERM, 'stop', $order);
+        $reply = new PeerRequestReply(static function (): void {});
+        $placement->onStopAgent(self::FIRST_PLACING_LEADER, $stop, $reply);
+        $reply->returned();
         $manager->onAgentStartFailed($agent, 'it was stopped while waiting for its earlier stop report');
         $manager->drainQueue();
         self::assertSame([], $manager->heldFrames());
@@ -2646,7 +2651,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $agent = HeldAgentSignalTestRouter::ORDERED_AGENT;
         $order = new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 1);
         $placement->onPlacementQuery(self::FIRST_PLACING_LEADER, new PeerPlacementQueryDTO('query', self::REPLAY_TERM));
-        $placement->onPlaceAgent(self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $order));
+        PlaceRequestFixture::receive($placement, self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $order));
         $placement->beginLocalPlacementRecovery($agent, $order);
         $this->acceptRecoveryView($placement, self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 1,
             [self::RECOVERY_SOURCE => [new PeerPlacedAgentEntry($agent, null)]],

@@ -7,22 +7,32 @@ namespace Hilos\Tests\Unit;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\TimeConstants;
 use Closure;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Server\ServerInterface;
+use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\SocketException;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
@@ -68,6 +78,57 @@ final class DaemonManagerClusterReactionTest extends TestCase
         $this->assertSame(1, $manager->workStopCount, 'A minority-partition node halts business work at once');
     }
 
+    public function testReboundPlacementVerdictReachesWorkerRecoveryDuringTheOriginalDispatch(): void
+    {
+        $mesh = new FakePlacementMesh(['master' => ['slots=10']], online: ['master', 'observer']);
+        $executor = $this->createStub(PlacementExecutor::class);
+        $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+        $placement = new ClusterPlacement('master', $mesh, $executor);
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$cluster->registerPlacement($placement);
+        $manager = new DaemonManagerClusterReactionTestManager();
+        Hilos::$cluster->registerPlacementVerdictSink($manager);
+        $worker = $this->createMock(WorkerServer::class);
+        $guard = null;
+        $worker->expects($this->once())->method('refuseAgentRecovery')->willReturnCallback(
+            static function (string $agentId, Closure $current) use (&$guard): void {
+                self::assertSame('render:9', $agentId);
+                self::assertTrue($current());
+                $guard = $current;
+            },
+        );
+        $manager->registerServer($worker);
+        $first = new EventLoop();
+        $second = new EventLoop();
+        $failure = new EventLoopException('Local start could not be scheduled');
+        $executor->method('executePlacement')->willReturnCallback(static function () use ($placement, $second, $failure): never {
+            $placement->attachEventLoop($second);
+            throw $failure;
+        });
+        try {
+            new ReflectionProperty($placement, 'tickNow')->setValue($placement, 10.0);
+            $placement->attachEventLoop($first);
+            $placement->onBecameLeader(10.0, 7);
+            $placement->requirePlacement('render', '9');
+            $mesh->receivePlacementRequest($placement, 'observer', new PeerPlacementRequestDTO('render', '9', 7));
+            FakePlacementMesh::reply($placement, 'observer', new PeerPlacementReportDTO([]));
+            $placement->dispatchReady();
+
+            self::assertNotNull($guard);
+            self::assertTrue($guard());
+            self::assertSame(PlacementState::Failed, $placement->registry()->get('render:9')?->state);
+            self::assertCount(1, $mesh->outcomes);
+            self::assertInstanceOf(PeerPlacementVerdictDTO::class, $mesh->outcomes[0][1]->reply);
+            self::assertSame($failure->getMessage(), $mesh->outcomes[0][1]->reply->reason);
+            $placement->onLostLeadership();
+            self::assertFalse($guard());
+        } finally {
+            $placement->detachEventLoop();
+            $first->close();
+            $second->close();
+        }
+    }
+
     /**
      * A master hosting placed work arms its self-fence on a lost quorum, and does so before the
      * project's broad work-stop runs (HIL-1217): whatever that hook does, the placed work is
@@ -80,7 +141,7 @@ final class DaemonManagerClusterReactionTest extends TestCase
         $executor = new FakePlacementExecutor(workerId: 5);
         $mesh = new FakePlacementMesh(['master' => ['slots=10']], linked: ['leader']);
         $placement = new ClusterPlacement('master', $mesh, $executor, null, slaveWorkGraceMs: 500);
-        $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO('render', '9', new PlacementId('leader', 0, 1)));
+        PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('render', '9', new PlacementId('leader', 0, 1)));
         $context = new ClusterContext();
         $context->registerPlacement($placement);
         Hilos::$cluster = $context;

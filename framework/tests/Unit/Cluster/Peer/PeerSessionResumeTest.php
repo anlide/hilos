@@ -40,8 +40,11 @@ use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
@@ -72,6 +75,7 @@ use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -83,6 +87,8 @@ final class PeerSessionResumeTest extends TestCase
 {
     use PeerResendWindowScenario;
 
+    private const int REQUEST_NOW_MS = 1_764_600_000_000;
+
     private ScriptedPeerNetwork $network;
     /** @var list<string> Row ids delivered to the receiving DB sink, in call order */
     private array $delivered = [];
@@ -90,8 +96,8 @@ final class PeerSessionResumeTest extends TestCase
     protected function setUp(): void
     {
         $this->network = new ScriptedPeerNetwork(self::WINDOW_PART_BYTES);
-        $this->network->addNode('a');
-        $this->network->addNode('b');
+        $this->network->addNode('a', requestNowMs: static fn (): int => self::REQUEST_NOW_MS);
+        $this->network->addNode('b', requestNowMs: static fn (): int => self::REQUEST_NOW_MS);
         $this->registerReceivingSink();
     }
 
@@ -1149,10 +1155,11 @@ final class PeerSessionResumeTest extends TestCase
             self::assertFalse($old->isReplaced());
             $seq = $held->session->writtenThrough() + 1;
             $stop = new PeerStopAgentDTO('reader', $node, 1, 'after-resume');
-            $this->network->within($node, fn () => $server->sendToNode($peer, $stop));
+            $this->network->within($node, fn () => $server->request($peer, $stop, static function (): void {}));
             $old->write();
             $this->network->within($peer, $oldReader->read(...));
-            $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($seq, $held->session->receivedThrough(), $stop->toJson()));
+            $request = new PeerRequestWire(1, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
+            $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($seq, $held->session->receivedThrough(), $request->line($stop)));
             self::assertContains($wire, $first->deliveredFrames($node));
         } finally {
             $candidate->detachEventLoop();
@@ -1444,10 +1451,15 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->run();
         $session = $this->session('a', 'b')->session;
         $frame = $this->fact('queued');
+        $restart = $waiter && !$signal ? new PeerAgentRestartDTO('waiting', 'a', 'reader', null, 'b', false) : null;
         $size = PeerSession::RESEND_LIMIT_BYTES;
         $this->send($this->fact('first', str_repeat('x', $size - strlen($this->fact('first', '')->toJson()))));
         $fitting = $mixed ? PeerPayloadSpan::BLOCK_FRAMES + 2 : 0;
         $free = ($fitting + 1) * strlen($frame->toJson());
+        if ($restart !== null) {
+            $wire = new PeerRequestWire(1, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
+            $free += strlen($wire->line($restart)) - 1;
+        }
         $this->send($this->fact('second', str_repeat('y', $size - $free - strlen($this->fact('second', '')->toJson()))));
         $this->send($frame);
         self::assertNull($session->endReason());
@@ -1456,7 +1468,7 @@ final class PeerSessionResumeTest extends TestCase
         $writer = $this->session('a', 'b')->link();
         $stream = $writer->rtSyncStream();
         $ping = new PeerPingDTO('before-refusal');
-        $turn = $waiter ? new PeerAgentRestartDTO('waiting', 'a', 'reader', null, 'b', false) : $frame;
+        $turn = $frame;
         $payload = $signal && $waiter ? new SignalDTO(
             new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
             new SignalName('waiting'), new CommandRequestDTO('pending', 'waiting'),
@@ -1475,10 +1487,19 @@ final class PeerSessionResumeTest extends TestCase
         if ($defer) {
             $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         }
-        $accepted = $this->network->within('a', static fn () => $signal
-            ? $server->sendSignalToNode('b', 'reader', null, $payload)
-            : $server->sendToNode('b', $turn));
-        self::assertSame($defer || !$mixed, $accepted);
+        $outcomes = [];
+        if ($restart !== null) {
+            $this->network->within('a', static function () use ($server, $restart, &$outcomes): void {
+                $server->request('b', $restart, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                    $outcomes[] = $outcome;
+                });
+            });
+        } else {
+            $accepted = $this->network->within('a', static fn () => $signal
+                ? $server->sendSignalToNode('b', 'reader', null, $payload)
+                : $server->sendToNode('b', $turn));
+            self::assertSame($defer || !$mixed, $accepted);
+        }
         if ($defer) {
             self::assertNull($session->endReason());
             $stream->releaseWaiting();
@@ -1487,6 +1508,10 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($last + $fitting + 1, $session->counters()->sent);
         if ($mixed) {
             self::assertSame($end + ($fitting + 1) * (strlen($ping->toJson()) + 1), $writer->uploadOutboundPosition());
+        }
+        if ($restart !== null) {
+            $this->network->within('a', $server->onTick(...));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $outcomes);
         }
         $this->network->within('a', $server->stop(...));
     }
@@ -1798,7 +1823,7 @@ final class PeerSessionResumeTest extends TestCase
                 $source->session->receive(PeerSessionEnvelope::acknowledgement($source->session->writtenThrough()));
                 $leaves[] = WeakReference::create($leaf);
                 $prefix->append((string)$i, PeerStopAgentDTO::MESSAGE_TYPE);
-                $writer->link()->sendFrame($stop);
+                $server->request('b', $stop, static function (): void {});
             }
         })->markReady();
         $neighbor = false;
@@ -2213,15 +2238,17 @@ final class PeerSessionResumeTest extends TestCase
         $session = $node->session;
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
+        $mesh->method('request')->willReturnCallback(
+            static function (string $peer, PeerStopAgentDTO $frame, Closure $onOutcome) use (&$orders, &$orderBytes): void {
+                $packed = $frame->toJson();
+                $orders[] = $packed;
+                $orderBytes += strlen($packed);
+                // This fixture needs outstanding placement obligations for the indexed rejoin.
+                $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            },
+        );
         $mesh->method('sendToNode')->willReturnCallback(
-            static function (string $peer, PeerDTO $frame) use ($server, $node, $session, &$orders, &$orderBytes, &$expected): bool {
-                if ($frame instanceof PeerStopAgentDTO) {
-                    $packed = $frame->toJson();
-                    $orders[] = $packed;
-                    $orderBytes += strlen($packed);
-                    // This fixture needs outstanding placement obligations for the indexed rejoin.
-                    return false;
-                }
+            static function (string $peer, PeerDTO $frame) use ($server, $node, $session, &$orders, &$expected): bool {
                 if (!$frame instanceof PeerPlacementQueryDTO) {
                     return $server->sendToNode($peer, $frame);
                 }

@@ -30,6 +30,7 @@ use Hilos\Hilos;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /** Observe the term floor between the slave's handshake and the next election tick. */
 final class PeerServerTermFloorTest extends TestCase
@@ -50,7 +51,7 @@ final class PeerServerTermFloorTest extends TestCase
         $oldOrder = new PlacementId('old', 5, 1);
         $slavePlacement = $this->installPlacement('s');
         $this->network->within('s', static function () use ($slavePlacement, $oldOrder): void {
-            $slavePlacement->onPlaceAgent('old', new PeerPlaceAgentDTO('render', '9', $oldOrder));
+            PlaceRequestFixture::receive($slavePlacement, 'old', new PeerPlaceAgentDTO('render', '9', $oldOrder));
         });
         self::assertSame($oldOrder->toArray(), $slavePlacement->localPlacementId('render:9')?->toArray());
 
@@ -139,7 +140,7 @@ final class PeerServerTermFloorTest extends TestCase
 
         $slave = $this->installPlacement('s');
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
-        $this->network->within('s', static fn () => $slave->onPlaceAgent('old', $order));
+        $this->network->within('s', static fn () => PlaceRequestFixture::receive($slave, 'old', $order));
         $now = 1000.0;
         $lostTerms = [];
         $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
@@ -181,7 +182,7 @@ final class PeerServerTermFloorTest extends TestCase
         $slavePlacement = $this->installPlacement('s');
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
         $this->network->within('s', function () use ($slavePlacement, $order): void {
-            $slavePlacement->onPlaceAgent('old', $order);
+            PlaceRequestFixture::receive($slavePlacement, 'old', $order);
             $this->network->server('s')->prepareShutdown();
         });
         $this->network->run();

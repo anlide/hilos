@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Socket\DeliveryClass;
@@ -34,13 +35,24 @@ final class PeerTestSession
             $json = $frame->toJson();
             $delivery = $frame->frameDelivery();
             if ($delivery->lane === PeerLane::Control && $delivery->deliveryClass !== DeliveryClass::Unguaranteed) {
-                $id = $link->sessionPlan()->id;
-                $this->sentThrough[$id] = ($this->sentThrough[$id] ?? 0) + 1;
-                $json = PeerSessionWire::line(PeerSessionEnvelope::numbered($this->sentThrough[$id], $this->receivedThrough[$id] ?? 0, $json));
+                $json = $this->numberedLine($link, $json);
             }
             $bytes .= $json . "\n";
         }
         return $bytes;
+    }
+
+    /** Encode a numbered request for the fixture's simulated peer. */
+    public function requestLine(PeerLink $link, PeerDTO $frame, PeerRequestWire $wire): string
+    {
+        return $this->numberedLine($link, $wire->line($frame)) . "\n";
+    }
+
+    private function numberedLine(PeerLink $link, string $json): string
+    {
+        $id = $link->sessionPlan()->id;
+        $this->sentThrough[$id] = ($this->sentThrough[$id] ?? 0) + 1;
+        return PeerSessionWire::line(PeerSessionEnvelope::numbered($this->sentThrough[$id], $this->receivedThrough[$id] ?? 0, $json));
     }
 
     /**

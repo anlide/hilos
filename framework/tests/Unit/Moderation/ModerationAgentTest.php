@@ -70,6 +70,8 @@ use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use Hilos\Utils\RepeatedFailureWindows;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
@@ -322,6 +324,12 @@ final class ModerationAgentTest extends TestCase
         self::assertCount(1, Hilos::$fs->inspection->entries());
     }
 
+    /**
+     * A fresh allocator lets the image copy lower the process memory limit.
+     * PHPUnit allocator state is invisible to e2e, and the stand gateway emulates external services.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testCopyIsOneContainedJpegAndIsDeletedWithoutChangingTheOriginal(): void
     {
         $this->files();
@@ -332,8 +340,6 @@ final class ModerationAgentTest extends TestCase
         $this->upload('photo', 'пейзаж.png', 'image/png', strlen($original), tmpIndex: $index);
         $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::PHOTO, 'copy', clientUploadId: 'photo', imageCopy: true);
 
-        // Release allocator pages from earlier tests before the copy lowers the process memory limit.
-        gc_mem_caches();
         $memoryLimit = ini_get('memory_limit');
         $this->agent->onTick();
 
@@ -352,6 +358,12 @@ final class ModerationAgentTest extends TestCase
         self::assertStringNotContainsString('unreadable', $request->messages[0]->content);
     }
 
+    /**
+     * A fresh allocator lets the image copy lower the process memory limit.
+     * PHPUnit allocator state is invisible to e2e, and the stand gateway emulates external services.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testUnreadableIsOnlyALocalCopyFailureAndCleansUpTheCopy(): void
     {
         $this->files();
@@ -361,8 +373,6 @@ final class ModerationAgentTest extends TestCase
         $this->upload('photo', 'bad.png', 'image/png', 12, tmpIndex: $index);
         $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::PHOTO, 'unreadable', clientUploadId: 'photo', imageCopy: true);
 
-        // Release allocator pages from earlier tests before the copy lowers the process memory limit.
-        gc_mem_caches();
         $this->agent->onTick();
 
         self::assertSame([], $this->agent->clients);

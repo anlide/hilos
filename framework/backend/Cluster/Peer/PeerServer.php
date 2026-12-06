@@ -383,6 +383,8 @@ final class PeerServer extends AbstractTlsServer implements
     private readonly PeerSignalDeadlines $signalDeadlines;
     /** @var ?Closure(PeerDTO): ?Closure Installed by the master that owns the application waiters */
     private ?Closure $prepareRefusal = null;
+    /** @var ?Closure(Closure): void Master's deadline disposition for native placement work */
+    private ?Closure $placementDuty = null;
     public private(set) bool $peerOwnersRetired = false;
     /** The outer manual tick owns the allowance through every observer on its stack. */
     private bool $inManualTick = false;
@@ -563,6 +565,15 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @internal Bound by the master that dispatches command deadlines.
+     * @param Closure(Closure): void $run Guard for the first deadline arm after a placement outcome
+     */
+    public function setPlacementDuty(Closure $run): void
+    {
+        $this->placementDuty = $run;
+    }
+
+    /**
      * @param PeerDTO $frame Original frame at packing, before an RT turn can wait
      * @return string|PeerFrameReply|null Type and any waiter of a numbered frame, null for a link-local line
      */
@@ -710,7 +721,6 @@ final class PeerServer extends AbstractTlsServer implements
                 Hilos::$cluster->placementObserver(),
                 Hilos::$env[EnvConstants::CLUSTER_FAILOVER_GRACE_MS]->int(),
                 Hilos::$env[EnvConstants::CLUSTER_SLAVE_WORK_GRACE_MS]->int(),
-                Hilos::$env[EnvConstants::CLUSTER_PLACEMENT_ACK_TIMEOUT_MS]->int(),
                 policy: Hilos::$cluster->placementPolicy(),
                 restartSink: Hilos::$cluster->placementRestartSink(),
                 peerCleanup: $this->peerCleanup,
@@ -927,7 +937,9 @@ final class PeerServer extends AbstractTlsServer implements
         }
         try {
             $this->reconcilePlacementEventLoop();
-            $this->placement?->dispatchReady();
+            if ($this->placement?->hasReadyWork()) {
+                $this->runPlacementDuty($this->placement->dispatchReady(...));
+            }
         } catch (Throwable $failure) {
             $this->placement?->detachEventLoop();
             throw $failure;
@@ -937,6 +949,16 @@ final class PeerServer extends AbstractTlsServer implements
             $this->protectedMode->dispatchSlaveSyncReady();
         }
         $this->tickProtectedModeNodeReports($now);
+    }
+
+    /** @param Closure(): void $operation Native placement work or its synchronous manual counterpart */
+    private function runPlacementDuty(Closure $operation): void
+    {
+        if ($this->dialLoop === null || $this->placementDuty === null) {
+            $operation();
+            return;
+        }
+        ($this->placementDuty)($operation);
     }
 
     /**
@@ -1852,10 +1874,13 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         // Put the authority query in the peer turn before a join callback can send placement commands.
-        $this->placement?->onPeerHandshaked($remote->nodeId);
+        $this->placement?->onPeerHandshaked($remote->nodeId, $this->rtClaimRefusalStopRoute($remote->nodeId));
 
         if (!$canCompleteJoin()) {
             return;
+        }
+        if ($held !== null && $this->placement !== null) {
+            $held->placementHandshakeComplete = true;
         }
 
         if ($changed) {
@@ -3068,22 +3093,23 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Routes a received place-agent request to the placement coordinator to launch locally.
      *
-     * A no-op before the coordinator is built; the coordinator answers the requesting
-     * leader with a status frame through this server's mesh.
-     *
      * @param PeerLink $link Link the request arrived on
      * @param PeerPlaceAgentDTO $frame Received place-agent frame
+     * @param PeerRequestReply $reply Outcome on the requesting session
      * @throws InvalidFormatException When an abandoned start has an invalid stop completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When the existing executor cannot arm an abandoned start stop deadline
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws PeerTransportException When the placement status cannot be carried as a control reply
      */
-    public function onPlaceAgentReceived(PeerLink $link, PeerPlaceAgentDTO $frame): void
+    public function onPlaceAgentReceived(PeerLink $link, PeerPlaceAgentDTO $frame, PeerRequestReply $reply): void
     {
         $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->placement?->onPlaceAgent($from, $frame);
+        if ($this->preparingShutdown || $this->placement === null || $from === null) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
+            return;
         }
+        $this->placement->onPlaceAgent($from, $frame, $reply);
     }
 
     /**
@@ -3091,20 +3117,23 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link the request arrived on
      * @param PeerStopAgentDTO $frame Received stop-agent frame
+     * @param ?PeerRequestReply $reply Answer on the requesting session, absent in a query prefix
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws PeerTransportException When the stopped status cannot be carried as a control reply
      */
-    public function onStopAgentReceived(PeerLink $link, PeerStopAgentDTO $frame): void
+    public function onStopAgentReceived(PeerLink $link, PeerStopAgentDTO $frame, ?PeerRequestReply $reply): void
     {
         $from = $link->remoteIdentity()?->nodeId;
-        if ($from === null) {
+        if (($reply !== null && $this->preparingShutdown) || $this->placement === null || $from === null) {
+            $reply?->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
         $held = $link->nodeSession();
-        if ($held !== null && $held->nodeId === $from && $this->holdRtClaimRefusalOrder($held, $frame)) {
+        if ($reply !== null && $held !== null && $held->nodeId === $from && $this->holdRtClaimRefusalOrder($held, $frame, $reply)) {
             return;
         }
-        $this->placement?->onStopAgent($from, $frame);
+        $this->placement->onStopAgent($from, $frame, $reply);
     }
 
     /**
@@ -3121,7 +3150,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $from = $link->remoteIdentity()?->nodeId;
         if ($from !== null) {
-            $this->placement?->onAgentStatus($from, $frame);
+            $this->runPlacementDuty(fn () => $this->placement?->onAgentStatus($from, $frame));
         }
     }
 
@@ -3194,42 +3223,49 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link the frame arrived on
      * @param PeerAgentRestartDTO $frame Received restart request
+     * @param PeerRequestReply $reply Answer on the requesting session
      * @throws EnvException When the leader id cannot be read
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws InvalidFormatException When a tracked stop completion address is invalid
+     * @throws PeerTransportException When the reply declares the data lane
      */
-    public function onAgentRestartReceived(PeerLink $link, PeerAgentRestartDTO $frame): void
+    public function onAgentRestartReceived(PeerLink $link, PeerAgentRestartDTO $frame, PeerRequestReply $reply): void
     {
         $from = $link->remoteIdentity()?->nodeId;
-        if ($from === null) {
+        if ($this->preparingShutdown || $this->placement === null || $from === null) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
         $held = $link->nodeSession();
         if ($held !== null && $held->nodeId === $from && $frame->nodeId === $this->localIdentity->nodeId
-            && $this->holdRtClaimRefusalOrder($held, $frame)) {
+            && $this->holdRtClaimRefusalOrder($held, $frame, $reply)) {
             return;
         }
-        $this->runPeerAgentRestart($from, $frame);
+        $this->runPeerAgentRestart($from, $frame, $reply, null);
     }
 
     /**
      * @param string $from Authenticated node that sent the request
      * @param PeerAgentRestartDTO $frame Request that reached its executing node
-     * @param ?Closure(): bool $route Original return session for an order admitted to the refusal queue
-     * @param bool $held Whether the refusal queue admitted the request before checking authority again
+     * @param PeerRequestReply $reply Answer on the requesting session
+     * @param ?Closure(): bool $route Original return session for the command result
      * @throws EnvException When the leader id cannot be read
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws PeerTransportException When the reply declares the data lane
      */
-    private function runPeerAgentRestart(string $from, PeerAgentRestartDTO $frame, ?Closure $route = null, bool $held = false): void
+    private function runPeerAgentRestart(string $from, PeerAgentRestartDTO $frame, PeerRequestReply $reply, ?Closure $route): void
     {
         if ($frame->inPlace && $from !== $this->placement?->knownLeaderId()) {
             Logger::warning("Dropping in-place agent restart from non-leader node '{$from}'");
-            if ($held) {
-                $this->refuseRtClaimRefusalOrder($frame, $route);
-            }
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
-        $this->agentRestartDoor?->requestPeerAgentRestart($frame, $route);
+        if ($this->agentRestartDoor === null) {
+            $reply->refuse(DeliveryRefusalReason::HandlerFailed);
+            return;
+        }
+        $this->agentRestartDoor->requestPeerAgentRestart($frame, $route);
+        $reply->done();
     }
 
     /**
@@ -3246,7 +3282,8 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $from = $link->remoteIdentity()?->nodeId;
         if ($from !== null) {
-            $this->placement?->onPlacementReport($from, $frame);
+            $sendRefusedStop = $this->rtClaimRefusalStopRoute($from);
+            $this->runPlacementDuty(fn () => $this->placement?->onPlacementReport($from, $frame, $sendRefusedStop));
         }
     }
 
@@ -4553,20 +4590,37 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Request payload
      * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
      * @param ?Closure(): bool $mayAdmit Permission checked when this request can enter its session
+     * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      */
-    public function request(string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null): void
-    {
+    public function request(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
+    ): void {
         $session = $this->sessionForAdmission($nodeId);
+        $this->sendRequest(
+            $session, $frame, $onOutcome,
+            fn (string $line, PeerPendingRequest $request): bool =>
+                $this->sendNodeFrame($nodeId, $frame, $line, $mayAdmit, $request, $positionAssigned),
+        );
+    }
+
+    /**
+     * @param ?PeerNodeSession $session Exact destination selected at admission
+     * @param PeerDTO $frame Request payload
+     * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
+     * @param Closure(string, PeerPendingRequest): bool $send Admits the packed request in its transport turn
+     */
+    private function sendRequest(?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send): void
+    {
         $request = $this->requests->open($session, $onOutcome);
         if ($session === null) {
             return;
         }
         try {
-            if ($frame instanceof PeerPlacementRequestDTO
+            if (PeerRequestWire::isApplicationRequest($frame->getType())
                 || ($frame instanceof PeerSignalDTO && $frame->uploadReservation === null && PeerRequestWire::confirmsSignal($frame->signal))) {
                 $deadline = $this->requestTimeMs() + ($frame->frameDelivery()->requestDeadlineMs ?? PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
                 $line = new PeerRequestWire($request->id, $deadline)->line($frame);
-                if ($this->sendNodeFrame($nodeId, $frame, $line, $mayAdmit, $request)) {
+                if ($send($line, $request)) {
                     return;
                 }
             }
@@ -4600,11 +4654,10 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function receiveRequest(PeerNodeSession $session, PeerRequestWire $wire, Closure $handle, bool $signal = false): void
     {
-        $nodeId = $session->nodeId;
         $original = WeakReference::create($session);
-        $send = function (PeerRequestOutcome $outcome) use ($nodeId, $original, $wire): void {
-            $held = $this->sessionForAdmission($nodeId);
-            if ($held !== null && $held === $original->get() && !$this->peerOwnersRetired) {
+        $send = function (PeerRequestOutcome $outcome) use ($original, $wire): void {
+            $held = $original->get();
+            if ($held !== null && $this->isCurrentPeerSession($held) && $this->sessionForAdmission($held->nodeId) === $held) {
                 $frame = new PeerRequestOutcomeDTO($wire->requestId, $outcome->outcome, $outcome->reason, $outcome->reply, $outcome->until);
                 $this->sendPackedToSession($held, $frame, $frame->toJson());
             }
@@ -4613,20 +4666,15 @@ final class PeerServer extends AbstractTlsServer implements
             $send(new PeerRequestOutcome(DeliveryOutcome::Expired));
             return;
         }
-        $reply = new PeerRequestReply($send, $session->deferredReplies);
-        try {
+        $reply = new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs);
+        $reply->handle(function (PeerRequestReply $reply) use ($wire, $handle, $signal): void {
             if ($signal) {
                 $reply->watchSignal($this->signalDeadlines, $wire->deadlineAtMs);
             }
             if (!$reply->withdrawSignalIfDue()) {
                 $handle($reply);
             }
-        } catch (Throwable $failure) {
-            Logger::warning("Peer request handler failed: {$failure->getMessage()}");
-            $reply->handlerFailed();
-            return;
-        }
-        $reply->returned();
+        });
     }
 
     /**
@@ -4651,7 +4699,9 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function sendToNode(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit = null): bool
     {
-        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit);
+        $assigned = $frame instanceof PeerPlacementQueryDTO && $frame->orderedPrefix instanceof PeerPlacementPrefix
+            ? $frame->orderedPrefix->positionAssigned : null;
+        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit, positionAssigned: $assigned);
     }
 
     /**
@@ -4660,10 +4710,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?string $json Payload with request coordinates, or null to encode the frame after route selection
      * @param ?Closure(): bool $mayAdmit Local permission checked at the frame's admission turn
      * @param ?PeerPendingRequest $request Local request awaiting a handoff position
+     * @param ?Closure(): void $positionAssigned Told once the request takes its session position
      * @return bool Whether the addressed generation accepted the frame
      */
     private function sendNodeFrame(
         string $nodeId, PeerDTO $frame, ?string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
+        ?Closure $positionAssigned = null,
     ): bool {
         $link = $this->activeLinkToNode($nodeId);
         if ($link === null) {
@@ -4672,9 +4724,13 @@ final class PeerServer extends AbstractTlsServer implements
                 || !$frame->frameDelivery()->isNumbered()) {
                 return false;
             }
-            return $this->sendPackedToSession($held, $frame, $json ?? $frame->toJson(), $mayAdmit, $request) !== PeerSendAdmission::Refused;
+            return $this->sendPackedToSession(
+                $held, $frame, $json ?? $frame->toJson(), $mayAdmit, $request, $positionAssigned,
+            ) !== PeerSendAdmission::Refused;
         }
-        return $link->sendPackedFrame($frame, $json ?? $frame->toJson(), mayAdmit: $mayAdmit, request: $request) !== PeerSendAdmission::Refused;
+        return $link->sendPackedFrame(
+            $frame, $json ?? $frame->toJson(), positionAssigned: $positionAssigned, mayAdmit: $mayAdmit, request: $request,
+        ) !== PeerSendAdmission::Refused;
     }
 
     /**
@@ -4720,8 +4776,12 @@ final class PeerServer extends AbstractTlsServer implements
             if ($this->peerOwnersRetired || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
             }
+            $ready = $turn->forAdmission();
+            if ($ready === null) {
+                return PeerSendAdmission::Accepted;
+            }
             $position = $held->session->nextPosition();
-            $admission = $turn->sendTo($held->session);
+            $admission = $ready->sendTo($held->session);
             if ($positionAssigned !== null && $admission === PeerSendAdmission::Accepted) {
                 $positionAssigned($held->session, $position);
             }
@@ -5666,10 +5726,12 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Captures the same recipient generation for the refusal and the Stops it requires.
      * A Stop counts as sent only when its own RT turn takes a position.
+     * Its outcome callback can receive a new route after a same-start rejoin.
      *
      * @internal
      * @param string $nodeId Recipient of both the picture and the dependent order
-     * @return Closure(PeerStopAgentDTO, Closure(): void): void Exact route and notification of admission
+     * @return Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void
+     *     Exact route, admission mark and permission at the write turn
      */
     public function rtClaimRefusalStopRoute(string $nodeId): Closure
     {
@@ -5677,13 +5739,43 @@ final class PeerServer extends AbstractTlsServer implements
         if ($held !== null && (!$this->isCurrentPeerSession($held) || !$this->membershipTopic->publisher->serves($held))) {
             $held = null;
         }
-        return function (PeerStopAgentDTO $stop, Closure $admitted) use ($held): void {
-            if ($held !== null && $this->isCurrentPeerSession($held)) {
-                $this->sendPackedToSession($held, $stop, $stop->toJson(), positionAssigned: static function () use ($admitted): void {
-                    $admitted();
-                });
-            }
+        return function (PeerStopAgentDTO $stop, Closure $outcome, Closure $admitted, Closure $current) use ($held): void {
+            $session = $held !== null && $this->sessionForAdmission($held->nodeId) === $held && $this->isCurrentPeerSession($held)
+                ? $held : null;
+            $this->sendRequest(
+                $session,
+                $stop,
+                function (PeerRequestOutcome $result) use ($outcome, $session): void {
+                    $retryRoute = $session === null ? null : match ($result->outcome) {
+                        DeliveryOutcome::Expired => $this->isCurrentPeerSession($session)
+                            ? $this->rtClaimRefusalStopRoute($session->nodeId)
+                            : $this->rtClaimRefusalStopRejoinRoute($session),
+                        DeliveryOutcome::NotDelivered => $this->rtClaimRefusalStopRejoinRoute($session),
+                        default => null,
+                    };
+                    $outcome($result, $retryRoute);
+                },
+                fn (string $line, PeerPendingRequest $request): bool => $this->sendPackedToSession(
+                    $session, $stop, $line, mayAdmit: $current, request: $request, positionAssigned: $admitted,
+                ) !== PeerSendAdmission::Refused,
+            );
         };
+    }
+
+    /**
+     * @param PeerNodeSession $previous Ended session whose unexecuted Stop may be retried
+     * @return ?Closure Route when the same remote start already rejoined behind its refusal picture and query
+     */
+    private function rtClaimRefusalStopRejoinRoute(PeerNodeSession $previous): ?Closure
+    {
+        $held = $this->sessions[$previous->nodeId] ?? null;
+        $topic = $this->rtClaimRefusalsTopics[$previous->nodeId] ?? null;
+        if ($previous->session->endReason() === null || $held === null || $held->remoteStart !== $previous->remoteStart
+            || !$held->placementHandshakeComplete || !$this->isCurrentPeerSession($held)
+            || $topic === null || !$topic[self::REFUSAL_PUBLISHER]->serves($held)) {
+            return null;
+        }
+        return $this->rtClaimRefusalStopRoute($held->nodeId);
     }
 
     /**
@@ -6045,12 +6137,14 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $held Exact authenticated source of the order
      * @param PeerStopAgentDTO|PeerAgentRestartDTO $order Operation addressed to this node
+     * @param PeerRequestReply $reply Answer owned by the source session
      * @return bool Whether an accepted refusal owns the order's delivery
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    private function holdRtClaimRefusalOrder(PeerNodeSession $held, PeerStopAgentDTO|PeerAgentRestartDTO $order): bool
-    {
+    private function holdRtClaimRefusalOrder(
+        PeerNodeSession $held, PeerStopAgentDTO|PeerAgentRestartDTO $order, PeerRequestReply $reply,
+    ): bool {
         $pending = $this->pendingRtClaimRefusals[$held] ?? null;
         if ($pending === null || !$this->isCurrentRtClaimRefusalWork($held, $pending, $pending->version)
             || ($order instanceof PeerStopAgentDTO && $order->authorityTerm !== $pending->term)) {
@@ -6062,7 +6156,9 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         $route = $order instanceof PeerAgentRestartDTO ? $this->rtClaimRestartReturnRoute($order->originNodeId) : null;
-        $index = $pending->hold($order, $route);
+        $index = $pending->hold($order, $reply, $route);
+        // Refusal work owns this reply until handoff, including its physical release after a session ends.
+        $reply->defer();
         $authorized = $this->placement?->acceptsLeaderCommand($held->nodeId, $pending->term) === true;
         if ($version->prepared && !$authorized) {
             return true;
@@ -6075,14 +6171,19 @@ final class PeerServer extends AbstractTlsServer implements
             if ($owner === null || $owner->peerOwnersRetired || !isset($pending->orders[$index])) {
                 return;
             }
-            [$order, $route] = $pending->orders[$index];
+            [$order, $reply, $route] = $pending->orders[$index];
             if (!$version->concerns($order->agentType, $order->agentIndex)) {
-                if ($held === null || !$owner->isCurrentPeerSession($held) || $held->announcedLeaves !== $pending->announcedLeaves) {
-                    // The retired generation's cancellation owns this order and its return route.
+                if ($held === null || ($owner->pendingRtClaimRefusals[$held] ?? null) !== $pending) {
                     return;
                 }
                 $pending->remove($index);
-                $owner->runRtClaimRefusalOrder($held, $order, $route);
+                if (!$version->valid) {
+                    $owner->refuseRtClaimRefusalOrder($held, $reply, DeliveryRefusalReason::HandlerFailed);
+                } elseif (!$owner->isCurrentRtClaimRefusalWork($held, $pending, $pending->version)) {
+                    $owner->refuseRtClaimRefusalOrder($held, $reply, DeliveryRefusalReason::NotLeader);
+                } else {
+                    $owner->runRtClaimRefusalOrder($held, $order, $reply, $route);
+                }
                 yield;
             } elseif ($authorized && $held !== null) {
                 yield from $owner->walkRtClaimRefusalWork($held, $pending, $version, $index);
@@ -6159,20 +6260,30 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param PeerNodeSession $held Owner of the retired leave generation
+     * @param DeliveryRefusalReason $reason Why a live request can no longer be admitted
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    private function discardRtClaimRefusalOrders(PeerNodeSession $held): void
-    {
+    private function discardRtClaimRefusalOrders(
+        PeerNodeSession $held, DeliveryRefusalReason $reason = DeliveryRefusalReason::NotLeader,
+    ): void {
         $pending = $this->pendingRtClaimRefusals[$held] ?? null;
         unset($this->pendingRtClaimRefusals[$held]);
         if (!$this->peerOwnersRetired && $pending !== null && $pending->orders !== []) {
+            if (!$this->isCurrentPeerSession($held)) {
+                $this->dispatchRtClaimRefusalWork(null, retirement: $pending->release());
+                return;
+            }
             $server = WeakReference::create($this);
-            $this->dispatchRtClaimRefusalWork(static function () use ($server, $pending): Generator {
+            $session = WeakReference::create($held);
+            $this->dispatchRtClaimRefusalWork(static function () use ($server, $session, $pending, $reason): Generator {
                 while (($index = $pending->orderIndex->successor(null)) !== null) {
-                    [$order, $route] = $pending->orders[$index];
+                    [, $reply] = $pending->orders[$index];
                     $pending->remove($index);
-                    $server->get()?->refuseRtClaimRefusalOrder($order, $route);
+                    $held = $session->get();
+                    if ($held !== null) {
+                        $server->get()?->refuseRtClaimRefusalOrder($held, $reply, $reason);
+                    }
                     yield;
                 }
             });
@@ -6259,14 +6370,13 @@ final class PeerServer extends AbstractTlsServer implements
         if (!$current()) {
             return;
         }
-        $failure = null;
         if ($pending->applied !== $version) {
             $applied = $this->appliedRtClaimScope($held->nodeId, $held->remoteStart, $pending->term);
             try {
                 yield from $this->applyRtClaimRefusals($version, $applied, $current);
-            } catch (InvalidFormatException | EventLoopException $raised) {
+            } catch (Throwable $raised) {
                 if ($this->isCurrentRtClaimRefusalWork($held, $pending, $version)) {
-                    $this->discardRtClaimRefusalOrders($held);
+                    $this->discardRtClaimRefusalOrders($held, DeliveryRefusalReason::HandlerFailed);
                 }
                 throw $raised;
             }
@@ -6278,17 +6388,10 @@ final class PeerServer extends AbstractTlsServer implements
             if (!$current()) {
                 break;
             }
-            [$order, $route] = $pending->orders[$index];
+            [$order, $reply, $route] = $pending->orders[$index];
             $pending->remove($index);
-            try {
-                $this->runRtClaimRefusalOrder($held, $order, $route);
-            } catch (InvalidFormatException | EventLoopException $raised) {
-                $failure ??= $raised;
-            }
+            $this->runRtClaimRefusalOrder($held, $order, $reply, $route);
             yield;
-        }
-        if ($failure !== null) {
-            throw $failure;
         }
     }
 
@@ -6306,10 +6409,11 @@ final class PeerServer extends AbstractTlsServer implements
             if (($this->pendingRtClaimRefusals[$held] ?? null) !== $pending) {
                 return;
             }
-            [$order, $route] = $pending->orders[$index];
+            [$order, $reply] = $pending->orders[$index];
             if (!$version->concerns($order->agentType, $order->agentIndex)) {
                 $pending->remove($index);
-                $this->refuseRtClaimRefusalOrder($order, $route);
+                $reason = $version->valid ? DeliveryRefusalReason::NotLeader : DeliveryRefusalReason::HandlerFailed;
+                $this->refuseRtClaimRefusalOrder($held, $reply, $reason);
             }
             yield;
         }
@@ -6318,32 +6422,42 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerNodeSession $held Authenticated source of the command
      * @param PeerStopAgentDTO|PeerAgentRestartDTO $order Operation addressed to this node
+     * @param PeerRequestReply $reply Exact answer withdrawn by the source session
      * @param ?Closure(): bool $route Original restart return route, or null for a local caller
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      */
-    private function runRtClaimRefusalOrder(PeerNodeSession $held, PeerStopAgentDTO|PeerAgentRestartDTO $order, ?Closure $route): void
-    {
-        if ($order instanceof PeerStopAgentDTO) {
-            $this->placement?->onStopAgent($held->nodeId, $order);
-        } else {
-            try {
-                $this->runPeerAgentRestart($held->nodeId, $order, $route, held: true);
-            } catch (EnvException $failure) {
-                Logger::warning("Cannot confirm restart authority: {$failure->getMessage()}");
-                $this->refuseRtClaimRefusalOrder($order, $route);
-            }
+    private function runRtClaimRefusalOrder(
+        PeerNodeSession $held, PeerStopAgentDTO|PeerAgentRestartDTO $order, PeerRequestReply $reply, ?Closure $route,
+    ): void {
+        if (!$this->isCurrentPeerSession($held)) {
+            return;
         }
+        $reply->handle(function (PeerRequestReply $reply) use ($held, $order, $route): void {
+            if ($this->sessionForAdmission($held->nodeId) !== $held) {
+                return;
+            }
+            if ($reply->deadlineAtMs !== null && $this->requestTimeMs() >= $reply->deadlineAtMs) {
+                $reply->expired();
+                return;
+            }
+            if ($this->preparingShutdown || $this->placement === null) {
+                $reply->refuse(DeliveryRefusalReason::NotLeader);
+            } elseif ($order instanceof PeerStopAgentDTO) {
+                $this->placement->onStopAgent($held->nodeId, $order, $reply);
+            } else {
+                $this->runPeerAgentRestart($held->nodeId, $order, $reply, $route);
+            }
+        }, resume: true);
     }
 
     /**
-     * @param PeerStopAgentDTO|PeerAgentRestartDTO $order Withdrawn dependency
-     * @param ?Closure(): bool $route Original restart return route, or null for a local caller
+     * @param PeerNodeSession $held Original session of the withdrawn request
+     * @param PeerRequestReply $reply Exact answer owned by the source session
+     * @param DeliveryRefusalReason $reason Why a live request can no longer be admitted
      */
-    private function refuseRtClaimRefusalOrder(PeerStopAgentDTO|PeerAgentRestartDTO $order, ?Closure $route): void
+    private function refuseRtClaimRefusalOrder(PeerNodeSession $held, PeerRequestReply $reply, DeliveryRefusalReason $reason): void
     {
-        if ($order instanceof PeerAgentRestartDTO && ($route === null || $route())) {
-            $this->agentRestartDoor?->refusePeerAgentRestart($order, $route);
+        if ($this->isCurrentPeerSession($held) && $reply->isPendingDeferred()) {
+            $reply->refuse($reason);
         }
     }
 

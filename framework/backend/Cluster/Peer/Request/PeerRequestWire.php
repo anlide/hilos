@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Request;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -41,12 +44,25 @@ final readonly class PeerRequestWire
     }
 
     /**
-     * @param PeerPlacementRequestDTO|PeerSignalDTO $request Request to encode before session numbering
-     * @return string Request line with its transport coordinates
-     * @throws PeerTransportException If the request payload cannot be encoded
+     * @param mixed $type Peer frame type, including an unvalidated wire value
+     * @return bool Whether this application frame uses the request envelope
      */
-    public function line(PeerPlacementRequestDTO|PeerSignalDTO $request): string
+    public static function isApplicationRequest(mixed $type): bool
     {
+        return $type === PeerPlacementRequestDTO::MESSAGE_TYPE || $type === PeerAgentRestartDTO::MESSAGE_TYPE
+            || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE;
+    }
+
+    /**
+     * @param PeerDTO $request Request to encode before session numbering
+     * @return string Request line with its transport coordinates
+     * @throws PeerTransportException If the frame does not support a request envelope or cannot be encoded
+     */
+    public function line(PeerDTO $request): string
+    {
+        if (!self::isApplicationRequest($request->getType()) && !$request instanceof PeerSignalDTO) {
+            throw new PeerTransportException('Unexpected request coordinates on a peer frame');
+        }
         $fields = [
             PeerDTO::TYPE => $request->getType(),
             self::FIELD_REQUEST_ID => $this->requestId,
@@ -69,10 +85,10 @@ final readonly class PeerRequestWire
         $type = $data[PeerDTO::TYPE] ?? null;
         $hasId = array_key_exists(self::FIELD_REQUEST_ID, $data);
         $hasDeadline = array_key_exists(self::FIELD_DEADLINE_AT_MS, $data);
-        if ($type === PeerSignalDTO::MESSAGE_TYPE && !$hasId && !$hasDeadline) {
+        if (!$hasId && !$hasDeadline && ($type === PeerSignalDTO::MESSAGE_TYPE || $type === PeerStopAgentDTO::MESSAGE_TYPE)) {
             return null;
         }
-        if ($type !== PeerPlacementRequestDTO::MESSAGE_TYPE && $type !== PeerSignalDTO::MESSAGE_TYPE) {
+        if (!self::isApplicationRequest($type) && $type !== PeerSignalDTO::MESSAGE_TYPE) {
             // The outcome reader validates the number it answers.
             if ($hasDeadline || ($hasId && $type !== PeerRequestOutcomeDTO::MESSAGE_TYPE)) {
                 throw new PeerTransportException('Unexpected request coordinates on a peer frame');

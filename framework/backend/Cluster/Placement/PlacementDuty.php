@@ -10,6 +10,5 @@ enum PlacementDuty: int
     case Rebuild = 0;
     case Failover = 1;
     case Retry = 2;
-    case Acknowledgement = 3;
     case SelfFence = 4;
 }

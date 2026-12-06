@@ -328,7 +328,7 @@ final class ClusterPlacementViewTest extends TestCase
 
     /**
      * A node hosting an agent the leader's view gives to another node says so at once (HIL-976):
-     * one report to the leader, without waiting for a relink or an ack timeout.
+     * one report to the leader as soon as the view changes.
      */
     public function testANodeReportsAnAgentTheViewPlacesElsewhere(): void
     {
@@ -401,7 +401,9 @@ final class ClusterPlacementViewTest extends TestCase
         $this->assertInstanceOf(PeerStopAgentDTO::class, $stop, 'The reported copy is told to stop');
         $this->assertSame('node-b', $leader->registry()->get('render:9')?->nodeId, 'The leader-owned placement is unchanged');
 
-        $placement->onStopAgent('leader', $stop);
+        $mesh->receiveStopRequest($placement, 'leader', $stop);
+        $leaderMesh->completeRequest($stop, $mesh->outcomes[0][1]);
+        $this->assertSame('node-b', $leader->registry()->get('render:9')?->nodeId);
         $mesh->sent = [];
         $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
 
@@ -456,7 +458,8 @@ final class ClusterPlacementViewTest extends TestCase
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
         $this->observeMaster('leader', 1);
         foreach ($agents as [$agentType, $agentIndex]) {
-            $placement->onPlaceAgent('leader', new PeerPlaceAgentDTO($agentType, $agentIndex, new PlacementId('leader', 1, count($mesh->sent) + 1)));
+            $id = new PlacementId('leader', 1, count($mesh->sent) + 1);
+            $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO($agentType, $agentIndex, $id));
         }
         $mesh->sent = [];
 

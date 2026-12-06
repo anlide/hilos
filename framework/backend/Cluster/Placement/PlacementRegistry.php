@@ -64,6 +64,39 @@ final class PlacementRegistry
     }
 
     /**
+     * Resolves a place request that did not start on its host. The provisional
+     * order itself releases no capacity.
+     *
+     * @param PlacementRecord $order Exact pending order to unwind
+     * @param ?PlacementRecord $replacement Restored reservation or failure of this order
+     * @param bool $reservationLost Whether the previous live reservation was also lost
+     */
+    public function restoreUnadmittedOrder(
+        PlacementRecord $order,
+        ?PlacementRecord $replacement,
+        bool $reservationLost = false,
+    ): void
+    {
+        $id = $order->agentId();
+        if (($this->records[$id] ?? null) !== $order) {
+            return;
+        }
+        if ($replacement === null) {
+            unset($this->records[$id]);
+        } else {
+            $this->records[$id] = $replacement;
+        }
+        if ($reservationLost) {
+            $this->capacityReleaseRevision++;
+        }
+        $this->revision++;
+        ($this->changed)?->__invoke($id);
+        if ($reservationLost) {
+            ($this->changed)?->__invoke(null);
+        }
+    }
+
+    /**
      * Drops the placement record for an agent id; a no-op when none is tracked.
      *
      * @param string $agentId Agent id to forget

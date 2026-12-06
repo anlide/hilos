@@ -57,11 +57,13 @@ namespace Hilos\Cluster\Peer;
  * 39 — peer_topic_snapshot and peer_topic_change replace peer_roster, peer_announce, peer_node_leaving
  *      and peer_placement_release (HIL-2374).
  * 40 — browser connections, RT claims and claim refusals move to versioned peer topics (HIL-2376).
+ * 41 — peer_place_agent, peer_stop_agent and peer_agent_restart are requests answered by peer_request_outcome;
+ *      the placement acknowledgement timeout and its one query are gone (HIL-2372).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 40;
+    public const int VERSION = 41;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.
