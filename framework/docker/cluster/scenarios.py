@@ -158,7 +158,9 @@ import threading
 import time
 import uuid
 from collections import Counter, defaultdict, namedtuple
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from subprocess import TimeoutExpired
 
 import control
 import erasure
@@ -199,6 +201,16 @@ WORKER_REPORT_INTERVAL_SEC = 5.0
 # Seconds a slave keeps its work after losing the leader it answers to: the stand's
 # CLUSTER_SLAVE_WORK_GRACE_MS, read by bind().
 SLAVE_WORK_GRACE_SEC = None
+ADDRESSEE_AGENT_TYPE = "hilos_probe_addressee"
+SENDER_AGENT_TYPE = "hilos_probe_sender"
+PROBE_EVENT_PREFIX = r"^\[(?P<stamp>[^\]\n]+)\] (?:\[INFO\] )?(?P<event>Probe ping (?P<token>\S+) "
+PROBE_EVENT_TIME = r" \[epochUs=(?P<epoch_us>[0-9]+)\]$"
+PROBE_PING_TAKEN = re.compile(PROBE_EVENT_PREFIX + r"taken)$", re.M)
+PROBE_PING_FINISHED_HOLD = re.compile(PROBE_EVENT_PREFIX + r"hold finished)" + PROBE_EVENT_TIME, re.M)
+PROBE_PING_WORKER = re.compile(
+    PROBE_EVENT_PREFIX + r"worker #(?P<index>\d+) pid (?P<pid>\d+) startTicks (?P<birth>\d+))$", re.M)
+PROBE_PING_ENDED = re.compile(
+    PROBE_EVENT_PREFIX + r"ended: (?P<outcome>\S+)(?: (?P<reason>\S+))?)" + PROBE_EVENT_TIME, re.M)
 AGENT_STARTED_ON_WORKER = re.compile(r"Agent '([^']+)' started on worker #(\d+)")
 WORKER_DIED_HOSTING = re.compile(r"Worker #(\d+) died hosting \d+ agent\(s\): (.*)")
 # How many lines of a victim's log a missing worker-death report prints (HIL-1162).
@@ -494,6 +506,10 @@ def node_log_path(node):
 
 def node_log(node, offset=0):
     return control.node_log(STAND.node(node), offset)
+
+
+def agent_log(node, agent_id):
+    return control.agent_log(STAND.node(node), agent_id)
 
 
 def node_log_size(node):
@@ -2642,6 +2658,481 @@ def scenario_60_partial_erasure_survives_full_restore():
 def scenario_61_merge_survives_sender_death_and_full_restore():
     """Recover a committed give across worker death, FULL import and a late handover."""
     return merge.scenario_61_merge_survives_sender_death_and_full_restore(sys.modules[__name__])
+
+
+def probe_event_time(epoch_us):
+    seconds, microseconds = divmod(int(epoch_us), 1_000_000)
+    return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=microseconds)
+
+
+def assert_probe_island_outcome(released, read_status, read_outcomes, report):
+    """Wait for the peer callback's accepted result and the sender's matching observation."""
+    token = released["token"]
+    deadline = time.monotonic() + FAILOVER_TIMEOUT
+    request_id = None
+    settled = None
+    outcomes = []
+    reported_outcome = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        if settled is None:
+            try:
+                status = read_status(remaining)
+            except TimeoutExpired as error:
+                raise ScenarioTimeout(f"A {token} ran out of time reading peer request status") from error
+            assert status["phase"] in ("released", "settled"), f"unexpected status of released A {token}: {status}"
+            assert all(status[field] == released[field] for field in ("token", "nodeId", "sendId", "sessionId")) \
+                and type(status["sendId"]) is int, f"status changed the release coordinates for A {token}: {status}"
+            current_id = status["requestId"]
+            assert type(current_id) is int and current_id > 0, f"invalid request id for A {token}: {status}"
+            if request_id is None:
+                request_id = current_id
+                report(f"opened A {token} requestId={request_id} sessionId={json.dumps(status['sessionId'])}")
+            assert current_id == request_id, f"status changed requestId={request_id} for A {token}: {status}"
+            if status["phase"] == "settled":
+                report(f"settled A {token}: {json.dumps(status)}")
+                assert status["accepted"] is True, f"peer callback did not finish A {token}: {status}"
+                assert (status["outcome"], status["reason"]) in (("not_delivered", None), ("unknown", None)), (
+                    f"A {token} did not settle with a transport outcome: {status}"
+                )
+                settled = status
+
+        outcomes = read_outcomes()
+        assert len(outcomes) <= 1, f"sender logged more than one outcome for A {token}"
+        if outcomes and not reported_outcome:
+            report(f"A outcome: {outcomes[0][0]}")
+            reported_outcome = True
+        if settled is not None and outcomes:
+            outcome = outcomes[0]
+            assert (outcome["token"], outcome["outcome"], outcome["reason"]) == (
+                token, settled["outcome"], settled["reason"]
+            ), f"sender observation for A {token} disagrees with settled status: {outcome['event']} vs {settled}"
+            if time.monotonic() <= deadline:
+                return
+        time.sleep(max(0, min(POLL_INTERVAL, deadline - time.monotonic())))
+    raise ScenarioTimeout(f"A {token} did not have both matching observations within the deadline "
+                          f"(settled={settled is not None}, sender outcome={bool(outcomes)})")
+
+
+@contextmanager
+def recover_probe_island(gate, token, report):
+    """Restore the stand while keeping island evidence failures final."""
+    failed = True
+    try:
+        yield
+        failed = False
+    except ScenarioTimeout as error:
+        report(f"island evidence timed out: {error}")
+        raise AssertionError(str(error)) from error
+    except AssertionError as error:
+        report(f"island evidence failed: {error}")
+        raise
+    finally:
+        errors = []
+        interrupted = None
+        try:
+            canceled = gate("cancel")
+            assert canceled["phase"] == "canceled", f"could not clean up the slot for A {token}: {canceled}"
+            report(f"gate cleared for A {token}")
+        except KeyboardInterrupt as error:
+            interrupted = error
+            errors.append(f"cancel A {token} interrupted")
+        except Exception as error:
+            errors.append(f"cancel A {token}: {error}")
+        finally:
+            try:
+                report(f"mend begins for {', '.join(SLAVES)}")
+                mended = control.execute(STAND, "mend", *SLAVES)
+                assert mended.code == 0, (
+                    f"could not mend slave island {SLAVES} (exit {mended.code}): {mended.err.strip()}"
+                )
+                report(f"{mended.out.strip()}: isolation routes absent on both sides")
+                wait_converge()
+                report("cluster converged after mend")
+                wait_until(fleet_started, CONVERGE_TIMEOUT, "the entire fleet runs after the island rejoins")
+                report("full fleet restored")
+            except Exception as error:
+                errors.append(str(error))
+        if errors:
+            message = "; ".join(errors)
+            report(f"island cleanup failed: {message}")
+            if not failed:
+                if interrupted is not None:
+                    raise interrupted
+                raise AssertionError(message)
+
+
+def assert_probe_link_cut_order(token, taken_at, cut_at, hold_finished_at, done_at):
+    # The cut is requested after observing taken. Its detach log is stamped in
+    # milliseconds, so the entire cut millisecond must precede the end of the hold.
+    assert taken_at <= cut_at and cut_at + timedelta(milliseconds=1) <= hold_finished_at < done_at, \
+        f"link cut order for {token}: taken={taken_at.isoformat()}, cut={cut_at.isoformat()}, " \
+        f"hold finished={hold_finished_at.isoformat()}, done={done_at.isoformat()}"
+
+
+def assert_probe_worker_death_order(token, taken_at, request_not_before, request_before, loss_at, unknown_at):
+    # Both the send bounds and the daemon loss are half-open intervals.
+    loss_until = loss_at + timedelta(milliseconds=1)
+    if request_before <= request_not_before:
+        reason = "invalid SIGKILL send interval"
+    elif request_before <= taken_at:
+        reason = "SIGKILL preceded taken"
+    elif loss_until <= request_not_before:
+        reason = "daemon loss preceded SIGKILL"
+    elif unknown_at < loss_at:
+        reason = "unknown preceded daemon loss"
+    elif request_not_before < taken_at:
+        reason = "order not proven: SIGKILL interval crosses taken"
+    elif loss_at < request_before:
+        reason = "order not proven: SIGKILL and daemon loss intervals overlap"
+    elif unknown_at < loss_until:
+        reason = "order not proven: unknown falls within the daemon loss interval"
+    else:
+        return
+    raise AssertionError(f"worker death order for {token}: {reason}; taken={taken_at.isoformat()}, "
+                         f"SIGKILL send=[{request_not_before.isoformat()}, {request_before.isoformat()}), "
+                         f"daemon loss=[{loss_at.isoformat()}, {loss_until.isoformat()}), "
+                         f"unknown={unknown_at.isoformat()}")
+
+
+def scenario_62_session_and_outcome_guarantees():
+    """Distinguish a resumed link, a new daemon, a lost worker and an unreachable addressee."""
+    index = "1"
+    addressee = f"{ADDRESSEE_AGENT_TYPE}:{index}"
+
+    def place_addressee():
+        views = wait_converge()
+        assert all(CAPABILITY_WORKER not in declared_capabilities(views, master) for master in MASTERS), \
+            "scenario 62 needs masters without worker capability"
+        requested = set()
+
+        def addressee_started(v):
+            if not fleet_started(v):
+                return False
+            leader = leaders(v)[0]
+            epoch = (leader, v[leader]["term"])
+            if epoch not in requested:
+                # The CLI can acknowledge just as the old leader loses authority.
+                if client(leader, "test:cluster:agent:place", ADDRESSEE_AGENT_TYPE, index):
+                    requested.add(epoch)
+                return False
+            return placement_row(v, addressee).get("state") == "started"
+
+        views = wait_until(addressee_started,
+                           CONVERGE_TIMEOUT, f"the current leader reports {addressee} and the fleet started")
+        leader = leaders(views)[0]
+        host = placement_row(views, addressee)["nodeId"]
+        assert host in SLAVES, f"{addressee} started outside the slave island on {host}"
+        return views, leader, host
+
+    def send_ping(leader, hold_ms=0, token=None):
+        if token is None:
+            token = f"scenario-62-{uuid.uuid4().hex}"
+        out = client_out(leader, "test:cluster:signal:send", index, token, str(hold_ms))
+        assert out == f"sent {token}", f"{leader} could not send {token}: {out!r}"
+        return token
+
+    def probe_matches(node, agent, pattern, token):
+        return [match for match in pattern.finditer(agent_log(node, agent)) if match["token"] == token]
+
+    def wait_probe(node, agent, pattern, token):
+        deadline = time.monotonic() + FAILOVER_TIMEOUT
+        while time.monotonic() < deadline:
+            matches = probe_matches(node, agent, pattern, token)
+            if matches:
+                assert len(matches) == 1, f"{node}/{agent} logged {pattern.pattern!r} for {token} more than once"
+                return matches[0]
+            time.sleep(POLL_INTERVAL)
+        raise ScenarioTimeout(f"{node}/{agent} did not log {pattern.pattern!r} for {token}")
+
+    def ping_outcome(leader, token, *expected):
+        match = wait_probe(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, token)
+        outcome = match["outcome"], match["reason"]
+        assert outcome in expected, f"{leader} logged {match['event']!r}, expected one of {expected}"
+        return match
+
+    def assert_taken_once(host, token):
+        takes = [node for node in ALL_NODES for _ in probe_matches(node, addressee, PROBE_PING_TAKEN, token)]
+        assert takes == [host], f"{token} expected one take on {host}/{addressee}, got {takes}"
+
+    def peer_session(views, node, peer, field="peerSessions"):
+        return next((row for row in (views.get(node) or {}).get(field, []) if row["nodeId"] == peer), {})
+
+    def assert_same_leader(views, leader, term):
+        assert leaders(views) == [leader] and views[leader]["term"] == term, \
+            f"expected {leader} to stay leader in term {term}: {summarize(views)}"
+
+    def cut_link():
+        views, leader, host = place_addressee()
+        term = views[leader]["term"]
+        fleet = {node: hosted_by(views, node) for node in ALL_NODES}
+        marks = {node: node_log_mark(node) for node in ALL_NODES}
+        pair = {leader: host, host: leader}
+        before = {node: peer_session(views, node, peer) for node, peer in pair.items()}
+        ended = {node: peer_session(views, node, peer, "endedPeerSessions") for node, peer in pair.items()}
+        assert all(row.get("linked") for row in before.values()), f"no live session for {pair}: {before}"
+
+        token = send_ping(leader, hold_ms=3000)
+        taken = wait_probe(host, addressee, PROBE_PING_TAKEN, token)
+        assert not probe_matches(host, addressee, PROBE_PING_FINISHED_HOLD, token), \
+            f"link cut order for {token}: the hold already finished before requesting the cut"
+        assert not probe_matches(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, token), \
+            f"link cut order for {token}: the sender already recorded an outcome before requesting the cut"
+        request = client_out(leader, "test:cluster:link:cut", host)
+        assert request is not None, f"{leader} could not cut its link to {host}"
+        cut_session = json.loads(request)
+        assert cut_session["nodeId"] == host and cut_session["sessionId"] == before[leader]["sessionId"], \
+            f"{leader} scheduled a cut of the wrong link for {token}: {cut_session}"
+
+        def link_resumed(v):
+            for node, peer in pair.items():
+                row = peer_session(v, node, peer)
+                if not (row.get("linked") and row["sessionId"] == before[node]["sessionId"]
+                        and row["linkLosses"] == before[node]["linkLosses"] + 1):
+                    return False
+            return True
+
+        outcome = ping_outcome(leader, token, ("done", None))
+        finished_hold = wait_probe(host, addressee, PROBE_PING_FINISHED_HOLD, token)
+        # The command only schedules closure. Use the actual detach on the initiating node.
+        cuts = re.findall(rf"^\[([^\]\n]+)\].*Peer link to {re.escape(host)} cut; session waits",
+                          node_log_since(leader, marks[leader]), re.M)
+        assert len(cuts) == 1, f"link cut order for {token}: expected one actual cut on {leader}, got {cuts}"
+        hold_finished_at = probe_event_time(finished_hold["epoch_us"])
+        done_at = probe_event_time(outcome["epoch_us"])
+        assert_probe_link_cut_order(token, log_time(taken["stamp"]), log_time(cuts[0]), hold_finished_at, done_at)
+        wait_until(link_resumed, FAILOVER_TIMEOUT, f"{leader} and {host} resume their existing session", nodes=pair)
+
+        def acknowledgements_drained(v):
+            return link_resumed(v) and all(
+                row["acknowledged"] == row["sent"]
+                for row in (peer_session(v, node, peer) for node, peer in pair.items()))
+
+        views = wait_until(acknowledgements_drained, FAILOVER_TIMEOUT,
+                           f"{leader} and {host} acknowledge all sent frames on the resumed session")
+        assert_taken_once(host, token)
+        assert_same_leader(views, leader, term)
+        for node, peer in pair.items():
+            assert peer_session(views, node, peer, "endedPeerSessions") == ended[node], \
+                f"{node} ended a session with {peer} after a single link cut"
+        for node in ALL_NODES:
+            assert "Peer left:" not in node_log_since(node, marks[node]), f"{node} logged a peer leaving after the cut"
+            assert hosted_by(views, node) == fleet[node], f"the fleet on {node} changed after the cut"
+        print(f"    link cut {leader}–{host}: {token} taken at {taken['stamp']}, cut at {cuts[0]}, "
+              f"hold finished at {hold_finished_at.isoformat()}, done at {done_at.isoformat()}; "
+              f"same sessions, one loss each, sent frames acknowledged, fleet and term {term} unchanged", flush=True)
+
+    def restart_addressee_node():
+        views, leader, host = place_addressee()
+        term = views[leader]["term"]
+        before = {node: peer_session(views, node, host) for node in ALL_NODES if node != host}
+        assert all(row.get("linked") for row in before.values()), f"not all neighbours have a live session with {host}: {before}"
+        neighbours = {node: row["sessionId"] for node, row in before.items()}
+        marks = {node: node_log_mark(node) for node in neighbours}
+        container = container_id(host)
+        assert container, f"could not read container id for {host}"
+        processes = _daemon_hang_processes(container)
+        assert len(processes["masters"]) == 1, f"expected one daemon on {host}: {processes}"
+        old_daemon = processes["masters"][0]
+        watchdog_ticks = processes["watchdog"]["startTicks"]
+        log_offset = len(container_log(host))
+        started = time.monotonic()
+        request = control.execute(STAND, "restart-daemon", host)
+        assert request.code == 0, f"could not request a restart of {host}: {request}"
+        print(f"    {host} watchdog restart requested in {time.monotonic() - started:.2f}s "
+              f"(container {container}, PID 1 startTicks {watchdog_ticks})", flush=True)
+        observed_ends = set()
+
+        def restarted_sessions(v):
+            restarted = True
+            for node, old_session in neighbours.items():
+                ended = peer_session(v, node, host, "endedPeerSessions")
+                live = peer_session(v, node, host)
+                if ended.get("sessionId") == old_session and node not in observed_ends:
+                    observed_ends.add(node)
+                    print(f"    {node} -> {host} at {time.monotonic() - started:.2f}s: "
+                          f"old={old_session}, reason={ended.get('endReason')}, live={live.get('sessionId')}, "
+                          f"linked={live.get('linked')}", flush=True)
+                if not (ended.get("endReason") == "new_start" and ended["sessionId"] == old_session
+                        and live.get("linked") and live["sessionId"] != old_session):
+                    restarted = False
+            return restarted
+
+        try:
+            wait_until(restarted_sessions, FAILOVER_TIMEOUT,
+                       f"{', '.join(neighbours)} record new_start and a new live session for {host}",
+                       nodes=neighbours)
+            observed_after = time.monotonic() - started
+            assert f"Peer restarted: {host}" in node_log_since(leader, marks[leader]), \
+                f"{leader} did not log the restart of {host}"
+            assert container_id(host) == container, f"{host} changed containers during restart"
+            replacement = _daemon_hang_processes(container)
+            assert replacement["watchdog"]["startTicks"] == watchdog_ticks, f"{host} restarted PID 1: {replacement}"
+            assert len(replacement["masters"]) == 1, f"expected one replacement daemon on {host}: {replacement}"
+            new_daemon = replacement["masters"][0]
+            assert (new_daemon["pid"], new_daemon["startTicks"]) != (old_daemon["pid"], old_daemon["startTicks"]), \
+                f"{host} did not replace its daemon: {new_daemon}"
+            assert_same_leader(wait_converge(), leader, term)
+        except (AssertionError, ScenarioTimeout):
+            views = inspect_all(neighbours)
+            print(f"    restart evidence after {time.monotonic() - started:.2f}s: {host} container "
+                  f"{container_id(host)}; {summarize(views)}", flush=True)
+            for node, old_session in neighbours.items():
+                print(f"    {node} -> {host}: old={old_session!r}, live={peer_session(views, node, host)}, "
+                      f"ended={peer_session(views, node, host, 'endedPeerSessions')}", flush=True)
+            raise
+        finally:
+            for node in neighbours:
+                for line in node_log_since(node, marks[node]).splitlines():
+                    if f"Peer restarted: {host}" in line or f"Peer left: {host}" in line:
+                        print(f"      {node}: {line}", flush=True)
+            for line in container_log(host)[log_offset:].splitlines():
+                if any(marker in line for marker in (
+                    "Watchdog test restart requested", "Daemon process has stopped", "Starting daemon process",
+                    "OrphanReaper:", "Watchdog restart orphan cleanup", "Daemon started (startup time:",
+                    "Daemon main-loop heartbeat received",
+                )):
+                    print(f"      {host}: {line}", flush=True)
+
+        print(f"    daemon restart {host}: {', '.join(neighbours)} saw new_start and a new session "
+              f"after {observed_after:.2f}s; same container and PID 1, leader {leader} and term {term}", flush=True)
+
+    def kill_addressee_worker():
+        views, leader, host = place_addressee()
+        pair = {leader: host, host: leader}
+        sessions = {node: peer_session(views, node, peer) for node, peer in pair.items()}
+        term = views[leader]["term"]
+        container = container_id(host)
+        assert container, f"could not read container id for {host}"
+        token = send_ping(leader, hold_ms=20000)
+        taken = wait_probe(host, addressee, PROBE_PING_TAKEN, token)
+        identity = wait_probe(host, addressee, PROBE_PING_WORKER, token)
+        process = control.WorkerProcess(host, container, int(identity["index"]), int(identity["pid"]), int(identity["birth"]))
+        mark = node_log_mark(host)
+        assert mark.inode is not None, f"{host} has no daemon log to mark before killing worker #{process.index}"
+        assert not probe_matches(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, token), \
+            f"worker death order for {token}: the sender already recorded an outcome before requesting SIGKILL"
+        killed = control.kill_captured_worker(process)
+        assert killed.code == 0, f"could not kill the worker that took {token}: {process}, {killed}"
+        death = json.loads(killed.out)
+        assert (death["pid"], death["startTicks"]) == (process.pid, process.start_ticks), \
+            f"worker exit evidence for {token} does not match {process}: {death}"
+        request_not_before = probe_event_time(death["requestNotBeforeUs"])
+        request_before = probe_event_time(death["requestBeforeUs"])
+        outcome = ping_outcome(leader, token, ("unknown", None))
+        unknown_at = probe_event_time(outcome["epoch_us"])
+        journal = node_log_since(host, mark)
+        current_mark = node_log_mark(host)
+        assert (current_mark.inode == mark.inode and current_mark.size >= mark.size
+                and "Daemon started with epoll" not in journal), \
+            f"{host} changed daemon journals while observing worker loss for {token}"
+        losses = [stamp for stamp, worker, agents in re.findall(
+            r"^\[([^\]\n]+)\] (?:\[INFO\] )?" + WORKER_DIED_HOSTING.pattern + "$", journal, re.M)
+            if int(worker) == process.index and addressee in agents.split(", ")]
+        assert len(losses) == 1, \
+            f"{host} expected one fresh loss of {addressee} with worker #{process.index} for {token}, got {losses}"
+        loss_at = log_time(losses[0])
+        assert_probe_worker_death_order(token, log_time(taken["stamp"]), request_not_before,
+                                       request_before, loss_at, unknown_at)
+        assert not probe_matches(host, addressee, PROBE_PING_FINISHED_HOLD, token), \
+            f"worker death order for {token}: the hold finished before the worker died"
+        views = inspect_all(pair)
+        assert_same_leader(views, leader, term)
+        for node, peer in pair.items():
+            session = peer_session(views, node, peer)
+            assert session.get("linked") and (session["sessionId"], session["linkLosses"]) == (
+                sessions[node]["sessionId"], sessions[node]["linkLosses"]), \
+                f"session {node}–{peer} changed during worker loss for {token}: {sessions[node]} -> {session}"
+        assert_taken_once(host, token)
+        print(f"    worker death {host} #{process.index} pid {process.pid} startTicks {process.start_ticks} "
+              f"in {container}: {token} taken at {taken['stamp']}, "
+              f"SIGKILL send=[{request_not_before.isoformat()}, {request_before.isoformat()}), "
+              f"exit observed via pidfd, daemon loss of {addressee}="
+              f"[{loss_at.isoformat()}, {(loss_at + timedelta(milliseconds=1)).isoformat()}), "
+              f"unknown at {unknown_at.isoformat()} after one take", flush=True)
+
+    def cut_slave_island():
+        started = time.monotonic()
+        views, leader, host = place_addressee()
+        term = views[leader]["term"]
+        first = f"scenario-62-{uuid.uuid4().hex}"
+
+        def report(event):
+            print(f"    island +{time.monotonic() - started:.3f}s: {event}", flush=True)
+
+        def gate(operation, timeout=None):
+            reply = control.client(STAND, leader, "test:cluster:signal:gate", operation, first, timeout=timeout)
+            assert reply.code == 0, f"{leader} could not {operation} A {first}: {reply.err.strip()}"
+            data = json.loads(reply.out)
+            assert data["token"] == first, f"{operation} A {first} returned a different token: {data}"
+            return data
+
+        def wait_held():
+            deadline = time.monotonic() + FAILOVER_TIMEOUT
+            while time.monotonic() < deadline:
+                status = gate("status")
+                if status["phase"] == "held":
+                    return status
+                assert status["phase"] == "armed", f"unexpected status of A {first}: {status}"
+                early = probe_matches(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, first)
+                assert not early, f"A {first} ended before the hold: {early[0]['event']}"
+                time.sleep(POLL_INTERVAL)
+            raise ScenarioTimeout(f"{leader} did not hold A {first}")
+
+        def addressee_unplaced(current):
+            assert_same_leader(current, leader, term)
+            return placement_row(current, addressee).get("state") == "unplaced"
+
+        def sender_outcomes(token):
+            return probe_matches(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, token)
+
+        with recover_probe_island(gate, first, report):
+            armed = gate("arm")
+            assert armed["phase"] == "armed", f"could not arm A {first}: {armed}"
+            send_ping(leader, token=first)
+            held = wait_held()
+            report(f"{leader} term {term} held A {first} nodeId={held['nodeId']} sendId={held['sendId']}")
+            assert held["nodeId"] == host and type(held["sendId"]) is int, (
+                f"A {first} was not held for the started addressee on {host}: {held}"
+            )
+            assert_same_leader(inspect_all(MASTERS), leader, term)
+
+            report(f"cut begins for A {first}: {', '.join(SLAVES)}")
+            cut = control.execute(STAND, "cut", *SLAVES)
+            assert cut.code == 0, f"could not cut slave island {SLAVES} for A {first}: {cut.err.strip()}"
+            report(f"cut complete for A {first}: {cut.out.strip()} in both directions")
+
+            released = gate("release")
+            assert (released["phase"], released["nodeId"], released["sendId"]) == (
+                "released", held["nodeId"], held["sendId"]
+            ) and type(released["sendId"]) is int, f"release changed the resolved attempt for A {first}: {released}"
+            session = released["sessionId"]
+            assert session is None or isinstance(session, str), f"invalid session id for A {first}: {released}"
+            report(f"release reply for A {first} nodeId={released['nodeId']} sendId={released['sendId']} "
+                   f"sessionId={json.dumps(session)}")
+            assert_probe_island_outcome(released, lambda timeout: gate("status", timeout=timeout),
+                                        lambda: sender_outcomes(first), report)
+
+            wait_until(addressee_unplaced, FAILOVER_TIMEOUT, f"{leader} reports {addressee} unplaced", nodes=MASTERS)
+            report(f"{leader} term {term} reports {addressee} unplaced")
+            second = f"scenario-62-{uuid.uuid4().hex}"
+            report(f"sending B {second} after A {first}")
+            send_ping(leader, token=second)
+            second_outcome = wait_probe(leader, SENDER_AGENT_TYPE, PROBE_PING_ENDED, second)
+            report(f"B outcome: {second_outcome[0]}")
+            assert (second_outcome["outcome"], second_outcome["reason"]) == ("refused", "no_agent"), (
+                f"B {second} did not end with no_agent: {second_outcome['event']}"
+            )
+            assert_same_leader(inspect_all(MASTERS), leader, term)
+        for token in (first, second):
+            assert len(sender_outcomes(token)) == 1, (
+                f"{leader} did not log exactly one outcome for {token} through recovery"
+            )
+
+    cut_link()
+    restart_addressee_node()
+    kill_addressee_worker()
+    cut_slave_island()
+    return "link resumed, daemon seen as restarted, worker and island outcomes reported, fleet restored"
 
 
 def scenario_10_cross_node_browser():
@@ -7946,6 +8437,8 @@ SCENARIOS = [
     Scenario("61 merge survives sender death and full restore", scenario_61_merge_survives_sender_death_and_full_restore,
              Need(masters=3, slaves=2)),
     Scenario("60 partial erasure survives full restore", scenario_60_partial_erasure_survives_full_restore,
+             Need(masters=3, slaves=2)),
+    Scenario("62 session and outcome guarantees", scenario_62_session_and_outcome_guarantees,
              Need(masters=3, slaves=2)),
     # Last, both of them, because the freeze stops ordinary agents on every node: a lift that fails
     # here must not leave its neighbours in the matrix running against a frozen stand.

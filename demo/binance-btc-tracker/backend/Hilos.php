@@ -502,12 +502,15 @@ class Hilos extends HilosFacade
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         // The probes of this demo's cluster stand - scenarios 5 and 13 read the fleet, scenario
-        // 20 the set probe, and 57 the DB probe. A probe starts only on a clustered node of a non-production
-        // environment, so this demo on one node, on its Playwright stand and in production
+        // 20 uses the set probe, 57 the DB probe, and 62 the sender and the addressee.
+        // A probe starts only on a clustered node of a non-production environment, so this demo
+        // on one node, on its Playwright stand and in production
         // carries the rows and runs none of them (docs/agents/testing/cluster-stands.md, "The cluster stands").
         HilosAgentType::HILOS_PROBE_FLEET => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_FLEET],
         HilosAgentType::HILOS_PROBE_RT_SET => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_RT_SET],
         HilosAgentType::HILOS_PROBE_DB => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_DB],
+        HilosAgentType::HILOS_PROBE_SENDER => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_SENDER],
+        HilosAgentType::HILOS_PROBE_ADDRESSEE => ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_ADDRESSEE],
     ];
 
     public const array TABLES = [

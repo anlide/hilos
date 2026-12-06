@@ -234,8 +234,9 @@ default language refused, 44 waiting work survives leadership changes, 45
 upload pool across nodes, 47 another project time zone refused, 57
 millisecond moments survive a real hot FULL restore, 58 erasure frames and
 owner recovery, 59 erasure waits and restrict, 60 partial erasure survives
-FULL restore, and 61 merge recovery after sender worker death and FULL
-restore. Scenario 58 recovers a lost ask, routes live duplicate frames,
+FULL restore, 61 merge recovery after sender worker death and FULL restore,
+and 62 session resumption, restart detection and signal outcomes after loss
+of a worker or its island. Scenario 58 recovers a lost ask, routes live duplicate frames,
 and loses the root's host after personal commit while mail debt remains open.
 The root starts on the surviving slave; the original holder stays alive.
 A stale ask from that holder produces an observed participant answer without

@@ -137,22 +137,23 @@ class DatabaseVoterControlTest(unittest.TestCase):
         self.compose.assert_not_called()
 
     def test_database_mend_lifts_both_sides_and_tolerates_absent_routes(self):
-        self.allow_run()
+        self.allow_run(control.Outcome(0, "blackhole 10.99.0.21\n10.99.0.0/24 dev eth0\n", ""))
         self.assertEqual(control.Outcome(0, "cluster: mended database servers garbd with db1, db2\n", ""),
                          control.execute(self.stand, "db-mend", "garbd"))
         self.assertEqual([
             self.route("stand-garbd", "ip route del blackhole 10.99.0.11/32 2>/dev/null; "
-                       "ip route del blackhole 10.99.0.12/32 2>/dev/null; true"),
-            self.route("stand-db1", "ip route del blackhole 10.99.0.13/32 2>/dev/null; true"),
-            self.route("stand-db2", "ip route del blackhole 10.99.0.13/32 2>/dev/null; true"),
+                       "ip route del blackhole 10.99.0.12/32 2>/dev/null; ip -4 route show"),
+            self.route("stand-db1", "ip route del blackhole 10.99.0.13/32 2>/dev/null; ip -4 route show"),
+            self.route("stand-db2", "ip route del blackhole 10.99.0.13/32 2>/dev/null; ip -4 route show"),
         ], self.run.call_args_list)
         self.compose.assert_not_called()
 
     def test_database_mend_visits_all_servers_after_a_failure_and_returns_the_first(self):
-        self.run.side_effect = [control.Outcome(1, "", "first failure\n"),
-                                control.Outcome(1, "", "second failure\n"),
+        self.run.side_effect = [control.Outcome(0, "blackhole 10.99.0.11\nblackhole 10.99.0.12/32\n", ""),
+                                control.Outcome(1, "", "could not read routes\n"),
                                 control.Outcome(0, "", "")]
-        self.assertEqual(control.Outcome(1, "", "first failure\ncluster: could not mend stand-garbd\n"),
+        self.assertEqual(control.Outcome(1, "", "cluster: blackhole routes remain to 10.99.0.11, 10.99.0.12\n"
+                                                "cluster: could not mend stand-garbd\n"),
                          control.execute(self.stand, "db-mend", "garbd"))
         self.assertEqual(["container:stand-garbd", "container:stand-db1", "container:stand-db2"],
                          [request.args[0][4] for request in self.run.call_args_list])

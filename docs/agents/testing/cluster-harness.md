@@ -112,6 +112,26 @@ The client can cut one live peer connection with
 command `cut` isolates an island from the other nodes and preserves links
 within the island and access to the database and CLI. An interrupted peer
 session ends when the transport window expires without a successful resume.
+The harness command `restart-daemon <node>` sends one local SIGWINCH request
+to the verified watchdog at PID 1 of the running container. The watchdog
+admits the request through `NonProductionGate` and starts a replacement in
+the same container after observing its old child's exit and sweeping orphans.
+Command success records delivery of the request. Scenario 62 checks that each
+neighbour closes its old session as `new_start` within the stand's real 6000 ms
+session window, sees a new live session, and that PID 1 stays the same.
+
+For the island step of scenario 62, the leader arms `test:cluster:signal:gate`
+for token A, sends A with the ordinary probe command, and waits for `held` to
+confirm its resolved node and send id. Once `cut` completes in both directions,
+the leader releases A once through peer admission. The harness records the
+opened request id and its session id or null. Within one deadline it checks
+that `settled` identifies that request with `accepted: true` and that the sender
+probe logged exactly one matching `not_delivered` or `unknown`. Either
+observation may become visible first. After the leader in the same term shows the
+addressee as `unplaced`, a fresh probe B must yield `refused no_agent` once.
+Cleanup cancels the gate and always mends the island. It verifies removal of the
+isolation routes on both sides, then checks convergence and fleet recovery
+separately. The step uses the stand's real session and failover windows.
 
 Every new `scenarios` or `e2e` invocation, pointed or unpointed, checks its
 prerequisites before one `down --volumes` and a fresh `up`. There is no further

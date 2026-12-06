@@ -971,6 +971,11 @@ def crash_daemon(stand, node_id):
     return Outcome(0, f"cluster: SIGKILLed daemon pid {outcome.out.strip()} inside {node.container}\n", outcome.err)
 
 
+def restart_daemon(stand, node_id):
+    """Request an in-place daemon restart from the verified watchdog."""
+    return _signal_watchdog(stand, node_id, "SIGWINCH")
+
+
 def freeze_daemon(stand, node_id):
     node = stand.member(node_id)
     outcome = _run(["docker", "exec", node.container,
@@ -980,7 +985,7 @@ def freeze_daemon(stand, node_id):
     return Outcome(0, f"cluster: SIGSTOPped daemon pid {outcome.out.strip()} inside {node.container}\n", outcome.err)
 
 
-def _watchdog_expire(stand, node_id, signal_name):
+def _signal_watchdog(stand, node_id, signal_name):
     """Check the live PID 1 bootstrap, then signal that container's watchdog only."""
     node = stand.member(node_id)
     current = _run(["docker", "inspect", "-f", "{{.Id}} {{.State.Running}}", node.container])
@@ -1003,11 +1008,11 @@ def _watchdog_expire(stand, node_id, signal_name):
 
 
 def watchdog_expire_heartbeat(stand, node_id):
-    return _watchdog_expire(stand, node_id, "SIGUSR1")
+    return _signal_watchdog(stand, node_id, "SIGUSR1")
 
 
 def watchdog_expire_stop(stand, node_id):
-    return _watchdog_expire(stand, node_id, "SIGUSR2")
+    return _signal_watchdog(stand, node_id, "SIGUSR2")
 
 
 def kill_worker(stand, node_id, index=None):
@@ -1102,6 +1107,49 @@ def signal_worker_process(stand, process, signal=None):
                  "php", "-d", "display_errors=stderr", "-r", WORKER_PROCESS_PHP])
 
 
+KILL_CAPTURED_WORKER_PY = r'''
+import json
+import os
+import pathlib
+import select
+import signal
+import sys
+import time
+
+index, pid, expected_birth = map(int, sys.argv[1:])
+try:
+    with os.fdopen(os.pidfd_open(pid), "rb") as process:
+        proc = pathlib.Path(f"/proc/{pid}")
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        arguments = (proc / "cmdline").read_bytes().split(b"\0")
+        exit_event = select.poll()
+        exit_event.register(process, select.POLLIN)
+        if (int(fields[19]) != expected_birth or f"--worker-id={index}".encode() not in arguments
+                or not any(arg.endswith(b"Bootstrap/worker.php") for arg in arguments) or exit_event.poll(0)):
+            sys.exit("captured worker no longer matches a live process")
+
+        before_send_ns = time.time_ns()
+        signal.pidfd_send_signal(process.fileno(), signal.SIGKILL)
+        after_send_ns = time.time_ns()
+        if not exit_event.poll(5000):
+            sys.exit("captured worker did not exit after SIGKILL")
+        # Include the entire microsecond containing the post-send reading.
+        print(json.dumps({"pid": pid, "startTicks": expected_birth,
+                          "requestNotBeforeUs": before_send_ns // 1_000,
+                          "requestBeforeUs": after_send_ns // 1_000 + 1}))
+except (FileNotFoundError, ProcessLookupError):
+    sys.exit("captured worker disappeared before SIGKILL")
+'''
+
+
+def kill_captured_worker(process):
+    """Use a pidfd inside the captured container's namespace to signal and observe that worker's exit."""
+    image = os.environ["HILOS_CLUSTER_HARNESS_IMAGE"]
+    return _run(["docker", "run", "--rm", "--network", "none", "--pid", f"container:{process.container}",
+                 image, "python3", "-c", KILL_CAPTURED_WORKER_PY,
+                 str(process.index), str(process.pid), str(process.start_ticks)])
+
+
 def partition(stand, node_id):
     node = stand.member(node_id)
     return _said(_run(["docker", "network", "disconnect", stand.network, node.container]),
@@ -1116,14 +1164,26 @@ def heal(stand, node_id):
 
 def _blackhole(node, verb, ips):
     """Lay (`add`) or lift (`del`) a blackhole route to each address in one node's network
-    namespace, from a throwaway container that shares it. A route to lift that is not there is no
-    error: a node recreated meanwhile has none left."""
+    namespace, from a throwaway container that shares it. For deletion, check the resulting
+    routing table so that a recreated node succeeds and any route left behind is reported."""
     if verb == "add":
         script = " && ".join(f"ip route add blackhole {ip}/32" for ip in ips)
     else:
-        script = "; ".join(f"ip route del blackhole {ip}/32 2>/dev/null" for ip in ips) + "; true"
-    return _run(["docker", "run", "--rm", "--network", f"container:{node.container}", "--cap-add", "NET_ADMIN",
-                 NETNS_IMAGE, "sh", "-c", script])
+        script = "; ".join(f"ip route del blackhole {ip}/32 2>/dev/null" for ip in ips) + "; ip -4 route show"
+    outcome = _run(["docker", "run", "--rm", "--network", f"container:{node.container}", "--cap-add", "NET_ADMIN",
+                    NETNS_IMAGE, "sh", "-c", script])
+    if verb == "add" or outcome.code != 0:
+        return outcome
+
+    remaining = set()
+    for line in outcome.out.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) >= 2 and fields[0] == "blackhole":
+            remaining.add(fields[1].removesuffix("/32"))
+    blocked = [ip for ip in ips if ip in remaining]
+    if blocked:
+        return Outcome(1, "", outcome.err + f"cluster: blackhole routes remain to {', '.join(blocked)}\n")
+    return outcome._replace(out="")
 
 
 def _island(stand, node_ids, command):
@@ -1420,6 +1480,7 @@ NODE_COMMANDS = {
     "start": start,
     "recreate": recreate,
     "crash-daemon": crash_daemon,
+    "restart-daemon": restart_daemon,
     "freeze-daemon": freeze_daemon,
     "watchdog-expire-heartbeat": watchdog_expire_heartbeat,
     "watchdog-expire-stop": watchdog_expire_stop,
@@ -1481,7 +1542,7 @@ def execute(stand, command, *args):
         if len(args) != 1:
             raise StandRefused("usage: cluster direct-upgrade <node>")
         return direct_upgrade(stand, *args)
-    if command in ("freeze-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop"):
+    if command in ("restart-daemon", "freeze-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop"):
         if len(args) != 1:
             raise StandRefused(f"usage: cluster {command} <node>")
         return NODE_COMMANDS[command](stand, *args)
@@ -1524,6 +1585,17 @@ def node_log(node, offset=0, *, incarnation=False):
         with open(node_log_path(node), "rb") as f:
             f.seek(offset)
             return f.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def agent_log(node, agent_id):
+    """Read an agent's current main log from the host, or return '' before it exists."""
+    # AgentLogStream::streamName replaces each non-matching byte in the UTF-8 id.
+    safe_id = re.sub(rb"[^a-zA-Z0-9_-]", b"_", agent_id.encode("utf-8")).decode("ascii")
+    path = node_log_path(node).with_name(f"agent-{safe_id}.log")
+    try:
+        return path.read_bytes().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return ""
 

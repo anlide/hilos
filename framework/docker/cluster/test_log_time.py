@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import browser
 import control
@@ -49,6 +49,72 @@ class LogTimeTest(unittest.TestCase):
     def test_impossible_calendar_date_is_rejected(self):
         with self.assertRaises(ValueError):
             scenarios.log_time("2026-02-30T00:00:00.123Z")
+
+    def test_probe_link_cut_requires_hold_to_finish_before_done_within_one_millisecond(self):
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        cut = scenarios.log_time("2026-01-01T00:00:00.100Z")
+        hold = scenarios.PROBE_PING_FINISHED_HOLD.search(
+            "[2026-01-01T00:00:03.123Z] Probe ping check hold finished [epochUs=1767225603123400]")
+        done = scenarios.PROBE_PING_ENDED.search(
+            "[2026-01-01T00:00:03.123Z] Probe ping check ended: done [epochUs=1767225603123500]")
+        hold_at = scenarios.probe_event_time(hold["epoch_us"])
+        done_at = scenarios.probe_event_time(done["epoch_us"])
+        scenarios.assert_probe_link_cut_order("check", taken, cut, hold_at, done_at)
+        with self.assertRaisesRegex(AssertionError, "link cut order for check"):
+            scenarios.assert_probe_link_cut_order("check", taken, cut, done_at, hold_at)
+
+    def test_probe_worker_death_order_accepts_disjoint_and_touching_intervals(self):
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        request_start = scenarios.probe_event_time(1767225600123400)
+        loss = scenarios.log_time("2026-01-01T00:00:00.124Z")
+        for request_end_us, outcome_us in ((1767225600123500, 1767225600126000),
+                                           (1767225600124000, 1767225600125000)):
+            with self.subTest(request_end_us=request_end_us, outcome_us=outcome_us):
+                scenarios.assert_probe_worker_death_order(
+                    "check", taken, request_start, scenarios.probe_event_time(request_end_us),
+                    loss, scenarios.probe_event_time(outcome_us))
+
+    def test_probe_worker_loss_millisecond_must_end_before_the_outcome(self):
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        request_start = scenarios.probe_event_time(1767225600123400)
+        request_end = scenarios.probe_event_time(1767225600123500)
+        loss = scenarios.log_time("2026-01-01T00:00:00.124Z")
+        with self.assertRaisesRegex(AssertionError, "unknown preceded daemon loss"):
+            scenarios.assert_probe_worker_death_order(
+                "check", taken, request_start, request_end, loss, scenarios.probe_event_time(1767225600123999))
+        for outcome_us in (1767225600124000, 1767225600124999):
+            with self.subTest(outcome_us=outcome_us):
+                with self.assertRaisesRegex(AssertionError, "order not proven: unknown falls within"):
+                    scenarios.assert_probe_worker_death_order(
+                        "check", taken, request_start, request_end, loss, scenarios.probe_event_time(outcome_us))
+
+    def test_probe_worker_loss_rejects_a_millisecond_ending_before_the_request(self):
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        request_start = scenarios.probe_event_time(1767225600123400)
+        request_end = scenarios.probe_event_time(1767225600123500)
+        loss = scenarios.log_time("2026-01-01T00:00:00.122Z")
+        with self.assertRaisesRegex(AssertionError, "daemon loss preceded SIGKILL"):
+            scenarios.assert_probe_worker_death_order(
+                "check", taken, request_start, request_end, loss, scenarios.probe_event_time(1767225600125000))
+
+    def test_probe_worker_death_rejects_independent_loss_and_outcome_during_send_interval(self):
+        # Descheduling before the syscall can leave both events inside the send bounds.
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        request_start = scenarios.probe_event_time(1767225600123400)
+        loss = scenarios.log_time("2026-01-01T00:00:00.124Z")
+        unknown = scenarios.probe_event_time(1767225600125027)
+        request_end = scenarios.probe_event_time(1767225600126000)
+        with self.assertRaisesRegex(AssertionError, "order not proven: SIGKILL and daemon loss intervals overlap"):
+            scenarios.assert_probe_worker_death_order("check", taken, request_start, request_end, loss, unknown)
+
+    def test_probe_worker_death_cannot_prove_order_with_late_post_send_reading(self):
+        taken = scenarios.log_time("2026-01-01T00:00:00.000Z")
+        request_start = scenarios.probe_event_time(1767225600123400)
+        loss = scenarios.log_time("2026-01-01T00:00:00.124Z")
+        request_end = scenarios.probe_event_time(1767225600124001)
+        unknown = scenarios.probe_event_time(1767225600125027)
+        with self.assertRaisesRegex(AssertionError, "order not proven: SIGKILL and daemon loss intervals overlap"):
+            scenarios.assert_probe_worker_death_order("check", taken, request_start, request_end, loss, unknown)
 
     def test_agent_start_prefix_preserves_each_matching_moment(self):
         text = ("[2026-10-24T16:10:11.123Z] [INFO] Agent 'hilos_i18n_library' started on worker #2\n"
@@ -289,6 +355,147 @@ class RotationLifeTest(unittest.TestCase):
         self.assertEqual("", control.node_log_since(self.node, mark))
         with self.assertRaises(ValueError):
             control.node_log(self.node, 1, incarnation=True)
+
+
+class ProbeIslandEvidenceTest(unittest.TestCase):
+    RELEASED = dict(phase="released", token="check", nodeId="s1", sendId=9, sessionId=None)
+    OPENED = dict(RELEASED, requestId=12)
+    SETTLED = dict(OPENED, phase="settled", accepted=True, outcome="not_delivered", reason=None)
+    OUTCOME_LINE = ("[2026-01-01T00:00:00.123Z] Probe ping check ended: not_delivered "
+                    "[epochUs=1767225600123400]\n")
+
+    def outcomes(self, lines=OUTCOME_LINE):
+        return list(scenarios.PROBE_PING_ENDED.finditer(lines))
+
+    def test_island_rejects_an_early_result_whose_ipc_reached_the_sender_after_release(self):
+        read_status = Mock(side_effect=[self.OPENED, dict(self.SETTLED, accepted=False)])
+        read_outcomes = Mock(side_effect=[self.outcomes(), self.outcomes()])
+        report = Mock()
+        with patch.object(scenarios.time, "sleep"), self.assertRaisesRegex(
+                AssertionError, "peer callback did not finish A check"):
+            scenarios.assert_probe_island_outcome(self.RELEASED, read_status, read_outcomes, report)
+        self.assertIn("A outcome:", report.call_args_list[1].args[0])
+
+    def test_island_accepts_a_sender_observation_already_logged_when_release_replies(self):
+        observed = self.outcomes()
+        reply_at = scenarios.probe_event_time(1767225600123700)
+        self.assertLess(scenarios.probe_event_time(observed[0]["epoch_us"]), reply_at)
+        report = Mock()
+        scenarios.assert_probe_island_outcome(
+            self.RELEASED, Mock(return_value=self.SETTLED), Mock(return_value=observed), report)
+        self.assertIn("requestId=12 sessionId=null", report.call_args_list[0].args[0])
+        self.assertIn("settled A check", report.call_args_list[1].args[0])
+        self.assertIn("A outcome:", report.call_args_list[2].args[0])
+
+    def test_island_accepts_status_before_the_sender_log_within_the_same_budget(self):
+        read_status = Mock(return_value=self.SETTLED)
+        read_outcomes = Mock(side_effect=[[], self.outcomes()])
+        with patch.object(scenarios.time, "sleep"):
+            scenarios.assert_probe_island_outcome(self.RELEASED, read_status, read_outcomes, Mock())
+        read_status.assert_called_once()
+
+    def test_island_rejects_repeated_or_mismatched_sender_outcomes(self):
+        for log, message in ((self.OUTCOME_LINE * 2, "more than one outcome"),
+                             (self.OUTCOME_LINE.replace("not_delivered", "unknown"), "disagrees")):
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                scenarios.assert_probe_island_outcome(
+                    self.RELEASED, Mock(return_value=self.SETTLED), lambda: self.outcomes(log), Mock())
+
+    def test_island_rejects_a_request_id_change_between_opening_and_settlement(self):
+        read_status = Mock(side_effect=[self.OPENED, dict(self.SETTLED, requestId=13)])
+        with patch.object(scenarios.time, "sleep"), self.assertRaisesRegex(AssertionError, "changed requestId=12"):
+            scenarios.assert_probe_island_outcome(self.RELEASED, read_status, self.outcomes, Mock())
+
+    def test_incomplete_island_evidence_and_failed_cleanup_never_retry_or_mask_the_cause(self):
+        for status, observations, missing in (
+                (self.SETTLED, [], r"settled=True, sender outcome=False"),
+                (self.OPENED, self.outcomes(), r"settled=False, sender outcome=True")):
+            with self.subTest(missing=missing):
+                clock = SimpleNamespace(now=0.0)
+                gate = Mock(return_value={"phase": "canceled"})
+                report = Mock()
+
+                def read_status(remaining):
+                    self.assertEqual(scenarios.FAILOVER_TIMEOUT, remaining)
+                    clock.now += remaining
+                    return status
+
+                def island():
+                    with scenarios.recover_probe_island(gate, self.RELEASED["token"], report):
+                        scenarios.assert_probe_island_outcome(
+                            self.RELEASED, read_status, lambda: observations, report)
+
+                with (patch.object(scenarios.time, "monotonic", lambda: clock.now),
+                      patch.object(control, "execute", return_value=control.Outcome(0, "mended", "")),
+                      patch.object(scenarios, "wait_converge",
+                                   side_effect=scenarios.ScenarioTimeout("mend did not converge")) as converge,
+                      self.assertRaisesRegex(AssertionError, missing) as failed):
+                    scenarios.run_scenario("62 evidence", island)
+                self.assertIs(type(failed.exception), AssertionError)
+                gate.assert_called_once_with("cancel")
+                converge.assert_called_once_with()
+                report.assert_any_call("island cleanup failed: mend did not converge")
+
+    def test_interrupted_cancel_preserves_incomplete_island_evidence(self):
+        missing = scenarios.ScenarioTimeout("sender outcome missing")
+        gate = Mock(side_effect=KeyboardInterrupt)
+        report = Mock()
+
+        def island():
+            with scenarios.recover_probe_island(gate, self.RELEASED["token"], report):
+                raise missing
+
+        with (patch.object(scenarios, "SLAVES", ["s1", "s2"]),
+              patch.object(control, "execute", return_value=control.Outcome(7, "", "route remains")) as mend,
+              patch.object(scenarios, "wait_converge") as retry,
+              self.assertRaises((AssertionError, KeyboardInterrupt)) as failed):
+            scenarios.run_scenario("62 evidence", island)
+        self.assertIs(type(failed.exception), AssertionError)
+        self.assertIs(failed.exception.__cause__, missing)
+        gate.assert_called_once_with("cancel")
+        mend.assert_called_once_with(scenarios.STAND, "mend", "s1", "s2")
+        retry.assert_not_called()
+        diagnosis = report.call_args.args[0]
+        self.assertIn("cancel A check interrupted", diagnosis)
+        self.assertIn("(exit 7): route remains", diagnosis)
+
+    def test_interrupted_cancel_propagates_after_restoring_the_island(self):
+        interrupt = KeyboardInterrupt()
+        gate = Mock(side_effect=interrupt)
+        report = Mock()
+
+        with (patch.object(scenarios, "SLAVES", ["s1", "s2"]),
+              patch.object(control, "execute", return_value=control.Outcome(0, "mended", "")) as mend,
+              patch.object(scenarios, "wait_converge") as converge,
+              patch.object(scenarios, "wait_until") as wait_until,
+              self.assertRaises(KeyboardInterrupt) as raised):
+            with scenarios.recover_probe_island(gate, self.RELEASED["token"], report):
+                scenarios.assert_probe_island_outcome(
+                    self.RELEASED, Mock(return_value=self.SETTLED), self.outcomes, Mock())
+        self.assertIs(raised.exception, interrupt)
+        gate.assert_called_once_with("cancel")
+        mend.assert_called_once_with(scenarios.STAND, "mend", "s1", "s2")
+        converge.assert_called_once_with()
+        wait_until.assert_called_once_with(
+            scenarios.fleet_started, scenarios.CONVERGE_TIMEOUT, "the entire fleet runs after the island rejoins")
+        report.assert_any_call("full fleet restored")
+
+    def test_cleanup_timeout_after_complete_island_evidence_is_final(self):
+        gate = Mock(return_value={"phase": "canceled"})
+
+        def island():
+            with scenarios.recover_probe_island(gate, self.RELEASED["token"], Mock()):
+                scenarios.assert_probe_island_outcome(
+                    self.RELEASED, Mock(return_value=self.SETTLED), self.outcomes, Mock())
+
+        with (patch.object(control, "execute", return_value=control.Outcome(0, "mended", "")),
+              patch.object(scenarios, "wait_converge") as converge,
+              patch.object(scenarios, "wait_until", side_effect=scenarios.ScenarioTimeout("fleet did not recover")),
+              self.assertRaisesRegex(AssertionError, "fleet did not recover") as failed):
+            scenarios.run_scenario("62 evidence", island)
+        self.assertIs(type(failed.exception), AssertionError)
+        gate.assert_called_once_with("cancel")
+        converge.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ use Hilos\Cluster\Placement\PlacementRefusalSnapshot;
 use Hilos\Cluster\Placement\PlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\Module\PeerModule;
@@ -154,6 +155,9 @@ final class ClusterContext
 
     /** Local command port for the peer sessions held by this node's master */
     private ?PeerSessionInspector $peerSessionInspector = null;
+
+    /** Local command port installed on a cluster stand that runs both signal probes */
+    private ?ProbeSignalGate $probeSignalGate = null;
 
     /** @var ?DbSyncSink Local apply port for cross-node DB replicas, registered by the daemon at start. */
     private ?DbSyncSink $dbSyncSink = null;
@@ -900,6 +904,18 @@ final class ClusterContext
     public function peerSessionInspector(): ?PeerSessionInspector
     {
         return $this->peerSessionInspector;
+    }
+
+    /** @param ProbeSignalGate $gate The peer server's local test command port */
+    public function registerProbeSignalGate(ProbeSignalGate $gate): void
+    {
+        $this->probeSignalGate = $gate;
+    }
+
+    /** @return ?ProbeSignalGate Local test command port when the peer server provides it */
+    public function probeSignalGate(): ?ProbeSignalGate
+    {
+        return $this->probeSignalGate;
     }
 
     /**

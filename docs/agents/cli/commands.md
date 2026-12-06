@@ -812,7 +812,20 @@ beside it, `test:cluster:link:cut`, `test:cluster:db:announce` and
 master answers them out of memory, and a partitioned node is exactly where they are worth
 running), `test:cluster:db:session` and `test:cluster:db:query` (the CLI talks only to the
 local command socket; the node's probe agent uses its application connection, and both
-commands print JSON), `test:notification:emit`, `test:user:create` and `test:session:bind`
+commands print JSON), `test:cluster:signal:send` (the CLI talks only to the local command
+socket, and the node's sender probe replies when it queues the ping),
+`test:cluster:signal:gate <arm|status|release|cancel> <token>` (the local peer server
+holds one resolved probe request for up to 30 seconds from arm, using monotonic time.
+The JSON reply gives `phase` and `token`, with `nodeId` and `sendId` once held.
+Release opens a request for the same send and adds its admission `sessionId`, which
+can be `null`. Status then returns `released` with the actual `requestId`, or
+`settled` with the same coordinates and `accepted`, `outcome`, and `reason`.
+`accepted` records whether the peer callback finished the original send. A
+suppressed callback still supplies its outcome and reason for diagnosis.
+The release evidence stays readable until cancel for its token, the next successful
+arm, peer detach, or shutdown. Available on non-production cluster nodes with both
+signal probes registered),
+`test:notification:emit`, `test:user:create` and `test:session:bind`
 (the CLI sends each to its owning library and prints the reply; database work stays in the daemon),
 `test:status:heartbeat:stale`, `test:status:heartbeat:now`, `test:status:work:start`,
 `test:status:silence:remove` and `test:settings:write` (the same shape: the Status owner or the

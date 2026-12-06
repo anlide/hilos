@@ -96,4 +96,4 @@ exec docker --host "$endpoint" run --rm --init -i \
     --mount "type=bind,source=$repo,target=$repo" \
     --mount "type=bind,source=$socket,target=$socket" \
     --mount type=bind,source=/dev/shm,target=/dev/shm,readonly \
-    --workdir "$workdir" --env "DOCKER_HOST=$endpoint" "$@"
+    --workdir "$workdir" --env "DOCKER_HOST=$endpoint" --env "HILOS_CLUSTER_HARNESS_IMAGE=$image" "$@"

@@ -24,6 +24,46 @@ final class WatchdogWaitTest extends TestCase
         });
     }
 
+    public function testLocalRestartSignalIsConsumedOnceForRepeatedDelivery(): void
+    {
+        $this->withWait(static function (WatchdogWait $wait): void {
+            $wait->admitTestRestart();
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            $wait->wait(0.0);
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+
+            self::assertSame([WatchdogWait::TEST_RESTART_SIGNAL], $wait->consumeSignals());
+            self::assertSame([], $wait->consumeSignals());
+        });
+    }
+
+    public function testLocalRestartDuringChildStartupIsNotCarriedToTheNewChild(): void
+    {
+        $this->withWait(static function (WatchdogWait $wait): void {
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+
+            self::assertSame([SIGHUP], $wait->consumeSignals());
+
+            $wait->admitTestRestart();
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            self::assertSame([WatchdogWait::TEST_RESTART_SIGNAL], $wait->consumeSignals());
+
+            // Repeat before the previous child has exited, with one delivered mark and one still queued.
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            $wait->wait(0.0);
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            $wait->suspendTestRestart();
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+
+            $wait->admitTestRestart();
+            self::assertSame([SIGHUP], $wait->consumeSignals());
+            self::assertTrue(posix_kill(posix_getpid(), WatchdogWait::TEST_RESTART_SIGNAL));
+            self::assertSame([WatchdogWait::TEST_RESTART_SIGNAL], $wait->consumeSignals());
+        });
+    }
+
     /** An already due deadline permits the next pass without any signal. */
     public function testAlreadyDueDeadlineReturnsWithoutSignal(): void
     {
@@ -111,7 +151,7 @@ final class WatchdogWaitTest extends TestCase
      */
     private function withWait(callable $assertWait): void
     {
-        $signals = [SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2];
+        $signals = [SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2, WatchdogWait::TEST_RESTART_SIGNAL];
         $originalHandlers = [];
         foreach ($signals as $signal) {
             $originalHandlers[$signal] = pcntl_signal_get_handler($signal);

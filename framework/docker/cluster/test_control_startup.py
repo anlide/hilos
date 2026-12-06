@@ -249,8 +249,8 @@ class WatchdogFaultCommandsTest(unittest.TestCase):
                     call(["docker", "kill", "--signal", signal, "captured-container"]),
                 ], run.call_args_list)
 
-    def test_a_different_pid_one_is_refused_without_sending_either_expiry_signal(self):
-        for command in ("watchdog-expire-heartbeat", "watchdog-expire-stop"):
+    def test_a_different_pid_one_is_refused_without_sending_a_watchdog_signal(self):
+        for command in ("restart-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop"):
             for cmdline in ("", "php\0backend/Bootstrap/daemon.php\0",
                             "sh\0backend/Bootstrap/docker.php\0",
                             "php\0-r\0echo 'backend/Bootstrap/docker.php';\0",
@@ -264,18 +264,19 @@ class WatchdogFaultCommandsTest(unittest.TestCase):
                     self.assertIn("PID 1 inside example-m2-s2 is not the stand's watchdog", outcome.err)
                     self.assertEqual(2, run.call_count)
 
-    def test_stopped_missing_or_unreadable_container_never_receives_an_expiry_signal(self):
-        for replies in ([control.Outcome(1, "", "no such container\n")],
-                        [control.Outcome(0, "captured-container false\n", "")],
-                        [control.Outcome(0, "", "")],
-                        [self.running, control.Outcome(1, "partial", "container stopped\n")]):
-            with self.subTest(replies=replies):
-                with patch.object(control, "_run", side_effect=replies) as run:
-                    outcome = control.execute(self.stand, "watchdog-expire-heartbeat", "m2")
-                self.assertNotEqual(0, outcome.code)
-                self.assertEqual("", outcome.out)
-                self.assertTrue(outcome.err)
-                self.assertEqual(len(replies), run.call_count)
+    def test_stopped_missing_or_unreadable_container_never_receives_a_watchdog_signal(self):
+        for command in ("restart-daemon", "watchdog-expire-heartbeat"):
+            for replies in ([control.Outcome(1, "", "no such container\n")],
+                            [control.Outcome(0, "captured-container false\n", "")],
+                            [control.Outcome(0, "", "")],
+                            [self.running, control.Outcome(1, "partial", "container stopped\n")]):
+                with self.subTest(command=command, replies=replies):
+                    with patch.object(control, "_run", side_effect=replies) as run:
+                        outcome = control.execute(self.stand, command, "m2")
+                    self.assertNotEqual(0, outcome.code)
+                    self.assertEqual("", outcome.out)
+                    self.assertTrue(outcome.err)
+                    self.assertEqual(len(replies), run.call_count)
 
     def test_failed_signal_is_reported_without_success_output(self):
         with patch.object(control, "_run", side_effect=[self.running, self.watchdog,
@@ -302,8 +303,8 @@ class WatchdogFaultCommandsTest(unittest.TestCase):
         self.assertEqual("", outcome.out)
         self.assertIn("no daemon process found", outcome.err)
 
-    def test_all_three_commands_require_one_known_node_before_any_docker_call(self):
-        for command in ("freeze-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop"):
+    def test_process_commands_require_one_known_node_before_any_docker_call(self):
+        for command in ("restart-daemon", "freeze-daemon", "watchdog-expire-heartbeat", "watchdog-expire-stop"):
             for args in ((), ("m2", "extra"), ("unknown",)):
                 with self.subTest(command=command, args=args):
                     with patch.object(control, "_run") as run:

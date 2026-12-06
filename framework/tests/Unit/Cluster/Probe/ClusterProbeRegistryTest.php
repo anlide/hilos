@@ -4,23 +4,30 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Probe;
 
+use Hilos\Cluster\Probe\AddresseeProbeAgent;
+use Hilos\Cluster\Probe\AddresseeProbeAgentDaemon;
 use Hilos\Cluster\Probe\BallastProbeAgent;
 use Hilos\Cluster\Probe\BallastProbeAgentDaemon;
 use Hilos\Cluster\Probe\ClaimerProbeAgent;
 use Hilos\Cluster\Probe\ClaimerProbeAgentDaemon;
 use Hilos\Cluster\Probe\ClusterProbe;
+use Hilos\Cluster\Probe\DTO\ProbePingSignalData;
 use Hilos\Cluster\Probe\DbProbeAgent;
 use Hilos\Cluster\Probe\DbProbeAgentDaemon;
 use Hilos\Cluster\Probe\FleetProbeAgent;
 use Hilos\Cluster\Probe\FleetProbeAgentDaemon;
 use Hilos\Cluster\Probe\RtSetProbeAgent;
 use Hilos\Cluster\Probe\RtSetProbeAgentDaemon;
+use Hilos\Cluster\Probe\SenderProbeAgent;
+use Hilos\Cluster\Probe\SenderProbeAgentDaemon;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\Config\AgentSignalConfigKey;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -37,7 +44,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class ClusterProbeRegistryTest extends TestCase
 {
-    public function testTheRegistryHoldsTheFiveProbesUnderTheirFrameworkTypes(): void
+    public function testTheRegistryHoldsTheSevenProbesUnderTheirFrameworkTypes(): void
     {
         $this->assertSame(
             [
@@ -46,6 +53,8 @@ final class ClusterProbeRegistryTest extends TestCase
                 HilosAgentType::HILOS_PROBE_BALLAST,
                 HilosAgentType::HILOS_PROBE_DB,
                 HilosAgentType::HILOS_PROBE_RT_SET,
+                HilosAgentType::HILOS_PROBE_SENDER,
+                HilosAgentType::HILOS_PROBE_ADDRESSEE,
             ],
             array_keys(ClusterProbe::AGENTS),
         );
@@ -224,6 +233,43 @@ final class ClusterProbeRegistryTest extends TestCase
         // Off a cluster there is no node and so no set; the start gate keeps a probe from ever
         // getting that far, and the key stays empty all the same.
         $this->assertSame('', (new RtSetProbeAgent())->ownedRtSetKey(HilosProbeNote::RT_COLLECTION));
+    }
+
+    public function testTheSenderRunsOnEveryNodeAndOwnsTheSendCommand(): void
+    {
+        $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_SENDER];
+        $this->assertSame(SenderProbeAgent::class, AgentRegistry::workerClass($entry));
+        $this->assertSame(SenderProbeAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        $this->assertSame(HilosAgentType::HILOS_PROBE_SENDER, SenderProbeAgent::AGENT_TYPE);
+        $this->assertSame(AgentScope::NODE, AgentRegistry::scope($entry));
+        $this->assertFalse(AgentRegistry::requiresIndex($entry));
+        $this->assertArrayNotHasKey(AgentRegistryKey::PLACEMENT, $entry);
+        $this->assertSame([CliCommands::CLUSTER_TEST_SIGNAL_SEND], SenderProbeAgent::AGENT_COMMANDS);
+
+        $daemon = new SenderProbeAgentDaemon();
+        $this->assertSame([], $daemon->requiredCapabilities());
+        $this->assertFalse($daemon->requiresMonopolisticProcess());
+    }
+
+    public function testTheAddresseeIsPlacedOnTheDataPlaneAndReceivesPingsByIndex(): void
+    {
+        $entry = ClusterProbe::AGENTS[HilosAgentType::HILOS_PROBE_ADDRESSEE];
+        $this->assertSame(AddresseeProbeAgent::class, AgentRegistry::workerClass($entry));
+        $this->assertSame(AddresseeProbeAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        $this->assertSame('hilos_probe_addressee', AddresseeProbeAgent::AGENT_TYPE);
+        $this->assertTrue(AgentRegistry::requiresIndex($entry));
+        $this->assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        $this->assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
+
+        $daemon = new AddresseeProbeAgentDaemon('1');
+        $this->assertSame([ClusterProbe::CAPABILITY_WORKER], $daemon->requiredCapabilities());
+        $this->assertSame('hilos_probe_ping', HilosSignalConstants::HILOS_PROBE_PING);
+        $this->assertSame([
+            HilosSignalConstants::HILOS_PROBE_PING => [
+                AgentSignalConfigKey::INDEX_FIELD => ProbePingSignalData::index,
+                AgentSignalConfigKey::DTO => ProbePingSignalData::class,
+            ],
+        ], AddresseeProbeAgent::AGENT_SIGNALS);
     }
 
     public function testTheRuntimeKeysAreTheOnesTheHarnessReads(): void

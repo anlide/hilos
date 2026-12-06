@@ -114,6 +114,20 @@ final class ClusterProbe
             // not" names two particular nodes (HIL-1116).
             AgentRegistryKey::SCOPE => AgentScope::NODE,
         ],
+        HilosAgentType::HILOS_PROBE_SENDER => [
+            AgentRegistryKey::WORKER => SenderProbeAgent::class,
+            AgentRegistryKey::DAEMON => SenderProbeAgentDaemon::class,
+            // A replica on every node lets a scenario send from a particular node, including the leader.
+            AgentRegistryKey::SCOPE => AgentScope::NODE,
+        ],
+        HilosAgentType::HILOS_PROBE_ADDRESSEE => [
+            AgentRegistryKey::WORKER => AddresseeProbeAgent::class,
+            AgentRegistryKey::DAEMON => AddresseeProbeAgentDaemon::class,
+            // The policy-placement sweep skips indexed agents and the fleet supervisor places
+            // only the fleet, so the addressee starts only when a scenario places it.
+            AgentRegistryKey::INDEXED => true,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
     ];
 
     /**

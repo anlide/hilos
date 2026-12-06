@@ -171,6 +171,13 @@ Two rules make that supervision survive a *crash* rather than only a clean exit:
   shutdown suspends hang detection, and a normal new start does not inherit the previous
   child's deadlines. The watchdog's event loop and timer details are in
   [event-loop.md](event-loop.md#timing).
+- **A stand can request an in-place daemon restart (HIL-2367).** The harness
+  sends SIGWINCH to the verified watchdog at PID 1. In its ordinary loop, the
+  watchdog checks `NonProductionGate` and uses the current child's observed
+  status to request one SIGKILL. Shutdown and SIGHUP retain priority. After
+  observing the old child's exit, the watchdog sweeps orphans and starts the
+  replacement immediately. The restart log records the monotonic cleanup
+  duration and how many orphans required SIGKILL.
 - **Say one thing when you die, and nothing else (HIL-617).** The watchdog is simple, and
   there is no watchdog for the watchdog. Its own failure is *not* damped by a per-iteration
   `try/catch`, not retried, and not handed to project code through a hook: it mails one

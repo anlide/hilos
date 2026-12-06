@@ -129,9 +129,12 @@ class DockerManager extends BaseManager
             // The watchdog does not recover from its own failure. DockerApplication decides the exit code.
             try {
                 while ($this->shouldExit === false || $this->process !== null) {
-                    $this->applySignals($wait);
+                    $testRestartRequested = $this->applySignals($wait);
                     $wait->watchHeartbeat(null);
-                    $this->tickDaemon();
+                    $this->tickDaemon($testRestartRequested);
+                    if ($this->process === null || $this->daemonStopRequested) {
+                        $wait->suspendTestRestart();
+                    }
 
                     if ($this->shouldStartDaemon()) {
                         $this->startDaemon($daemonScript, $wait);
@@ -171,9 +174,10 @@ class DockerManager extends BaseManager
      * next Process observation; it never collects a child's status here.
      *
      * @param WatchdogWait $wait Watchdog's sole signal receiver
+     * @return bool Whether this pass should consider a local test restart
      * @throws ProcessException If pending events cannot be dispatched
      */
-    private function applySignals(WatchdogWait $wait): void
+    private function applySignals(WatchdogWait $wait): bool
     {
         $signals = $wait->consumeSignals();
         if (in_array(SIGTERM, $signals, true) || in_array(SIGINT, $signals, true)) {
@@ -186,6 +190,7 @@ class DockerManager extends BaseManager
                 $this->applyHeartbeatTestRequest($signal);
             }
         }
+        return in_array(WatchdogWait::TEST_RESTART_SIGNAL, $signals, true);
     }
 
     /** @param int $signal One addressed test request, applied only to the current child and phase */
@@ -288,13 +293,14 @@ class DockerManager extends BaseManager
      * Check daemon process state
      * Handles process termination and outputs appropriate messages
      *
+     * @param bool $testRestartRequested Whether a local test restart was requested in this pass
      * @throws FailedToGetStatusException If process status cannot be retrieved
      * @throws FailedToClosePipeException If pipes cannot be closed
-     * @throws FailedToTerminateProcessException If hang termination cannot be requested
+     * @throws FailedToTerminateProcessException If hang termination or a test restart cannot be requested
      * @throws ProcessException If the heartbeat pipe cannot be read
      * @throws EnvException If the restart interval or failed-start threshold env value is missing or invalid
      */
-    private function tickDaemon(): void
+    private function tickDaemon(bool $testRestartRequested = false): void
     {
         if ($this->process === null) {
             return;
@@ -343,6 +349,17 @@ class DockerManager extends BaseManager
             $this->hangOutputTail = null;
             $this->daemonStopRequested = false;
             return;
+        }
+
+        if (
+            $testRestartRequested && !$this->shouldExit && !$this->shouldRestart
+            && !$this->daemonStopRequested && NonProductionGate::admitted()
+        ) {
+            $this->shouldRestart = true;
+            Logger::info('Watchdog test restart requested; sending SIGKILL to the current daemon.');
+            $this->process->killFromStatus($status);
+            $this->daemonStopRequested = true;
+            $this->hangMonitor = null;
         }
 
         if ($this->shouldExit && !$this->daemonStopRequested) {
@@ -512,7 +529,7 @@ class DockerManager extends BaseManager
      * @param WatchdogWait $wait Receiver checked again before opening the child
      * @throws CouldNotStartException If daemon process cannot be started
      * @throws FailedToSetNonBlockingException If non-blocking mode cannot be set
-     * @throws ProcessException If pending events cannot be dispatched
+     * @throws ProcessException If pending events cannot be dispatched or the test restart watch cannot be installed
      * @throws LogRotationException If log directory cannot be created
      */
     private function startDaemon(string $script, WatchdogWait $wait): void
@@ -524,8 +541,16 @@ class DockerManager extends BaseManager
         // listening sockets, and the next daemon then cannot bind. Orphans are
         // re-parented to PID 1 — this watchdog — so sweeping our own children first
         // makes "the daemon starts alone" an invariant instead of a race.
-        new OrphanReaper()->reap();
+        $forcedOrphans = new OrphanReaper()->reap();
+        if ($this->shouldRestart) {
+            Logger::info(sprintf(
+                'Watchdog restart orphan cleanup completed in %.2fms; sent SIGKILL to %d orphan(s).',
+                ($this->monotonicSeconds() - $startTime) * TimeConstants::MS_PER_SECOND,
+                $forcedOrphans,
+            ));
+        }
 
+        // There is no child to receive a local restart request during startup.
         $this->applySignals($wait);
         if ($this->shouldExit) {
             return;
@@ -587,6 +612,7 @@ class DockerManager extends BaseManager
         $this->daemonStopRequested = false;
 
         Logger::info("Daemon started (startup time: " . number_format($startupTime * TimeConstants::MS_PER_SECOND, 2) . "ms)");
+        $wait->admitTestRestart();
     }
 
     /**

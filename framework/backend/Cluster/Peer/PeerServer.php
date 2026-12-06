@@ -130,6 +130,10 @@ use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementMesh;
+use Hilos\Cluster\Probe\AddresseeProbeAgent;
+use Hilos\Cluster\Probe\ClusterProbe;
+use Hilos\Cluster\Probe\ProbeSignalGate;
+use Hilos\Cluster\Probe\SenderProbeAgent;
 use Hilos\Cluster\DbSyncMesh;
 use Hilos\Cluster\RtClaimMesh;
 use Hilos\Cluster\RtSyncMesh;
@@ -138,8 +142,10 @@ use Hilos\Cluster\PeerSessionInspector;
 use Hilos\Cluster\SourceInterestMesh;
 use Hilos\Cluster\Tls\ClusterTlsConfig;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\DaemonManager;
@@ -334,6 +340,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** The master's existing base; dial handles and deadlines are private to this process. */
     private ?EventLoop $dialLoop = null;
+
+    /** Test-only hold of one outgoing probe on this master. */
+    private ?ProbeSignalGate $probeSignalGate = null;
 
     private ?ReadyWork $dialReconcileReady = null;
 
@@ -708,6 +717,14 @@ final class PeerServer extends AbstractTlsServer implements
     {
         Hilos::$cluster?->registerLocalAnnouncer($this);
         Hilos::$cluster?->registerPeerSessionInspector($this);
+        $agents = Hilos::appClass()::AGENTS;
+        if (AgentRegistry::workerClass($agents[HilosAgentType::HILOS_PROBE_SENDER] ?? null) === SenderProbeAgent::class
+            && AgentRegistry::workerClass($agents[HilosAgentType::HILOS_PROBE_ADDRESSEE] ?? null) === AddresseeProbeAgent::class
+            && ClusterProbe::mayRunHere()) {
+            $this->probeSignalGate = new ProbeSignalGate();
+            $this->probeSignalGate->bind($this->dialLoop);
+            Hilos::$cluster->registerProbeSignalGate($this->probeSignalGate);
+        }
 
         if ($this->localIdentity->role === NodeRole::Master && Hilos::$cluster !== null) {
             $this->coordinator = new ClusterCoordinator(
@@ -1262,6 +1279,7 @@ final class PeerServer extends AbstractTlsServer implements
 
         $this->detachEventLoop();
         $this->dialLoop = $loop;
+        $this->probeSignalGate?->bind($loop);
         $this->peerCleanup->bind($loop);
         $this->freezeTopic->bindDeliveryLoop($loop);
         $this->sessionOutcomes->bind($loop);
@@ -1292,6 +1310,7 @@ final class PeerServer extends AbstractTlsServer implements
     /** Releases exact peer owners before base cleanup; established links retain their lifecycle. */
     public function detachEventLoop(): void
     {
+        $this->probeSignalGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
         $this->sessionOutcomes->bind(null);
         $this->requests->bind(null);
@@ -1378,9 +1397,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
     }
 
-    /** Releases disconnected session timers and dial cues before closing pending sockets. */
+    /** Releases the probe hold, disconnected session timers and dial cues before closing pending sockets. */
     private function closePeerWaits(): void
     {
+        $this->probeSignalGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: false);
         $failure = null;
         try {
@@ -4694,12 +4714,42 @@ final class PeerServer extends AbstractTlsServer implements
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
     ): void {
+        if ($frame instanceof PeerSignalDTO && $this->probeSignalGate?->matches($frame)) {
+            $this->probeSignalGate->hold(
+                $frame,
+                fn (Closure $onOpened, Closure $onSettled): ?string => $this->admitRequest(
+                    $nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned, $onOpened, $onSettled,
+                ),
+                $onOutcome,
+            );
+            return;
+        }
+        $this->admitRequest($nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned);
+    }
+
+    /**
+     * @param string $nodeId Destination of this request
+     * @param PeerDTO $frame Request payload
+     * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
+     * @param ?Closure(): bool $mayAdmit Permission checked when this request can enter its session
+     * @param ?Closure(): void $positionAssigned Told once the request takes its session position
+     * @param ?Closure(?string, int): void $onOpened Test probe records the session and opened request
+     * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe records whether the original callback finished the send
+     * @return ?string Id of the session chosen for admission, or null when none was available
+     */
+    private function admitRequest(
+        string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit, ?Closure $positionAssigned,
+        ?Closure $onOpened = null, ?Closure $onSettled = null,
+    ): ?string {
         $session = $this->sessionForAdmission($nodeId);
         $this->sendRequest(
             $session, $frame, $onOutcome,
             fn (string $line, PeerPendingRequest $request): bool =>
                 $this->sendNodeFrame($nodeId, $frame, $line, $mayAdmit, $request, $positionAssigned),
+            $onOpened,
+            $onSettled,
         );
+        return $session?->id;
     }
 
     /**
@@ -4707,10 +4757,23 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Request payload
      * @param Closure(PeerRequestOutcome): void $onOutcome Called once on a later master turn
      * @param Closure(string, PeerPendingRequest): bool $send Admits the packed request in its transport turn
+     * @param ?Closure(?string, int): void $onOpened Test probe observation of the opened request
+     * @param ?Closure(PeerRequestOutcome, bool): void $onSettled Test probe observation of the completed callback
      */
-    private function sendRequest(?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send): void
-    {
-        $request = $this->requests->open($session, $onOutcome, $frame instanceof PeerSignalDTO ? $frame->signal->localSend : null);
+    private function sendRequest(
+        ?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send,
+        ?Closure $onOpened = null, ?Closure $onSettled = null,
+    ): void {
+        $workerSend = $frame instanceof PeerSignalDTO ? $frame->signal->localSend : null;
+        if ($onSettled !== null) {
+            $onOutcome = static function (PeerRequestOutcome $result) use ($onOutcome, $onSettled, $workerSend): void {
+                $unfinished = $workerSend?->finished === false;
+                $onOutcome($result);
+                $onSettled($result, $unfinished && $workerSend->finished);
+            };
+        }
+        $request = $this->requests->open($session, $onOutcome, $workerSend);
+        $onOpened?->__invoke($session?->id, $request->id);
         if ($session === null) {
             return;
         }

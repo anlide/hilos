@@ -162,6 +162,8 @@ use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupAgentDaemon;
 use Hilos\Cluster\Probe\ClusterProbe;
+use Hilos\Cluster\Probe\DTO\ProbePingSignalData;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -1152,6 +1154,8 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_PROBE_FLEET,
             HilosAgentType::HILOS_PROBE_RT_SET,
             HilosAgentType::HILOS_PROBE_DB,
+            HilosAgentType::HILOS_PROBE_SENDER,
+            HilosAgentType::HILOS_PROBE_ADDRESSEE,
         ], array_keys(Hilos::AGENTS));
     }
 
@@ -1159,9 +1163,23 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
     {
         // The rows are the framework's records, not this demo's copy of them: the flags every
         // cluster scenario stands on are pinned once, in the framework's own registry test.
-        foreach ([HilosAgentType::HILOS_PROBE_FLEET, HilosAgentType::HILOS_PROBE_RT_SET, HilosAgentType::HILOS_PROBE_DB] as $agentType) {
+        foreach ([
+            HilosAgentType::HILOS_PROBE_FLEET,
+            HilosAgentType::HILOS_PROBE_RT_SET,
+            HilosAgentType::HILOS_PROBE_DB,
+            HilosAgentType::HILOS_PROBE_SENDER,
+            HilosAgentType::HILOS_PROBE_ADDRESSEE,
+        ] as $agentType) {
             $this->assertSame(ClusterProbe::AGENTS[$agentType], Hilos::AGENTS[$agentType], "{$agentType} is listed as the framework wrote it");
         }
+    }
+
+    public function testTheClusterProbeCommandAndPingRouteToTheirAgents(): void
+    {
+        self::assertSame(HilosAgentType::HILOS_PROBE_SENDER, Hilos::getCommandAgentRoutes()[CliCommands::CLUSTER_TEST_SIGNAL_SEND]);
+        self::assertSame(HilosAgentType::HILOS_PROBE_ADDRESSEE, Hilos::getAgentSignalRoutes()[HilosSignalConstants::HILOS_PROBE_PING]);
+        self::assertSame(ProbePingSignalData::index, Hilos::getAgentSignalIndexFields()[HilosSignalConstants::HILOS_PROBE_PING]);
+        self::assertSame(ProbePingSignalData::class, Hilos::getAgentSignalDtoRoutes()[HilosSignalConstants::HILOS_PROBE_PING]);
     }
 
     /** The i18n section and five detail pages route to one placed framework library. */
@@ -1976,6 +1994,7 @@ final class BinanceBtcTrackerTopologyRegistryTest extends TestCase
                 HilosSignalConstants::STATUS_THROTTLE_VERDICT => HilosAgentType::HILOS_STATUS,
                 HilosSignalConstants::LOGS_NODE_INDEX_REPORT => HilosAgentType::HILOS_LOG_AGGREGATOR,
                 HilosSignalConstants::LOGS_INDEX_WATCH => HilosAgentType::HILOS_LOG_AGGREGATOR,
+                HilosSignalConstants::HILOS_PROBE_PING => HilosAgentType::HILOS_PROBE_ADDRESSEE,
             ],
             Hilos::getAgentSignalRoutes(),
         );

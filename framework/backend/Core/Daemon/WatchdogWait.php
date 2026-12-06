@@ -15,7 +15,10 @@ use Throwable;
  */
 final class WatchdogWait
 {
-    /** @var list<int> Signals owned exclusively by this event base */
+    /** Local test request for an in-place daemon restart. */
+    public const int TEST_RESTART_SIGNAL = SIGWINCH;
+
+    /** @var list<int> Signals watched even while there is no eligible child */
     private const array SIGNALS = [SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2];
 
     /** @var ?EventBase Watchdog's event base, absent after close */
@@ -23,6 +26,8 @@ final class WatchdogWait
 
     /** @var list<Event> Persistent signal watches, including any partial installation */
     private array $signalEvents = [];
+
+    private ?Event $testRestartEvent = null;
 
     /** @var ?Event One-shot bound for the current wait */
     private ?Event $timer = null;
@@ -35,7 +40,7 @@ final class WatchdogWait
     private bool $heartbeatReady = false;
 
     /**
-     * Installs the single receiver before any child is started. The original mask
+     * Installs the persistent receivers before any child is started. The original mask
      * is restored even when installation fails, so a child never inherits our block.
      *
      * @throws ProcessException If the mask or a signal watch cannot be installed or restored
@@ -85,6 +90,37 @@ final class WatchdogWait
         $signals = array_keys($this->pendingSignals);
         $this->pendingSignals = [];
         return $signals;
+    }
+
+    /**
+     * Opens admission once the replacement's process and watchdog state are ready.
+     * Drain libevent's signal pipe while SIGWINCH is still ignored by the kernel.
+     * A repeat from the previous child can be queued there even after its watch was removed.
+     *
+     * @throws ProcessException If pending events cannot be dispatched or the watch cannot be installed
+     */
+    public function admitTestRestart(): void
+    {
+        $this->dispatchPending();
+        $event = Event::signal($this->base, self::TEST_RESTART_SIGNAL, function (int $signal): void {
+            $this->pendingSignals[$signal] = true;
+        });
+        if ($event === false) {
+            throw new ProcessException('Cannot create watchdog test restart signal event.');
+        }
+        $this->testRestartEvent = $event;
+        if (!$event->add()) {
+            throw new ProcessException('Cannot install watchdog test restart signal event.');
+        }
+    }
+
+    /** Removes the current child's watch, restoring SIGWINCH's default ignore disposition. */
+    public function suspendTestRestart(): void
+    {
+        $this->testRestartEvent?->del();
+        $this->testRestartEvent?->free();
+        $this->testRestartEvent = null;
+        unset($this->pendingSignals[self::TEST_RESTART_SIGNAL]);
     }
 
     /**
@@ -141,6 +177,7 @@ final class WatchdogWait
     public function close(): void
     {
         $this->clearHeartbeatWatch();
+        $this->suspendTestRestart();
         $this->timer?->del();
         $this->timer?->free();
         $this->timer = null;

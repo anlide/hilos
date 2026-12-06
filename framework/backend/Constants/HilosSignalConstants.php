@@ -64,6 +64,7 @@ use Hilos\Backup\Agent\DTO\BackupJournalSnapshotPreparedSignalData;
 use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\Agent\DTO\DeferredNoticesSentSignalData;
 use Hilos\Backup\Agent\DTO\DeferredSessionsCarriedSignalData;
+use Hilos\Cluster\Probe\DTO\ProbePingSignalData;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Config\AgentSignalConfigKey;
 use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogArchiverAgent;
@@ -3712,4 +3713,6 @@ final class HilosSignalConstants
      */
     public const string HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE = 'hilos_legal_acceptances_export_state';
 
+    /** Cluster stand only. Carried by {@see ProbePingSignalData}. */
+    public const string HILOS_PROBE_PING = 'hilos_probe_ping';
 }

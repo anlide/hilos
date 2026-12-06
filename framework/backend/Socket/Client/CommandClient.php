@@ -201,7 +201,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @throws SocketException When the read buffer or JSON depth exceeds limits
      * @throws HilosException When a decoded command line refuses to become a DTO at all
      * @throws InvalidArgumentException When the parked request carries a command that cannot be named
-     * @throws RandomException When a cron pause or command parking identity cannot obtain entropy
+     * @throws RandomException When a cron pause, command parking or probe release cannot obtain entropy
      */
     protected function processReadBuffer(): void
     {
@@ -381,6 +381,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
 
             if ($request->command === CliCommands::CLUSTER_TEST_LINK_CUT) {
                 $reply = $this->answerLinkCut($request);
+                $this->queueWrite($reply->toJson() . "\n");
+                continue;
+            }
+
+            if ($request->command === CliCommands::CLUSTER_TEST_SIGNAL_GATE) {
+                $reply = Hilos::$cluster?->probeSignalGate()?->answer($request)
+                    ?? CommandReplyDTO::error($request->correlationId, 'This node has no probe signal gate');
                 $this->queueWrite($reply->toJson() . "\n");
                 continue;
             }

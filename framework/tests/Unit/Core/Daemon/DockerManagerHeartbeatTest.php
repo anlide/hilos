@@ -102,12 +102,13 @@ final class DockerManagerHeartbeatTest extends TestCase
         self::assertLessThanOrEqual(5.0, $this->invoke('nextWaitSeconds'));
 
         fwrite($this->writer, MasterHeartbeat::MARK);
-        $this->invoke('tickDaemon');
+        $this->invoke('tickDaemon', true);
         self::assertSame($deadline, $this->monitor->killAt());
         self::assertCount(1, $this->child->terms);
+        self::assertSame([], $this->child->kills, 'a local restart must leave the full hang grace');
         $this->monitor->bringStopToNow($this->now());
         $this->invoke('tickDaemon');
-        $this->invoke('tickDaemon');
+        $this->invoke('tickDaemon', true);
         self::assertCount(1, $this->child->kills);
         self::assertSame($this->child->snapshot(), $this->child->kills[0]);
         self::assertSame($this->child, $this->get('process'), 'SIGKILL is not proof of exit');
@@ -122,6 +123,8 @@ final class DockerManagerHeartbeatTest extends TestCase
         self::assertSame(1, substr_count($log, 'sending SIGKILL'));
         self::assertSame(2, substr_count($log, 'original-child-output'), 'original line and its sole incident quote');
         self::assertStringContainsString('after main-loop hang: killed by signal 9', $log);
+        self::assertFalse($this->get('shouldRestart'));
+        self::assertFalse($this->invoke('shouldStartDaemon'), 'a local request must leave crash backoff in force');
         self::assertSame(5, $this->child->observations);
     }
 
@@ -143,6 +146,60 @@ final class DockerManagerHeartbeatTest extends TestCase
         self::assertFalse($this->get('daemonStopRequested'));
         $this->set('lastErrorRestartTime', $this->now() - 21.0);
         self::assertTrue($this->invoke('shouldStartDaemon'));
+    }
+
+    public function testLocalRestartKillsTheCurrentChildOnceAndWaitsForItsObservedExit(): void
+    {
+        $this->set('lastErrorRestartTime', $this->now());
+        $this->monitor->markReceived($this->now() - 70.0);
+        $this->invoke('tickDaemon', true);
+        self::assertSame([$this->child->snapshot()], $this->child->kills);
+        self::assertSame(1, $this->child->observations);
+        self::assertSame([], $this->child->terms);
+        self::assertSame($this->child, $this->get('process'));
+        self::assertFalse($this->invoke('shouldStartDaemon'));
+
+        $this->invoke('tickDaemon', true);
+        self::assertCount(1, $this->child->kills);
+        self::assertFalse($this->invoke('shouldStartDaemon'));
+
+        $this->child->running = false;
+        $this->child->termSignal = SIGKILL;
+        $this->invoke('tickDaemon');
+        self::assertNull($this->get('process'));
+        self::assertTrue($this->invoke('shouldStartDaemon'));
+        self::assertSame(0, $this->get('consecutiveFailedStarts'));
+    }
+
+    public function testLocalRestartIsIgnoredInProductionAndForAnAlreadyExitedChild(): void
+    {
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::PROD->value);
+        $this->invoke('tickDaemon', true);
+        self::assertFalse($this->get('shouldRestart'));
+        self::assertSame([], $this->child->kills);
+
+        putenv(EnvConstants::APP_ENV->name . '=' . AppEnv::DEV->value);
+        $this->child->running = false;
+        $this->invoke('tickDaemon', true);
+        $this->invoke('tickDaemon', true);
+        self::assertFalse($this->get('shouldRestart'));
+        self::assertSame([], $this->child->kills);
+        self::assertNull($this->get('process'));
+        self::assertNotNull($this->get('lastErrorRestartTime'));
+        self::assertFalse($this->invoke('shouldStartDaemon'));
+    }
+
+    public function testShutdownTakesPriorityOverLocalRestartForALiveChild(): void
+    {
+        $this->manager->handleShutdown();
+        $this->invoke('tickDaemon', true);
+        self::assertSame([$this->child->snapshot()], $this->child->terms);
+        self::assertSame([], $this->child->kills);
+        self::assertFalse($this->get('shouldRestart'));
+
+        $this->child->running = false;
+        $this->invoke('tickDaemon');
+        self::assertFalse($this->invoke('shouldStartDaemon'));
     }
 
     public function testEveryTestRequestChecksTheCurrentEnvironmentAndPhase(): void

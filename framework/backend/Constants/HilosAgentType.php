@@ -132,4 +132,10 @@ final class HilosAgentType
 
     /** @var string Cluster probe: per-node replica that owns this node's set of the probe notes */
     public const string HILOS_PROBE_RT_SET = 'hilos_probe_rt_set';
+
+    /** @var string Cluster probe: per-node sender of the probe ping, driven by a test command */
+    public const string HILOS_PROBE_SENDER = 'hilos_probe_sender';
+
+    /** @var string Cluster probe: placed, numbered addressee of the probe ping */
+    public const string HILOS_PROBE_ADDRESSEE = 'hilos_probe_addressee';
 }

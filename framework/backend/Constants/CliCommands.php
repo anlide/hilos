@@ -103,6 +103,12 @@ final class CliCommands
     /** @var string Command: Ask the leader to place an agent, as addressing one does (test-only) */
     public const string CLUSTER_TEST_AGENT_PLACE = 'test:cluster:agent:place';
 
+    /** @var string Command: Send the probe ping from this node's sender probe to a numbered addressee (test-only) */
+    public const string CLUSTER_TEST_SIGNAL_SEND = 'test:cluster:signal:send';
+
+    /** @var string Command: Hold or release one resolved probe ping before peer admission (test-only) */
+    public const string CLUSTER_TEST_SIGNAL_GATE = 'test:cluster:signal:gate';
+
     /** @var string Command: Cut this node's working link to one peer node as a transport failure would (test-only) */
     public const string CLUSTER_TEST_LINK_CUT = 'test:cluster:link:cut';
 
